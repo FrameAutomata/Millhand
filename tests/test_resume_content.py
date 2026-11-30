@@ -220,6 +220,16 @@ class TestGenerateForJob:
                             lambda *a, **k: pytest.fail("must not build without a PROFILE"))
         assert resume_content.generate_for_job(co, self._job(), profile_dir=pd) is None
 
+    def test_a_blank_seed_is_no_profile(self, tmp_path, monkeypatch):
+        """Built from the page of placeholders setup used to seed (#283), a
+        résumé could only be placeholders; the agent tailors the row instead."""
+        from pipeline import handoff
+        co, pd = self._dirs(tmp_path, profile=False)
+        (pd / "PROFILE.md").write_text(handoff.render_profile_md(), encoding="utf-8")
+        monkeypatch.setattr(resume_content, "build_for_job",
+                            lambda *a, **k: pytest.fail("must not build from a blank seed"))
+        assert resume_content.generate_for_job(co, self._job(), profile_dir=pd) is None
+
     def test_builds_and_caches_the_pdf_at_company_path(self, tmp_path, monkeypatch):
         from pipeline import resume_build
         co, pd = self._dirs(tmp_path)

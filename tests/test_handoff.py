@@ -1176,10 +1176,23 @@ class TestBootstrapHandoffDir:
 
     def test_creates_dir_and_seeds_readme(self, tmp_path):
         out = tmp_path / "agent-home"
-        readme = handoff.bootstrap_handoff_dir(out)
+        readme = handoff.bootstrap_handoff_dir(out, career_ops=tmp_path / "nope")
         assert out.is_dir()
         assert readme == out / handoff.HANDOFF_README
-        assert readme.read_text(encoding="utf-8") == handoff.render_handoff_readme()
+        assert readme.read_text(encoding="utf-8") == handoff.render_handoff_readme(profile_seeded=False)
+
+    def test_readme_and_runbook_say_when_there_is_no_profile_to_grow(self, tmp_path):
+        """They told the agent to grow PROFILE.md before there was one; a file it
+        wrote would then outrank the CV (#283)."""
+        out = tmp_path / "agent-home"
+        handoff.bootstrap_handoff_dir(out, career_ops=tmp_path / "nope")
+        for name in (handoff.HANDOFF_README, handoff.HANDOFF_RESUME_RUNBOOK):
+            text = (out / name).read_text(encoding="utf-8")
+            assert "isn't seeded yet" in text and "Grow it" not in text
+        (out / handoff.HANDOFF_PROFILE).write_text("# Jane\n", encoding="utf-8")
+        handoff.bootstrap_handoff_dir(out, career_ops=tmp_path / "nope")
+        assert "Grow it" in (out / handoff.HANDOFF_README).read_text(encoding="utf-8")
+        assert "isn't seeded" not in (out / handoff.HANDOFF_RESUME_RUNBOOK).read_text(encoding="utf-8")
 
     def test_rewrites_readme_and_runbook_but_preserves_profile(self, tmp_path):
         out = tmp_path / "agent-home"
@@ -1197,17 +1210,18 @@ class TestBootstrapHandoffDir:
     def test_policy_change_reaches_an_existing_folder(self, tmp_path):
         # The README states the active policy; the whole point of rewriting it.
         out = tmp_path / "agent-home"
-        handoff.bootstrap_handoff_dir(out, policy="stop-before-submit")
-        handoff.bootstrap_handoff_dir(out, policy="submit-all")
+        nope = tmp_path / "nope"
+        handoff.bootstrap_handoff_dir(out, policy="stop-before-submit", career_ops=nope)
+        handoff.bootstrap_handoff_dir(out, policy="submit-all", career_ops=nope)
         md = (out / handoff.HANDOFF_README).read_text(encoding="utf-8")
         assert "`submit-all` — " in md and "**(active)**" in md
-        assert md == handoff.render_handoff_readme(policy="submit-all")
+        assert md == handoff.render_handoff_readme(policy="submit-all", profile_seeded=False)
 
     def test_seeds_the_resume_runbook(self, tmp_path):
         out = tmp_path / "agent-home"
-        handoff.bootstrap_handoff_dir(out)
+        handoff.bootstrap_handoff_dir(out, career_ops=tmp_path / "nope")
         assert (out / handoff.HANDOFF_RESUME_RUNBOOK).read_text(encoding="utf-8") == \
-            handoff.render_resume_runbook()
+            handoff.render_resume_runbook(profile_seeded=False)
 
     def test_idempotent(self, tmp_path):
         out = tmp_path / "agent-home"
@@ -1564,11 +1578,216 @@ class TestBootstrapSeedsProfile:
         assert (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8") == \
             "# my grown profile\nlearned facts"
 
-    def test_seeds_scaffold_when_career_ops_absent(self, tmp_path):
-        # No cv.md / profile.yml anywhere → still seed a scaffold PROFILE.md.
+    def test_nothing_to_seed_from_writes_no_profile(self, tmp_path):
+        """Setup bootstraps before the wizard writes the CV. The page of
+        placeholders it used to seed then won every reader over the real CV
+        (#283), so with nothing to seed from there is no PROFILE.md yet; the
+        README and runbook are still written."""
         out = tmp_path / "agent-home"
         handoff.bootstrap_handoff_dir(out, career_ops=tmp_path / "nope")
-        assert (out / handoff.HANDOFF_PROFILE).exists()
+        assert not (out / handoff.HANDOFF_PROFILE).exists()
+        assert (out / handoff.HANDOFF_README).exists()
+        assert (out / handoff.HANDOFF_RESUME_RUNBOOK).exists()
+
+
+# The self-ID lines of the no-source PROFILE.md seed from 2026-07-08 (#90) until
+# 2026-09-10 (#175), its only difference from the seed written since.
+_SELF_ID_2026_07 = ("- **Gender:** (add this)\n- **Race / ethnicity:** (add this)\n"
+                    "- **Veteran status:** (add this)\n- **Disability status:** (add this)")
+
+
+class TestUnfilledSeed:
+    """A PROFILE.md seeded from no sources (#283): recognised exactly, so it can be
+    replaced and skipped, and never confused with a profile anyone has touched."""
+
+    @staticmethod
+    def _handoff_with(tmp_path, text):
+        out = tmp_path / "agent-home"
+        out.mkdir()
+        (out / handoff.HANDOFF_PROFILE).write_text(text, encoding="utf-8")
+        return out
+
+    def test_both_seeds_setup_ever_wrote_are_recognised(self):
+        blank = handoff.render_profile_md()
+        current = next(ln for ln in blank.splitlines() if ln.startswith("- **Self-identification"))
+        older = blank.replace(current, _SELF_ID_2026_07)
+        assert handoff.is_unfilled_seed(blank) and handoff.is_unfilled_seed(older)
+        # Frozen at the two that reached disk: bootstrap no longer writes one.
+        assert len(handoff._UNFILLED_SEED_SHA256) == 2
+
+    def test_line_endings_and_trailing_space_do_not_matter(self):
+        assert handoff.is_unfilled_seed(handoff.render_profile_md().replace("\n", "  \r\n"))
+
+    def test_a_byte_order_mark_does_not_hide_it(self):
+        assert handoff.is_unfilled_seed("\ufeff" + handoff.render_profile_md())
+
+    def test_an_unreadable_profile_is_said_not_silently_skipped(self, tmp_path, capsys):
+        p = tmp_path / handoff.HANDOFF_PROFILE
+        p.write_bytes("# Jos\xe9".encode("cp1252"))
+        assert handoff.read_profile_master(p) == ""
+        assert "could not read" in capsys.readouterr().out
+
+    def test_any_edit_makes_it_the_persons(self):
+        blank = handoff.render_profile_md()
+        assert not handoff.is_unfilled_seed(blank + "\n- Shipped the billing rewrite (-40% p95)\n")
+        assert not handoff.is_unfilled_seed(blank.replace("(your name)", "Jane Doe"))
+        assert not handoff.is_unfilled_seed(handoff.render_profile_md(profile={"candidate": {"full_name": "Jane"}}))
+        assert not handoff.is_unfilled_seed("")
+
+    def test_bootstrap_replaces_the_blank_seed_once_there_is_a_real_one(self, tmp_path, capsys):
+        out = self._handoff_with(tmp_path, handoff.render_profile_md())
+        co = tmp_path / "career-ops"
+        co.mkdir()
+        handoff.bootstrap_handoff_dir(out, career_ops=co)            # still nothing to seed from
+        assert handoff.is_unfilled_seed((out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8"))
+        (co / "cv.md").write_text(_FIXTURE_CV, encoding="utf-8")
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert "99.999% uptime" in (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
+        assert "replaced the blank PROFILE.md" in capsys.readouterr().out
+
+    def test_bootstrap_never_replaces_a_grown_seed(self, tmp_path):
+        """The agent appended one fact to the blank seed: it is the person's now."""
+        grown = handoff.render_profile_md() + "\n- Answered: willing to relocate to Austin\n"
+        out = self._handoff_with(tmp_path, grown)
+        co = tmp_path / "career-ops"
+        co.mkdir()
+        (co / "cv.md").write_text(_FIXTURE_CV, encoding="utf-8")
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8") == grown
+
+    def test_an_agent_write_during_the_render_wins(self, tmp_path, monkeypatch):
+        """Read again just before the swap: an agent that appended to the blank
+        seed while the real one rendered has made it theirs."""
+        blank = handoff.render_profile_md()
+        out = self._handoff_with(tmp_path, blank)
+        co = tmp_path / "career-ops"
+        co.mkdir()
+        (co / "cv.md").write_text(_FIXTURE_CV, encoding="utf-8")
+        real = handoff._load_profile_sources
+
+        def agent_writes_meanwhile(career_ops=None):
+            (out / handoff.HANDOFF_PROFILE).write_text(blank + "\n- learned: open to Austin\n", encoding="utf-8")
+            return real(career_ops)
+        monkeypatch.setattr(handoff, "_load_profile_sources", agent_writes_meanwhile)
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert "open to Austin" in (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
+
+    def test_prompts_never_send_the_agent_to_a_missing_profile(self, tmp_path):
+        """It would write one, and that stub would outrank the CV (#283)."""
+        wo = handoff.work_order_paths(tmp_path, "linkedin")[0]
+        kickoff = handoff.kickoff_prompt(wo, board="linkedin")
+        role = handoff.role_prompt("Acme", "SWE", "https://www.linkedin.com/jobs/view/1",
+                                   profile=tmp_path / handoff.HANDOFF_PROFILE)
+        for prompt in (kickoff, role):
+            assert "isn't seeded yet" in prompt and "don't create or edit that file" in prompt
+        # Still the blank seed (the bootstrap that would replace it could not run):
+        # the agent would grow it, and a grown seed is never replaced.
+        (tmp_path / handoff.HANDOFF_PROFILE).write_text(handoff.render_profile_md(), encoding="utf-8")
+        assert "isn't seeded yet" in handoff.kickoff_prompt(wo, board="linkedin")
+        (tmp_path / handoff.HANDOFF_PROFILE).write_text("# Jane\n", encoding="utf-8")
+        assert "isn't seeded yet" not in handoff.kickoff_prompt(wo, board="linkedin")
+
+    def test_resolve_skips_a_blank_seed_in_either_place(self, tmp_path):
+        """The handoff folder's, and career-ops/PROFILE.md — what the cloud
+        decodes PROFILE_MASTER_B64 to, so a blank seed the wizard uploaded
+        stops winning there too."""
+        out = self._handoff_with(tmp_path, handoff.render_profile_md())
+        co = tmp_path / "career-ops"
+        co.mkdir()
+        (co / handoff.HANDOFF_PROFILE).write_text("CAREER-OPS COPY", encoding="utf-8")
+        assert handoff.resolve_profile_md(co, out_dir=out) == "CAREER-OPS COPY"
+        (co / handoff.HANDOFF_PROFILE).write_text(handoff.render_profile_md(), encoding="utf-8")
+        assert handoff.resolve_profile_md(co, out_dir=out) == ""
+
+    def test_evaluation_reads_the_real_cv_past_a_blank_seed(self, tmp_path, monkeypatch):
+        """The defect end to end: with the blank seed present, the evaluator's
+        prompt carried placeholders and not one line of the CV."""
+        from pipeline._batch_common import eval_system_prompt
+        out = self._handoff_with(tmp_path, handoff.render_profile_md())
+        monkeypatch.setenv("HANDOFF_OUT_DIR", str(out))
+        co = tmp_path / "career-ops"
+        co.mkdir()
+        (co / "cv.md").write_text(_FIXTURE_CV, encoding="utf-8")
+        prompt = eval_system_prompt(co)
+        assert "99.999% uptime" in prompt and "(your name)" not in prompt
+
+
+class TestSeedFollowsTheCv:
+    """Until anyone edits it, PROFILE.md is still the seed and follows the CV it
+    was built from; the first edit makes it the person's for good. Without this,
+    a résumé uploaded after the first Save never reached evaluation."""
+
+    @staticmethod
+    def _co(tmp_path, cv):
+        co = tmp_path / "career-ops"
+        co.mkdir(exist_ok=True)
+        (co / "cv.md").write_text(cv, encoding="utf-8")
+        return co
+
+    def test_an_unedited_seed_follows_a_new_cv(self, tmp_path, capsys):
+        out = tmp_path / "agent-home"
+        co = self._co(tmp_path, _FIXTURE_CV)
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert (out / handoff.HANDOFF_PROFILE_SEED_MARK).exists()
+        before = (out / handoff.HANDOFF_PROFILE).stat().st_mtime_ns
+        handoff.bootstrap_handoff_dir(out, career_ops=co)            # nothing changed: no rewrite
+        assert (out / handoff.HANDOFF_PROFILE).stat().st_mtime_ns == before
+        self._co(tmp_path, _FIXTURE_CV.replace("99.999% uptime", "99.95% uptime"))
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        text = (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
+        assert "99.95% uptime" in text and "99.999% uptime" not in text
+        assert "rebuilt PROFILE.md from your current résumé" in capsys.readouterr().out
+
+    def test_a_lost_fingerprint_reads_as_edited(self, tmp_path, monkeypatch, capsys):
+        """If the fingerprint can't be written the file is never rebuilt, rather
+        than rebuilt later over someone's changes."""
+        out = tmp_path / "agent-home"
+        co = self._co(tmp_path, _FIXTURE_CV)
+        real = handoff.atomic_write_text
+
+        def fail_on_mark(path, text):
+            if Path(path).name == handoff.HANDOFF_PROFILE_SEED_MARK:
+                raise OSError("disk full")
+            real(path, text)
+        monkeypatch.setattr(handoff, "atomic_write_text", fail_on_mark)
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert "could not record" in capsys.readouterr().out
+        assert not (out / handoff.HANDOFF_PROFILE_SEED_MARK).exists()
+        monkeypatch.setattr(handoff, "atomic_write_text", real)
+        seeded = (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
+        self._co(tmp_path, _FIXTURE_CV.replace("99.999% uptime", "99.95% uptime"))
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8") == seeded
+
+    def test_an_edited_seed_is_the_persons(self, tmp_path):
+        out = tmp_path / "agent-home"
+        co = self._co(tmp_path, _FIXTURE_CV)
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        grown = (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8") + "\n- learned: open to Austin\n"
+        (out / handoff.HANDOFF_PROFILE).write_text(grown, encoding="utf-8")
+        self._co(tmp_path, _FIXTURE_CV.replace("99.999% uptime", "99.95% uptime"))
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8") == grown
+
+    def test_a_profile_with_no_fingerprint_is_never_rebuilt(self, tmp_path):
+        """Seeded before the fingerprint existed: no way to tell it unedited."""
+        out = tmp_path / "agent-home"
+        out.mkdir()
+        old = handoff.render_profile_md(cv_md=_FIXTURE_CV)
+        (out / handoff.HANDOFF_PROFILE).write_text(old, encoding="utf-8")
+        co = self._co(tmp_path, _FIXTURE_CV.replace("99.999% uptime", "99.95% uptime"))
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8") == old
+
+    def test_a_replaced_blank_seed_follows_the_cv_from_then_on(self, tmp_path):
+        out = tmp_path / "agent-home"
+        out.mkdir()
+        (out / handoff.HANDOFF_PROFILE).write_text(handoff.render_profile_md(), encoding="utf-8")
+        co = self._co(tmp_path, _FIXTURE_CV)
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        self._co(tmp_path, _FIXTURE_CV.replace("99.999% uptime", "99.95% uptime"))
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert "99.95% uptime" in (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
 
 
 class TestProfileReferencedInPrompts:

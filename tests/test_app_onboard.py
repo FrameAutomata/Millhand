@@ -1234,6 +1234,19 @@ class TestProfileMasterSecretWiring:
         blobs = onboard.collect_secret_blobs(tmp_path)
         assert "PROFILE_MASTER_B64" not in blobs
 
+    def test_collect_does_not_upload_a_blank_seed(self, tmp_path, monkeypatch):
+        """The blank PROFILE.md setup seeded before the CV existed went to the
+        cloud as PROFILE_MASTER_B64, and the cloud evaluator preferred it to
+        the real seed secrets (#283)."""
+        from pipeline import handoff
+        self._seed_required(tmp_path)
+        handoff_dir = tmp_path / "handoff"
+        handoff_dir.mkdir()
+        (handoff_dir / "PROFILE.md").write_text(handoff.render_profile_md(), encoding="utf-8")
+        monkeypatch.setenv("HANDOFF_OUT_DIR", str(handoff_dir))
+        monkeypatch.setenv("CAREER_OPS_PATH", str(tmp_path / "career-ops"))
+        assert "PROFILE_MASTER_B64" not in onboard.collect_secret_blobs(tmp_path)
+
     def test_collect_skips_oversized_profile_master(self, tmp_path, monkeypatch, capsys):
         # An append-only PROFILE.md that outgrows GitHub's secret cap must degrade
         # to the seeds (skip + log), not 502 the onboard / strand the provider key.

@@ -1743,6 +1743,15 @@ async def onboard_submit(
         # Best-effort proof-points corpus, written before we snapshot files into
         # secrets so it rides along to the cloud. Never blocks onboarding.
         _maybe_generate_article_digest(payload, resume_text, provider, api_key)
+        # The living PROFILE.md the evaluator prefers, seeded now that its
+        # sources exist — or replacing the blank one setup left on a copy set up
+        # before its CV (#283) — so the upload below carries a real one.
+        try:
+            handoff.bootstrap_handoff_dir(handoff.default_out_dir(),
+                                          career_ops=_career_ops_local())
+        except OSError as e:
+            warnings.append(f"Couldn't prepare the browser-agent handoff folder ({e}), so "
+                            "PROFILE.md wasn't seeded; the next handoff run tries again.")
         blobs = onboard.collect_secret_blobs(ROOT)
     except onboard.OnboardError as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -2146,7 +2155,7 @@ def handoff_build_status(job_id: str) -> JSONResponse:
 
 
 @app.get("/api/handoff/role-prompt/{num}")
-def handoff_role_prompt(num: str) -> JSONResponse:
+def handoff_role_prompt(num: str, request: Request) -> JSONResponse:
     """A paste-ready, agent-agnostic prompt for handing off ONE tracker role to
     the user's browser agent. This route gathers the UI-layer facts (row,
     report, cached resume); handoff.role_prompt renders them so the writeback
@@ -2169,8 +2178,19 @@ def handoff_role_prompt(num: str) -> JSONResponse:
     report = data.find_report_file(career_ops / "reports", row.get("report_num", ""))
     # profile defaults to the handoff dir's living PROFILE.md (the fact bank +
     # standing answers the agent tailors from) — not the raw onboarding YAML.
+    # The files the prompt names are brought up to date first, as a handoff
+    # build does: PROFILE.md, which the agent reads directly, so a blank one
+    # setup left (#283) is replaced; and below, a Markdown résumé's upload PDF.
+    # Only for the person at this machine: this is a GET, and from the LAN the
+    # UI changes nothing but the board (_LAN_MUTABLE).
+    local = not _lan_enabled() or _peer_is_local_admin(request)
+    if local:
+        try:
+            handoff.bootstrap_handoff_dir(handoff.default_out_dir(), career_ops=career_ops)
+        except OSError as e:
+            print(f"[handoff] could not prepare the handoff folder ({e})")
     resume = find_existing(career_ops, company)
-    if resume is None:
+    if resume is None and local:
         # The prompt then names the copy's default upload: bring a Markdown
         # résumé's PDF up to date first, as a handoff build does (a plain def
         # route, so this runs in the threadpool, not on the event loop) — but

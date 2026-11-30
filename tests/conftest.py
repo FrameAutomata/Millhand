@@ -453,6 +453,24 @@ def _keep_resume_renders_in_tmp(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _keep_handoff_bootstrap_in_tmp(monkeypatch, tmp_path_factory):
+    """bootstrap_handoff_dir rewrites the handoff folder's README and runbook and
+    seeds PROFILE.md, and the wizard's Save and handoff.run call it on
+    handoff.default_out_dir() — which _isolate_handoff_env leaves at the real
+    repo's output/handoff, a developer's actual handoff folder on their own
+    copy. In a test, only a folder under pytest's temp root is written."""
+    from pipeline import handoff
+    base = tmp_path_factory.getbasetemp().resolve()
+    real = handoff.bootstrap_handoff_dir
+
+    def under_tmp_only(out_dir, **kw):
+        if base in Path(out_dir).resolve().parents:
+            return real(out_dir, **kw)
+        return Path(out_dir) / handoff.HANDOFF_README
+    monkeypatch.setattr(handoff, "bootstrap_handoff_dir", under_tmp_only)
+
+
+@pytest.fixture(autouse=True)
 def _keep_sidecar_rewrites_in_tmp(monkeypatch, tmp_path_factory):
     """onboard.load_sidecar rewrites a wizard sidecar that still holds #227's
     retired fields, and the UI's onboard-status route reads the one under

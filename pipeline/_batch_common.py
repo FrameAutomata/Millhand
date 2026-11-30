@@ -4098,8 +4098,12 @@ def scrub_profile_yml_files(career_ops) -> int:
 
 
 def profile_master_for_prompt(path) -> str:
-    """The one sanctioned read of a `PROFILE.md` for anything a model will see."""
-    return redact_profile_master(read_text(path))
+    """The one sanctioned read of a `PROFILE.md` for anything a model will see:
+    "" for an untouched no-source seed as for a missing file
+    (`handoff.read_profile_master`, #283). Lazy, as eval_system_prompt's:
+    handoff imports this module."""
+    from pipeline.handoff import read_profile_master
+    return redact_profile_master(read_profile_master(path))
 
 
 # ── What a score means (#208) ─────────────────────────────────────────────────

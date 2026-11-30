@@ -1950,3 +1950,34 @@ class TestExtractTextEndpoint:
         r = lan.peer(LAN_PEER).post("/api/onboard/extract-text?filename=g.txt", content=b"x")
         assert r.status_code == 403
         assert "loopback-only" in r.json()["detail"]
+
+
+class TestSaveSeedsTheLivingProfile:
+    """The wizard's Save is when the CV and profile come into existence, so it
+    seeds PROFILE.md, and on a copy set up before its CV it replaces the blank
+    one setup left (#283), before the upload reads it."""
+
+    def test_the_blank_seed_is_replaced_before_it_is_uploaded(self, md_wizard, fake_soffice,
+                                                              monkeypatch, tmp_path):
+        from pipeline import handoff
+        from pipeline.app import server
+        fake_soffice()
+        co = md_wizard["root"] / "career-ops"
+        (co / "config").mkdir(parents=True)
+        (co / "cv.md").write_text("# Jane Q. Example\n\n## Experience\n- Cut waits 32%\n", encoding="utf-8")
+        (co / "config" / "profile.yml").write_text("candidate:\n  full_name: Jane Q. Example\n",
+                                                   encoding="utf-8")
+        out = tmp_path / "handoff"
+        out.mkdir()
+        (out / handoff.HANDOFF_PROFILE).write_text(handoff.render_profile_md(), encoding="utf-8")
+        monkeypatch.setenv("HANDOFF_OUT_DIR", str(out))
+        monkeypatch.setenv("CAREER_OPS_PATH", str(co))
+        seen = {}
+
+        def collect(root):        # the fixture's mock, so its own teardown restores it
+            seen["profile"] = (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
+            return {}
+        server.onboard.collect_secret_blobs.side_effect = collect
+        r = _post_md(md_wizard["client"])
+        assert r.status_code == 200, r.text
+        assert "Jane Q. Example" in seen["profile"] and "Cut waits 32%" in seen["profile"]
