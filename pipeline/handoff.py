@@ -37,10 +37,12 @@ wires them together as a re-runnable stage (orchestrate calls it directly);
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import threading
 from dataclasses import asdict, dataclass
 from datetime import date as _date, datetime, timedelta, timezone
 from pathlib import Path
@@ -1496,7 +1498,30 @@ def render_work_order_md(items: list[WorkOrderItem], *, board: str = "both",
     return "\n".join(lines)
 
 
-def render_handoff_readme(*, policy: str | None = None) -> str:
+_PROFILE_README_LINES = (
+    f"`{HANDOFF_PROFILE}` is the candidate's living master: identity, a",
+    "metric-carrying fact bank, an honesty-rated skills inventory, and the",
+    "standing answers to the questions applications keep asking (work",
+    "authorization, compensation, location). Qualify and",
+    f"tailor every role against it. **Grow it:** when you learn a new fact or",
+    "answer a new application question, write it back into the matching section",
+    f"of `{HANDOFF_PROFILE}` so the next run is smarter — that's the whole point.",
+    f"**Never** write self-identification answers (gender, race or ethnicity,",
+    "veteran or disability status, pronouns, EEO) into it: the model that scores",
+    "the candidate reads this file. Decline, or choose \"prefer not to answer\";",
+    "if a form requires a value, record `handoff` so the candidate answers it.",
+)
+# Before career-ops has a CV to seed it from (#283). A file the agent wrote
+# here would outrank the CV for every reader from then on, so it is told not to.
+_PROFILE_NOT_SEEDED_README_LINES = (
+    f"`{HANDOFF_PROFILE}` isn't seeded yet: it appears here once the Setup wizard has",
+    "the candidate's résumé. Until then work from the résumé, and **don't create or",
+    f"edit `{HANDOFF_PROFILE}`** — a file you wrote would outrank the résumé on every",
+    "later run.",
+)
+
+
+def render_handoff_readme(*, policy: str | None = None, profile_seeded: bool = True) -> str:
     """The standing agent-instructions file written into the handoff dir on
     every bootstrap. Explains the work-order files, the submit policy in effect
     and the writeback loop, generated from SUBMIT_POLICIES / WRITEBACK_STATUSES
@@ -1542,17 +1567,7 @@ def render_handoff_readme(*, policy: str | None = None) -> str:
         _WRITEBACK_FOLD_NOTE,
         "",
         "## Your profile — the living master",
-        f"`{HANDOFF_PROFILE}` is the candidate's living master: identity, a",
-        "metric-carrying fact bank, an honesty-rated skills inventory, and the",
-        "standing answers to the questions applications keep asking (work",
-        "authorization, compensation, location). Qualify and",
-        f"tailor every role against it. **Grow it:** when you learn a new fact or",
-        "answer a new application question, write it back into the matching section",
-        f"of `{HANDOFF_PROFILE}` so the next run is smarter — that's the whole point.",
-        f"**Never** write self-identification answers (gender, race or ethnicity,",
-        "veteran or disability status, pronouns, EEO) into it: the model that scores",
-        "the candidate reads this file. Decline, or choose \"prefer not to answer\";",
-        "if a form requires a value, record `handoff` so the candidate answers it.",
+        *(_PROFILE_README_LINES if profile_seeded else _PROFILE_NOT_SEEDED_README_LINES),
         "",
         f"To rebuild or override a role's résumé, follow `{HANDOFF_RESUME_RUNBOOK}` (the",
         "content-JSON schema, the one-page fill target, and the tailoring rules).",
@@ -1579,7 +1594,7 @@ _RESUME_SCHEMA_BLOCK = '''```json
 ```'''
 
 
-def render_resume_runbook() -> str:
+def render_resume_runbook(*, profile_seeded: bool = True) -> str:
     """The seeded résumé RUN_BOOK: how the pipeline builds each role's résumé from
     PROFILE.md, and how a capable agent can rebuild or override one. Docs only,
     agent-agnostic — the pipeline is the runnable builder; this is the recipe."""
@@ -1593,6 +1608,10 @@ def render_resume_runbook() -> str:
         "Upload it as-is. This file explains how those are built so you can rebuild or",
         "override one when you want to.",
         "",
+        *(() if profile_seeded else (
+            f"**`{HANDOFF_PROFILE}` isn't seeded yet**, so nothing below can run: it appears",
+            "once the Setup wizard has the résumé. Don't create it yourself.",
+            "")),
         "## The model",
         "A résumé is a **content-JSON** rendered to a **one page** PDF. The pipeline reads",
         f"`{HANDOFF_PROFILE}`, has an LLM produce a content-JSON tailored to the posting",
@@ -1963,6 +1982,63 @@ def default_out_dir() -> Path:
     return Path(env) if env else ROOT / "output" / "handoff"
 
 
+# The PROFILE.md seeds setup wrote from NO sources before #283 — the two
+# no-source renders that ever reached disk, oldest first — as the sha256 of the
+# text normalized as in is_unfilled_seed. Frozen: bootstrap no longer writes a
+# no-source render, so no later one can join them.
+_UNFILLED_SEED_SHA256 = frozenset({
+    "19a1da48a0f6a5fe66ee778b4a17cebd0aa58abec5a9124132c973a6f85d5520",  # 2026-07-08 (#90)
+    "ff16da99c576cc306ac71f77ffe2af50a1d327bd8a4d71e00abbecbf887c75de",  # 2026-09-10 (#175)
+})
+
+
+# Beside PROFILE.md: the fingerprint of the seed bootstrap last wrote there. A
+# PROFILE.md still matching it is one nobody has edited, so it follows the CV
+# and profile it was built from; any edit, by the person or the agent, makes it
+# theirs for good. A PROFILE.md with no fingerprint is never rebuilt.
+HANDOFF_PROFILE_SEED_MARK = ".profile-seed.sha256"
+
+
+def _seed_digest(text: str) -> str:
+    """sha256 of the text with each line's trailing whitespace and the ends dropped."""
+    norm = "\n".join(line.rstrip() for line in (text or "").lstrip("\ufeff").strip().splitlines())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def is_unfilled_seed(text: str) -> bool:
+    """True when `text` is a PROFILE.md seeded from no sources and never touched
+    since: today's no-source render, or one setup wrote before #283. Matched on
+    the WHOLE text, which is what makes replacing one safe — any edit, the agent
+    appending one fact, makes it the person's file."""
+    if not (text or "").strip():
+        return False
+    digest = _seed_digest(text)
+    return digest in _UNFILLED_SEED_SHA256 or digest == _seed_digest(render_profile_md())
+
+
+def read_profile_master(path) -> str:
+    """A PROFILE.md's text, or "" when it is missing, blank or an untouched
+    no-source seed (#283), so no reader can take the seed for a profile — or
+    when it can't be read, which is said once, since a hand-edited profile the
+    pipeline silently ignored would look like it was being used. RAW: anything a
+    model will see goes through `_batch_common.profile_master_for_prompt`,
+    which redacts it (tests/test_batch_common.py::TestNoUnredactedProfileReads)."""
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as e:
+        if str(path) not in _UNREADABLE_WARNED:
+            _UNREADABLE_WARNED.add(str(path))
+            print(f"[profile] could not read {path} ({type(e).__name__}); using the CV and "
+                  "profile instead")
+        return ""
+    return "" if is_unfilled_seed(text) else text
+
+
+_UNREADABLE_WARNED: set[str] = set()
+
+
 def resolve_profile_md(career_ops=None, out_dir=None) -> str:
     """The living PROFILE.md that drives evaluation (Commit 4), or "" when none
     exists. Resolution order:
@@ -1974,12 +2050,14 @@ def resolve_profile_md(career_ops=None, out_dir=None) -> str:
       3. "" — the caller (build_system_prompt) then falls back to the cv.md /
          profile.yml / _profile.md / article-digest.md seed fragments.
 
-    _read_or_empty already strips whitespace and swallows a bad path, so a blank
-    or unreadable file degrades to the next source rather than winning or crashing."""
-    master = _read_or_empty(Path(out_dir or default_out_dir()) / HANDOFF_PROFILE)
-    if master:
-        return master
-    return _read_or_empty(_career_ops_dir(career_ops) / HANDOFF_PROFILE)
+    A missing, blank or unreadable file — or an untouched no-source seed, which
+    used to win here in either place (#283; the career-ops copy may be one the
+    wizard uploaded as PROFILE_MASTER_B64) — degrades to the next source
+    (`read_profile_master`)."""
+    for base in (Path(out_dir or default_out_dir()), _career_ops_dir(career_ops)):
+        if master := read_profile_master(base / HANDOFF_PROFILE):
+            return master
+    return ""
 
 
 def bootstrap_handoff_dir(out_dir, *, career_ops=None, policy: str | None = None) -> Path:
@@ -1993,21 +2071,64 @@ def bootstrap_handoff_dir(out_dir, *, career_ops=None, policy: str | None = None
       which is every folder after the first run; the README states the active
       policy, so a stale copy would tell the agent to click Submit under a
       policy that says stop.
-    - PROFILE.md is the USER'S — seeded once from career-ops and grown by the
-      agent — and is never clobbered.
+    - PROFILE.md is seeded from career-ops and grown by the agent. It is seeded
+      only once career-ops has something to seed it from: setup runs this
+      before the Setup wizard writes the CV, and the page of placeholders it
+      used to write then won every reader over the real CV (#283). Until anyone
+      edits it, it is still the seed: rebuilt when the CV or profile changes
+      (HANDOFF_PROFILE_SEED_MARK), as is an untouched blank one from before
+      #283 (`is_unfilled_seed`). Once edited it is never clobbered.
 
     Idempotent, so it's safe to call on every run / at setup / when the UI sets
     the path. career-ops is read only when PROFILE.md actually needs seeding.
     Returns the README path."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    with _BOOTSTRAP_LOCK:
+        _seed_profile(out_dir, career_ops)
+    seeded = bool(read_profile_master(out_dir / HANDOFF_PROFILE))
     readme = out_dir / HANDOFF_README
-    atomic_write_text(readme, render_handoff_readme(policy=policy))
-    atomic_write_text(out_dir / HANDOFF_RESUME_RUNBOOK, render_resume_runbook())
-    profile = out_dir / HANDOFF_PROFILE
-    if not profile.exists():
-        atomic_write_text(profile, render_profile_md(**_load_profile_sources(career_ops)))
+    atomic_write_text(readme, render_handoff_readme(policy=policy, profile_seeded=seeded))
+    atomic_write_text(out_dir / HANDOFF_RESUME_RUNBOOK, render_resume_runbook(profile_seeded=seeded))
     return readme
+
+
+# One bootstrap at a time per process: the wizard's Save and a handoff build can
+# run together in the UI, and two interleaved seed writes could leave a profile
+# built from the old CV beside the new one's fingerprint — never followed again.
+_BOOTSTRAP_LOCK = threading.Lock()
+
+
+def _seed_profile(out_dir: Path, career_ops) -> None:
+    """Write, replace or leave PROFILE.md (see bootstrap_handoff_dir)."""
+    profile, mark = out_dir / HANDOFF_PROFILE, out_dir / HANDOFF_PROFILE_SEED_MARK
+    existed = profile.exists()
+    before = _read_or_empty(profile) if existed else ""
+    blank = existed and is_unfilled_seed(before)
+    untouched = existed and before and _seed_digest(before) == _read_or_empty(mark)
+    if existed and not (blank or untouched):
+        return
+    seed = render_profile_md(**_load_profile_sources(career_ops))
+    # Read again just before the swap: the agent may have written to the file
+    # while the new seed was rendered, and then it is theirs.
+    unchanged = (_read_or_empty(profile) == before) if existed else not profile.exists()
+    if is_unfilled_seed(seed) or not unchanged or _seed_digest(seed) == _seed_digest(before):
+        return
+    atomic_write_text(profile, seed)
+    try:
+        atomic_write_text(mark, _seed_digest(seed))
+    except OSError as e:
+        # Without a fingerprint the file reads as edited, so it is never rebuilt
+        # rather than rebuilt over someone's changes.
+        mark.unlink(missing_ok=True)
+        print(f"[handoff] could not record {HANDOFF_PROFILE}'s fingerprint ({e}); it won't "
+              "follow résumé changes until it is seeded again")
+    if blank:
+        print(f"[handoff] replaced the blank {HANDOFF_PROFILE} setup seeded with one "
+              "built from your résumé and profile (#283)")
+    elif existed:
+        print(f"[handoff] rebuilt {HANDOFF_PROFILE} from your current résumé and "
+              "profile (nobody had edited it since it was seeded)")
 
 
 def _writeback_contract(work_order: Path) -> str:
@@ -2024,7 +2145,7 @@ def _writeback_contract(work_order: Path) -> str:
     )
 
 
-def _default_resume_line(default_resume: Path | None = None) -> str:
+def _default_resume_line(default_resume: Path | None = None, *, profile_seeded: bool = True) -> str:
     """What the agent uploads when a row has no tailored résumé — `default_resume`,
     else this copy's (`resume_text.upload_resume_path`, which sends a Markdown
     résumé to the PDF rendered from it rather than to a .md no form accepts).
@@ -2034,8 +2155,22 @@ def _default_resume_line(default_resume: Path | None = None) -> str:
     if default_resume:
         return (f"upload the candidate's default résumé, {Path(default_resume).resolve()}, "
                 "or tailor one against the candidate profile")
+    if not profile_seeded:
+        return ("there is no résumé file on disk to upload and no candidate profile yet — "
+                "use the résumé already saved on the job site, or record `handoff`")
     return ("there is no résumé file on disk to upload — tailor one against the "
             "candidate profile, or use the résumé already saved on the job site")
+
+
+def _profile_not_seeded(profile: Path) -> str:
+    """"" when the living master is there to work from, else what a prompt says
+    instead of naming it (#283). Missing, or still the blank seed (where the
+    bootstrap that would replace it could not run): an agent sent to either
+    writes to it, and that file would then outrank the CV for every reader."""
+    if read_profile_master(profile):
+        return ""
+    return (f"{profile} isn't seeded yet — it appears once the Setup wizard has "
+            "the résumé — so work from the résumé and don't create or edit that file")
 
 
 def _tailoring_preferences_line(career_ops=None) -> str:
@@ -2073,12 +2208,15 @@ def kickoff_prompt(work_order: Path, board: str = "", *, policy: str | None = No
     work_order = Path(work_order).resolve()
     site = _site_prefix(board)
     profile = work_order.parent / HANDOFF_PROFILE
+    missing = _profile_not_seeded(profile)
+    qualify = (f"Qualify and tailor every role against the candidate's résumé: {missing}."
+               if missing else
+               f"Qualify and tailor every role against the candidate profile at {profile}.")
     return (
         f"Work the {site}job-application work-order at:\n"
         f"  {work_order}\n"
         f"  (human-readable copy: {work_order.with_suffix('.md')})\n\n"
-        f"Qualify and tailor every role against the candidate profile at {profile}."
-        f"{_tailoring_preferences_line(career_ops)}\n\n"
+        f"{qualify}{_tailoring_preferences_line(career_ops)}\n\n"
         f"{policy_line(policy)}\n\n"
         f"Rows already carrying status \"{READY_STATUS}\" are forms filled on a previous "
         "session and waiting on the candidate — leave them for the candidate unless the "
@@ -2089,7 +2227,7 @@ def kickoff_prompt(work_order: Path, board: str = "", *, policy: str | None = No
         "fill the application through the browser, and submit or stop per the "
         "policy above (easy_apply marks a board-hosted one-click application).\n\n"
         f"For a row whose resume_pdf is empty, "
-        f"{_default_resume_line(default_resume)}.\n\n"
+        f"{_default_resume_line(default_resume, profile_seeded=not missing)}.\n\n"
         + _writeback_contract(work_order)
     )
 
@@ -2224,13 +2362,15 @@ def role_prompt(company: str, role: str, url: str, *,
         )
     if report:
         lines.append(f"Evaluation report: {report}")
-    lines.append(f"Candidate profile (qualify + tailor against it): {profile}"
-                 f"{_tailoring_preferences_line(career_ops)}")
+    missing = _profile_not_seeded(profile)
+    lines.append((f"Candidate profile: {missing}." if missing else
+                  f"Candidate profile (qualify + tailor against it): {profile}")
+                 + _tailoring_preferences_line(career_ops))
     if resume:
         lines.append(f"Tailored resume: {resume}")
     else:
         lines.append("Resume: no tailored copy cached — "
-                     f"{_default_resume_line(default_resume)}.")
+                     f"{_default_resume_line(default_resume, profile_seeded=not missing)}.")
     fallback_row = json.dumps({
         "company": company, "role": role, "url": url, "status": fallback_status,
     })

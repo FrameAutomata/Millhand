@@ -4697,11 +4697,21 @@ class TestNoUnredactedProfileReads:
     a reason it never reaches a model. A new raw read fails this test, and the
     fix is to route it through `profile_yml_for_prompt` /
     `profile_master_for_prompt` — or to add it below and say why.
+
+    Line-based, so a read through a variable path (`path.read_text()` where
+    `path` was built a line earlier) is not seen; the helpers that RETURN a raw
+    profile are flagged wherever they are called, path or no path.
     """
 
     READS = re.compile(r'(_read|read_text|_read_or_empty|_load_yaml_or_empty|safe_load)\s*\(')
     PATHS = ('profile.yml"', "HANDOFF_PROFILE")
+    RAW_HELPERS = re.compile(r'(?<!def )\b(resolve_profile_md|read_profile_master|_load_profile_sources)\s*\(')
     SAFE = ("redact_", "_for_prompt")
+
+    def _flags(self, line: str) -> bool:
+        raw = ((any(t in line for t in self.PATHS) and self.READS.search(line))
+               or self.RAW_HELPERS.search(line))
+        return bool(raw) and not any(t in line for t in self.SAFE)
 
     # The exact source line -> why that read never reaches a model. Keyed on the
     # LINE, not the module: a per-module exemption would wave through a NEW
@@ -4709,20 +4719,25 @@ class TestNoUnredactedProfileReads:
     # two files that hold both a safe read and a prompt read. Line text rather
     # than line number so an edit above it doesn't spuriously fail.
     ALLOWED = {
-        'path = Path(career_ops) / "config" / "profile.yml"':
-            "candidate_profile.ApplyProfile projects four contact fields",
-        'derived = derive_from_profile(_load_yaml_or_empty(career_ops / "config" / "profile.yml"))':
-            "wizard prefill, not a prompt",
         'text = _read(local / "config" / "profile.yml")':
             "_candidate_slug regexes out a name for a filename",
         'if not read_text(co / "cv.md") and not read_text(co / "config" / "profile.yml"):':
             "existence check for the onboarding gate",
         '"profile": _load_yaml_or_empty(co / "config" / "profile.yml"),':
             "render_profile_md's own sources; it no longer writes the EEO fields",
-        "master = _read_or_empty(Path(out_dir or default_out_dir()) / HANDOFF_PROFILE)":
+        "if master := read_profile_master(base / HANDOFF_PROFILE):":
             "resolve_profile_md; both prompt consumers redact on the way out",
-        "return _read_or_empty(_career_ops_dir(career_ops) / HANDOFF_PROFILE)":
-            "resolve_profile_md's fallback arm, same reason",
+        "master = resolve_profile_md()":
+            "collect_secret_blobs uploads it as PROFILE_MASTER_B64; the cloud "
+            "evaluator redacts it on the way into the prompt, as local eval does",
+        "profile_master=resolve_profile_md(career_ops),":
+            "eval_system_prompt hands it to build_system_prompt, which redacts it",
+        "seeded = bool(read_profile_master(out_dir / HANDOFF_PROFILE))":
+            "bootstrap only asks whether a real profile exists",
+        "if read_profile_master(profile):":
+            "_profile_not_seeded only asks whether a real profile exists",
+        "seed = render_profile_md(**_load_profile_sources(career_ops))":
+            "seeds PROFILE.md from career-ops; the redaction is on its readers",
         'profile_yml = read_text(career_ops / "config" / "profile.yml")':
             "eval_system_prompt; build_system_prompt redacts both inputs, and "
             "only target_roles' names and fit are parsed out of it",
@@ -4736,15 +4751,21 @@ class TestNoUnredactedProfileReads:
         offenders = []
         for py in sorted(root.rglob("*.py")):
             for n, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1):
-                if not any(t in line for t in self.PATHS) or not self.READS.search(line):
-                    continue
-                if any(t in line for t in self.SAFE) or line.strip() in self.ALLOWED:
-                    continue
-                offenders.append(f"{py.relative_to(root.parent)}:{n}: {line.strip()}")
+                if self._flags(line) and line.strip() not in self.ALLOWED:
+                    offenders.append(f"{py.relative_to(root.parent)}:{n}: {line.strip()}")
         assert not offenders, (
             "raw read of a candidate profile file — route it through "
             "profile_yml_for_prompt / profile_master_for_prompt, or add the "
             "module to ALLOWED with a reason:\n" + "\n".join(offenders))
+
+    def test_every_allowed_line_is_one_the_scan_flags(self):
+        """An entry whose line was rewritten away, or never matched the scan,
+        exempts nothing and reads as though the read it names were covered
+        (#283 found three)."""
+        root = Path(__file__).resolve().parent.parent / "pipeline"
+        flagged = {ln.strip() for py in root.rglob("*.py")
+                   for ln in py.read_text(encoding="utf-8").splitlines() if self._flags(ln)}
+        assert not [entry for entry in self.ALLOWED if entry not in flagged]
 
     def test_the_two_builders_this_commit_fixed_stay_fixed(self):
         """Named explicitly because the allowlist is per-MODULE: skills.py and

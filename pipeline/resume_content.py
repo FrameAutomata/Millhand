@@ -170,7 +170,9 @@ def generate_for_job(career_ops, job, *, profile_dir, caller=None,
     career_ops = Path(career_ops)
     profile_path = Path(profile_dir) / HANDOFF_PROFILE
     # Redacted read: this is pasted into the build prompt as the ONLY source
-    # of truth, and a pre-#165 PROFILE.md still carries the EEO bullets.
+    # of truth, and a pre-#165 PROFILE.md still carries the EEO bullets. A seed
+    # with nothing in it reads as "" too (#283): built from it, a résumé could
+    # only be placeholders.
     profile_md = profile_master_for_prompt(profile_path)
     if not profile_md.strip():
         return None                         # no living profile yet → agent tailors this row

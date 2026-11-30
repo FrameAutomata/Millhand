@@ -296,6 +296,31 @@ class TestRolePrompt:
         assert "applied" in prompt and "skip:" in prompt
         assert "cowork" not in prompt.lower()   # agent-agnostic (public template)
 
+    def test_a_blank_profile_is_replaced_before_the_agent_is_pointed_at_it(self, client, tmp_path):
+        """The agent reads PROFILE.md directly, not through resolve_profile_md, so
+        the per-role hand-off replaces a blank one setup left (#283), as a
+        handoff build's bootstrap does."""
+        home = tmp_path / "agent-home"
+        home.mkdir()
+        (home / handoff.HANDOFF_PROFILE).write_text(handoff.render_profile_md(), encoding="utf-8")
+        assert client.get("/api/handoff/role-prompt/1").status_code == 200
+        profile = (home / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
+        assert "Jane Dev" in profile
+
+    def test_a_lan_peer_changes_no_files(self, client, tmp_path, monkeypatch):
+        """This is a GET, and from the LAN the UI changes nothing but the board
+        (_LAN_MUTABLE): only the person at the machine gets the files updated."""
+        from types import SimpleNamespace
+        from pipeline.app import server
+        home = tmp_path / "agent-home"
+        home.mkdir()
+        (home / handoff.HANDOFF_PROFILE).write_text(handoff.render_profile_md(), encoding="utf-8")
+        monkeypatch.setattr(server, "_lan_enabled", lambda: True)
+        monkeypatch.setattr(server, "_peer_is_local_admin", lambda request: False)
+        server.handoff_role_prompt("1", SimpleNamespace())
+        assert handoff.is_unfilled_seed((home / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8"))
+        assert not (home / handoff.HANDOFF_README).exists()
+
     def test_prompt_includes_cached_tailored_resume(self, client, tmp_path):
         out = tmp_path / "career-ops" / "output"
         out.mkdir()
