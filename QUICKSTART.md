@@ -1,6 +1,6 @@
 # Quick Start — Millhand
 
-> **Privacy note:** if you plan to run this in the cloud via GitHub Actions, see the [Using this template](README.md#using-this-template) section in the README first. The short version: clone this template into your own **private** repo before enabling Actions. Local execution has no such concern — everything stays on your machine.
+> **Privacy note:** if you plan to run this in the cloud via GitHub Actions, see the [Using this template](README.md#using-this-template) section in the README first. The short version: clone this template into your own **private** repo before enabling Actions. Local execution has no such concern — nothing about your search goes to GitHub. Either way, each evaluation (and each tailored résumé or cover letter) sends your profile and résumé text to the AI provider you choose, which on a free tier may keep it; a model you run yourself (a local Ollama, or your own endpoint) keeps it on your machine.
 
 ---
 
@@ -41,17 +41,24 @@ The setup script:
 3. Installs the Node dependencies (career-ops + pipeline)
 4. Copies `.env.example` → `.env` and `config/search.example.yml` → `config/search.yml`, and creates `resumes/` and `output/`
 
-It does **not** ask for your details — you create your profile in step 2.
+It does **not** ask for your details — you create your profile in step 2. Its last lines name that step for your machine (see the rule below), or the run line when a profile already exists.
+
+**On Windows**, if PowerShell refuses with "running scripts is disabled on this system", allow scripts for that window only with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then run `.\setup.ps1` again (a new window needs it again).
 
 ### Step 2 — create your profile
 
-Your profile (CV + candidate details + `searches:` config) is generated from your resume and a few answers. Pick one path:
+Your profile (CV + candidate details + `searches:` config) is generated from your resume and a few answers. **Which path depends on where the pipeline will run:**
 
-#### Option A — guided wizard in the browser (recommended)
+- **Scheduled cloud runs → Option A**, the browser wizard. It writes your profile to your private repo's GitHub secrets, and it uses the GitHub CLI to do it, so it needs `gh` installed and signed in. Without `gh` the wizard walks every step and then cannot save anything, not even the local profile.
+- **Local runs only → Option B**, the terminal prompts. No GitHub CLI needed. You can also skip this step: `run.sh` / `run.ps1` start Option B for you on a first run with no profile.
+
+`setup.sh` / `setup.ps1` apply this rule when they finish: they print Option A when `gh` is installed and signed in, and Option B when it isn't.
+
+#### Option A — guided wizard in the browser (for cloud runs)
 
 The wizard generates your profile **and** writes it to your private repo's GitHub secrets, so it's the path to use if you want the scheduled cloud automation.
 
-1. **Install the GitHub CLI** ([cli.github.com](https://cli.github.com)) and sign in: `gh auth login`. (Needed only for writing the cloud secrets — skip it if you'll run locally only, and use Option B instead.)
+1. **Install the GitHub CLI** ([cli.github.com](https://cli.github.com)) and sign in: `gh auth login`. The wizard needs it to write the cloud secrets; if you'll run locally only, use Option B instead.
 2. **Launch the UI from a clone of your private copy.** `gh` writes secrets to whatever repo the launch directory points at, so run the wizard from inside your private copy (see [Cloud automation](#cloud-automation-github-actions) for how to create it). Override the target with `JOB_SEARCH_REPO=owner/name`.
 3. **Start the UI and open the wizard:**
    ```powershell

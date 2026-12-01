@@ -26,8 +26,10 @@
           more cleanly than a PDF. A Markdown resume becomes your career-ops CV as
           written, and a PDF of it is rendered to <code>resumes/rendered/resume.pdf</code> for
           application uploads (needs LibreOffice). We extract the text for keyword
-          scoring and the cloud evaluator; it never leaves your machine except as an
-          encrypted GitHub secret. We'll also auto-fill the About step from it.</p>
+          scoring and evaluation. It is kept on this machine and, for cloud runs, as
+          an encrypted GitHub secret; every evaluation, tailored resume and cover
+          letter sends it to the AI provider you choose (on a free tier, the provider
+          may keep it). We'll also auto-fill the About step from it.</p>
         <label>Resume (Markdown, DOCX, ODT, or PDF)
           <input id="resume" type="file"
             accept=".md,.markdown,.pdf,.docx,.odt,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.oasis.opendocument.text"

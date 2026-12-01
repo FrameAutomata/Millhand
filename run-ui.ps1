@@ -45,7 +45,7 @@ if ($Lan) {
     $env:UI_TRUST_LOOPBACK_PEER = "1"
     $hostArgs = @("--host", "0.0.0.0")
     Write-Host "==> LAN mode: sign in with any username and UI_PASSWORD. Basic auth over"
-    Write-Host "    plain HTTP is for a network you trust — stop the server before joining"
+    Write-Host "    plain HTTP is for a network you trust - stop the server before joining"
     Write-Host "    another one. From the LAN this UI can move a card, push it and refresh."
 }
 
