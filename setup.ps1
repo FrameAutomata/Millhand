@@ -4,7 +4,7 @@
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 
-Write-Host "==> Creating Python venv at .venv (Python 3.12 — jobspy pins numpy==1.26.3 which has no 3.13 wheel)"
+Write-Host "==> Creating Python venv at .venv (Python 3.12 - jobspy pins numpy==1.26.3 which has no 3.13 wheel)"
 # Prefer py launcher with 3.12; fall back to bare python.
 if (Get-Command py -ErrorAction SilentlyContinue) {
     py -3.12 -m venv "$root\.venv"
@@ -102,11 +102,53 @@ Pop-Location
 Write-Host ""
 Write-Host "==> Setup complete."
 Write-Host ""
-Write-Host "Next — finish setup in your browser:"
-Write-Host "    .\run-ui.ps1        then open http://localhost:8000  and click  'Setup'"
-Write-Host ""
-Write-Host "The Setup wizard collects your resume + preferences and writes them to your"
-Write-Host "private repo's GitHub secrets, so the pipeline can run in the cloud."
-Write-Host "It needs the GitHub CLI:  install gh (https://cli.github.com), then 'gh auth login'."
-Write-Host ""
-Write-Host "Prefer the terminal instead? Run:  node setup-profile.mjs"
+# One "Next" block, picked by what this machine has (#196). The Setup wizard
+# writes GitHub secrets, so it cannot finish without a signed-in gh: sending
+# someone without one to it walked them through every step to a 502 at Submit,
+# with nothing generated. A local run needs only the profile, which
+# setup-profile.mjs writes with no gh at all (and run.ps1 runs it by itself
+# when there is no profile yet). QUICKSTART's Step 2 states the same rule.
+#
+# Every string here is ASCII on purpose (#189): Windows PowerShell 5.1 reads a
+# script with no BOM in the ANSI code page, where an em dash decodes to a
+# closing curly quote and ends the string early. tests/test_ps1_ascii.py holds it.
+$hasProfile = Test-Path "$root\career-ops\config\profile.yml"
+$ghReady = $false
+if (-not $hasProfile -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+    # Continue, not Stop, for this one call: gh prints its status on stderr
+    # (older releases even when signed in), and under Stop Windows PowerShell
+    # turns a redirected native stderr line into a terminating error.
+    $prevPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { gh auth status *> $null; $ghReady = ($LASTEXITCODE -eq 0) }
+    catch { $ghReady = $false }
+    finally { $ErrorActionPreference = $prevPreference }
+}
+if ($hasProfile) {
+    Write-Host "Your profile is already set up (career-ops\config\profile.yml). Next:"
+    Write-Host "    .\run.ps1 --evaluate-batch     run the pipeline (needs an LLM API key in .env)"
+    Write-Host "    .\run-ui.ps1                   the triage UI, at http://localhost:8000"
+    Write-Host ""
+    Write-Host "To change your answers, re-run  node setup-profile.mjs  or the UI's 'Setup'"
+    Write-Host "wizard. The wizard also writes them to GitHub secrets for cloud runs, which"
+    Write-Host "needs the GitHub CLI (https://cli.github.com) signed in with 'gh auth login'."
+} elseif ($ghReady) {
+    Write-Host "Next - create your profile in the browser:"
+    Write-Host "    .\run-ui.ps1        then open http://localhost:8000  and click  'Setup'"
+    Write-Host ""
+    Write-Host "The Setup wizard generates your profile from your resume and writes it to"
+    Write-Host "this repo's GitHub secrets, so the pipeline can run in the cloud. Run it from"
+    Write-Host "your PRIVATE copy: it refuses to write secrets to a public repo."
+    Write-Host ""
+    Write-Host "Running locally only? You don't need the wizard:  node setup-profile.mjs"
+} else {
+    Write-Host "Next - create your profile:"
+    Write-Host "    node setup-profile.mjs"
+    Write-Host ""
+    Write-Host "That is everything a local run needs (.\run.ps1 also runs it for you the"
+    Write-Host "first time, if there is no profile yet)."
+    Write-Host ""
+    Write-Host "To schedule runs in the cloud instead, install the GitHub CLI"
+    Write-Host "(https://cli.github.com), run 'gh auth login', then use the browser wizard:"
+    Write-Host "    .\run-ui.ps1  ->  http://localhost:8000  ->  'Setup'"
+}

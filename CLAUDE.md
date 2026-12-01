@@ -409,10 +409,14 @@ to run end to end.
 ## Setup (one-time)
 
 ```powershell
-./setup.ps1    # creates .venv, installs deps (core + UI), clones career-ops; points to the /onboard wizard for profile setup
+./setup.ps1    # creates .venv, installs deps (core + UI), clones career-ops; ends by naming the next step for this machine
 ```
 
 Requires Python 3.12 (not 3.13 — jobspy pins numpy 1.26.3, no 3.13 wheel).
+
+**Setup ends with one "Next" block, chosen by what the machine has** (#196): the run line when `career-ops/config/profile.yml` already exists; the ⚙ Setup wizard when `gh` is on PATH and `gh auth status` passes; otherwise `node setup-profile.mjs`, with the wizard named as the cloud route. The wizard writes GitHub secrets and checks the repo's visibility before it writes anything, local files included, so it cannot finish without a signed-in `gh`. The closing message used to send everyone there, and someone without `gh` walked every step to a 502 at Submit with nothing generated, while a local run needs only the profile, which `setup-profile.mjs` writes with no `gh` (and `run.sh`/`run.ps1` run it by themselves on a first run with no profile). README's Quickstart and QUICKSTART's Step 2 state the same rule; the wizard failing early, or generating locally without `gh`, is #198's.
+
+**Every non-comment line of a `.ps1` script is ASCII** (#189). Windows PowerShell 5.1, the one that ships with Windows, reads a script without a BOM in the ANSI code page, where an em dash's last byte decodes to a closing curly quote that its tokenizer accepts as a double quote, so an em dash inside a string ended the string and `.\setup.ps1` failed to parse before a line ran. pwsh 7 reads UTF-8 and never saw it. A BOM would also fix it, but editors and git round-trips drop BOMs silently. `tests/test_ps1_ascii.py` holds the rule.
 
 The template update (the UI's **⬆ Update**, `update-from-template.yml`) never touches `career-ops/`, so a `career-ops/` cloned from the maintainer's fork keeps tracking it until it is re-pointed — re-running setup prints how.
 

@@ -126,11 +126,37 @@ echo "==> Preparing the browser-agent handoff folder (creates it + seeds a READM
 echo ""
 echo "==> Setup complete."
 echo ""
-echo "Next — finish setup in your browser:"
-echo "    ./run-ui.sh        then open http://localhost:8000  and click  'Setup'"
-echo ""
-echo "The Setup wizard collects your resume + preferences and writes them to your"
-echo "private repo's GitHub secrets, so the pipeline can run in the cloud."
-echo "It needs the GitHub CLI: install gh (https://cli.github.com), then 'gh auth login'."
-echo ""
-echo "Prefer the terminal instead? Run:  node setup-profile.mjs"
+# One "Next" block, picked by what this machine has (#196). The Setup wizard
+# writes GitHub secrets, so it cannot finish without a signed-in gh: sending
+# someone without one to it walked them through every step to a 502 at Submit,
+# with nothing generated. A local run needs only the profile, which
+# setup-profile.mjs writes with no gh at all (and run.sh runs it by itself
+# when there is no profile yet). QUICKSTART's Step 2 states the same rule.
+if [ -f "$root/career-ops/config/profile.yml" ]; then
+  echo "Your profile is already set up (career-ops/config/profile.yml). Next:"
+  echo "    ./run.sh --evaluate-batch      run the pipeline (needs an LLM API key in .env)"
+  echo "    ./run-ui.sh                    the triage UI, at http://localhost:8000"
+  echo ""
+  echo "To change your answers, re-run  node setup-profile.mjs  or the UI's 'Setup'"
+  echo "wizard. The wizard also writes them to GitHub secrets for cloud runs, which"
+  echo "needs the GitHub CLI (https://cli.github.com) signed in with 'gh auth login'."
+elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  echo "Next — create your profile in the browser:"
+  echo "    ./run-ui.sh        then open http://localhost:8000  and click  'Setup'"
+  echo ""
+  echo "The Setup wizard generates your profile from your resume and writes it to"
+  echo "this repo's GitHub secrets, so the pipeline can run in the cloud. Run it from"
+  echo "your PRIVATE copy: it refuses to write secrets to a public repo."
+  echo ""
+  echo "Running locally only? You don't need the wizard:  node setup-profile.mjs"
+else
+  echo "Next — create your profile:"
+  echo "    node setup-profile.mjs"
+  echo ""
+  echo "That is everything a local run needs (./run.sh also runs it for you the"
+  echo "first time, if there is no profile yet)."
+  echo ""
+  echo "To schedule runs in the cloud instead, install the GitHub CLI"
+  echo "(https://cli.github.com), run 'gh auth login', then use the browser wizard:"
+  echo "    ./run-ui.sh  ->  http://localhost:8000  ->  'Setup'"
+fi

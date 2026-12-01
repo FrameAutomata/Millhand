@@ -35,7 +35,7 @@ if ($runBatch) {
 }
 
 if (-not (Test-Path "$root\career-ops\config\profile.yml")) {
-    Write-Host "Profile not found — running first-time setup..."
+    Write-Host "Profile not found - running first-time setup..."
     node "$root\setup-profile.mjs"
 }
 

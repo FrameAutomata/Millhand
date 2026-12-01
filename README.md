@@ -8,7 +8,7 @@
 >
 > No user data is committed to this repository. All runtime state lives in GitHub Actions Cache (per-copy, invisible) and per-run Artifacts (downloadable from your private copy's Actions tab).
 >
-> Running the pipeline **locally** has no such concern — your data stays on your machine.
+> Running the pipeline **locally** has no such concern — nothing about your search goes to GitHub. Either way, each evaluation (and each tailored résumé or cover letter) sends your profile and résumé text to the AI provider you choose, which on a free tier may keep it; a model you run yourself (a local [Ollama](https://ollama.com), or your own endpoint) keeps it on your machine.
 
 ## Using this template
 
@@ -26,7 +26,7 @@ GitHub creates a standalone private repo with the same files. It's *not* listed 
 
 ### Configure your private copy
 
-You need to (a) get your profile + API key into the repo's **GitHub secrets**, and (b) **enable Actions**. The guided wizard does (a) for you; there's also a manual path.
+This section is for the **cloud** automation. You need to (a) get your profile + API key into the repo's **GitHub secrets**, and (b) **enable Actions**. The guided wizard does (a) for you; there's also a manual path. Running locally only? Skip this section: the [Quickstart](#quickstart) is all you need, and needs no GitHub CLI.
 
 **First, clone your private copy and install locally** (the wizard runs on your machine and pushes secrets to this repo):
 
@@ -36,9 +36,13 @@ cd <your-private-copy>
 ./setup.sh          # Windows: .\setup.ps1
 ```
 
+On Windows, if PowerShell refuses with "running scripts is disabled on this system", allow scripts for that window only with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then run `.\setup.ps1` again (a new window needs it again).
+
+Setup ends by printing the next step for your machine: this wizard when the GitHub CLI is installed and signed in, `node setup-profile.mjs` when it is not.
+
 #### Option A — guided wizard (recommended)
 
-1. Install the [GitHub CLI](https://cli.github.com) and run `gh auth login` (the wizard uses it to write secrets).
+1. Install the [GitHub CLI](https://cli.github.com) and run `gh auth login`. The wizard uses it to write secrets, so without it the wizard walks every step and then cannot save anything.
 2. From inside your private copy, run `./run-ui.sh` (Windows: `.\run-ui.ps1`), open http://localhost:8000, and click **⚙ Setup**.
 3. Walk through the wizard (resume → about → roles/comp → search settings → optional narrative → provider + API key + [daily digest](#the-daily-digest) → local settings, including your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs) → review). On submit it generates your profile and writes every required secret to *this* repo. It refuses to write to a public repo.
 
@@ -46,7 +50,7 @@ See [Guided onboarding](#guided-onboarding-onboard) below and the [QUICKSTART se
 
 #### Option B — set the secrets by hand
 
-First generate the profile artifacts locally with `node setup-profile.mjs` (point it at a Markdown, DOCX, ODT, or PDF resume — the first three extract more cleanly than a PDF, and a Markdown resume becomes `cv.md` as written). That writes `cv.md`, `profile.yml`, `_profile.md`, and `search.yml`, but **not** `resumes/resume.txt` — create that yourself from your resume's plain text (e.g. `python -m pipeline.resume_text resumes/resume.docx > resumes/resume.txt`, or copy-paste the text into the file). Then in your private copy on github.com go to **Settings → Secrets and variables → Actions → New repository secret** and add one base64-encoded secret per file:
+First create your profile in the terminal with `node setup-profile.mjs` ([QUICKSTART Step 2, Option B](QUICKSTART.md#option-b--terminal-prompts) — the same command a local-only setup uses). That writes `cv.md`, `profile.yml`, `_profile.md`, and `search.yml`, but **not** `resumes/resume.txt` — create that yourself from your resume's plain text (e.g. `python -m pipeline.resume_text resumes/resume.docx > resumes/resume.txt`, or copy-paste the text into the file). Then in your private copy on github.com go to **Settings → Secrets and variables → Actions → New repository secret** and add one base64-encoded secret per file:
 
    | Secret | File to encode |
    |--------|----------------|
@@ -123,7 +127,7 @@ Evaluation has two paths, pick whichever fits:
 git clone <this repo>
 cd Millhand
 .\setup.ps1                  # creates venv, installs deps (incl. UI), clones career-ops, copies example configs
-node setup-profile.mjs       # generate your profile from your resume (or use the UI wizard — see below)
+node setup-profile.mjs       # generate your profile from your resume (no GitHub CLI needed)
 # setup-profile.mjs writes config\search.yml; tweak it if you like, then pick an evaluation mode:
 .\run.ps1 --batch            # interactive CLI agent (BATCH_CLI; free OpenCode by default)
 .\run.ps1 --evaluate-batch   # API-driven (free Gemini if GEMINI_API_KEY set in .env)
@@ -138,7 +142,14 @@ node setup-profile.mjs
 ./run.sh --evaluate-batch
 ```
 
-Profile setup is required before the first run — it produces your CV, candidate profile, and `searches:` config from your resume. You can do it in the terminal (`node setup-profile.mjs`, above) or in the browser via the **⚙ Setup** wizard ([Guided onboarding](#guided-onboarding-onboard)); the wizard additionally writes GitHub secrets for cloud runs. For `--evaluate-batch`, put at least one LLM API key in `.env` (e.g. `GEMINI_API_KEY=...`).
+Profile setup is required before the first run — it produces your CV, candidate profile, and `searches:` config from your resume. Which route depends on where the pipeline will run:
+
+- **Locally only:** `node setup-profile.mjs`, above. It needs no GitHub CLI, and `run.sh` / `run.ps1` start it for you on a first run with no profile.
+- **In the cloud too:** the browser **⚙ Setup** wizard ([Guided onboarding](#guided-onboarding-onboard)), which generates the same profile and also writes the GitHub secrets cloud runs need. It uses the GitHub CLI to write them, so install [`gh`](https://cli.github.com) and run `gh auth login` first; without it the wizard cannot save.
+
+`setup.sh` / `setup.ps1` end by printing whichever of the two fits your machine, or the run line when a profile already exists. For `--evaluate-batch`, put at least one LLM API key in `.env` (e.g. `GEMINI_API_KEY=...`).
+
+On Windows, if PowerShell refuses with "running scripts is disabled on this system", allow scripts for that window only with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then run the script again (a new window needs it again).
 
 For unattended cloud runs, see [Using this template](#using-this-template) above. See [QUICKSTART.md](QUICKSTART.md) for a detailed walkthrough.
 
@@ -432,6 +443,11 @@ It **refuses to write to a public repo** (same privacy guard as the workflows),
 and the status line up top shows the target repo, its visibility, and whether
 it's already configured. After onboarding, click **▶ Run now** to kick off your
 first cloud run.
+
+It needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`:
+it checks the repo's visibility before it writes anything, so without `gh` Submit
+fails and nothing is generated, not even the local profile. For a local-only
+setup, `node setup-profile.mjs` writes the same profile with no `gh` at all.
 
 ## The daily digest
 
