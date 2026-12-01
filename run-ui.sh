@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the local triage UI (macOS / Linux).
+# Launch the local triage UI (macOS / Linux, and Windows from Git Bash).
 #   ./run-ui.sh                       # serve on :8000, read ./career-ops
 #   ./run-ui.sh --data path/to/dir    # read a different dir (e.g. an extracted artifact)
 #   ./run-ui.sh --port 8123
@@ -19,7 +19,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# The venv's interpreter: bin/python, except on Windows, where a venv keeps it
+# in Scripts\python.exe. Asked by file rather than by OS, so it is the venv
+# setup.sh actually made.
 py="$root/.venv/bin/python"
+[ -x "$py" ] || py="$root/.venv/Scripts/python.exe"
+# UTF-8 for Python's stdio. Under mintty, Git Bash's terminal, a native Windows
+# Python sees a pipe rather than a console and encodes what it prints in the
+# ANSI code page (cp1252), strictly: a job title with an emoji or a CJK company
+# name raises UnicodeEncodeError and stops the stage. Elsewhere UTF-8 is
+# already the default, so this changes nothing there; a value the person set
+# is kept.
+export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8}"
 if ! "$py" -c "import uvicorn, fastapi, markdown" 2>/dev/null; then
   echo "UI dependencies missing. Installing requirements-ui.txt..."
   "$py" -m pip install -r "$root/requirements-ui.txt"
@@ -43,6 +54,12 @@ if [[ -n "$lan" ]]; then
     exit 1
   fi
   export UI_LAN=1
+  # Git Bash rewrites an environment value that looks like a POSIX path on its
+  # way to a native program, so a password starting with "/" would reach the
+  # server as "C:/Program Files/Git/..." and no login would ever match, while
+  # the check above, which sees the shell's value, passes. MSYS2_ENV_CONV_EXCL
+  # names what to leave alone; outside Git Bash nothing reads it.
+  export MSYS2_ENV_CONV_EXCL="UI_PASSWORD${MSYS2_ENV_CONV_EXCL:+;$MSYS2_ENV_CONV_EXCL}"
   # This launcher is someone sitting at the machine, so a loopback peer here IS
   # the admin. A hosted instance behind a proxy does not set this and therefore
   # cannot have its loopback-only routes reached through the proxy.

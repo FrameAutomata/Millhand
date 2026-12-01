@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sys
 import textwrap
 from pathlib import Path
@@ -75,6 +76,34 @@ def pytest_make_collect_report(collector):
     report = yield
     _fail_a_contract_skip(report, collector.path)
     return report
+
+
+def find_bash() -> str | None:
+    """The bash the wrapper-script tests run run.sh and run-ui.sh under (no test
+    runs setup.sh, on any host).
+
+    On Windows that is Git Bash, the shell the README tells Windows users to run
+    them in, and never WSL's launcher (System32\\bash.exe, or the WindowsApps
+    alias), which runs the script in a Linux VM, so a pass there would say
+    nothing about Git Bash. tests.yml's Windows leg is the one place these
+    scripts run under Git Bash before a person runs them. None when there is no
+    usable bash; the tests that need one skip.
+    """
+    hit = shutil.which("bash")
+    if sys.platform != "win32":
+        return hit
+    if hit and not any(s in hit.lower() for s in ("\\system32\\", "\\windowsapps\\")):
+        return hit
+    local = os.environ.get("LocalAppData")
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.path.join(local, "Programs") if local else None):
+        if base and (Path(base) / "Git" / "bin" / "bash.exe").is_file():
+            return str(Path(base) / "Git" / "bin" / "bash.exe")
+    return None
+
+
+BASH = find_bash()
+needs_bash = pytest.mark.skipif(BASH is None, reason="no usable bash here (on Windows: Git Bash)")
 
 
 @pytest.fixture(autouse=True)

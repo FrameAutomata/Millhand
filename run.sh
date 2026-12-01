@@ -3,8 +3,23 @@
 #                      BATCH_CLI in .env, resolved by pipeline/agent_cli.py — which owns the default)
 # --skip-pdf         : skip PDF generation (report + tracker only)
 # --min-score <N>    : skip tracker for jobs scoring below N (0 = off)
+#
+# macOS / Linux, and Windows from Git Bash (the bash Git for Windows installs).
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The venv's interpreter: bin/python, except on Windows, where a venv keeps it
+# in Scripts\python.exe. Asked by file rather than by OS, so it is the venv
+# setup.sh actually made.
+py="$root/.venv/bin/python"
+[ -x "$py" ] || py="$root/.venv/Scripts/python.exe"
+# UTF-8 for Python's stdio. Under mintty, Git Bash's terminal, a native Windows
+# Python sees a pipe rather than a console and encodes what it prints in the
+# ANSI code page (cp1252), strictly: a job title with an emoji or a CJK company
+# name raises UnicodeEncodeError and stops the stage. Elsewhere UTF-8 is
+# already the default, so this changes nothing there; a value the person set
+# is kept.
+export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8}"
 
 # Parse flags — while/case required to consume value arguments.
 #
@@ -50,7 +65,7 @@ fi
 # of which the profile gate writes. The rule is the registry's
 # (pipeline/agent_cli.py); this only asks it, and it says why.
 if [[ "$run_batch" == "true" ]]; then
-  ( cd "$root" && "$root/.venv/bin/python" -m pipeline.agent_cli --check-batch )
+  ( cd "$root" && "$py" -m pipeline.agent_cli --check-batch )
 fi
 
 if [ ! -f "$root/career-ops/config/profile.yml" ]; then
@@ -58,13 +73,16 @@ if [ ! -f "$root/career-ops/config/profile.yml" ]; then
   node "$root/setup-profile.mjs"
 fi
 
-"$root/.venv/bin/python" "$root/orchestrate.py" "${orchestrate_args[@]}"
+"$py" "$root/orchestrate.py" "${orchestrate_args[@]}"
 
 if [[ "$run_batch" == "true" ]]; then
   # The registry resolves BATCH_CLI (reading .env, which the Setup wizard
   # writes) and owns the default — no second copy of it here.
   # From $root: `pipeline` is not pip-installed, so `-m` finds it by cwd.
-  batch_cli="$(cd "$root" && "$root/.venv/bin/python" -m pipeline.agent_cli --resolved)"
+  # `tr -d '\r'`: Python on Windows ends its lines with CRLF, and `$(...)`
+  # strips only the LF, so under Git Bash the value would reach batch-runner.sh
+  # as `opencode\r` — a CLI it does not know.
+  batch_cli="$(cd "$root" && "$py" -m pipeline.agent_cli --resolved | tr -d '\r')"
   if [[ -z "$batch_cli" ]]; then
     echo "run.sh: could not resolve the agent CLI (python -m pipeline.agent_cli --resolved printed nothing)." >&2
     exit 1
@@ -79,7 +97,7 @@ if [[ "$run_batch" == "true" ]]; then
   # default has ~500.
   batch_model="${OLLAMA_MODEL:-}"
   if [[ -z "$batch_model" ]]; then
-    batch_model="$(cd "$root" && "$root/.venv/bin/python" -m pipeline.agent_cli --resolved-model)"
+    batch_model="$(cd "$root" && "$py" -m pipeline.agent_cli --resolved-model | tr -d '\r')"
   fi
   if [[ -n "$batch_model" ]]; then
     batch_args+=(--model "$batch_model")
@@ -98,6 +116,6 @@ if [[ "$run_batch" == "true" ]]; then
   # career-ops#5862, kept in the queue since; this repairs and re-merges either
   # kind, and exits 1 (ending this script, under set -e) unless the merge was
   # clean. See pipeline/merge_additions.py.
-  "$root/.venv/bin/python" -m pipeline.merge_additions
+  "$py" -m pipeline.merge_additions
 fi
 

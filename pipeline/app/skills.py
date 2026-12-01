@@ -331,7 +331,7 @@ def skill_command(skill_id: str, report_path: Path | None,
     the relative path is fine) and points at the role's report by **absolute**
     path — the report may live in a downloaded-artifact cache (after a Refresh),
     not under career-ops/reports/, so a career-ops-relative path would miss it.
-    Forward slashes work across PowerShell, cmd, and bash.
+    Forward slashes work across bash (Git Bash on Windows), cmd and PowerShell.
 
     The rendering itself is `agent_cli.shell_command`: the resolved CLI's own
     interactive argv (`-i` / `--prompt` / positional — never a bare

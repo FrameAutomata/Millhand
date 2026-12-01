@@ -70,7 +70,7 @@ EXPECTED = {
     "--status": False, "--watch": False,
 }
 
-# The wrappers consume these themselves and forward nothing for them.
+# run.sh consumes these itself and forwards nothing for them.
 _WRAPPER_ONLY = {"--batch"}
 
 _CASE_BLOCK = re.compile(
@@ -85,36 +85,33 @@ _SH_ARRAY = re.compile(r"\b(?:batch_args|batch_passthrough)\+?=\(([^)]*)\)")
 _SH_CALL = re.compile(r'^\s*(?:exec\s+)?bash\s+"[^"]*/batch-runner\.sh"(.*)$',
                       re.M)
 _SH_LITERAL = re.compile(r'(--[\w-]+)(\s+"\$\{?\w+\}?")?')
-# run.ps1: a one-line switch arm, and a quoted flag literal anywhere else.
-_PS1_ARM = re.compile(r'^\s*"(--[\w-]+)"\s*\{(.*)\}\s*$')
-_PS1_LITERAL = re.compile(r'"(--[\w-]+)"(\s*,\s*\$\w+)?')
 
 
-def _code(name: str) -> str:
-    """A wrapper's text without its whole-line comments. Both wrappers describe
-    their flags in comments, and a flag that is only mentioned is not sent."""
-    src = (ROOT / name).read_text(encoding="utf-8")
+def _code() -> str:
+    """run.sh's text without its whole-line comments. It describes its flags in
+    comments, and a flag that is only mentioned is not sent."""
+    src = (ROOT / "run.sh").read_text(encoding="utf-8")
     return "\n".join(line for line in src.splitlines()
                      if not line.lstrip().startswith("#"))
 
 
-def _add(found: dict[str, bool], wrapper: str, flag: str, takes_value: bool):
+def _add(found: dict[str, bool], flag: str, takes_value: bool):
     assert found.setdefault(flag, takes_value) == takes_value, (
-        f"{wrapper} disagrees with itself about whether {flag} takes a value")
+        f"run.sh disagrees with itself about whether {flag} takes a value")
 
 
 def _run_sh_flags() -> dict[str, bool]:
     """{flag: takes_value} as run.sh's own text states it: the clauses of its
     flag loop (a clause takes a value when its body reads `"$2"`), plus every
     flag literal it puts into the runner's argv outside the loop."""
-    src = _code("run.sh")
+    src = _code()
     found: dict[str, bool] = {}
     m = _CASE_BLOCK.search(src)
     assert m, "run.sh's flag loop not found; update _CASE_BLOCK"
     for label, body in _CLAUSE.findall(m.group(1)):
         for flag in (part.strip() for part in label.split("|")):
             if flag != "*" and flag not in _WRAPPER_ONLY:
-                _add(found, "run.sh", flag, '"$2"' in body)
+                _add(found, flag, '"$2"' in body)
     calls = _SH_CALL.findall(src)
     # Exactly one, so a call rewritten into a shape _SH_CALL cannot read fails
     # here instead of silently contributing nothing.
@@ -123,25 +120,7 @@ def _run_sh_flags() -> dict[str, bool]:
         f"{len(calls)}; update _SH_CALL")
     for chunk in (*_SH_ARRAY.findall(src), *calls):
         for flag, value in _SH_LITERAL.findall(chunk):
-            _add(found, "run.sh", flag, bool(value))
-    return found
-
-
-def _run_ps1_flags() -> dict[str, bool]:
-    """{flag: takes_value} as run.ps1's text states it: its switch arms (an arm
-    takes a value when it advances `$i`), plus every other quoted flag literal,
-    which in run.ps1 is only ever an argument built for the runner. Any quoted
-    literal, not just lines naming `$batchArgs`: a passthrough ported in run.sh's
-    shape collects into a second array, and a filter on that name misses it."""
-    found: dict[str, bool] = {}
-    for line in _code("run.ps1").splitlines():
-        arm = _PS1_ARM.match(line)
-        if arm:
-            if arm.group(1) not in _WRAPPER_ONLY:
-                _add(found, "run.ps1", arm.group(1), "$i++" in arm.group(2))
-            continue
-        for flag, value in _PS1_LITERAL.findall(line):
-            _add(found, "run.ps1", flag, bool(value))
+            _add(found, flag, bool(value))
     return found
 
 
@@ -151,13 +130,6 @@ class TestWrapperFlagSet:
             "run.sh's flags changed. One it now sends to batch-runner.sh belongs "
             "in EXPECTED, which the probe below runs through the real runner; "
             "one it consumes itself belongs in _WRAPPER_ONLY.")
-
-    def test_run_ps1_forwards_a_subset(self):
-        # run.ps1 has no batch-option passthrough (its default arm hands those
-        # flags to orchestrate.py), so it forwards only these four. Pinned as an
-        # equality so that porting the passthrough widens this deliberately.
-        assert _run_ps1_flags() == {
-            f: EXPECTED[f] for f in ("--cli", "--model", "--skip-pdf", "--min-score")}
 
 
 def _probe_unavailable():

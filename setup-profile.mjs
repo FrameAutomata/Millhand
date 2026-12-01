@@ -1812,8 +1812,7 @@ async function main() {
   console.log(`  • Career Narrative: ${profileMdFile}`);
   console.log(`  • Search Config: config/search.yml (synced with your target roles)\n`);
   console.log(`Step 2️⃣  — Scrape and filter jobs:`);
-  console.log(`  Windows:  .\\run.ps1`);
-  console.log(`  macOS/Linux: ./run.sh\n`);
+  console.log(`  ./run.sh     (on Windows, in Git Bash)\n`);
   console.log(`  This populates career-ops/data/pipeline.md with filtered job postings.\n`);
   console.log(`Step 3️⃣  — Use career-ops to evaluate jobs:`);
   console.log(`  With your CLI of choice (Claude Code, Opencode, Gemini, etc.):\n`);

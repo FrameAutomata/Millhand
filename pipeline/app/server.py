@@ -7,7 +7,7 @@ and guided onboarding (generate profile artifacts + write GitHub secrets).
 
 Run:
     uvicorn pipeline.app.server:app --port 8000
-or use the run-ui.sh / run-ui.ps1 launchers.
+or use the run-ui.sh launcher (Git Bash on Windows).
 """
 
 import base64
@@ -154,13 +154,13 @@ def _is_loopback_origin(origin: str) -> bool:
 
 
 # ── LAN mode ─────────────────────────────────────────────────────────────────
-# `run-ui.sh --lan` / `run-ui.ps1 -Lan` bind uvicorn to 0.0.0.0 and set UI_LAN,
-# so a phone on the home network can reach the board. That reopens two doors
-# the loopback bind kept shut, and each gets its own rule:
+# `run-ui.sh --lan` binds uvicorn to 0.0.0.0 and sets UI_LAN, so a phone on
+# the home network can reach the board. That reopens two doors the loopback
+# bind kept shut, and each gets its own rule:
 #  - anyone on the network can reach the port, so UI_PASSWORD is REQUIRED and
 #    checked on EVERY request (HTTP Basic, any username, constant-time
-#    compare). The shell wrappers refuse to start without it, and this module
-#    refuses to import without it — the wrappers cannot see .env; this module
+#    compare). The shell wrapper refuses to start without it, and this module
+#    refuses to import without it — the wrapper cannot see .env; this module
 #    can, so it is the check that cannot be bypassed by exporting UI_LAN alone.
 #  - a browser on the network sends a non-loopback Origin, which the guard
 #    above refuses, so under UI_LAN an Origin whose host is one of THIS
@@ -305,10 +305,10 @@ def _trust_loopback_peer(env=None) -> bool:
     failure mode stayed a silent opening rather than a refusal.
     Presence cannot be the signal, because absence is the dangerous case.
 
-    So it is opt-in: `run-ui.sh --lan` and `run-ui.ps1 -Lan` set it, because
-    those ARE someone at the machine; a systemd unit behind a proxy does not,
-    and the worst that costs is walking to the box to press Reset. The worst
-    the old default cost was a stranger pressing it."""
+    So it is opt-in: `run-ui.sh --lan` sets it, because that IS someone at
+    the machine; a systemd unit behind a proxy does not, and the worst that
+    costs is walking to the box to press Reset. The worst the old default cost
+    was a stranger pressing it."""
     env = os.environ if env is None else env
     return (env.get(UI_TRUST_LOOPBACK_PEER_ENV) or "").strip().lower() in _TRUTHY
 

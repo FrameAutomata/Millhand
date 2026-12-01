@@ -251,7 +251,10 @@ class TestBatchRefusal:
         assert f"The CLIs that can: {', '.join(c.id for c in batch_clis())}." in why
         # The shell form first: BATCH_CLI is also the CLI that applies and the
         # one that runs the career skills, so the .env edit would move those too.
-        assert f"set it in the shell for that run: BATCH_CLI={DEFAULT_CLI} ./run.sh --batch," in why
+        assert f"set it in the shell for that run: BATCH_CLI={DEFAULT_CLI} ./run.sh --batch " in why
+        # One form for every platform: Windows runs the same wrapper in Git
+        # Bash, and the PowerShell scripts a second form named are gone.
+        assert ".ps1" not in why and "$env:" not in why
         assert "applying and the career skills stay on agy" in why
         assert "setting BATCH_CLI in .env moves all three" in why
         assert why.index("in the shell") < why.index("in .env")
@@ -266,13 +269,6 @@ class TestBatchRefusal:
         assert "does not accept it at the version this copy pins (career-ops.ref)" in why
         assert "tracks main" in why and "when the pin moves" in why
         assert "does not support it" not in why
-
-    def test_the_powershell_form_does_not_outlast_the_run(self):
-        # `$env:` lasts the session, so "set it first" would also move a later
-        # run-ui.ps1 or hand-off — the very thing the shell form exists to avoid.
-        why = self.AGY_REFUSAL
-        assert (f"$env:BATCH_CLI='{DEFAULT_CLI}'; ./run.ps1 --batch; "
-                f"Remove-Item Env:BATCH_CLI") in why
 
     def test_agent_model_rides_along(self):
         # The wrappers hand AGENT_MODEL to whichever CLI --batch runs
@@ -313,7 +309,7 @@ class TestBatchRefusal:
         assert agent_cli.main(["--check-batch"]) == 0
 
     def test_check_batch_as_the_module_the_wrappers_run(self):
-        # The exact entry run.sh/run.ps1 invoke, in a real interpreter. That
+        # The exact entry run.sh invokes, in a real interpreter. That
         # loads the checkout's real .env, so stderr may carry more than ours (a
         # dotenv parse warning, say): the refusal is asserted as one whole line
         # in it, not as all of it.
@@ -1002,7 +998,7 @@ class TestMain:
         assert capsys.readouterr().out.strip() == "google/model-x"
 
     def test_resolved_model_falls_back_to_the_registry_default_for_gemini(self, capsys, monkeypatch):
-        # This is the line run.sh/run.ps1 forward as batch-runner's --model, so
+        # This is the line run.sh forwards as batch-runner's --model, so
         # gemini's --batch runs on the ~500 req/day model, not the CLI's ~20.
         monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
         monkeypatch.setenv("BATCH_CLI", "gemini")
@@ -1117,25 +1113,26 @@ class TestSetupProfileMirror:
 
 
 class TestWrapperMirror:
-    """run.sh / run.ps1 ask the registry (`--resolved`) rather than carrying a
-    default of their own — a CLI chosen in the wizard is written to .env, and
-    the wrappers cannot read .env themselves."""
+    """run.sh asks the registry (`--resolved`) rather than carrying a default
+    of its own — a CLI chosen in the wizard is written to .env, and the wrapper
+    cannot read .env itself. One wrapper per job now: Windows runs these same
+    bash scripts in Git Bash, so there is no PowerShell twin to hold."""
 
-    @pytest.mark.parametrize("name", ["run.sh", "run.ps1"])
-    def test_calls_resolved(self, name):
+    def test_calls_resolved(self):
+        name = "run.sh"
         src = (ROOT / name).read_text(encoding="utf-8")
         assert re.search(r"-m pipeline\.agent_cli --resolved\b", src), name
 
-    @pytest.mark.parametrize("name", ["run.sh", "run.ps1"])
-    def test_calls_resolved_model(self, name):
+    def test_calls_resolved_model(self):
+        name = "run.sh"
         # AGENT_MODEL reaches --batch through this, not just the hand-off
         # command; OLLAMA_MODEL is consulted first (the older --batch name).
         src = (ROOT / name).read_text(encoding="utf-8")
         assert re.search(r"-m pipeline\.agent_cli --resolved-model\b", src), name
         assert "OLLAMA_MODEL" in src
 
-    @pytest.mark.parametrize("name", ["run.sh", "run.ps1"])
-    def test_checks_batch_before_the_profile_gate_and_the_scrape(self, name):
+    def test_checks_batch_before_the_profile_gate_and_the_scrape(self):
+        name = "run.sh"
         # #187: the runner's own refusal arrives after orchestrate.py has spent
         # the scrape, so the registry is asked first — and ahead of the
         # first-run profile gate too, or a fresh copy sits through the whole
@@ -1156,12 +1153,10 @@ class TestWrapperMirror:
 
     def test_no_literal_default_remains(self):
         sh = (ROOT / "run.sh").read_text(encoding="utf-8")
-        ps = (ROOT / "run.ps1").read_text(encoding="utf-8")
         assert not re.search(r"\$\{BATCH_CLI:-(\w+)\}", sh)
-        assert not re.search(r'\$env:BATCH_CLI\s*\}\s*else\s*\{\s*"(\w+)"', ps)
 
-    @pytest.mark.parametrize("name", ["setup.sh", "setup.ps1"])
-    def test_setup_registers_through_the_registry(self, name):
+    def test_setup_registers_through_the_registry(self):
+        name = "setup.sh"
         src = (ROOT / name).read_text(encoding="utf-8")
         assert "-m pipeline.agent_cli --register-mcp-all-installed" in src
         assert "claude mcp add" not in src

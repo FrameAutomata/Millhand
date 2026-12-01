@@ -11,9 +11,8 @@ name and the one `run-ui.sh`'s pip fallback reads — and every developer and
 every CI leg stays green. Only the HOSTED instance breaks, at import, and that
 is the one with non-technical users on it.
 
-Pure text inspection, so it runs wherever pytest does: no nix on the runner,
-which is the same reason `tests/test_run_ui_flags.py` reads the PowerShell
-wrapper as text rather than executing it.
+Pure text inspection, so it runs wherever pytest does: the CI runners have no
+nix, and reading the list out of flake.nix as text needs none.
 """
 
 import re
