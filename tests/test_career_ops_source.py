@@ -8,14 +8,14 @@ format. Both are upstream now (career-ops#738 and #3343), and the fork's runner
 had fallen strictly BEHIND upstream's — it still dropped `--model` for gemini and
 qwen — so the checkout tracks upstream and the fork is retired.
 
-Four sites fetch it, in three host languages with no shared step: setup.sh,
-setup.ps1, the daily workflow and the contract gate (#192), which runs the
-contract tests against the pin and, weekly, against the branch. Nothing stops
-one of them drifting from the others — an old line pasted back from a branch that predates the move, or a pin
-done in one site and not the others — and the drift is invisible where it lands:
-a person's setup and the cloud daily would run different runners against the same
-tracker, and the daily would say nothing. So `career-ops.ref` states the source
-once, shell-sourceable, and the three sites are parsed back out and held to it.
+Three sites fetch it, with no shared step: setup.sh, the daily workflow and the
+contract gate (#192), which runs the contract tests against the pin and, weekly,
+against the branch. Nothing stops one of them drifting from the others — an old
+line pasted back from a branch that predates the move, or a pin done in one site
+and not the others — and the drift is invisible where it lands: a person's setup
+and the cloud daily would run different runners against the same tracker, and
+the daily would say nothing. So `career-ops.ref` states the source once,
+shell-sourceable, and the three sites are parsed back out and held to it.
 
 The two audiences deliberately take different refs out of that one file. A
 person's checkout tracks `CAREER_OPS_BRANCH`: it is updated in place — by a
@@ -49,7 +49,10 @@ WORKFLOW = ".github/workflows/daily-pipeline.yml"
 # The contract gate. It fetches the pin exactly as the daily does, because the
 # pin is what it certifies, and its weekly run clones the branch instead.
 GATE = ".github/workflows/career-ops-contract.yml"
-SETUP_SITES = ["setup.sh", "setup.ps1"]
+# One setup script on every platform: Windows runs setup.sh in Git Bash, so
+# there is no second clone line to hold. Still a list, because the classes
+# below are parametrized over it and a second setup site would join it here.
+SETUP_SITES = ["setup.sh"]
 # Every site that fetches CAREER_OPS_COMMIT, each held to the same mechanism.
 PIN_SITES = [WORKFLOW, GATE]
 
@@ -70,8 +73,8 @@ _GIT_FETCH_RE = re.compile(r"\bgit\b.*\bfetch\b")
 _GIT_CHECKOUT_RE = re.compile(r"\bgit\b.*\bcheckout\b")
 # `[/:]` so an ssh remote (git@github.com:owner/career-ops) is held too.
 _OWNER_RE = re.compile(r"github\.com[/:]([^/\s)\]\"'<>]+)/career-ops\b")
-# A line the setup scripts only SHOW the person, in either host language.
-_PRINT_RE = re.compile(r"^\s*(?:echo|Write-Host)\b", re.IGNORECASE)
+# A line setup only SHOWS the person.
+_PRINT_RE = re.compile(r"^\s*echo\b")
 
 _REF_ASSIGN_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(\S*)$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -93,9 +96,7 @@ def _logical_lines(text: str) -> list[str]:
 
     A comment ending in a backslash continues nothing (in bash, or in a YAML
     `run:` block handed to bash), so it is never joined — otherwise it would
-    swallow the real line under it and the site would read as having none.
-    PowerShell continues with a backtick, which is not folded: a ps1 clone split
-    that way reads as having no URL, which fails loudly."""
+    swallow the real line under it and the site would read as having none."""
     out: list[str] = []
     pending = ""
     for raw in text.splitlines():
@@ -242,9 +243,9 @@ class TestSetupClonesTheBranch:
         line, (url, branch) = _site_clone(name)
         ref = _ref()
         assert (url, branch) == (ref["CAREER_OPS_URL"], ref["CAREER_OPS_BRANCH"]), (
-            f"{name} clones {url} at {branch!r}; both setup scripts must clone "
+            f"{name} clones {url} at {branch!r}; setup must clone "
             f"{ref['CAREER_OPS_URL']} at {ref['CAREER_OPS_BRANCH']!r}.\n  {line}\n"
-            f"Moving either is one line in {REF_FILE} plus both clone lines.")
+            f"Moving either is one line in {REF_FILE} plus the clone line.")
 
     def test_clone_keeps_history(self, name):
         """A person's checkout is not throwaway: it is updated in place, by a

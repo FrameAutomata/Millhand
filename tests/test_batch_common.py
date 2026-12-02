@@ -2007,7 +2007,7 @@ class TestLostAdditionGuard:
         """One message, true in both places a merge runs. Locally the file stays
         queued, so every merge retries it and reports failure until it is
         corrected or deleted — which is why `merge_additions`,
-        `run.sh`/`run.ps1 --batch` and `--evaluate-batch` keep exiting 1. The
+        `run.sh --batch` and `--evaluate-batch` keep exiting 1. The
         cloud daily does not keep batch/tracker-additions/, so there nothing
         retries it and the run's artifact is where the file is. No "re-evaluate": the job is done
         in the batch state, so nothing would queue it again."""
@@ -5357,7 +5357,7 @@ class TestLeftoverResolvedPrompts:
 class TestScrubEveryCheckout:
     """`scrub_profile_yml_files` sweeps the leftover worker prompts and scrubs
     profile.yml in CAREER_OPS_PATH's checkout AND `<repo>/career-ops` (#227):
-    run.sh/run.ps1 always start the runner in the repo's own, and a CLI skill's
+    run.sh always starts the runner in the repo's own, and a CLI skill's
     `cd career-ops` is run from the repo root, whatever CAREER_OPS_PATH names.
     One directory under two spellings is one scrub. `REPO_CAREER_OPS` is
     conftest's tmp checkout unless a test points it at the first one."""

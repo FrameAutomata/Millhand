@@ -1,6 +1,6 @@
 """Guard on config/search.example.yml — the config the repo hands new users.
 
-setup.ps1/setup.sh copy this file to config/search.yml, so it is the first (and
+setup.sh copies this file to config/search.yml, so it is the first (and
 for many users the only) search config a run ever sees. Its `sites:` blocks —
 one per pass — hand-mirror SUPPORTED_SITES the way setup-profile.mjs and
 onboard.html do (both guarded in tests/test_app_onboard.py); without a check of
@@ -142,25 +142,27 @@ class TestCareerOpsInstallFlags:
     of runner time for a browser nothing there launches.
 
     Guards the rule rather than the copies, in the spirit of tests/test_stdio.py
-    — the flag lives in three host languages with no shared install step, so
-    nothing stops a fourth site being added by pasting an older line."""
+    — the flag lives in a shell script and two workflows with no shared install
+    step, so nothing stops another site being added by pasting an older line."""
 
-    # How far back to look for the career-ops context. setup.sh names the
-    # directory on the `npm install` line itself; setup.ps1 sets it with a
-    # Push-Location several lines earlier, so a line-local match sees only two
-    # of the three sites — which is exactly the silent gap this guards.
+    # How far back to look for the career-ops context. Most sites name the
+    # directory on the `npm install` line itself, but setup.sh's NixOS
+    # Playwright pin names it in a `cd "$root/career-ops" && … \` chain that
+    # continues onto the install's line, so a line-local match would miss that
+    # site — which is exactly the silent gap this guards. The window is wider
+    # than that one line so a reflowed chain stays in view.
     _CONTEXT_LINES = 6
 
-    # Every place the repo installs career-ops' node deps, by file. Two in
-    # setup.sh: the main install, and the NixOS Playwright pin — which also runs
-    # inside career-ops, so it triggers the same postinstall. And one more in
-    # each setup script that nothing executes: the retired-fork migration recipe
-    # it prints for a person to paste. Scanned all the same, on purpose — a
-    # pasted install is still an install, so the recipe must carry the flag too.
-    # Then the two workflows that install it: the daily, and the contract gate
-    # (#192), which runs merge-tracker.mjs under the contract tests and launches
-    # no browser either.
-    EXPECTED_SITES = ["setup.sh", "setup.sh", "setup.sh", "setup.ps1", "setup.ps1",
+    # Every place the repo installs career-ops' node deps, by file. Three in
+    # setup.sh (the one setup script; Windows runs it in Git Bash): the main
+    # install; the NixOS Playwright pin, which also runs inside career-ops, so
+    # it triggers the same postinstall; and one that nothing executes, the
+    # retired-fork migration recipe it prints for a person to paste. Scanned
+    # all the same, on purpose — a pasted install is still an install, so the
+    # recipe must carry the flag too. Then the two workflows that install it:
+    # the daily, and the contract gate (#192), which runs merge-tracker.mjs
+    # under the contract tests and launches no browser either.
+    EXPECTED_SITES = ["setup.sh", "setup.sh", "setup.sh",
                       "daily-pipeline.yml", "career-ops-contract.yml"]
 
     def _career_ops_installs(self, text):
@@ -176,12 +178,12 @@ class TestCareerOpsInstallFlags:
                 if "careerops" in low or "career-ops" in low:
                     yield i + 1, line.strip()
                     break
-                if "$root" in low or "pop-location" in low:
+                if "$root" in low:
                     break
 
     def test_career_ops_installs_ignore_scripts(self):
         root = Path(__file__).resolve().parent.parent
-        sources = [root / "setup.sh", root / "setup.ps1"]
+        sources = [root / "setup.sh"]
         sources += sorted((root / ".github" / "workflows").glob("*.yml"))
         found, offenders = [], []
         for path in sources:
@@ -189,10 +191,11 @@ class TestCareerOpsInstallFlags:
                 found.append(path.name)
                 if "--ignore-scripts" not in line:
                     offenders.append(f"{path.name}:{lineno}: {line}")
-        # Assert the EXACT set, not a floor. `>= 3` passes when the scanner
-        # loses sight of a site (reformat setup.ps1 so Push-Location drifts out
-        # of the lookback window and it sees 3 of 4) — and the site it stopped
-        # seeing is precisely the one that could then regress unnoticed.
+        # Assert the EXACT set, not a floor. A floor passes when the scanner
+        # loses sight of a site (reformat setup.sh so the Playwright pin's `cd`
+        # drifts out of the lookback window and it sees 2 of its 3) — and the
+        # site it stopped seeing is precisely the one that could then regress
+        # unnoticed.
         assert sorted(found) == sorted(self.EXPECTED_SITES), (
             f"career-ops install sites changed: {sorted(found)}\n"
             f"expected: {sorted(self.EXPECTED_SITES)}\n"
@@ -205,6 +208,17 @@ class TestCareerOpsInstallFlags:
         )
 
     def test_guard_catches_a_missing_flag(self):
-        """The guard is only worth having if it fails on the thing it forbids."""
-        bad = 'Push-Location $careerOps\nnpm install\nPop-Location\n'
+        """The guard is only worth having if it fails on the thing it forbids.
+        The `cd` on the line above is the Playwright pin's shape, the one only
+        the lookback can see."""
+        bad = '(cd "$root/career-ops" && \\\n  npm install)\n'
         assert [l for _, l in self._career_ops_installs(bad) if "--ignore-scripts" not in l]
+
+    def test_guard_leaves_the_pipeline_s_own_install_alone(self):
+        """The other half of "whichever directory was named most recently":
+        the pipeline's own deps, installed just after career-ops', are not
+        claimed by the career-ops line above them."""
+        text = ('(cd "$root/career-ops" && npm install --ignore-scripts)\n'
+                '(cd "$root" && npm install)\n')
+        assert [l for _, l in self._career_ops_installs(text)] == [
+            '(cd "$root/career-ops" && npm install --ignore-scripts)']

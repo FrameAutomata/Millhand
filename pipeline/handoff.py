@@ -1637,7 +1637,7 @@ def render_resume_runbook(*, profile_seeded: bool = True) -> str:
         "## Rebuilding",
         "- **Re-run the pipeline** (rebuilds every role's résumé from the current profile and",
         "  refreshes the cached PDFs; a role is rebuilt when its role or the profile changes):",
-        "  `./run.ps1 --skip-scrape --skip-filter --handoff --handoff-tailor`",
+        "  `./run.sh --skip-scrape --skip-filter --handoff --handoff-tailor`",
         "- **Build one yourself:** produce a content-JSON per the schema above from the",
         "  profile + the posting, render it to a one-page PDF with any docx/PDF tooling, and",
         f"  check it fills ~{band} of one page. Cached résumés live at",

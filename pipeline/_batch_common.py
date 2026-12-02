@@ -2545,7 +2545,7 @@ def run_merge_tracker(career_ops: Path) -> bool:
     Add-Job's synchronous endpoint returns it as `merged`, and `--evaluate-batch`
     hands it to orchestrate, which runs every later stage and then exits 1
     (`MERGE_NOT_CLEAN_LINE`). So a kept refusal makes every merge False while it
-    stays queued, and `run.sh`/`run.ps1 --batch` and every `--evaluate-batch`
+    stays queued, and `run.sh --batch` and every `--evaluate-batch`
     that merges end in failure until its file is fixed or deleted — on purpose:
     an evaluation that is not in the tracker should not end green. The cloud
     daily's evaluate step fails on it too, once, since the queue is not cached
@@ -2956,7 +2956,7 @@ def _recover_refused_additions(career_ops: Path, tracker_dir: Path) -> None:
     `node merge-tracker.mjs`, so a row the agent CLI wrote with a bare `4.2` is
     refused and archived into `merged/` before any Python runs. From there
     nothing retries it — the report is on disk, the tracker has no row, and the
-    evaluation is simply gone. `run.sh`/`run.ps1` run `pipeline.merge_additions`
+    evaluation is simply gone. `run.sh` runs `pipeline.merge_additions`
     after the runner returns, which lands here.
 
     Two rules decide what comes back, and both are load-bearing:
@@ -4068,7 +4068,7 @@ def scrub_profile_yml_file(career_ops) -> bool:
 
 
 # The checkout career-ops' agents run in whatever CAREER_OPS_PATH says:
-# run.sh/run.ps1 always start `<repo>/career-ops/batch/batch-runner.sh`, and
+# run.sh always starts `<repo>/career-ops/batch/batch-runner.sh`, and
 # skills.skill_command's `cd career-ops && …` is run from the repo root. So a
 # CAREER_OPS_PATH pointing elsewhere (a non-default `.env` value, or
 # `run-ui.sh --data <dir>`, which exports it) leaves this one unscrubbed unless

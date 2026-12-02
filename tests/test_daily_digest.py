@@ -448,8 +448,7 @@ def _state(root: Path, jobs) -> Path:
 CLOUD_ROUTE = ("to retry, run Daily Job Pipeline by hand (Actions tab → Run "
                'workflow) with "Re-queue evaluations abandoned after repeated '
                'failures (--retry-abandoned)" ticked')
-LOCAL_ROUTE = ("to retry, run ./run.sh (or run.ps1) --evaluate-batch "
-               "--retry-abandoned")
+LOCAL_ROUTE = "to retry, run ./run.sh --evaluate-batch --retry-abandoned"
 
 
 class TestAbandoned:

@@ -6,11 +6,11 @@ restate it because it can't import it (`.env.example`, `setup-profile.mjs`,
 `onboard.html` — tests/test_agent_cli.py and tests/test_app_onboard.py).
 
 Four things used to answer "which CLI" independently — `skills.cli_name()`,
-`run.sh`/`run.ps1`'s `${BATCH_CLI:-claude}`, `server._KNOWN_CLIS`, and the
+the wrappers' `${BATCH_CLI:-claude}`, `server._KNOWN_CLIS`, and the
 wizard's default — and every one of them said claude, which has no free tier.
 The product goal is a loop that runs free by default, so the default is a
-free CLI (`DEFAULT_CLI`) and the wrappers ask this module (`--resolved`)
-rather than carrying a default of their own. Not every CLI here can run
+free CLI (`DEFAULT_CLI`) and run.sh asks this module (`--resolved`)
+rather than carrying a default of its own. Not every CLI here can run
 `--batch`: see `AgentCli.batch` (#187).
 
 What "free" means changed under this module once already, so the facts are
@@ -111,7 +111,7 @@ DEFAULT_CLI = "opencode"
 # flag. Unset → only gemini renders a model (its `default_model`); the others
 # start on their own default. It reaches both launch paths: the interactive
 # hand-off command renders it as the CLI's own flag, and `--batch` gets it as
-# batch-runner's `--model` via `--resolved-model` in run.sh/run.ps1 — where
+# batch-runner's `--model` via `--resolved-model` in run.sh — where
 # `OLLAMA_MODEL`, the older name for that one path, still wins when set.
 # Isolated by tests/conftest.py's provider fixture.
 AGENT_MODEL_ENV = "AGENT_MODEL"
@@ -466,7 +466,7 @@ AGENT_CLIS: dict = {c.id: c for c in (
         ),
         install_hint=(
             "curl -fsSL https://antigravity.google/cli/install.sh | bash   "
-            "(Windows: irm https://antigravity.google/cli/install.ps1 | iex)"
+            "(Windows, in PowerShell: irm https://antigravity.google/cli/install.ps1 | iex)"
         ),
         docs_url="https://antigravity.google/",
         batch=False,  # no `agy)` arm in the runner's `--cli` case at the pin
@@ -559,7 +559,7 @@ def resolve_cli(env=None) -> AgentCli:
     """The CLI `BATCH_CLI` names, else the default.
 
     An unknown value warns once per process and falls back rather than raising:
-    the wrappers and the UI both call this on every request, and a typo in
+    run.sh and the UI both call this on every request, and a typo in
     `.env` should cost one line, not every skill."""
     env = os.environ if env is None else env
     raw = (env.get(BATCH_CLI_ENV) or "").strip()
@@ -591,8 +591,8 @@ def batch_clis() -> list:
 def batch_refusal(cli: AgentCli) -> str:
     """Why `--batch` cannot run `cli`, as one plain message; "" when it can.
 
-    Here rather than in run.sh/run.ps1, which are slated for deletion: their
-    share is one `--check-batch` call, and whatever replaces them asks this.
+    Here rather than in run.sh, which is slated for deletion (#211): its
+    share is one `--check-batch` call, and whatever replaces it asks this.
 
     It claims what the registry knows and no more: `batch` was read off the
     runner at career-ops.ref's pin, while a person's own checkout tracks main
@@ -603,11 +603,12 @@ def batch_refusal(cli: AgentCli) -> str:
     The shell form leads because `BATCH_CLI` also picks the CLI that applies
     for you and the one that runs the career skills: an environment value
     outranks `.env` (`_load_env` never overrides), so it moves `--batch` alone,
-    where the `.env` edit moves all three. The PowerShell form unsets it after
-    the run, because `$env:` lasts the session and a later run-ui.ps1 or
-    hand-off would pick it up. `AGENT_MODEL` rides along because the wrappers
-    hand it to whichever CLI `--batch` runs (`--resolved-model`), and a model
-    named for this CLI may mean nothing to that one."""
+    where the `.env` edit moves all three. `VAR=value ./run.sh` scopes the value
+    to that one command, so a later `run-ui.sh` or hand-off does not pick it
+    up — the same in Git Bash on Windows, which is where Windows users run
+    run.sh now. `AGENT_MODEL` rides along because run.sh hands it to
+    whichever CLI `--batch` runs (`--resolved-model`), and a model named for
+    this CLI may mean nothing to that one."""
     if cli.batch:
         return ""
     can = ", ".join(c.id for c in batch_clis())
@@ -615,8 +616,7 @@ def batch_refusal(cli: AgentCli) -> str:
     return (f"{env}={cli.id}: {cli.label} can apply for you but cannot run --batch: "
             f"career-ops' batch runner does not accept it at the version this copy pins "
             f"(career-ops.ref). The CLIs that can: {can}. To use one for --batch alone, "
-            f"set it in the shell for that run: {env}={DEFAULT_CLI} ./run.sh --batch, or in "
-            f"PowerShell $env:{env}='{DEFAULT_CLI}'; ./run.ps1 --batch; Remove-Item Env:{env} "
+            f"set it in the shell for that run: {env}={DEFAULT_CLI} ./run.sh --batch "
             f"— and {model} the same way if it names a model for {cli.id}, since --batch "
             f"passes it to that CLI as --model. A shell value outranks .env, so applying and "
             f"the career skills stay on {cli.id}; setting {env} in .env moves all three. Or "
@@ -818,8 +818,10 @@ def register_playwright_mcp(cli: AgentCli, *, run=None,
     # displays: on Windows npm installs these CLIs as `gemini.cmd` shims, which
     # `shutil.which` finds through PATHEXT but CreateProcess (what a shell-less
     # `subprocess.run` uses) does not — it appends only `.exe`, so the bare
-    # name raised WinError 2 for every npm-installed CLI and setup.ps1's
-    # registration did nothing. A full path to a `.cmd` file does run.
+    # name raised WinError 2 for every npm-installed CLI and setup's
+    # registration did nothing. A full path to a `.cmd` file does run. Still
+    # true under Git Bash: the Python setup.sh runs there is native Windows
+    # Python, which launches through CreateProcess all the same.
     try:
         proc = run([exe, *reg.argv[1:]], capture_output=True, text=True)
     except OSError as e:
@@ -896,7 +898,7 @@ def main(argv=None) -> int:
 
     # Not at import: the module stays import-clean for the UI venv and tests.
     # Scoped to the commands that act on `.env` rather than merely report:
-    # the wrappers need the CLI the wizard chose, and the register commands
+    # run.sh needs the CLI the wizard chose, and the register commands
     # need PLAYWRIGHT_CHROMIUM_PATH, which `.env.example` documents. The UI's
     # Register button already saw it (server.py calls load_dotenv at import),
     # so loading it only for `--resolved` left the two register routes
@@ -916,7 +918,7 @@ def main(argv=None) -> int:
         return 0
     if args.resolved or args.resolved_model:
         cli = resolve_cli()
-        # `--resolved-model` may print an empty line: the wrappers pass
+        # `--resolved-model` may print an empty line: run.sh passes
         # batch-runner's `--model` only when there is one, so "no model" has
         # to be sayable, and the CLI's own default is what "" means.
         print(cli.id if args.resolved else resolve_model(cli))

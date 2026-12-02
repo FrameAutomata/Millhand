@@ -33,24 +33,24 @@ This section is for the **cloud** automation. You need to (a) get your profile +
 ```bash
 git clone <your-private-copy-url>
 cd <your-private-copy>
-./setup.sh          # Windows: .\setup.ps1
+./setup.sh
 ```
 
-On Windows, if PowerShell refuses with "running scripts is disabled on this system", allow scripts for that window only with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then run `.\setup.ps1` again (a new window needs it again).
+On Windows, run these in **Git Bash**, the bash that [Git for Windows](https://git-scm.com/download/win) installs (open it from the Start menu). `setup.sh` is the same script macOS and Linux run; there is no PowerShell version. [Requirements](#requirements) lists what to install first.
 
 Setup ends by printing the next step for your machine: this wizard when the GitHub CLI is installed and signed in, `node setup-profile.mjs` when it is not.
 
 #### Option A — guided wizard (recommended)
 
 1. Install the [GitHub CLI](https://cli.github.com) and run `gh auth login`. The wizard uses it to write secrets, so without it the wizard walks every step and then cannot save anything.
-2. From inside your private copy, run `./run-ui.sh` (Windows: `.\run-ui.ps1`), open http://localhost:8000, and click **⚙ Setup**.
+2. From inside your private copy, run `./run-ui.sh` (in Git Bash on Windows), open http://localhost:8000, and click **⚙ Setup**.
 3. Walk through the wizard (resume → about → roles/comp → search settings → optional narrative → provider + API key + [daily digest](#the-daily-digest) → local settings, including your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs) → review). On submit it generates your profile and writes every required secret to *this* repo. It refuses to write to a public repo.
 
 See [Guided onboarding](#guided-onboarding-onboard) below and the [QUICKSTART setup steps](QUICKSTART.md#step-2--create-your-profile) for the full walkthrough.
 
 #### Option B — set the secrets by hand
 
-First create your profile in the terminal with `node setup-profile.mjs` ([QUICKSTART Step 2, Option B](QUICKSTART.md#option-b--terminal-prompts) — the same command a local-only setup uses). That writes `cv.md`, `profile.yml`, `_profile.md`, and `search.yml`, but **not** `resumes/resume.txt` — create that yourself from your resume's plain text (e.g. `python -m pipeline.resume_text resumes/resume.docx > resumes/resume.txt`, or copy-paste the text into the file). Then in your private copy on github.com go to **Settings → Secrets and variables → Actions → New repository secret** and add one base64-encoded secret per file:
+First create your profile in the terminal with `node setup-profile.mjs` ([QUICKSTART Step 2, Option B](QUICKSTART.md#option-b--terminal-prompts) — the same command a local-only setup uses). That writes `cv.md`, `profile.yml`, `_profile.md`, and `search.yml`, but **not** `resumes/resume.txt` — create that yourself from your resume's plain text (e.g. `.venv/bin/python -m pipeline.resume_text resumes/resume.docx > resumes/resume.txt` — `.venv/Scripts/python.exe` on Windows, in Git Bash — or copy-paste the text into the file). Then in your private copy on github.com go to **Settings → Secrets and variables → Actions → New repository secret** and add one base64-encoded secret per file:
 
    | Secret | File to encode |
    |--------|----------------|
@@ -66,18 +66,15 @@ First create your profile in the terminal with `node setup-profile.mjs` ([QUICKS
 
    **Encoding a file to base64** (paste the output as the secret value) — use the command for your OS:
 
-   ```powershell
-   # Windows / PowerShell — do NOT use `certutil -encode`; it wraps the output in
+   ```bash
+   # Linux, and Windows in Git Bash (both GNU coreutils base64). On Windows, do NOT
+   # use `certutil -encode` instead: it wraps the output in
    # -----BEGIN CERTIFICATE----- lines that aren't valid base64 and break the run.
-   [Convert]::ToBase64String([IO.File]::ReadAllBytes("career-ops\cv.md"))
+   base64 -w0 career-ops/cv.md
    ```
    ```bash
    # macOS (BSD base64 has no -w; strip newlines instead)
    base64 -i career-ops/cv.md | tr -d '\n'
-   ```
-   ```bash
-   # Linux (GNU coreutils)
-   base64 -w0 career-ops/cv.md
    ```
 
    This manual path is easy to get wrong (the encoding footgun above is the usual cause of a skipped pipeline run). The **guided wizard (Option A) encodes everything correctly for you** — prefer it unless you specifically need the manual route.
@@ -122,34 +119,24 @@ Evaluation has two paths, pick whichever fits:
 
 ## Quickstart
 
-```powershell
-# Windows
-git clone <this repo>
-cd Millhand
-.\setup.ps1                  # creates venv, installs deps (incl. UI), clones career-ops, copies example configs
-node setup-profile.mjs       # generate your profile from your resume (no GitHub CLI needed)
-# setup-profile.mjs writes config\search.yml; tweak it if you like, then pick an evaluation mode:
-.\run.ps1 --batch            # interactive CLI agent (BATCH_CLI; free OpenCode by default)
-.\run.ps1 --evaluate-batch   # API-driven (free Gemini if GEMINI_API_KEY set in .env)
-```
+The same commands on every platform. On **Windows**, install [Git for Windows](https://git-scm.com/download/win), [Python 3.12](https://www.python.org/downloads/) and [Node.js 20+](https://nodejs.org) first, then run them in **Git Bash** (Start menu), which Git for Windows installs. Windows runs the same bash scripts as macOS and Linux rather than a PowerShell copy of them, so it gets every fix the moment they do. (WSL works too, being Linux, but you don't need it.)
 
 ```bash
-# macOS / Linux
 git clone <this repo>
 cd Millhand
-./setup.sh
-node setup-profile.mjs
-./run.sh --evaluate-batch
+./setup.sh                   # creates venv, installs deps (incl. UI), clones career-ops, copies example configs
+node setup-profile.mjs       # generate your profile from your resume (no GitHub CLI needed)
+# setup-profile.mjs writes config/search.yml; tweak it if you like, then pick an evaluation mode:
+./run.sh --batch             # interactive CLI agent (BATCH_CLI; free OpenCode by default)
+./run.sh --evaluate-batch    # API-driven (free Gemini if GEMINI_API_KEY set in .env)
 ```
 
 Profile setup is required before the first run — it produces your CV, candidate profile, and `searches:` config from your resume. Which route depends on where the pipeline will run:
 
-- **Locally only:** `node setup-profile.mjs`, above. It needs no GitHub CLI, and `run.sh` / `run.ps1` start it for you on a first run with no profile.
+- **Locally only:** `node setup-profile.mjs`, above. It needs no GitHub CLI, and `run.sh` starts it for you on a first run with no profile.
 - **In the cloud too:** the browser **⚙ Setup** wizard ([Guided onboarding](#guided-onboarding-onboard)), which generates the same profile and also writes the GitHub secrets cloud runs need. It uses the GitHub CLI to write them, so install [`gh`](https://cli.github.com) and run `gh auth login` first; without it the wizard cannot save.
 
-`setup.sh` / `setup.ps1` end by printing whichever of the two fits your machine, or the run line when a profile already exists. For `--evaluate-batch`, put at least one LLM API key in `.env` (e.g. `GEMINI_API_KEY=...`).
-
-On Windows, if PowerShell refuses with "running scripts is disabled on this system", allow scripts for that window only with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then run the script again (a new window needs it again).
+`setup.sh` ends by printing whichever of the two fits your machine, or the run line when a profile already exists. For `--evaluate-batch`, put at least one LLM API key in `.env` (e.g. `GEMINI_API_KEY=...`).
 
 For unattended cloud runs, see [Using this template](#using-this-template) above. See [QUICKSTART.md](QUICKSTART.md) for a detailed walkthrough.
 
@@ -196,10 +183,10 @@ When `liveness: false` the screen stage is a no-op (no dedup, no fetches, no bac
 
 ## Evaluation flags
 
-```powershell
-.\run.ps1 --batch                              # interactive: agent CLI per BATCH_CLI (default: opencode)
-.\run.ps1 --evaluate-batch                     # sync API: auto-detected provider, ~3 parallel workers
-.\run.ps1 --evaluate-batch --batch-provider gemini --batch-concurrency 5
+```bash
+./run.sh --batch                               # interactive: agent CLI per BATCH_CLI (default: opencode)
+./run.sh --evaluate-batch                      # sync API: auto-detected provider, ~3 parallel workers
+./run.sh --evaluate-batch --batch-provider gemini --batch-concurrency 5
 ```
 
 `--batch` is the interactive CLI agent path; `--evaluate-batch` is the synchronous API path. They aren't mutually exclusive — `--batch` runs after the pipeline.
@@ -289,7 +276,7 @@ Free options come first, and the default needs no API key at all:
 | CLI | Tier | What that means | Install |
 |---|---|---|---|
 | `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all; or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. `--prompt` pre-fills the prompt and you press Enter. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
-| `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
+| `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows, in PowerShell: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
 | `gemini` — Gemini CLI | free | Google stopped serving **personal logins** on 2026-06-18; the CLI still runs on a `GEMINI_API_KEY` from AI Studio at the API's free-tier limits. The launcher starts it on `gemini-3.1-flash-lite` (~500 requests/day) because the CLI's own default Flash model gets ~20 a day on a free key. Free-tier prompts may be used to improve Google's products. | `npm install -g @google/gemini-cli`, then put a key from [aistudio.google.com](https://aistudio.google.com) in `.env` |
 | `claude` — Claude Code | paid | A Claude Pro subscription or API credits; no free tier. The strongest at driving a browser through a long application form. | `npm install -g @anthropic-ai/claude-code` |
 | `qwen` — Qwen Code | paid | The free login ended 2026-04-15, so it needs a paid API key now. | `npm install -g @qwen-code/qwen-code` |
@@ -305,7 +292,7 @@ venv's python, since `pipeline` is found by the working directory rather than
 installed:
 
 ```bash
-.venv/bin/python -m pipeline.agent_cli --register-mcp        # Windows: .venv\Scripts\python.exe -m ...
+.venv/bin/python -m pipeline.agent_cli --register-mcp        # Windows (Git Bash): .venv/Scripts/python.exe -m ...
 ```
 
 ## Local triage UI
@@ -313,15 +300,12 @@ installed:
 A local web app for reading and triaging evaluation results, instead of scrolling raw markdown reports. Runs entirely on your machine (FastAPI on localhost) — nothing leaves your computer.
 
 ```bash
-pip install -r requirements-ui.txt   # one-time: fastapi, uvicorn, markdown
-
 ./run-ui.sh                          # serve on :8000, read ./career-ops
 ./run-ui.sh --data path/to/extracted-artifact   # read a downloaded GHA artifact instead
+./run-ui.sh --port 8123              # another port
 ```
-```powershell
-.\run-ui.ps1                         # Windows
-.\run-ui.ps1 -Data path\to\extracted-artifact
-```
+
+On Windows, run it in Git Bash like the other scripts. Its dependencies (fastapi, uvicorn, markdown — `requirements-ui.txt`) are installed by `setup.sh`, and `run-ui.sh` installs them into the venv itself if they are missing, so there is no separate `pip install` step.
 
 Then open http://localhost:8000.
 
@@ -336,7 +320,7 @@ Point it at either your local `career-ops/` directory (if you run the pipeline l
 - **▶ Run now** — triggers a `daily-pipeline` run in the cloud (`gh workflow run`). It executes on GitHub; click Refresh once it finishes.
 - **⇧ Push N changes** — appears once you've made status edits on the board. Pushes them to the cloud tracker via the `edit-tracker` workflow. It first refreshes the latest tracker and applies your changes on top, so roles the pipeline added since your last refresh aren't clobbered. `edit-tracker` shares a concurrency group with the daily pipeline, so a Push during a run **queues** behind it instead of racing it — but GitHub keeps only one queued run per group, so pressing Push twice while a daily is still going cancels the first one. If a queued **Edit Tracker** run shows up cancelled in the Actions tab, re-drag those cards and Push again.
 - **⚙ Setup** — opens the guided onboarding wizard (see below).
-- **⬆ Update available** — appears only when the maintainer's template has changes your copy doesn't have yet. Clicking merges the template's latest `main` into your local clone and pushes to your copy — updating both the local UI and the cloud copy in one step (restart `run-ui` afterward to load the new code). On a merge conflict it leaves your tree clean and tells you to resolve it manually. Cloud-only users can instead run the **Update from Template** workflow from the Actions tab. Neither one touches `career-ops/`, which is a separate clone — if yours was cloned from the maintainer's fork, it keeps tracking the fork until you re-point it, and re-running `./setup.sh` (or `.\setup.ps1`) prints the commands.
+- **⬆ Update available** — appears only when the maintainer's template has changes your copy doesn't have yet. Clicking merges the template's latest `main` into your local clone and pushes to your copy — updating both the local UI and the cloud copy in one step (restart `run-ui` afterward to load the new code). On a merge conflict it leaves your tree clean and tells you to resolve it manually. Cloud-only users can instead run the **Update from Template** workflow from the Actions tab. Neither one touches `career-ops/`, which is a separate clone — if yours was cloned from the maintainer's fork, it keeps tracking the fork until you re-point it, and re-running `./setup.sh` prints the commands.
 
 `gh` targets the repo of the directory you launch from; set `JOB_SEARCH_REPO=owner/name` to override.
 
@@ -347,7 +331,7 @@ reach it and it needs no password. To read the board from a phone on the same
 network:
 
 ```bash
-UI_PASSWORD='a long passphrase' ./run-ui.sh --lan     # Windows: .\run-ui.ps1 -Lan
+UI_PASSWORD='a long passphrase' ./run-ui.sh --lan     # Windows: the same, in Git Bash
 ```
 
 - **`UI_PASSWORD` is required.** LAN mode puts the UI on every interface of this
@@ -394,11 +378,11 @@ The UI shows whichever paths each skill can use (an agent CLI on your PATH, an A
 - *CLI* — interactive, with live web research and a real browser. Required for **PDF**, **interview-prep**, and the live **apply** assistant (they need tools the API path can't provide), and best when you want to iterate or pull the freshest JD.
 - *Both* — API for quick tailoring, CLI for depth and the browser-driven skills. Recommended for an active search.
 
-**One-time setup for the browser-driven skills** (Apply assistant + PDF résumé). `setup.ps1` / `setup.sh` does both of these for you now; the steps below are the manual fallback if setup couldn't (no agent CLI on PATH yet, install failure, etc.) — the UI also surfaces them inline when you run the affected skill, and the Setup wizard has a **Register browser bridge** button beside the CLI picker.
+**One-time setup for the browser-driven skills** (Apply assistant + PDF résumé). `setup.sh` does both of these for you now; the steps below are the manual fallback if setup couldn't (no agent CLI on PATH yet, install failure, etc.) — the UI also surfaces them inline when you run the affected skill, and the Setup wizard has a **Register browser bridge** button beside the CLI picker.
 
 - **Apply assistant** drives a live browser; your agent needs the **Playwright MCP server** registered. Each CLI registers it differently — some take a command, some want an entry merged into a config file — so one command covers whichever you use:
   ```bash
-  # From the repo root, with the venv's python (Windows: .venv\Scripts\python.exe).
+  # From the repo root, with the venv's python (Windows, in Git Bash: .venv/Scripts/python.exe).
   .venv/bin/python -m pipeline.agent_cli --register-mcp                # the CLI you configured
   .venv/bin/python -m pipeline.agent_cli --register-mcp opencode       # a specific one
   .venv/bin/python -m pipeline.agent_cli --register-mcp-all-installed  # what setup runs
@@ -545,9 +529,11 @@ end to end.
 
 ## Requirements
 
-- Python 3.12 (jobspy pins `numpy==1.26.3`, which has no Python 3.13 wheel; setup scripts auto-select 3.12 via `py -3.12` / `python3.12`)
+- **On Windows: [Git for Windows](https://git-scm.com/download/win)**, which installs Git Bash. Every script here is a bash script, and Windows runs the same ones macOS and Linux do, in Git Bash — there are no PowerShell scripts, so no execution-policy step. (WSL works too, being Linux, but isn't required.)
+- Python 3.12 (jobspy pins `numpy==1.26.3`, which has no Python 3.13 wheel). `setup.sh` picks 3.12 itself: `python3.12` where it is on PATH, else on Windows the `py -3.12` launcher that the [python.org](https://www.python.org/downloads/) installer adds — so on Windows install it from there.
 - Node.js 20+ (career-ops and profile setup — career-ops pins `playwright@1.62.1`, which requires Node 20)
 - An agent CLI, for applying and for `--batch` — see [Choosing an agent CLI](#choosing-an-agent-cli). The default is free and needs no API key.
+- *Optional:* LibreOffice, to render PDFs — `--handoff-tailor`'s per-job résumés, and the upload PDF for a Markdown résumé. On Windows its installer leaves it off PATH; setup and the pipeline look under `C:\Program Files` for it too (or set `SOFFICE_PATH`).
 
 ## License
 

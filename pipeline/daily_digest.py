@@ -146,7 +146,7 @@ RETRY_LABEL = ("Re-queue evaluations abandoned after repeated failures "
 RETRY_FLAG = "--retry-abandoned"
 
 DEFAULT_SMTP_PORT = 587
-DEFAULT_NEXT_STEP = ("Next: open your triage UI (./run-ui.sh or run-ui.ps1), "
+DEFAULT_NEXT_STEP = ("Next: open your triage UI (./run-ui.sh), "
                      "click ↻ Refresh, then Hand off")
 
 # GitHub Actions Free: 2,000 Linux minutes per month per ACCOUNT for private
@@ -519,7 +519,7 @@ class Digest:
             route = (f"run {RETRY_WORKFLOW} by hand (Actions tab → Run workflow) "
                      f'with "{RETRY_LABEL}" ticked')
         else:
-            route = f"run ./run.sh (or run.ps1) --evaluate-batch {RETRY_FLAG}"
+            route = f"run ./run.sh --evaluate-batch {RETRY_FLAG}"
         return (f"{n} role{'s' if n != 1 else ''} abandoned after repeated failed "
                 f"evaluations — to retry, {route}")
 

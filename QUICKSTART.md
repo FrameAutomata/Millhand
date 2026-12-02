@@ -12,8 +12,9 @@ Scrapes job boards, filters results against your resume, optionally pre-screens 
 
 ## Prerequisites
 
-- Python 3.12 (jobspy pins `numpy==1.26.3`, no 3.13 wheel)
+- Python 3.12 (jobspy pins `numpy==1.26.3`, no 3.13 wheel). On Windows, install it from [python.org](https://www.python.org/downloads/windows/): setup finds it through the `py` launcher that installer adds
 - Node.js 20+ (career-ops + profile setup — career-ops pins `playwright@1.62.1`, which requires Node 20)
+- **On Windows:** [Git for Windows](https://git-scm.com/download/win), for **Git Bash** — every script here is a bash script, and Git Bash is where Windows runs them (see [Step 1](#step-1--install))
 - A resume — Markdown (`.md`), DOCX, ODT, or PDF (the first three extract more cleanly than a PDF; a Markdown resume becomes your career-ops CV as written, and the wizard renders a PDF of it for application uploads, which needs LibreOffice)
 - At least one of:
   - An agent CLI — for applying (see [Applying to jobs](#applying-to-jobs)) and for `--batch` interactive evaluation. The default, OpenCode, is free and needs no API key; see [Choosing an agent CLI](#choosing-an-agent-cli) for the full list with tiers and install lines. Any of them can be backed by a local [Ollama](https://ollama.com) model via `OLLAMA_MODEL`
@@ -27,11 +28,7 @@ Setup is two steps: **install the pipeline**, then **create your profile**.
 
 ### Step 1 — install
 
-```powershell
-# Windows
-.\setup.ps1
-
-# macOS / Linux
+```bash
 ./setup.sh
 ```
 
@@ -43,16 +40,16 @@ The setup script:
 
 It does **not** ask for your details — you create your profile in step 2. Its last lines name that step for your machine (see the rule below), or the run line when a profile already exists.
 
-**On Windows**, if PowerShell refuses with "running scripts is disabled on this system", allow scripts for that window only with `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then run `.\setup.ps1` again (a new window needs it again).
+**On Windows**, install Git for Windows, Python 3.12 from python.org and Node.js 20+ (see [Prerequisites](#prerequisites)), then open **Git Bash** from the Start menu, `cd` into your clone (Git Bash spells `C:\Users\you\Millhand` as `/c/Users/you/Millhand`) and run the same `./setup.sh`. Every `./setup.sh`, `./run.sh` and `./run-ui.sh` command in this guide is then the same on Windows, macOS and Linux; the one path that differs is the venv's interpreter, `.venv/Scripts/python.exe` where macOS and Linux have `.venv/bin/python`. There are no PowerShell versions of the scripts any more — one set of scripts instead of two kept in step — so there is no execution-policy step either. WSL works too, since it is Linux, but you don't need it.
 
 ### Step 2 — create your profile
 
 Your profile (CV + candidate details + `searches:` config) is generated from your resume and a few answers. **Which path depends on where the pipeline will run:**
 
 - **Scheduled cloud runs → Option A**, the browser wizard. It writes your profile to your private repo's GitHub secrets, and it uses the GitHub CLI to do it, so it needs `gh` installed and signed in. Without `gh` the wizard walks every step and then cannot save anything, not even the local profile.
-- **Local runs only → Option B**, the terminal prompts. No GitHub CLI needed. You can also skip this step: `run.sh` / `run.ps1` start Option B for you on a first run with no profile.
+- **Local runs only → Option B**, the terminal prompts. No GitHub CLI needed. You can also skip this step: `./run.sh` starts Option B for you on a first run with no profile.
 
-`setup.sh` / `setup.ps1` apply this rule when they finish: they print Option A when `gh` is installed and signed in, and Option B when it isn't.
+`setup.sh` applies this rule when it finishes: it prints Option A when `gh` is installed and signed in, and Option B when it isn't.
 
 #### Option A — guided wizard in the browser (for cloud runs)
 
@@ -61,8 +58,8 @@ The wizard generates your profile **and** writes it to your private repo's GitHu
 1. **Install the GitHub CLI** ([cli.github.com](https://cli.github.com)) and sign in: `gh auth login`. The wizard needs it to write the cloud secrets; if you'll run locally only, use Option B instead.
 2. **Launch the UI from a clone of your private copy.** `gh` writes secrets to whatever repo the launch directory points at, so run the wizard from inside your private copy (see [Cloud automation](#cloud-automation-github-actions) for how to create it). Override the target with `JOB_SEARCH_REPO=owner/name`.
 3. **Start the UI and open the wizard:**
-   ```powershell
-   .\run-ui.ps1        # macOS / Linux: ./run-ui.sh
+   ```bash
+   ./run-ui.sh
    ```
    Open http://localhost:8000 and click **⚙ Setup**. The status line up top shows the target repo, its visibility, and whether it's already configured.
 4. **Walk through the steps:**
@@ -80,7 +77,7 @@ The wizard generates your profile **and** writes it to your private repo's GitHu
 
 Generates the profile **locally only** — no GitHub secrets are written (use this for local runs, or run it before adding cloud secrets by hand):
 
-```powershell
+```bash
 node setup-profile.mjs
 ```
 
@@ -162,16 +159,11 @@ for the evaluator to read.
 
 Two evaluation modes, pick one:
 
-```powershell
-# Windows — interactive CLI agent (whichever BATCH_CLI names; OpenCode by default)
-.\run.ps1 --batch
+```bash
+# Interactive CLI agent (whichever BATCH_CLI names; OpenCode by default)
+./run.sh --batch
 
 # Synchronous API evaluation (auto-detects provider from env keys; Gemini free tier is fine)
-.\run.ps1 --evaluate-batch
-```
-
-```bash
-# macOS / Linux — same flags
 ./run.sh --evaluate-batch
 ```
 
@@ -197,8 +189,8 @@ Results land in:
 
 ### `--batch` — interactive CLI agent
 
-```powershell
-.\run.ps1 --batch
+```bash
+./run.sh --batch
 ```
 
 Invokes `career-ops/batch/batch-runner.sh` using the CLI `BATCH_CLI` names — default `opencode`, which is free; see [Choosing an agent CLI](#choosing-an-agent-cli). Runs locally, so the agent can read files, call WebSearch, and generate PDFs.
@@ -216,11 +208,11 @@ State persists in `career-ops/batch/batch-state.tsv` — safe to interrupt and r
 
 ### `--evaluate-batch` — synchronous API (multi-provider)
 
-```powershell
-.\run.ps1 --evaluate-batch                              # auto-detect provider
-.\run.ps1 --evaluate-batch --batch-provider gemini      # explicit
-.\run.ps1 --evaluate-batch --batch-concurrency 5        # more parallel workers
-.\run.ps1 --evaluate-batch --retry-abandoned            # re-queue abandoned jobs
+```bash
+./run.sh --evaluate-batch                              # auto-detect provider
+./run.sh --evaluate-batch --batch-provider gemini      # explicit
+./run.sh --evaluate-batch --batch-concurrency 5        # more parallel workers
+./run.sh --evaluate-batch --retry-abandoned            # re-queue abandoned jobs
 ```
 
 A job that fails is re-queued on the next run. One whose answer the model cut off or refused fails the same way every time, so after three such runs it is marked `abandoned` and the run prints an `ABANDONED` line naming it. Until they are retried, the daily digest counts them on its health line (`· 2 abandoned`) and says how to bring them back. Rate limits and outages do not count toward the three, and neither does a run where most jobs failed the same way, some for the first time (that is the run's problem, not the jobs'). `--retry-abandoned` gives abandoned jobs a fresh three; in the cloud, run **Daily Job Pipeline** by hand (Actions → Run workflow) with **Re-queue evaluations abandoned after repeated failures** ticked.
@@ -304,7 +296,7 @@ Free options come first, and the default needs no API key at all:
 | CLI | Tier | What that means | Install |
 |---|---|---|---|
 | `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all; or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. `--prompt` pre-fills the prompt and you press Enter. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
-| `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
+| `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows, in PowerShell: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
 | `gemini` — Gemini CLI | free | Google stopped serving **personal logins** on 2026-06-18; the CLI still runs on a `GEMINI_API_KEY` from AI Studio at the API's free-tier limits. The launcher starts it on `gemini-3.1-flash-lite` (~500 requests/day) because the CLI's own default Flash model gets ~20 a day on a free key. Free-tier prompts may be used to improve Google's products. | `npm install -g @google/gemini-cli`, then put a key from [aistudio.google.com](https://aistudio.google.com) in `.env` |
 | `claude` — Claude Code | paid | A Claude Pro subscription or API credits; no free tier. The strongest at driving a browser through a long application form. | `npm install -g @anthropic-ai/claude-code` |
 | `qwen` — Qwen Code | paid | The free login ended 2026-04-15, so it needs a paid API key now. | `npm install -g @qwen-code/qwen-code` |
@@ -319,14 +311,15 @@ the Store stub:
 .venv/bin/python -m pipeline.agent_cli --register-mcp  # give it Playwright, so it can drive a browser
 ```
 
-On Windows, `.venv\Scripts\python.exe` instead. Or skip the terminal: the Setup
+On Windows, `.venv/Scripts/python.exe` instead — a Windows venv keeps its
+interpreter there and has no `bin/`. Or skip the terminal: the Setup
 wizard's **Local settings** step has a **Register browser bridge** button that
 does the last one for the CLI you picked.
 
 `--register-mcp` is the one command that covers every CLI (some take a `mcp add`
 command, some want an entry merged into a config file). It's safe before the CLI
 is installed — you get the install line instead of an error — and safe to run
-twice. `setup.sh` / `setup.ps1` run it for everything already on your PATH.
+twice. `setup.sh` runs it for every CLI already on your PATH.
 
 ---
 
@@ -349,15 +342,15 @@ These flags are for ad-hoc local runs. The daily cloud workflow runs **every** p
 
 ## Skip flags
 
-```powershell
-.\run.ps1 --skip-scrape           # reuse existing output/jobs.csv
-.\run.ps1 --skip-filter           # reuse existing output/filtered_jobs.csv
-.\run.ps1 --skip-screen           # skip liveness + JD backfill (and pre-screen dedup)
-.\run.ps1 --skip-bridge           # don't push to career-ops
-.\run.ps1 --skip-batch-prep       # don't update the evaluation queue
+```bash
+./run.sh --skip-scrape           # reuse existing output/jobs.csv
+./run.sh --skip-filter           # reuse existing output/filtered_jobs.csv
+./run.sh --skip-screen           # skip liveness + JD backfill (and pre-screen dedup)
+./run.sh --skip-bridge           # don't push to career-ops
+./run.sh --skip-batch-prep       # don't update the evaluation queue
 
 # Re-run evaluation only (skip the full pipeline)
-.\run.ps1 --skip-scrape --skip-filter --skip-screen --skip-bridge --skip-batch-prep --evaluate-batch
+./run.sh --skip-scrape --skip-filter --skip-screen --skip-bridge --skip-batch-prep --evaluate-batch
 ```
 
 > **What `--skip-scrape` reuses may be empty.** A scrape that returns zero rows

@@ -1,22 +1,54 @@
 #!/usr/bin/env bash
-# Millhand setup (macOS / Linux).
+# Millhand setup (macOS / Linux, and Windows from Git Bash).
 # Creates Python venv, installs deps, clones career-ops, copies example configs.
+#
+# Windows runs this same script in Git Bash, the bash that Git for Windows
+# installs; there is no PowerShell twin to keep in step with it any more. The
+# two places Windows differs are handled here rather than in a second script:
+# the Python launcher (`py -3.12`) and the venv layout (Scripts\python.exe
+# where everywhere else has bin/python).
 
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "==> Creating Python venv at .venv (Python 3.12 — jobspy pins numpy==1.26.3 which has no 3.13 wheel)"
-# Prefer python3.12 if available; otherwise python3 and hope for the best.
+# Prefer python3.12; then Windows' py launcher, asked for 3.12 and used only if
+# it has one (it exits non-zero when 3.12 is not installed; stdin is closed so a
+# launcher that would rather offer to install it cannot sit waiting on a prompt
+# whose text went to /dev/null); then python3, then python, and hope for the
+# best. python3 and python are each asked to run before they are used, because
+# on Windows either can be the Microsoft Store stub, which prints "Python was
+# not found" and exits: probed, a stub python3 falls through to a real python
+# behind it. A stub python is left to fail, since by then it is the only one.
 if command -v python3.12 >/dev/null 2>&1; then
   python3.12 -m venv "$root/.venv"
-else
+elif command -v py >/dev/null 2>&1 && py -3.12 -c "" </dev/null >/dev/null 2>&1; then
+  py -3.12 -m venv "$root/.venv"
+elif command -v python3 >/dev/null 2>&1 && python3 -c "" </dev/null >/dev/null 2>&1; then
   python3 -m venv "$root/.venv"
+else
+  python -m venv "$root/.venv"
 fi
-"$root/.venv/bin/python" -m pip install --upgrade pip
-"$root/.venv/bin/pip" install -r "$root/requirements.txt"
+# The venv's interpreter: bin/python, except on Windows, where a venv keeps it
+# in Scripts\python.exe. Asked by file rather than by OS, so the answer is the
+# venv that was actually made. Every Python and pip call below goes through it
+# (`-m pip`, not a pip executable: on Windows pip cannot replace its own .exe
+# while it runs, so `pip install --upgrade pip` fails where `python -m pip`
+# works).
+py="$root/.venv/bin/python"
+[ -x "$py" ] || py="$root/.venv/Scripts/python.exe"
+# UTF-8 for Python's stdio. Under mintty, Git Bash's terminal, a native Windows
+# Python sees a pipe rather than a console and encodes what it prints in the
+# ANSI code page (cp1252), strictly: a job title with an emoji or a CJK company
+# name raises UnicodeEncodeError and stops the stage. Elsewhere UTF-8 is
+# already the default, so this changes nothing there; a value the person set
+# is kept.
+export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8}"
+"$py" -m pip install --upgrade pip
+"$py" -m pip install -r "$root/requirements.txt"
 
 echo "==> Installing local UI deps (triage + onboarding app)"
-"$root/.venv/bin/pip" install -r "$root/requirements-ui.txt"
+"$py" -m pip install -r "$root/requirements-ui.txt"
 
 echo "==> Cloning career-ops (if missing)"
 if [ ! -d "$root/career-ops" ]; then
@@ -100,16 +132,19 @@ echo "==> Registering the Playwright MCP server with every installed agent CLI (
 # it is, and prints the free-first install hints itself when nothing is
 # installed. It always exits 0 — this script runs under `set -e`, and a missing
 # CLI must not abort setup.
-( cd "$root" && "$root/.venv/bin/python" -m pipeline.agent_cli --register-mcp-all-installed ) \
+( cd "$root" && "$py" -m pipeline.agent_cli --register-mcp-all-installed ) \
   || echo "    Playwright MCP registration skipped" >&2
 
 # Rendered resumes: python-docx comes from requirements.txt, and turning a DOCX
 # into a PDF needs LibreOffice — for --handoff-tailor's one-page résumés and for
 # the upload PDF rendered from a Markdown resume. The Nix dev
-# shell supplies it; on macOS it is usually an app bundle, not on PATH (the
-# bundle path is one resume_tailor.find_soffice also looks in).
+# shell supplies it; on macOS it is usually an app bundle, and on Windows an
+# install under Program Files, neither on PATH (both are paths
+# resume_tailor.find_soffice also looks in; Git Bash mounts C: at /c).
 if ! command -v soffice >/dev/null 2>&1 \
-   && [ ! -x /Applications/LibreOffice.app/Contents/MacOS/soffice ]; then
+   && [ ! -x /Applications/LibreOffice.app/Contents/MacOS/soffice ] \
+   && [ ! -f "/c/Program Files/LibreOffice/program/soffice.exe" ] \
+   && [ ! -f "/c/Program Files (x86)/LibreOffice/program/soffice.exe" ]; then
   echo "    Note: LibreOffice not found — --handoff-tailor cannot build per-job resumes,"
   echo "    and a Markdown resume gets no upload PDF. Install LibreOffice to enable both."
 fi
@@ -120,7 +155,7 @@ echo "==> Copying example configs"
 mkdir -p "$root/resumes" "$root/output"
 
 echo "==> Preparing the browser-agent handoff folder (creates it + seeds a README)"
-( cd "$root" && "$root/.venv/bin/python" -m pipeline.handoff --bootstrap-dir ) \
+( cd "$root" && "$py" -m pipeline.handoff --bootstrap-dir ) \
   || echo "    handoff bootstrap skipped" >&2
 
 echo ""

@@ -19,9 +19,10 @@ name: Daily Job Pipeline
 #
 # Required SECRETS (Settings → Secrets and variables → Actions) — each is a file,
 # base64-encoded. Easiest: the ⚙ Setup wizard encodes + writes them for you. By
-# hand, encode with your OS's command (NOT Windows `certutil`, which wraps the
-# output in PEM lines): Windows `[Convert]::ToBase64String([IO.File]::ReadAllBytes("FILE"))`,
-# macOS `base64 -i FILE | tr -d '\n'`, Linux `base64 -w0 FILE`.
+# hand, encode with your OS's command (NOT Windows `certutil -encode`, which
+# wraps the output in PEM lines): Linux and Windows (in Git Bash, where the
+# setup and run scripts run too) `base64 -w0 FILE`, macOS
+# `base64 -i FILE | tr -d '\n'`.
 #   CV_MD_B64          — career-ops/cv.md
 #   PROFILE_YML_B64    — career-ops/config/profile.yml
 #   SEARCH_CONFIG_B64  — config/search.yml
@@ -241,6 +242,9 @@ jobs:
           # Tolerance: strip PEM wrapper lines (certutil -encode adds
           # `-----BEGIN CERTIFICATE-----`) and all whitespace/CRLFs before
           # decoding, so the common Windows mis-encodings don't abort the run.
+          # Windows now encodes with Git Bash's `base64 -w0` like Linux, but the
+          # tolerance stays for secrets already pasted under the older
+          # PowerShell instructions and for a certutil paste made regardless.
           # On failure we name the offending secret instead of a generic abort.
           fail=0
           decode_secret() {  # $1=name $2=value $3=dest $4=required(yes|no)
@@ -256,7 +260,7 @@ jobs:
                  | sed 's/-----[A-Za-z ]*-----//g' \
                  | tr -d '[:space:]' \
                  | base64 -d > "$dest" 2>/dev/null; then
-              echo "::error::Secret $name is not valid base64. Re-encode it — on Windows use [Convert]::ToBase64String([IO.File]::ReadAllBytes('path\\to\\file')), NOT certutil. See README 'Configure your private copy'."
+              echo "::error::Secret $name is not valid base64. Re-encode it with base64 -w0 FILE (Linux, or Windows in Git Bash) or base64 -i FILE | tr -d '\\n' (macOS), NOT certutil -encode. See README 'Configure your private copy'."
               fail=1
               return
             fi

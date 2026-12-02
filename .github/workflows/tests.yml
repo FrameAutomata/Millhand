@@ -42,7 +42,11 @@ jobs:
         # Linux is only the environmental difference: a case-insensitive
         # filesystem and BSD rather than GNU userland. Windows stays — it is the
         # genuinely divergent platform here (path semantics, no fork) and costs
-        # a fifth as much.
+        # a fifth as much. It is also where setup.sh's sibling launchers,
+        # run.sh and run-ui.sh, meet Git Bash before a person does, now that
+        # Windows runs the same bash scripts: tests/test_run_sh_flags.py and
+        # tests/test_run_ui_flags.py drive them under the Git Bash that
+        # tests.conftest.find_bash picks, never WSL's launcher.
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.12"]
 

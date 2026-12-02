@@ -293,7 +293,7 @@ def run(career_ops_path: Path) -> list[dict]:
     if not career_ops_path.exists():
         raise FileNotFoundError(
             f"career-ops not found at {career_ops_path}. "
-            "Run setup.ps1/setup.sh or set CAREER_OPS_PATH in .env."
+            "Run ./setup.sh or set CAREER_OPS_PATH in .env."
         )
 
     rows = read_rows(FILTERED_PATH)

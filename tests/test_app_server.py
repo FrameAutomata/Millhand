@@ -1486,7 +1486,7 @@ class TestLanPeerMatrix:
     added next month is refused until someone adds it here on purpose.
 
     Loopback trust is itself opt-in (`UI_TRUST_LOOPBACK_PEER`), so the tests
-    that exercise the admin side set it — the interactive launchers do the same,
+    that exercise the admin side set it — run-ui.sh does the same under --lan,
     and a hosted instance behind a proxy deliberately does not."""
 
     def test_loopback_reaches_a_loopback_only_route(self, lan, monkeypatch):
