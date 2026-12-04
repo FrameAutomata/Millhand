@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
+from pipeline.handoff import _dsect, _load_yaml_or_empty
 
 
 @dataclass
@@ -26,16 +26,13 @@ class ApplyProfile:
     def load(cls, career_ops: Path) -> "ApplyProfile":
         """Read profile.yml under the given career-ops directory.
 
-        Missing file or missing sections degrade gracefully to empty defaults —
-        a half-configured profile shouldn't crash tailoring; callers fall back
-        to generic phrasing for anything the profile can't supply."""
+        Missing or malformed files and non-mapping sections degrade to empty
+        defaults, so callers can fall back to generic phrasing."""
         path = Path(career_ops) / "config" / "profile.yml"
-        if not path.exists():
-            return cls()
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = _load_yaml_or_empty(path)
 
-        cand = data.get("candidate", {}) or {}
-        loc = data.get("location", {}) or {}
+        cand = _dsect(data, "candidate")
+        loc = _dsect(data, "location")
 
         return cls(
             full_name=str(cand.get("full_name", "")).strip(),
