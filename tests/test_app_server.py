@@ -3252,9 +3252,9 @@ def test_a_job_id_counts_only_on_its_own_site(url):
     """The two LinkedIn spellings and Indeed's `vjk` are read under the same
     host and charset rules as the links screen.py already reads, so another
     site's parameter never makes two postings one."""
-    from pipeline.app import server
-    from pipeline.screen import linkedin_guest_jd_url
-    key = server._posting_key(url)
+    from pipeline.screen import board_posting_key, linkedin_guest_jd_url, posting_key
+    key = posting_key(url)
+    assert board_posting_key(url) is None
     assert "jobs-guest" not in key and not key.startswith("indeed:"), key
     assert linkedin_guest_jd_url(url) is None
 

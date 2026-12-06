@@ -835,6 +835,70 @@ class TestLocalOnlyRows:
         ((_, fields),) = board.dispatches
         assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
 
+    # One posting, evaluated by an Add-Job here and by the daily, whose Notes
+    # merge-tracker's req pattern happens to read two ids out of ("posting
+    # 30+ days old", "job 2 of 3"). The posting both name is one role, and
+    # the Add-Job's link is the one the person pasted, as pasted, where the
+    # daily's is the canonical one JobSpy builds.
+    DAILY = "https://www.linkedin.com/jobs/view/4012345678"
+    PASTED = [DAILY, f"{DAILY}/", f"{DAILY}/?trackingId=abc&refId=def"]
+
+    @staticmethod
+    def _here(url):
+        return f"{url} — strong fit; posting 30+ days old"
+
+    @staticmethod
+    def _in_cloud(url):
+        return f"{url} — good match, job 2 of 3 openings"
+
+    @pytest.mark.parametrize("pasted", PASTED, ids=["canonical", "trailing-slash", "tracking"])
+    def test_one_posting_read_as_two_reqs_is_one_role_at_the_pull(self, board, pasted):
+        """Told apart by those ids, the merge kept the board's row as a second
+        card for the posting, and the Applied saved on it was never carried
+        onto the cloud's."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", self._here(pasted))), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        board.cloud(ACME, (2, *MERCY, "Evaluated", self._in_cloud(self.DAILY)))
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 1
+        assert [r["req_id"] for r in board.rows()] == ["", "2"]          # the cloud's row alone
+        assert board.by_url() == {self.DAILY: ("2", "Applied")}
+        state_sync.push_pending(board.career_ops)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"2": "Applied"}
+
+    @pytest.mark.parametrize("pasted", PASTED, ids=["canonical", "trailing-slash", "tracking"])
+    def test_and_a_pending_change_on_it_reaches_the_clouds_row(self, board, pasted):
+        """Not yet pushed: the change was placed on the board's row only, and
+        Push saved it there rather than sending it."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", self._here(pasted))), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        board.cloud(ACME, (2, *MERCY, "Evaluated", self._in_cloud(self.DAILY)))
+        state_sync.refresh(board.career_ops)
+        assert [r["req_id"] for r in board.rows()] == ["", "2"]
+        assert board.by_url() == {self.DAILY: ("2", "Applied")}
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (1, 0, 0)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"2": "Applied"}
+
+    def test_two_reqs_behind_one_careers_page_stay_two_at_the_pull(self, board):
+        """A careers page names no one posting, so req ids that disagree behind
+        it still make two openings: the cloud picking up one req keeps the
+        other's row and the status saved on it."""
+        page = "https://careers.mercyhealth.example/"
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", f"req R-200 — {page}")), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {page}"))
+        state_sync.refresh(board.career_ops)
+        assert [(r["num"], r["req_id"], r["status_canonical"]) for r in board.rows()] == [
+            ("1", "", "Evaluated"), ("2", "R-100", "Evaluated"), ("3", "R-200", "Applied")]
+        assert data.load_status_overrides() == {} and board.dispatches == []
+
     def test_a_blank_company_row_takes_a_drag_and_a_legacy_entry(self, board):
         """A row whose Company cell is blank (a pre-#6062 headerless merge, a
         hand edit). Its identity is "" and a role, which no row matched — so a

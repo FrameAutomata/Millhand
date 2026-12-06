@@ -41,6 +41,9 @@ from pipeline._batch_common import (
     tracker_req_id,
 )
 from pipeline import tracker_layout
+# Standard library only at import time (its fetches import `requests` inside
+# the call), so this module still imports in the daily digest's UI-free venv.
+from pipeline.screen import board_posting_key, posting_key
 from pipeline.work_location import (
     REEVAL_MARK_RE, area_verdict, commutable_area, work_location_from_notes,
 )
@@ -284,14 +287,47 @@ def _row_req(row: dict) -> str:
     return tracker_req_id(row.get("notes") or "")
 
 
+def _two_openings(url_a: str, req_a: str, url_b: str, req_b: str) -> bool:
+    """Whether two records of one company::role — two rows, a row and an
+    override, or two overrides — are two openings: each carries a req id and
+    they disagree, merge-tracker's own proof of two openings sharing a title,
+    and their posting URLs do not name one job-board posting
+    (`screen.board_posting_key`: a LinkedIn job id or an Indeed job key). The
+    one rule every identity check here applies a req id by (`_same_row`,
+    `row_locator`, `_same_target`).
+
+    The posting wins because the req id is read out of Notes a model wrote
+    (`tracker_req_id`, merge-tracker's REQ_NUMBER_RE), where "job 2 of 3" or
+    "posting 30+ days old" reads as one: two evaluations of one posting, the
+    board's and the daily's, can carry two such ids by accident; read as two
+    openings, the board's row was kept beside the cloud's as a second card
+    for the posting, and a status set on it was never carried. The board's
+    key, not the link: an Add-Job stores the link as pasted, where a trailing
+    slash or a tracking parameter makes it differ from the canonical one the
+    daily writes, and compared as strings the two were still two cards. And
+    only a board's key: a careers page several openings of one employer
+    share names no one posting, so two reqs behind it stay two, as
+    merge-tracker keeps them. Only agreement counts: two postings that differ
+    do not make two openings, since a re-post and the other board's copy of a
+    role are postings of their own and the merge folds them on purpose (any
+    per-posting key splits them)."""
+    if not (req_a and req_b) or req_a == req_b:
+        return False
+    board = board_posting_key(url_a)
+    return not (board and board == board_posting_key(url_b))
+
+
+def _posting(url: str) -> str:
+    """The posting a URL names (`screen.posting_key`), "" for no URL."""
+    return (posting_key(url) or url) if url else ""
+
+
 def _same_row(a: dict, b: dict) -> bool:
     """Whether two tracker rows — one per tracker — are one role: the same
-    company::role, and no req id each carries and they disagree on, which is
-    merge-tracker's own proof of two openings sharing a title."""
+    company::role, and not two openings by their req ids (`_two_openings`)."""
     if _row_identity(a) != _row_identity(b):
         return False
-    req_a, req_b = _row_req(a), _row_req(b)
-    return not (req_a and req_b and req_a != req_b)
+    return not _two_openings(_row_url(a), _row_req(a), _row_url(b), _row_req(b))
 
 
 def _by_identity(rows: list[dict]) -> dict[str, list[dict]]:
@@ -321,12 +357,17 @@ def row_locator(rows: list[dict]):
     row was recorded under can name a brand-new cloud row an hour later — and
     the board painted the status there while Push dispatched it there. So a
     value carrying an identity is placed by it, among the rows with that
-    identity — less any whose req id disagrees with the one the value was
-    recorded with (`req`), since merge-tracker keeps two rows apart on exactly
-    that, so such a row is another opening however its title reads:
+    identity — less any that is another opening than the one the value was
+    recorded on (`_two_openings`: a req id that disagrees with the value's
+    `req`, on a row that is not the value's `url`'s job-board posting), since
+    merge-tracker keeps two rows apart on exactly that, however their titles
+    read:
 
       - with the posting URL its row had (`url`), on the row whose posting that
-        is. The URL is the witness a renumber does not touch, and the thing
+        is, each link read as a posting (`screen.posting_key`, Add-Job's own
+        "already on your board" test), so a link pasted with a tracking
+        parameter names the row the daily wrote with the canonical one. The
+        URL is the witness a renumber does not touch, and the thing
         that tells apart two reqs sharing a company::role (merge-tracker keeps
         them apart by their req ids or posting URLs: several sites of one
         hospital). The key cannot: when the cloud gains as many rows as lie
@@ -353,7 +394,8 @@ def row_locator(rows: list[dict]):
     by_identity: dict[tuple[str, str], list[dict]] = {}
     by_company: dict[str, list[dict]] = {}
     url_of: dict[int, str] = {}
-    urls_in: dict[int, set[str]] = {}
+    posting_of: dict[int, str] = {}
+    postings_in: dict[int, set[str]] = {}
     req_of: dict[int, str] = {}
     for row in rows:
         by_num.setdefault(str(row.get("num", "")).strip(), row)
@@ -361,7 +403,8 @@ def row_locator(rows: list[dict]):
         by_identity.setdefault((company, normalize_company(row.get("role", ""))), []).append(row)
         by_company.setdefault(company, []).append(row)
         url_of[id(row)] = _row_url(row)
-        urls_in[id(row)] = notes_urls(row.get("notes") or "")
+        posting_of[id(row)] = _posting(url_of[id(row)])
+        postings_in[id(row)] = {_posting(u) for u in notes_urls(row.get("notes") or "")}
         req_of[id(row)] = _row_req(row)
 
     def one_of(candidates, at_key):
@@ -382,15 +425,15 @@ def row_locator(rows: list[dict]):
         # be refused here, or a drag on such a row can never land.
         matches = (by_identity.get((company, role), []) if role
                    else by_company.get(company, []) if company else [])
-        req = override_req(value)
-        if req:
-            matches = [r for r in matches if req_of[id(r)] in ("", req)]
-        url = override_url(value)
+        req, url = override_req(value), override_url(value)
+        matches = [r for r in matches
+                   if not _two_openings(url, req, url_of[id(r)], req_of[id(r)])]
         if url:
-            seen = [r for r in matches if url_of[id(r)] == url]
+            posting = _posting(url)
+            seen = [r for r in matches if posting_of[id(r)] == posting]
             if seen:
                 return one_of(seen, at_key)
-            held = [r for r in matches if url in urls_in[id(r)]]
+            held = [r for r in matches if posting in postings_in[id(r)]]
             if len(held) == 1:
                 return held[0]
         elif at_key is not None and any(r is at_key for r in matches):
@@ -439,19 +482,19 @@ def apply_pending_overlay(rows: list[dict], overrides: dict) -> None:
 
 def _same_target(existing, value) -> bool:
     """Whether two override values under one key mean the same row, judged
-    without a tracker: two identities must agree, and so must two posting URLs
-    (two reqs can share the identity), while a bare value means "the row at
-    this key", which a write under that key means too."""
+    without a tracker: two identities must agree, they must not be two
+    openings (`_two_openings`), and two posting URLs must name one posting too
+    (`screen.posting_key`: two reqs can share the identity), while a bare value
+    means "the row at this key", which a write under that key means too."""
     old, new = override_identity(existing), override_identity(value)
     if old is None or new is None:
         return True
     if not _same_identity(existing, value):
         return False
-    old_req, new_req = override_req(existing), override_req(value)
-    if old_req and new_req and old_req != new_req:
-        return False
     old_url, new_url = override_url(existing), override_url(value)
-    return not (old_url and new_url) or old_url == new_url
+    if _two_openings(old_url, override_req(existing), new_url, override_req(value)):
+        return False
+    return not (old_url and new_url) or _posting(old_url) == _posting(new_url)
 
 
 def _same_identity(a, b) -> bool:
@@ -671,18 +714,21 @@ def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
     LOCAL tracker, the lookup the board's overlay runs, so Push cannot send a
     change anywhere but the row the person sees it on. That row is a cloud row
     when the cloud tracker has the same role at its number (`_same_row`: its
-    company::role, and no req id the two disagree on) — a pull keeps every
-    cloud row verbatim under the cloud's own number — and it is dispatched
-    under that number, which is all edit-tracker.yml applies a payload by
-    (#254). A row no cloud row is the same role as (`_in_tracker`) is
+    company::role, and not two openings by req id, `_two_openings`) — a pull
+    keeps every cloud row verbatim under the cloud's own number — and it is
+    dispatched under that number, which is all edit-tracker.yml applies a
+    payload by (#254). A row no cloud row is the same role as (`_in_tracker`) is
     local-only: its number is whatever the last Refresh renumbered it to, which
     in the cloud is someone else's role or no row at all, so it is never
     dispatched, by construction, and its status is written where it can live,
     the local tracker, whose local-only rows every Refresh keeps with their
     cells — the same test of "local-only" the merge applies
     (`reconcile_trackers`). That includes a second req for a title the cloud
-    has, told apart by req ids that disagree, as merge-tracker tells them
-    apart: the merge keeps such a row beside the cloud's.
+    has, told apart by req ids that disagree — the row's and every cloud row's
+    of that title, so beside a cloud row with no req id, which is most of
+    them, it is the same role — while the rows do not name one job-board
+    posting, as merge-tracker tells them apart: the merge keeps such a row
+    beside the cloud's.
 
     A row the cloud has the same role as under another number (a role added
     here that the cloud has since picked up, or a same-titled req nothing
@@ -915,7 +961,9 @@ def person_status_carryovers(local_rows: list[dict], cloud_rows: list[dict],
     each other's one match (`_same_row`, `_one_counterpart`): with two
     same-titled reqs nothing tells apart there is no telling which one was
     set, and a cloud row whose req id disagrees with the local row's is the
-    OTHER req for that title, which the person never touched. Req ids that do
+    OTHER req for that title, which the person never touched — unless the two
+    name one job-board posting, which makes them one role whatever ids a
+    model's Notes happen to yield (`_two_openings`). Req ids that do
     tell two same-titled reqs apart pair them req by req, so a status on a req
     the cloud picks up after another one is carried like any other — the merge
     keeps that req's row until the cloud has it (`reconcile_trackers`), and
@@ -1333,12 +1381,13 @@ def reconcile_trackers(
     Cloud wins for any role present in both (it's the canonical pipeline output),
     so cloud rows — and their numbers and report links — are kept verbatim. Rows
     only in local (offline `Run local` results, an Add-Job, a second req for a
-    title the cloud has whose req id disagrees) are preserved, renumbered to sit
-    after the cloud max so row numbers stay unique. A local-only row whose report
-    number collides with a cloud report is given a fresh number (max(used)+1) and
-    its Report link rewritten; the (old filename, new filename) pair is returned
-    so the caller can move that one file. Triage edits live in the overrides
-    overlay, not here.
+    title the cloud has, told apart from every cloud row of that title by req
+    ids both carry and that differ, and not that row's job-board posting) are
+    preserved, renumbered to sit after the cloud max so row numbers stay
+    unique. A local-only row whose report number collides with a cloud report
+    is given a fresh number (max(used)+1) and its Report link rewritten; the
+    (old filename, new filename) pair is returned so the caller can move that
+    one file. Triage edits live in the overrides overlay, not here.
 
     `cloud_report_nums` is the set of report numbers whose FILES came down in
     the artifact; the cloud tracker's own rows are consulted as well, since the
@@ -1351,12 +1400,14 @@ def reconcile_trackers(
     local_rows = parse_applications_text(local_md)
 
     # A local row is the cloud's when a cloud row is the same role (`_in_tracker`):
-    # its company::role, and no req id the two disagree on. One whose req id
-    # disagrees with every cloud row of its title is another opening —
-    # merge-tracker keeps such rows apart on exactly that — so it is kept: on
-    # company::role alone, the cloud picking up one req deleted the row of the
-    # other, a person's status on it included, while every override reader
-    # already told the two apart.
+    # its company::role, and not two openings by req id (`_two_openings`). One
+    # that is another opening than every cloud row of its title — merge-tracker
+    # keeps such rows apart on exactly that — is kept: on company::role alone,
+    # the cloud picking up one req deleted the row of the other, a person's
+    # status on it included, while every override reader already told the two
+    # apart. One naming the same job-board posting as a cloud row is that row,
+    # whatever req ids the two Notes cells happen to yield, or the board kept a
+    # second card for one posting.
     cloud_by = _by_identity(cloud_rows)
     local_only = [r for r in local_rows if not _in_tracker(r, cloud_by)]
     if not local_only:

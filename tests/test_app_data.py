@@ -1207,6 +1207,184 @@ class TestTwoReqsOneTitle:
         assert key == "2" and value == _ident("Applied", "Mercy", "Rep", req="R-200")
 
 
+class TestOnePostingIsOneRole:
+    """A req id is read out of Notes a model wrote, and merge-tracker's
+    REQ_NUMBER_RE reads one in "posting 30+ days old" and "job 2 of 3": the
+    board's and the daily's evaluations of ONE posting can carry two ids by
+    accident. Both rows naming that job-board posting is the stronger witness
+    (`data._two_openings`) — at the merge, the carry, the locator and Push
+    alike. Only agreement counts: a posting that differs keeps folding exactly
+    as it did, since a re-post and another board's copy are folded on purpose."""
+
+    URL, OTHER = ("https://www.linkedin.com/jobs/view/4012345678",
+                  "https://www.linkedin.com/jobs/view/4012345679")
+    LOCAL = f"{URL} — strong fit; posting 30+ days old"
+    CLOUD = f"{URL} — good match, job 2 of 3 openings"
+
+    # The daily's link is the canonical one JobSpy builds; an Add-Job stores
+    # the one the person pasted, as pasted.
+    SPELLINGS = [
+        ("https://www.linkedin.com/jobs/view/4012345678",
+         "https://www.linkedin.com/jobs/view/4012345678/"),
+        ("https://www.linkedin.com/jobs/view/4012345678",
+         "https://www.linkedin.com/jobs/view/4012345678/?trackingId=abc&refId=def"),
+        ("https://www.linkedin.com/jobs/view/4012345678",
+         "https://www.linkedin.com/jobs/search/?currentJobId=4012345678"),
+        ("https://www.indeed.com/viewjob?jk=0123456789abcdef",
+         "https://www.indeed.com/viewjob?jk=0123456789abcdef&from=serp&vjs=3"),
+        ("https://www.indeed.com/viewjob?jk=0123456789abcdef",
+         "https://www.indeed.com/jobs?q=nurse&vjk=0123456789abcdef"),
+    ]
+    SPELLING_IDS = ["trailing-slash", "tracking-params", "current-job-id", "indeed-serp", "indeed-vjk"]
+
+    def test_the_two_notes_read_as_two_req_ids(self):
+        rows = data.parse_applications_text(_apps((1, "Mercy", "Rep", "Evaluated", self.LOCAL),
+                                                  (2, "Mercy", "Rep", "Evaluated", self.CLOUD)))
+        assert [(r["posting_url"], r["req_id"]) for r in rows] == [(self.URL, "30"), (self.URL, "2")]
+
+    def test_the_merge_folds_the_boards_row_onto_the_clouds(self):
+        """Kept as local-only, one posting was two cards: the person's Applied
+        on one, the cloud's Evaluated on the other."""
+        cloud = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Evaluated", self.CLOUD))
+        local = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Applied", self.LOCAL))
+        assert data.reconcile_trackers(cloud, local, set()) == (cloud, [])
+
+    def test_the_persons_status_is_carried_onto_the_clouds_row(self):
+        local = data.parse_applications_text(_apps((5, "Mercy", "Rep", "Applied", self.LOCAL)))
+        cloud = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", self.CLOUD)))
+        ((row, value),) = data.person_status_carryovers(local, cloud)
+        assert row["num"] == "2"
+        assert value == _ident("Applied", "Mercy", "Rep", url=self.URL, req="2")
+
+    def test_a_change_recorded_on_the_boards_row_is_placed_on_the_clouds(self):
+        rows = data.parse_applications_text(_apps((1, "Acme", "Eng", "Evaluated"),
+                                                  (2, "Mercy", "Rep", "Evaluated", self.CLOUD)))
+        value = _ident("Applied", "Mercy", "Rep", url=self.URL, req="30")
+        assert data.row_locator(rows)("5", value)["num"] == "2"
+        assert data.target_row(rows, "5", "Mercy", "Rep", self.URL, "30")["num"] == "2"
+
+    def test_push_dispatches_it_under_the_clouds_number(self):
+        local = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Evaluated", self.LOCAL))
+        cloud = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Evaluated", self.CLOUD))
+        value = _ident("Applied", "Mercy", "Rep", url=self.URL, req="30")
+        plan = data.plan_push(local, cloud, {"2": value})
+        assert plan["payload"] == {"2": "Applied"} and plan["local"] == []
+
+    def test_two_changes_naming_the_posting_share_a_slot(self):
+        overrides = {"2": _ident("Applied", "Mercy", "Rep", url=self.URL, req="30")}
+        data._put_override(overrides, "2", _ident("Offer", "Mercy", "Rep", url=self.URL, req="2"))
+        assert overrides == {"2": _ident("Offer", "Mercy", "Rep", url=self.URL, req="2")}
+
+    @pytest.mark.parametrize("daily, pasted", SPELLINGS, ids=SPELLING_IDS)
+    def test_a_pasted_link_is_the_dailys_posting(self, daily, pasted):
+        """An Add-Job keeps the link as pasted. Compared as strings it was
+        another posting than the daily's, so the two rows stayed two cards and
+        the person's Applied was never carried — while Add-Job itself refused
+        the same link as already on the board (`screen.posting_key`)."""
+        local_md = _apps((1, "Acme", "Eng", "Evaluated"),
+                         (2, "Mercy", "Rep", "Applied", f"{pasted} — strong fit; posting 30+ days old"))
+        cloud_md = _apps((1, "Acme", "Eng", "Evaluated"),
+                         (2, "Mercy", "Rep", "Evaluated", f"{daily} — good match, job 2 of 3 openings"))
+        assert data.reconcile_trackers(cloud_md, local_md, set()) == (cloud_md, [])
+        local = data.parse_applications_text(local_md)
+        cloud = data.parse_applications_text(cloud_md)
+        ((row, _),) = data.person_status_carryovers(local, cloud)
+        assert row["num"] == "2"
+        value = _ident("Applied", "Mercy", "Rep", url=pasted, req="30")
+        assert data.row_locator(cloud)("7", value)["num"] == "2"
+        assert data.plan_push(local_md, cloud_md, {"2": value})["payload"] == {"2": "Applied"}
+        overrides = {"2": value}
+        data._put_override(overrides, "2", _ident("Offer", "Mercy", "Rep", url=daily, req="2"))
+        assert list(overrides) == ["2"]
+
+    def test_a_pasted_link_places_beside_another_row_of_the_title(self):
+        """With a second cloud row of the title that has no req id, the title
+        alone matches two rows; only the posting says which one the change
+        was made on."""
+        cloud = data.parse_applications_text(_apps(
+            (1, "Mercy", "Rep", "Evaluated", f"{self.URL} — job 2 of 3 openings"),
+            (2, "Mercy", "Rep", "Evaluated", self.OTHER)))
+        value = _ident("Applied", "Mercy", "Rep", url=f"{self.URL}/?trackingId=abc", req="30")
+        assert data.row_locator(cloud)("7", value)["num"] == "1"
+
+    def test_two_reqs_on_two_postings_stay_apart(self):
+        local_md = _apps((1, "Acme", "Eng", "Evaluated"),
+                         (2, "Mercy", "Rep", "Applied", f"req R-200 — {self.OTHER}"))
+        cloud_md = _apps((1, "Acme", "Eng", "Evaluated"),
+                         (2, "Mercy", "Rep", "Evaluated", f"req R-100 — {self.URL}"))
+        merged, _ = data.reconcile_trackers(cloud_md, local_md, set())
+        assert [(r["num"], r["req_id"]) for r in data.parse_applications_text(merged)] == [
+            ("1", ""), ("2", "R-100"), ("3", "R-200")]
+        local = data.parse_applications_text(local_md)
+        cloud = data.parse_applications_text(cloud_md)
+        assert data.person_status_carryovers(local, cloud) == []
+        value = _ident("Applied", "Mercy", "Rep", url=self.OTHER, req="R-200")
+        assert data.row_locator(cloud)("2", value) is None
+        assert data.plan_push(local_md, cloud_md, {"2": value})["local"] == [("2", "2", value)]
+        overrides = {"2": _ident("Offer", "Mercy", "Rep", url=self.URL, req="R-100")}
+        data._put_override(overrides, "2", value)
+        assert set(overrides) == {"2", "2~1"}
+
+    def test_one_title_on_two_postings_without_req_ids_folds_as_before(self):
+        """No req id says two openings, so the title is one role: the cloud's
+        copy of it under another URL (a re-post, the other board)."""
+        local_md = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Applied", self.OTHER))
+        cloud_md = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Evaluated", self.URL))
+        assert data.reconcile_trackers(cloud_md, local_md, set()) == (cloud_md, [])
+        local = data.parse_applications_text(local_md)
+        cloud = data.parse_applications_text(cloud_md)
+        ((row, _),) = data.person_status_carryovers(local, cloud)
+        assert row["num"] == "2"
+        value = _ident("Applied", "Mercy", "Rep", url=self.OTHER)
+        assert data.row_locator(cloud)("7", value)["num"] == "2"
+        assert data.plan_push(local_md, cloud_md, {"2": value})["payload"] == {"2": "Applied"}
+
+
+class TestReqsBehindOneCareersPage:
+    """Only a job board's key names one posting. A careers page names a site,
+    and several openings of one employer can share it — a local Add-Job must
+    give a link even when it pastes the JD, and the evaluator's own Notes may
+    carry one — so two req ids that disagree behind it are two openings, as
+    merge-tracker keeps them (its fuzzy tier splits on them), and a status set
+    on one stays on that one."""
+
+    PAGE = "https://careers.mercy.net/"
+
+    def test_a_renumber_does_not_move_a_change_onto_the_other_req(self):
+        """A Refresh gave the cloud one more row, so the req the change was
+        made on moved from 5 to 6 and its old number names the other req."""
+        rows = data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated"), (2, "Acme", "QA", "Evaluated"),
+            (3, "Beta", "Ops", "Evaluated"), (4, "Gamma", "Dev", "Evaluated"),
+            (5, "Mercy", "RN", "Evaluated", f"req R100 — {self.PAGE}"),
+            (6, "Mercy", "RN", "Evaluated", f"req R200 — {self.PAGE}")))
+        value = _ident("Applied", "Mercy", "RN", url=self.PAGE, req="R200")
+        assert data.row_locator(rows)("5", value)["num"] == "6"
+        other = _ident("Applied", "Mercy", "RN", url=self.PAGE, req="R100")
+        assert data.row_locator(rows)("6", other)["num"] == "5"
+
+    def test_a_status_is_carried_req_by_req(self):
+        local = data.parse_applications_text(_apps(
+            (5, "Mercy", "RN", "Applied", f"req R100 — {self.PAGE}")))
+        cloud = data.parse_applications_text(_apps(
+            (2, "Mercy", "RN", "Evaluated", f"req R100 — {self.PAGE}"),
+            (3, "Mercy", "RN", "Evaluated", f"req R200 — {self.PAGE}")))
+        ((row, value),) = data.person_status_carryovers(local, cloud)
+        assert row["num"] == "2"
+        assert value == _ident("Applied", "Mercy", "RN", url=self.PAGE, req="R100")
+
+    def test_the_merge_keeps_the_other_req(self):
+        local_md = _apps((1, "Acme", "Eng", "Evaluated"),
+                         (2, "Mercy", "RN", "Applied", f"req R200 — {self.PAGE}"))
+        cloud_md = _apps((1, "Acme", "Eng", "Evaluated"),
+                         (2, "Mercy", "RN", "Evaluated", f"req R100 — {self.PAGE}"))
+        merged, _ = data.reconcile_trackers(cloud_md, local_md, set())
+        assert [(r["num"], r["req_id"], r["status"]) for r in data.parse_applications_text(merged)] == [
+            ("1", "", "Evaluated"), ("2", "R100", "Evaluated"), ("3", "R200", "Applied")]
+        value = _ident("Applied", "Mercy", "RN", url=self.PAGE, req="R200")
+        assert data.plan_push(local_md, cloud_md, {"2": value})["local"] == [("2", "2", value)]
+
+
 class TestLocalSaveReceipts:
     """Push's receipts for the statuses it saved on this board, judged at the
     next pull: confirmed where the row carries them, put back where not."""

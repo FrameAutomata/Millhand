@@ -27,7 +27,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlparse, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from pipeline.stdio import line_buffer_stdout
 
@@ -319,6 +319,80 @@ def indeed_job_key(url: str | None) -> str | None:
     vals = parse_qs(parts.query).get("jk")
     key = vals[0] if vals else None
     return key if key and _INDEED_JK_CHARSET.fullmatch(key) else None
+
+
+def _indeed_key(url: str) -> str | None:
+    """The Indeed job key in `url`: its `jk`, else the `vjk` a search page uses
+    for the job it has open, read under indeed_job_key's own host and charset
+    rules."""
+    jk = indeed_job_key(url)
+    if jk:
+        return jk
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return None
+    vjk = parse_qs(p.query).get("vjk")
+    if not vjk:
+        return None
+    return indeed_job_key(urlunsplit((p.scheme, p.netloc, p.path, urlencode({"jk": vjk[0]}), "")))
+
+
+def board_posting_key(url: str | None) -> str | None:
+    """The job board's own key for the posting a link names, however the link
+    is spelled: a LinkedIn job by the guest URL its id builds
+    (linkedin_guest_jd_url says which links name one), an Indeed job as
+    `indeed:<jk>`, from its `jk` or the `vjk` a search page uses for the job it
+    has open. None for a link that names no LinkedIn or Indeed job.
+
+    A key, not a link: a trailing slash, LinkedIn's `trackingId`/`refId` or
+    Indeed's `&from=serp&vjs=3` on a link a person pasted leave it unchanged,
+    so the pasted link and the canonical one the scraper writes read as the
+    one posting they are. The two boards the scraper searches, so every row
+    the daily writes has one; and unlike a careers page, which several
+    openings of one employer can share, it names exactly one posting."""
+    url = (url or "").strip()
+    guest = linkedin_guest_jd_url(url)
+    if guest:
+        return guest
+    jk = _indeed_key(url)
+    return f"indeed:{jk}" if jk else None
+
+
+# A fragment that can carry a job id. Fragment-routed career sites keep it
+# there — BrassRing's `…/Home?partnerid=…#jobDetails=1474445_5313`, Bullhorn's
+# `https://jobs.<agency>.com/#/jobs/12345` — so dropping every fragment read
+# two of their jobs as one, and refused the second as already on the board
+# with no way past it. A fragment with none of these is an in-page anchor
+# (`#app`, `#top`) and is dropped; one with a digit is kept even when it is a
+# numbered anchor (`#section-2`). The asymmetry is the point: keeping one
+# fragment too many costs a second evaluation, dropping one too many hides a job.
+# A text-fragment directive (`#:~:text=…`, which Chrome and Google add to a link
+# copied from a highlight) is never part of a site's routing, so it is cut off
+# before the fragment is judged (_TEXT_DIRECTIVE).
+_POSTING_FRAGMENT_RE = re.compile(r"[/=\d]")
+_TEXT_DIRECTIVE = ":~:"
+
+
+def posting_key(url: str | None) -> str:
+    """One key per posting however its link is spelled: its board's key
+    (board_posting_key), else the URL without case in its host, a trailing
+    slash, a text-fragment directive or a fragment with no `/`, `=` or digit
+    in it (_POSTING_FRAGMENT_RE says why). Add-Job's "already on your board"
+    check and the tracker's placement of a status (pipeline/app/data.py) both
+    read a posting through it, so the two cannot disagree on which links are
+    one posting."""
+    url = (url or "").strip()
+    board = board_posting_key(url)
+    if board:
+        return board
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return url
+    fragment = p.fragment.split(_TEXT_DIRECTIVE, 1)[0]
+    fragment = fragment if _POSTING_FRAGMENT_RE.search(fragment) else ""
+    return urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path.rstrip("/"), p.query, fragment))
 
 
 def is_liveness_verifiable(url: str | None) -> bool:

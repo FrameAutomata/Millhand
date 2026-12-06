@@ -822,8 +822,9 @@ els.pushBtn.addEventListener("click", async () => {
                  "They stay shown here and will appear in the tracker after the next pipeline run.");
     }
     if (r.saved_locally > 0) {
-      // Roles only this board has (added here, or from a local run): the cloud
-      // tracker has no row to send them to, so they are saved here instead.
+      // Roles only this board has (added here, from a local run, a second req
+      // for a title the cloud has, told apart by req ids): the cloud tracker
+      // has no row to send them to, so they are saved here instead.
       parts.push(`Saved ${r.saved_locally} change${r.saved_locally === 1 ? "" : "s"} on this ` +
                  "board — roles the cloud tracker doesn't have yet.");
     }
