@@ -822,10 +822,18 @@ def push_status() -> JSONResponse:
 
 @app.get("/api/reports/{report_num}", response_class=HTMLResponse)
 def get_report(report_num: str) -> HTMLResponse:
-    """Return a single report rendered to HTML, looked up by its number."""
+    """Return a single report rendered to HTML, looked up by its number. A
+    report the cloud's tracker links and this install does not have yet is a
+    404 that says so in a sentence (`not_here_yet`), which the report pane
+    shows: on a board attached mid-history that is most rows until an Export
+    Reports run is applied (state_sync.backfill_reports), and "not found"
+    reads as lost."""
     reports_dir = _career_ops() / "reports"
     report_file = data.find_report_file(reports_dir, report_num)
     if report_file is None:
+        if state_sync.cloud_links_report(report_num):
+            return JSONResponse(status_code=404, content={
+                "detail": state_sync.REPORT_NOT_HERE_YET, "not_here_yet": True})
         raise HTTPException(status_code=404, detail=f"No report found for #{report_num}")
     return HTMLResponse(data.render_report_html(report_file))
 

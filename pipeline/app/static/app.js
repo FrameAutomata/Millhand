@@ -320,7 +320,7 @@ async function openReport(job) {
     const resp = await fetch(`/api/reports/${encodeURIComponent(job.report_num)}`);
     els.reportBody.innerHTML = resp.ok
       ? await resp.text()
-      : "<p class='empty'>Report not found.</p>";
+      : `<p class='empty'>${escapeHtml(await reportMissing(resp))}</p>`;
     // Fallback: rows evaluated before the URL-into-notes splice landed (or
     // produced by a provider that ignored the splice) have no URL in the
     // tracker's notes cell, so extractUrl returned null and the link is "#".
@@ -333,6 +333,15 @@ async function openReport(job) {
   } catch (e) {
     els.reportBody.innerHTML = `<p class='empty'>Error loading report: ${escapeHtml(String(e))}</p>`;
   }
+}
+
+// Why the report pane has no report. One the cloud's tracker links that has
+// not been copied to this install yet (`not_here_yet`, the usual case on a
+// board attached mid-history) gets the server's own sentence, since "not
+// found" reads as lost; anything else reads as it always has.
+async function reportMissing(resp) {
+  const body = await resp.json().catch(() => ({}));
+  return body.not_here_yet && body.detail ? body.detail : "Report not found.";
 }
 
 // The report URL isn't a tracker column; pull the first http(s) link out of
@@ -435,6 +444,14 @@ refreshBtn.addEventListener("click", async () => {
     const r = await postAction("/api/refresh");
     await loadJobs();
     let msg = `Loaded results from run #${r.run_id}${r.title ? " — " + r.title : ""}.`;
+    if (r.backfilled) {
+      // Report files the tracker linked and this install lacked, copied in
+      // from the copy's newest Export Reports run. Reports still missing, or
+      // an export that could not be applied, are not mentioned: nobody on a
+      // board can dispatch one, and the report pane says why where they look.
+      msg += ` Added ${r.backfilled} report${r.backfilled === 1 ? "" : "s"} from your ` +
+             "copy's report export.";
+    }
     if (r.kept_statuses) {
       // A status set here on a role the cloud has only now picked up: the
       // cloud's copy still says Evaluated, so it is kept as a pending change.

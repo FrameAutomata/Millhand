@@ -18,9 +18,14 @@ name: Export Reports
 #   - went more than the 7-day artifact retention without a Refresh,
 #   - or otherwise want the whole history in one download.
 #
-# Then extract the artifact over your local `career-ops/` (or point the UI at
-# it with `run-ui.sh --data <extracted>`). Day to day, the UI's ↻ Refresh keeps
-# local topped up a run at a time — this is for the backlog, not the routine.
+# The UI's next ↻ Refresh applies it by itself (pipeline/state_sync.py,
+# backfill_reports): it copies in only the report files its tracker links and
+# lacks, never over one it has and never this artifact's tracker, so a board
+# attached mid-history needs this run once and nothing by hand. Without the
+# UI, extract the artifact over your local `career-ops/` (or point the UI at it
+# with `run-ui.sh --data <extracted>`). Day to day, Refresh keeps local topped
+# up a run at a time — this is for the backlog, not the routine. The UI never
+# dispatches this: a run spends the account's Actions minutes.
 #
 # It is the mirror of seed-reports.yml: that one repairs the CACHE from past
 # artifacts, this one exports the cache TO an artifact. Read-only with respect

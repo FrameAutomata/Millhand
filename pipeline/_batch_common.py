@@ -580,11 +580,29 @@ def _reports_numbered(reports_dir: Path, report_num: str) -> list[Path]:
     `app/data._rename_report_file`), so a caller that WRITES a binding must
     not pick by sort order — `resolve_report` asks the company."""
     wanted = _report_int(report_num)
-    if wanted is None or not reports_dir.exists():
+    if wanted is None:
+        return []
+    return [f for f in _real_reports(reports_dir)
+            if _report_int(_report_num_prefix(f.name)) == wanted]
+
+
+def _real_reports(reports_dir: Path) -> list[Path]:
+    """Every `*.md` in `reports_dir` but the reservation locks, in filename
+    order: the files a report number can resolve to."""
+    if not reports_dir.exists():
         return []
     return [f for f in sorted(reports_dir.glob("*.md"))
-            if not f.name.endswith(RESERVED_REPORT_SUFFIX)
-            and _report_int(_report_num_prefix(f.name)) == wanted]
+            if not f.name.endswith(RESERVED_REPORT_SUFFIX)]
+
+
+def report_numbers_on_disk(reports_dir: Path) -> set[int]:
+    """Every number `find_report_file` resolves in `reports_dir`, read from one
+    listing — the same files, read the same way. For a caller asking about a
+    whole tracker: a lookup per row lists the folder once per row, and Refresh
+    asks about every row the cloud has on every run (state_sync's report
+    backfill), which on a board is hourly and on a real one 955 rows."""
+    return {n for n in (_report_int(_report_num_prefix(f.name)) for f in _real_reports(reports_dir))
+            if n is not None}
 
 
 # The `[N](path)` of a Report cell, and the two things every reader needs from

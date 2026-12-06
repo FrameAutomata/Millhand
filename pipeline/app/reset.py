@@ -40,10 +40,13 @@ _REPO_GLOBS = [("output", "pipeline-output-*")]
 # (state_sync.CLOUD_TRACKER_FILE): after a reset that may also clear the cloud,
 # a stale one would name rows that no longer exist; and saved-overrides.json
 # holds receipts for statuses saved into the tracker this wipes
-# (state_sync.SAVED_OVERRIDES_FILE).
+# (state_sync.SAVED_OVERRIDES_FILE). report-export.json records the Export
+# Reports run already applied (state_sync.REPORT_EXPORT_FILE): kept, it would
+# stop the next Refresh refilling the reports this wipes from that same export.
+# report-export/ is that export's scratch download (REPORT_EXPORT_CACHE).
 _UI_FILES = ["status-overrides.json", "pushed-overrides.json", "cloud-applications.md",
-             "saved-overrides.json"]
-_UI_DIRS = ["latest", "apply"]
+             "saved-overrides.json", "report-export.json"]
+_UI_DIRS = ["latest", "apply", "report-export"]
 
 
 def reset_job_search(career_ops: Path, repo_root: Path, ui_cache: Path,

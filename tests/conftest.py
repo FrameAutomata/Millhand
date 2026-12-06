@@ -430,6 +430,12 @@ def _isolate_state_sync(monkeypatch, tmp_path):
     monkeypatch.setattr(state_sync, "SAVED_OVERRIDES_FILE",
                         tmp_path / ".ui-cache" / "saved-overrides.json")
     monkeypatch.setattr(state_sync, "SYNC_LOCK_FILE", tmp_path / ".ui-cache" / "sync.lock")
+    # Refresh's report backfill: the export's scratch dir, wiped before every
+    # download as UI_CACHE is, and removed again after every backfill; and the
+    # record of the export run already applied.
+    monkeypatch.setattr(state_sync, "REPORT_EXPORT_CACHE", tmp_path / ".ui-cache" / "report-export")
+    monkeypatch.setattr(state_sync, "REPORT_EXPORT_FILE",
+                        tmp_path / ".ui-cache" / "report-export.json")
 
 
 @pytest.fixture(autouse=True)
