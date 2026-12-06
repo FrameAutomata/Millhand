@@ -1791,9 +1791,9 @@ class TestRemoteOwner:
             # covered rather than skipped.
             r = c.request(method, re.sub(r"\{[^}]*\}", "1", path), json={})
             assert r.status_code == 403, f"{method} {path} -> {r.status_code}"
-            detail = r.json()["detail"]
-            assert "loopback-only" in detail, path
-            assert "isn't available on the hosted board" in detail, path
+            # One sentence for a signed-in person: nothing about loopback or
+            # the port, neither of which is true on an owner board.
+            assert r.json()["detail"] == "That isn't available on the hosted board.", path
             checked += 1
         assert checked > 15, "the matrix stopped covering anything"
 
@@ -1836,7 +1836,9 @@ class TestRemoteOwner:
     def test_any_other_login_is_refused(self, owner, login):
         r = _past_the_gate(owner.client(login=login), "/api/jobs/add-async")
         assert r.status_code == 403
-        assert "ask whoever runs this server" in r.json()["detail"]
+        assert r.json()["detail"] == ("Only this board's owner can do that, and this "
+                                      "sign-in isn't theirs. If it should be, ask whoever "
+                                      "runs this server.")
 
     def test_two_login_headers_are_refused(self, owner):
         """The proxy sets its own over the client's, so two means something
@@ -2087,19 +2089,15 @@ class TestCapabilitiesMode:
 
 class TestGateTables:
     """The tables the gate and the page read must name real things: a typo is
-    a control nobody can hide, or an owner route that silently stays shut."""
+    a control nobody can hide, or an owner route that silently stays shut.
+    That every control is an element on the page is
+    tests/test_app_static_mode.py's to hold."""
 
     @staticmethod
     def _registered(server):
         from starlette.routing import Route
         return {(m, r.path) for r in server.app.routes if isinstance(r, Route)
                 for m in (r.methods or ())}
-
-    def test_every_control_is_an_element_on_the_page(self, client):
-        from pipeline.app import server
-        page = (server.STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        ids = set(re.findall(r'\bid="([^"]+)"', page))
-        assert set(server._CONTROL_ROUTES) <= ids, set(server._CONTROL_ROUTES) - ids
 
     def test_every_listed_request_is_a_registered_fixed_path_route(self, client):
         from pipeline.app import server
@@ -2194,6 +2192,19 @@ class TestSecurityHeaders:
     def test_the_lan_guards_403(self, lan):
         r = lan.peer(LAN_PEER).post("/api/reset", json={})
         assert r.status_code == 403
+        self._assert_headers(r)
+
+    def test_a_500_from_a_route_that_raises(self, client, monkeypatch):
+        """Starlette sends an uncaught exception's 500 from outside every app
+        middleware, so the header middleware never sees it."""
+        from pipeline.app import data, server
+
+        def explode(*a, **k):
+            raise RuntimeError("tracker exploded")
+        monkeypatch.setattr(data, "load_jobs", explode)
+        r = TestClient(server.app, raise_server_exceptions=False).get("/api/jobs")
+        assert r.status_code == 500
+        assert r.text == "Internal Server Error"     # nothing of the exception's own
         self._assert_headers(r)
 
     def test_the_pages_own_files_keep_the_type_nosniff_needs(self, client, monkeypatch):
@@ -2312,6 +2323,19 @@ ADD_JOB_ANSWER = ("<evaluation><report># Globex — Dev\n\nA fair match.</report
 READABLE_PAGE = ("<html><body><div id=\"jobDescriptionText\">"
                  + "Analyse claims data and report on trends. " * 20
                  + "</div><button>Apply now</button></body></html>")
+# A paste long enough to be a description (a hosted owner's floor is the fetch's).
+PASTED_JD = "Pasted: coordinate patient intake and registration for the clinic. " * 6
+# ADD_JOB_ANSWER's row as merge-tracker would land it.
+ADD_JOB_ROW = ("| 2 | 2026-12-05 | Globex | Dev | 4.0/5 | Evaluated | ❌ "
+               "| [002](reports/002-globex-2026-12-05.md) | |\n")
+
+
+def _put_on_board(co, url):
+    """Give the client fixture's one row (#001, Acme — Eng) `url` as its
+    posting, in Notes, where data.extract_url reads it."""
+    apps = co / "data" / "applications.md"
+    apps.write_text(apps.read_text(encoding="utf-8").replace(
+        "| APPLY |", f"| APPLY — {url} |"), encoding="utf-8")
 
 
 def _wait_for_add_job(c, job_id, timeout=10.0):
@@ -2440,6 +2464,96 @@ class TestAddJobOneAtATime:
             adding.server._release_add_job("someone-else")
         assert adding.calls == []
 
+    def test_a_local_run_is_refused_while_one_is_in_flight(self, adding, monkeypatch):
+        """Both mint report and tracker numbers from disk, and the evaluation
+        in flight has minted its own before its report exists to be counted."""
+        started = []
+        monkeypatch.setattr(adding.server.local_run, "start",
+                            lambda opts: started.append(opts) or {"running": True})
+        adding.server._claim_add_job("someone-else")
+        try:
+            r = adding.client.post("/api/run-local", json={})
+            assert r.status_code == 409
+            assert r.json()["detail"] == ("A job is still being evaluated — wait for it "
+                                          "to finish, then try again.")
+        finally:
+            adding.server._release_add_job("someone-else")
+        assert started == []
+        assert adding.client.post("/api/run-local", json={}).status_code == 200
+        assert len(started) == 1
+
+
+@pytest.fixture
+def dripping():
+    """A local page that never finishes: it answers at once, then sends one
+    byte every 0.2 s for as long as the test runs, which keeps every read
+    inside requests' per-read timeout. Stopped at teardown, which also ends
+    the fetch thread a deadline abandoned."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    stop = threading.Event()
+
+    class Drip(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            while not stop.is_set():
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                stop.wait(0.2)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}/jobs/7"
+    finally:
+        stop.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+class TestAddJobFetchDeadline:
+    """requests' timeout bounds each read, not the fetch, so a page that sends
+    a byte every few seconds kept the evaluation — and with it the board's one
+    slot, which Refresh and Push wait on — for as long as the far end liked.
+    The fetch now has a deadline of its own."""
+
+    def test_a_page_that_never_finishes_frees_the_board(self, adding, dripping,
+                                                        monkeypatch):
+        import time
+        pytest.importorskip("requests")
+        from pipeline import screen
+        server = adding.server
+        monkeypatch.setattr(server, "fetch_and_classify", screen.fetch_and_classify)
+        monkeypatch.setattr(server, "_JD_FETCH_DEADLINE", 0.5)
+        began = time.monotonic()
+        done = adding.run(url=dripping)
+        assert time.monotonic() - began < 8, "the deadline did not end the fetch"
+        assert done["status"] == "done", done        # locally, evaluated with a note
+        assert "the page took more than 0.5 s to load" in done["result"]["jd_note"]
+        # The page is still dripping, and the board is free.
+        assert adding.client.post("/api/refresh").status_code == 404
+        assert server._add_job_running is None
+
+    def test_a_fetch_inside_the_deadline_is_answered_as_before(self, adding):
+        assert adding.server._fetch_jd("https://jobs.example.com/7", deadline=5) \
+            .startswith("Analyse claims data")
+
+    def test_a_fetch_that_raises_inside_the_deadline_still_says_why(self, adding):
+        adding.fetch = ImportError("No module named 'requests'")
+        with pytest.raises(adding.server._JdUnreadable) as caught:
+            adding.server._fetch_jd("https://jobs.example.com/7", deadline=5)
+        assert caught.value.why == "the requests package isn't installed"
+
 
 class TestAddJobLocal:
     """A local copy keeps the behaviour it always had: it evaluates whatever
@@ -2484,12 +2598,46 @@ class TestAddJobLocal:
         note = done["result"]["jd_note"]
         assert note.startswith("Couldn't read the job description (") and why in note
 
+    def test_a_closed_posting_read_in_full_says_it_is_closed(self, adding):
+        """A closed LinkedIn posting keeps its whole JD under the banner, so
+        the description WAS read: telling the person it was not, and to pay
+        for the same evaluation again, is wrong twice."""
+        adding.fetch = ("expired", "body: no longer accepting applications", READABLE_PAGE)
+        done = adding.run()
+        assert done["status"] == "done", done
+        assert done["result"]["jd_note"] == ("This posting looks closed (the page says "
+                                             "it's no longer open) — check it's still open "
+                                             "before you apply.")
+        assert "Analyse claims data" in adding.calls[0]
+
+    def test_a_closed_page_with_no_description_never_quotes_the_pattern(self, adding):
+        adding.fetch = ("expired", "body: job.*no longer open", "<body>gone</body>")
+        note = adding.run()["result"]["jd_note"]
+        assert note.startswith("Couldn't read the job description (the posting looks "
+                               "closed: the page says it's no longer open)"), note
+        assert "body:" not in note and ".*" not in note
+
     def test_an_unclean_merge_says_where_the_role_waits(self, adding):
         adding.merged = False
         result = adding.run()["result"]
         assert result["merged"] is False
         assert "career-ops/batch/tracker-additions" in result["merge_note"]
         assert "next merge" in result["merge_note"]
+
+    def test_an_unclean_merge_that_landed_the_role_says_so(self, adding, monkeypatch):
+        """run_merge_tracker's False also covers a merge that landed this role
+        while something older in the queue was refused (#240)."""
+        apps = adding.co / "data" / "applications.md"
+
+        def merge(co):
+            apps.write_text(apps.read_text(encoding="utf-8") + ADD_JOB_ROW, encoding="utf-8")
+            return False
+        monkeypatch.setattr(adding.server, "run_merge_tracker", merge)
+        result = adding.run()["result"]
+        assert result["merged"] is False
+        assert result["merge_note"] == ("It was added, but another addition in "
+                                        "career-ops/batch/tracker-additions could not be "
+                                        "merged — the terminal running the UI says why.")
 
     def test_the_sync_route_answers_with_merged(self, adding):
         r = adding.client.post("/api/jobs/add", json={"url": "https://jobs.example.com/7"})
@@ -2611,10 +2759,7 @@ class TestAddJobOwner:
                                       "runs this server to set it up.")
 
     def test_a_job_already_on_the_board_is_refused(self, hosted):
-        apps = hosted.co / "data" / "applications.md"
-        apps.write_text(apps.read_text(encoding="utf-8").replace(
-            "| APPLY |", "| APPLY — https://www.linkedin.com/jobs/view/4419521927/ |"),
-            encoding="utf-8")
+        _put_on_board(hosted.co, "https://www.linkedin.com/jobs/view/4419521927/")
         r = hosted.start(hosted.c, url="https://www.linkedin.com/jobs/view/"
                                        "data-analyst-at-acme-4419521927?trk=public")
         assert r.status_code == 409
@@ -2623,10 +2768,58 @@ class TestAddJobOwner:
         other = hosted.run(hosted.c, url="https://www.linkedin.com/jobs/view/4419521928")
         assert other["status"] == "done", other
 
+    @pytest.mark.parametrize("on_board, asked", [
+        ("https://www.indeed.com/viewjob?jk=abc123def4567890",
+         "https://www.indeed.com/rc/clk?jk=abc123def4567890&from=vj"),
+        ("https://careers.example.com/jobs/42", "https://CAREERS.Example.com/jobs/42/#apply"),
+        ("https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313",
+         "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313"),
+    ], ids=["indeed-tracking-link", "host-case-slash-anchor", "same-fragment-route"])
+    def test_the_same_posting_spelled_another_way_is_refused(self, hosted, on_board, asked):
+        _put_on_board(hosted.co, on_board)
+        r = hosted.start(hosted.c, url=asked)
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "That job is already on your board (#001, Acme — Eng)."
+        assert hosted.calls == []
+
+    @pytest.mark.parametrize("on_board, asked", [
+        ("https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313",
+         "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1499999_5313"),
+        ("https://jobs.acmestaffing.com/#/jobs/12345", "https://jobs.acmestaffing.com/#/jobs/67890"),
+    ], ids=["brassring", "bullhorn"])
+    def test_two_jobs_a_fragment_routed_site_tells_apart_are_not_one(self, hosted,
+                                                                     on_board, asked):
+        """Those sites keep the job id only in the fragment, so a key that
+        dropped it refused every later job there, with no spelling to get past."""
+        _put_on_board(hosted.co, on_board)
+        done = hosted.run(hosted.c, url=asked, jd_text=PASTED_JD)
+        assert done["status"] == "done", done
+
     def test_a_pasted_description_skips_the_fetch(self, hosted):
-        done = hosted.run(hosted.c, jd_text="Pasted: coordinate patient intake.")
+        done = hosted.run(hosted.c, jd_text=PASTED_JD)
         assert done["status"] == "done" and hosted.fetches == []
         assert hosted.checked == ["https://jobs.example.com/7"]   # still the row's link
+
+    @pytest.mark.parametrize("paste, detail", [
+        ("https://www.linkedin.com/jobs/view/4419521927",
+         "That's a link, not the job description — paste the posting's full text."),
+        ("https://www.linkedin.com/jobs/view/4419521927/?" + "&".join(
+            f"trk{i}=public_jobs_topcard_title" for i in range(20)),
+         "That's a link, not the job description — paste the posting's full text."),
+        ("Analyst role at Globex, hybrid.",
+         "That's too short to be the job description — paste the posting's full text."),
+    ], ids=["the-link", "a-link-past-the-floor", "a-few-words"])
+    def test_a_paste_that_cannot_be_a_description_is_refused(self, hosted, paste, detail):
+        """The fetch's floor, held to a paste: an owner is never evaluated blind,
+        and the likeliest wrong paste is the link again."""
+        r = hosted.start(hosted.c, jd_text=paste)
+        assert r.status_code == 400
+        assert r.json()["detail"] == detail
+        assert hosted.calls == [] and hosted.server._add_job_tasks == {}
 
     def test_without_requests_a_link_alone_is_refused(self, hosted, monkeypatch):
         from pipeline.app import features
@@ -2634,7 +2827,26 @@ class TestAddJobOwner:
         r = hosted.start(hosted.c)
         assert r.status_code == 400
         assert r.json()["detail"] == features.NO_LINKS
-        assert hosted.run(hosted.c, jd_text="Pasted description.")["status"] == "done"
+        assert hosted.run(hosted.c, jd_text=PASTED_JD)["status"] == "done"
+
+    def test_a_page_too_slow_to_read_is_never_evaluated(self, hosted, monkeypatch):
+        import threading
+        release = threading.Event()
+
+        def stuck(url, timeout=8, *, public_only=False):
+            hosted.fetches.append((url, public_only))
+            release.wait(30)
+            return hosted.fetch
+        monkeypatch.setattr(hosted.server, "fetch_and_classify", stuck)
+        monkeypatch.setattr(hosted.server, "_JD_FETCH_DEADLINE", 0.2)
+        try:
+            assert hosted.run(hosted.c) == {"status": "error",
+                                            "error": hosted.server._JD_TOO_SLOW}
+            assert hosted.calls == []
+            # Freed while the fetch is still stuck: the next one is accepted.
+            assert hosted.server._add_job_running is None
+        finally:
+            release.set()
 
     @pytest.mark.parametrize("fetch, error", [
         (("uncertain", "request error: timed out", ""),
@@ -2667,12 +2879,38 @@ class TestAddJobOwner:
         assert "401" not in done["error"] and "ask whoever runs this server" in done["error"]
         assert "invalid x-api-key" in capsys.readouterr().out    # the admin's log has it
 
+    def test_an_incomplete_evaluation_is_a_sentence(self, hosted, capsys):
+        hosted.answer = TestAddJobIncompleteEvaluation.TAGLESS
+        done = hosted.run(hosted.c)
+        assert done == {"status": "error", "error": hosted.server._OWNER_EVAL_FAILED}
+        assert "the model reported a failed evaluation" in capsys.readouterr().out
+
+    def test_a_crash_is_a_sentence(self, hosted, monkeypatch, capsys):
+        def explode(provider, model):
+            raise RuntimeError("caller would not build")
+        monkeypatch.setattr(hosted.server, "_build_caller", explode)
+        done = hosted.run(hosted.c)
+        assert done == {"status": "error", "error": hosted.server._OWNER_CRASHED}
+        assert "caller would not build" in capsys.readouterr().out
+
     def test_an_unclean_merge_asks_for_the_admin(self, hosted):
         hosted.merged = False
         result = hosted.run(hosted.c)["result"]
         assert result["merged"] is False
         assert result["merge_note"] == ("It was evaluated but isn't on your board yet. Ask "
                                         "whoever runs this server to check it.")
+
+    def test_an_unclean_merge_that_landed_the_role_says_so(self, hosted, monkeypatch):
+        apps = hosted.co / "data" / "applications.md"
+
+        def merge(co):
+            apps.write_text(apps.read_text(encoding="utf-8") + ADD_JOB_ROW, encoding="utf-8")
+            return False
+        monkeypatch.setattr(hosted.server, "run_merge_tracker", merge)
+        result = hosted.run(hosted.c)["result"]
+        assert result["merged"] is False
+        assert result["merge_note"] == ("It's on your board, but the server's tracker needs "
+                                        "a look. Ask whoever runs this server to check it.")
 
 
 def test_closed_reasons_are_said_for_a_person():

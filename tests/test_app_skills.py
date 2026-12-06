@@ -386,6 +386,19 @@ def test_api_no_key_400(client):
     assert "No LLM API key" in r.json()["detail"]
 
 
+def test_api_key_without_its_sdk_names_the_sdk(client, mocker, monkeypatch):
+    """detect_provider says None for a key whose SDK is missing too, and
+    telling that person to set a key they already have is the wrong remedy."""
+    from pipeline.app import skills
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    mocker.patch.object(skills.be, "provider_sdk_missing", return_value="google.genai")
+    r = client.post("/api/skills/run", json={"skill": "tailor-resume", "num": "1", "path": "api"})
+    assert r.status_code == 400
+    assert r.json()["detail"] == ("gemini needs the Python package google.genai, which "
+                                  "isn't installed here. Run ./setup.sh again to install "
+                                  "it, or use the CLI path.")
+
+
 def test_unknown_skill_404(client, mocker):
     mocker.patch("pipeline.app.skills.shutil.which", return_value="/usr/bin/claude")
     r = client.post("/api/skills/run", json={"skill": "nope", "num": "1", "path": "cli"})

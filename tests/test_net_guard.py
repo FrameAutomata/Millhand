@@ -4,13 +4,21 @@ No test here reaches the network: names resolve through a monkeypatched
 `getaddrinfo`, IP literals through the real one restricted to numeric hosts,
 and every server is a local one on 127.0.0.1 — which is exactly the kind of
 address the guard exists to refuse, so each test that needs to reach one
-switches off the one check it is not about.
+switches off the one check it is not about. The exception proves the rule:
+the tests about this machine's own IPv6 networks serve on one of its own
+global addresses, and expect the guard to refuse it with nothing switched off
+but the port rule.
 """
 
+import gzip
+import ipaddress
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
+import time
+import tracemalloc
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +32,19 @@ from pipeline.net_guard import BlockedURL, check_url, is_public_address
 
 ROOT = Path(__file__).resolve().parent.parent
 APPLY_PAGE = "<html><body><h1>Analyst</h1>" + "x" * 400 + "<button>Apply now</button></body></html>"
+# Read before the autouse fixture below points the module elsewhere, for the
+# tests that are about the machine they run on.
+REAL_IF_INET6 = net_guard._IF_INET6
+
+
+@pytest.fixture(autouse=True)
+def _host_independent(monkeypatch, tmp_path):
+    """The guard reads this machine's own IPv6 networks and the operator's
+    deny list on every check. Every test starts with neither, so an address
+    a test calls public is public on any machine, whatever prefix its network
+    hands out; the tests about those two sources put them back."""
+    monkeypatch.setattr(net_guard, "_IF_INET6", str(tmp_path / "no-if_inet6"))
+    monkeypatch.delenv(net_guard.FETCH_DENY_ENV, raising=False)
 
 
 def test_importable_without_requests_or_urllib3():
@@ -97,7 +118,7 @@ def http_server(routes):
         def do_GET(self):
             hits.append(self.path)
             status, headers, body = routes.get(self.path, (404, {}, "not found"))
-            payload = body.encode()
+            payload = body if isinstance(body, bytes) else body.encode()
             self.send_response(status)
             for name, value in headers.items():
                 self.send_header(name, value)
@@ -114,6 +135,33 @@ def http_server(routes):
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}", hits
     finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@contextmanager
+def scripted_server(do_get):
+    """A real HTTP server on 127.0.0.1 whose every GET is `do_get(handler,
+    stop)`, for a response `http_server` cannot describe: one sent a byte at a
+    time. Yields (base, stop); `stop` is set on the way out, to end a handler
+    still sending."""
+    stop = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            do_get(self, stop)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", stop
+    finally:
+        stop.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
@@ -154,6 +202,7 @@ class TestIsPublicAddress:
         "2001:4860:4860::8888",
         "::ffff:8.8.8.8",       # mapped: judged as the IPv4 address it reaches
         "64:ff9b::808:808",     # NAT64 of a public address
+        "::ffff:0:808:808",     # SIIT-translated public address
     ])
     def test_public(self, ip):
         assert is_public_address(ip) is True
@@ -173,8 +222,11 @@ class TestIsPublicAddress:
         "::ffff:127.0.0.1", "::ffff:192.168.1.1", "::ffff:100.64.0.1",
         # multicast is_global does not exclude
         "224.0.0.1", "239.255.255.250", "ff02::1", "ff0e::1",
-        # addresses that carry a private IPv4 address inside them
-        "64:ff9b::c0a8:101", "64:ff9b::7f00:1", "::7f00:1",
+        # addresses that carry a private IPv4 address inside them, the
+        # SIIT-translated block (RFC 2765) included
+        "64:ff9b::c0a8:101", "64:ff9b::7f00:1", "::7f00:1", "::ffff:0:c0a8:101",
+        # deprecated site-local, which is_global does not exclude
+        "fec0::1", "feff::1",
         "255.255.255.255",
     ])
     def test_not_public(self, ip):
@@ -183,6 +235,227 @@ class TestIsPublicAddress:
     @pytest.mark.parametrize("junk", ["", "localhost", "not an ip", "999.1.1.1", None, "8.8.8.8:80"])
     def test_unparseable_is_not_public(self, junk):
         assert is_public_address(junk) is False
+
+
+# ── the server's own networks, and the operator's ───────────────────────────
+
+def _if_inet6_line(address: str, prefixlen: int, ifname: str = "eth0", flags: int = 0) -> str:
+    """One line of Linux's /proc/net/if_inet6, in the kernel's own layout."""
+    hexaddr = f"{int(ipaddress.IPv6Address(address)):032x}"
+    return f"{hexaddr} 02 {prefixlen:02x} 00 {flags:02x} {ifname:>8}"
+
+
+def _host_global_ipv6() -> list[str]:
+    """The global IPv6 addresses this machine holds and could bind, read from
+    the kernel independently of the module under test (tentative and
+    DAD-failed addresses left out, since nothing can bind them)."""
+    try:
+        lines = Path(REAL_IF_INET6).read_text().splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        address = ipaddress.IPv6Address(int(fields[0], 16))
+        if address.is_global and not int(fields[4], 16) & (0x40 | 0x08):
+            found.append(str(address))
+    return found
+
+
+class TestTheServersOwnNetworks:
+    """`is_global` calls every address in the ISP's IPv6 prefix public — the
+    server's own and every LAN device's — so on a dual-stack home network a
+    link to either would pass. The kernel's list of the server's addresses,
+    each with its prefix, is what says which of them are home."""
+
+    @pytest.fixture
+    def interfaces(self, monkeypatch, tmp_path):
+        def install(*lines):
+            path = tmp_path / "if_inet6"
+            path.write_text("".join(line + "\n" for line in lines))
+            monkeypatch.setattr(net_guard, "_IF_INET6", str(path))
+        return install
+
+    def test_the_servers_own_slaac_prefix_is_internal(self, interfaces):
+        interfaces(
+            _if_inet6_line("::1", 128, "lo", 0x80),
+            _if_inet6_line("fe80::1a2b", 64),
+            _if_inet6_line("2603:8080:7000:ceb:1a2b:3c4d:5e6f:7081", 64),
+        )
+        # The server itself, and a neighbour on the same /64 (a printer's web UI).
+        assert is_public_address("2603:8080:7000:ceb:1a2b:3c4d:5e6f:7081") is False
+        assert is_public_address("2603:8080:7000:ceb::99") is False
+        # Next door in the ISP's space is somebody else's network.
+        assert is_public_address("2603:8080:7000:cec::1") is True
+        assert is_public_address("2001:4860:4860::8888") is True
+
+    def test_a_dhcpv6_address_covers_only_itself(self, interfaces):
+        interfaces(_if_inet6_line("2603:8080:7000:ceb::5", 128))
+        assert is_public_address("2603:8080:7000:ceb::5") is False
+        assert is_public_address("2603:8080:7000:ceb::6") is True
+
+    def test_re_read_on_every_check(self, interfaces):
+        # SLAAC's temporary addresses rotate, so a copy taken once goes stale.
+        interfaces(_if_inet6_line("2603:8080:7000:ceb::5", 64))
+        assert is_public_address("2603:8080:7000:ceb::77") is False
+        interfaces(_if_inet6_line("2603:8080:7000:abc::5", 64))
+        assert is_public_address("2603:8080:7000:ceb::77") is True
+        assert is_public_address("2603:8080:7000:abc::77") is False
+
+    def test_an_unreadable_line_is_skipped(self, interfaces):
+        interfaces("garbage", "zz 02 40 00 00 eth0",
+                   _if_inet6_line("2603:8080:7000:ceb::5", 64))
+        assert is_public_address("2603:8080:7000:ceb::77") is False
+        assert is_public_address("8.8.8.8") is True
+
+    def test_check_url_refuses_a_name_on_the_servers_own_prefix(self, interfaces, resolver):
+        interfaces(_if_inet6_line("2603:8080:7000:ceb::5", 64))
+        resolver({"printer.example": ["8.8.8.8", "2603:8080:7000:ceb::20"]})
+        with pytest.raises(BlockedURL) as exc:
+            check_url("http://printer.example/")
+        assert exc.value.reason == net_guard.R_INTERNAL
+
+    def test_the_connect_time_check_uses_them_too(self, interfaces):
+        interfaces(_if_inet6_line("2603:8080:7000:ceb::5", 64))
+
+        class Peer:
+            closed = False
+
+            def getpeername(self):
+                return ("2603:8080:7000:ceb::20", 80, 0, 0)
+
+            def close(self):
+                self.closed = True
+
+        sock = Peer()
+        with pytest.raises(BlockedURL) as exc:
+            net_guard._check_peer(sock)
+        assert exc.value.reason == net_guard.R_INTERNAL
+        assert sock.closed
+
+    def test_this_machines_own_global_addresses_are_internal(self, monkeypatch):
+        # Against the real kernel file rather than a fixture of its layout,
+        # which would only agree with the parser it was written beside.
+        addresses = _host_global_ipv6()
+        if not addresses:
+            pytest.skip("this machine holds no global IPv6 address")
+        monkeypatch.setattr(net_guard, "_IF_INET6", REAL_IF_INET6)
+        assert [a for a in addresses if is_public_address(a)] == []
+
+    @pytest.mark.parametrize("layer", ["check_url", "connect"])
+    def test_a_link_to_this_machines_own_address_is_not_read(self, monkeypatch, layer):
+        """The reviewer's reproduction: a page served on the machine's own
+        global IPv6 address, fetched as the hosted owner's link. Only the port
+        rule is relaxed (80 and 443 need root); the address rule is real — at
+        `check_url`, and with that waved through (a rebinding answer), at the
+        connection."""
+        monkeypatch.setattr(net_guard, "_IF_INET6", REAL_IF_INET6)
+        if layer == "connect":
+            monkeypatch.setattr(net_guard, "check_url", lambda url: None)
+        for address in _host_global_ipv6():
+            try:
+                server = _Ipv6Server((address, 0, 0, 0), _OkHandler)
+                break
+            except OSError:
+                continue
+        else:
+            pytest.skip("no global IPv6 address on this machine can be bound")
+        _OkHandler.hits.clear()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            _allow_port(monkeypatch, port)
+            with pytest.raises(BlockedURL) as exc:
+                screen_mod.fetch_and_classify(f"http://[{address}]:{port}/", timeout=3,
+                                              public_only=True)
+            assert exc.value.reason == net_guard.R_INTERNAL
+            assert _OkHandler.hits == []
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+class _Ipv6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        # HTTPServer's own looks the address up in reverse DNS, which a test
+        # has no business waiting on.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class _OkHandler(BaseHTTPRequestHandler):
+    hits: list = []
+
+    def do_GET(self):
+        self.hits.append(self.path)
+        payload = APPLY_PAGE.encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+class TestTheOperatorsDenyList:
+    """What no interface on the server carries: the delegated prefix beyond
+    the server's own /64, and the household's public IPv4 address. Every
+    address listed here is public without the list, so each refusal is the
+    list's doing."""
+
+    HOME_V4 = "81.2.69.142"
+
+    def test_listed_networks_are_internal(self, monkeypatch):
+        assert is_public_address(self.HOME_V4) is True
+        assert is_public_address("2603:8080:7000:abcd::1") is True
+        monkeypatch.setenv(net_guard.FETCH_DENY_ENV, f"{self.HOME_V4}, 2603:8080:7000::/48")
+        assert is_public_address(self.HOME_V4) is False
+        assert is_public_address("2603:8080:7000:abcd::1") is False
+        assert is_public_address("81.2.69.143") is True
+        assert is_public_address("2603:8080:7001::1") is True
+        assert is_public_address("8.8.8.8") is True
+
+    @pytest.mark.parametrize("ip", [
+        "::ffff:81.2.69.142",       # mapped
+        "64:ff9b::5102:458e",       # NAT64
+        "::ffff:0:5102:458e",       # SIIT-translated
+    ])
+    def test_a_listed_ipv4_address_inside_an_ipv6_one(self, monkeypatch, ip):
+        assert is_public_address(ip) is True
+        monkeypatch.setenv(net_guard.FETCH_DENY_ENV, self.HOME_V4)
+        assert is_public_address(ip) is False
+
+    def test_whitespace_and_a_host_address_with_its_prefix(self, monkeypatch):
+        # An address with its prefix is how `ip addr` prints it, and is taken
+        # as the network it names.
+        monkeypatch.setenv(net_guard.FETCH_DENY_ENV, " 2603:8080:7000:ceb::1/56\n81.2.69.0/24 ")
+        assert is_public_address("2603:8080:7000:cff::1") is False
+        assert is_public_address("81.2.69.200") is False
+        assert is_public_address("81.2.70.1") is True
+
+    def test_check_url_refuses_a_listed_address(self, monkeypatch, resolver):
+        monkeypatch.setenv(net_guard.FETCH_DENY_ENV, self.HOME_V4)
+        resolver({"home.example": [self.HOME_V4]})
+        with pytest.raises(BlockedURL) as exc:
+            check_url("https://home.example/")
+        assert exc.value.reason == net_guard.R_INTERNAL
+
+    def test_a_list_with_a_typo_refuses_everything(self, monkeypatch, resolver):
+        # A typo is a hole its operator believes is closed.
+        monkeypatch.setenv(net_guard.FETCH_DENY_ENV, f"{self.HOME_V4}, 2603:8080:7000::/480")
+        calls = resolver({"jobs.example": ["8.8.8.8"]})
+        assert is_public_address("8.8.8.8") is False
+        with pytest.raises(BlockedURL) as exc:
+            check_url("https://jobs.example/")
+        assert exc.value.reason == net_guard.R_SETTINGS
+        assert calls == []
 
 
 # ── check_url ───────────────────────────────────────────────────────────────
@@ -533,6 +806,235 @@ class TestFetchPublicOnly:
         with pytest.raises(BlockedURL) as exc:
             screen_mod.fetch_and_classify("https://jobs.example/job", public_only=True)
         assert exc.value.reason == net_guard.R_INTERNAL
+
+
+def _gzip_bomb(size: int) -> bytes:
+    """`size` bytes of HTML-ish text, gzipped twice: a 64 MB page is under 300
+    bytes on the wire, sent as `Content-Encoding: gzip, gzip`."""
+    return gzip.compress(gzip.compress(b"a" * size, 9), 9)
+
+
+BOMB_HEADERS = {"Content-Encoding": "gzip, gzip", "Content-Type": "text/html"}
+
+
+def _peak_bytes(fn):
+    """(fn(), the peak Python memory allocated while it ran, on any thread)."""
+    tracemalloc.start()
+    try:
+        result = fn()
+        return result, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def _guarded_fetch_threads():
+    return [t for t in threading.enumerate() if t.name == "guarded-fetch"]
+
+
+# The abort wakes a read blocked on another thread by shutting the socket down,
+# which Linux guarantees; Windows does not document it for a read already
+# pending. Hosted boards run on Linux, so that is where it is held to it.
+linux_shutdown = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="shutdown waking a read pending on another thread is Linux's guarantee")
+
+
+class TestFetchPublicIsBounded:
+    """The guarded fetch runs inside the board's one evaluation slot, on a
+    server other services share, so a page that is enormous, a decompression
+    bomb or sent a byte at a time must neither exhaust the memory nor keep the
+    slot — and with it Refresh and Push — taken. The unguarded path is left as
+    it was."""
+
+    @pytest.fixture(autouse=True)
+    def _reach_local_servers(self, monkeypatch):
+        monkeypatch.setattr(net_guard, "check_url", lambda url: None)
+        monkeypatch.setattr(net_guard, "_check_peer", lambda sock: None)
+
+    def _allow(self, monkeypatch, base):
+        _allow_port(monkeypatch, int(base.rsplit(":", 1)[1]))
+
+    def test_a_decompression_bomb_stops_at_the_cap(self, monkeypatch):
+        cap = 1 << 20
+        monkeypatch.setattr(screen_mod, "_MAX_PUBLIC_BODY_BYTES", cap)
+        with http_server({"/job": (200, BOMB_HEADERS, _gzip_bomb(64 << 20))}) as (base, _):
+            self._allow(monkeypatch, base)
+            (result, reason, body), peak = _peak_bytes(
+                lambda: screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True))
+        assert len(body) == cap, reason
+        # The page unpacks to 64 MB; reading it whole, or decompressing a
+        # whole socket read at once, peaks well past this.
+        assert peak < 16 << 20
+
+    def test_a_redirects_body_is_never_read(self, monkeypatch):
+        # requests reads a redirect's whole body to fill in Response.next,
+        # allow_redirects=False and stream=True notwithstanding.
+        routes = {
+            "/old": (302, {**BOMB_HEADERS, "Location": "/job"}, _gzip_bomb(64 << 20)),
+            "/job": (200, {}, APPLY_PAGE),
+        }
+        with http_server(routes) as (base, hits):
+            self._allow(monkeypatch, base)
+            got, peak = _peak_bytes(
+                lambda: screen_mod.fetch_and_classify(base + "/old", timeout=5, public_only=True))
+        assert got == ("active", "apply control visible", APPLY_PAGE)
+        assert hits == ["/old", "/job"]
+        assert peak < 16 << 20
+
+    def test_a_body_sent_a_byte_at_a_time_is_given_up(self, monkeypatch):
+        monkeypatch.setattr(screen_mod, "_PUBLIC_FETCH_SECONDS", 1)
+
+        def drip(handler, stop):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/html")
+            handler.end_headers()
+            try:
+                while not stop.is_set():
+                    handler.wfile.write(b"x")
+                    handler.wfile.flush()
+                    time.sleep(0.05)
+            except OSError:
+                pass
+
+        with scripted_server(drip) as (base, _):
+            self._allow(monkeypatch, base)
+            started = time.monotonic()
+            got = screen_mod.fetch_and_classify(base + "/job", timeout=3, public_only=True)
+            elapsed = time.monotonic() - started
+        # Each byte is well inside the 3-second read timeout, which is all
+        # requests' own timeout ever measures.
+        assert got == ("uncertain", "request error: the page took longer than 1 seconds to load", "")
+        assert elapsed < 2.5
+
+    @linux_shutdown
+    def test_headers_sent_a_byte_at_a_time_are_given_up_and_cut_off(self, monkeypatch):
+        """No read loop of ours runs while http.client parses the headers, so
+        only the caller's deadline answers on time, and only the abort stops
+        the worker — without it the connection, and the thread, stay."""
+        monkeypatch.setattr(screen_mod, "_PUBLIC_FETCH_SECONDS", 1)
+        cut_off = threading.Event()
+
+        def drip_headers(handler, stop):
+            try:
+                handler.wfile.write(b"HTTP/1.0 200 OK\r\nX-Slow: ")
+                while not stop.is_set():
+                    handler.wfile.write(b"a")
+                    handler.wfile.flush()
+                    time.sleep(0.05)
+            except OSError:
+                cut_off.set()
+
+        with scripted_server(drip_headers) as (base, _):
+            self._allow(monkeypatch, base)
+            started = time.monotonic()
+            got = screen_mod.fetch_and_classify(base + "/job", timeout=3, public_only=True)
+            elapsed = time.monotonic() - started
+            assert got == ("uncertain",
+                           "request error: the page took longer than 1 seconds to load", "")
+            assert elapsed < 2.5
+            assert cut_off.wait(3), "the connection outlived the deadline"
+        deadline = time.monotonic() + 3
+        while _guarded_fetch_threads() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _guarded_fetch_threads() == []
+
+    def test_the_caller_is_answered_at_the_deadline_whatever_the_chain_waits_on(
+            self, monkeypatch):
+        # A stand-in for a wait nothing inside the chain can time: connecting
+        # in turn to each of the many addresses a hostile name resolves to.
+        release = threading.Event()
+        aborted = []
+
+        class Session:
+            def abort(self):
+                aborted.append(True)
+                release.set()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(net_guard, "guarded_session", Session)
+        monkeypatch.setattr(screen_mod, "_fetch_public_chain",
+                            lambda *args: (release.wait(10), ("active", "", ""))[1])
+        monkeypatch.setattr(screen_mod, "_PUBLIC_FETCH_SECONDS", 0.5)
+        started = time.monotonic()
+        got = screen_mod.fetch_and_classify("https://jobs.example/job", public_only=True)
+        assert time.monotonic() - started < 2
+        assert got == ("uncertain",
+                       "request error: the page took longer than 0.5 seconds to load", "")
+        assert aborted == [True]
+
+    def test_a_refusal_from_the_worker_still_reaches_the_caller(self, monkeypatch):
+        def refuse(*args):
+            raise BlockedURL(net_guard.R_INTERNAL)
+        monkeypatch.setattr(screen_mod, "_fetch_public_chain", refuse)
+        with pytest.raises(BlockedURL) as exc:
+            screen_mod.fetch_and_classify("https://jobs.example/job", public_only=True)
+        assert exc.value.reason == net_guard.R_INTERNAL
+
+    def test_a_page_under_the_cap_is_read_whole(self, monkeypatch):
+        page = "<html><body>" + "y" * 300_000 + "<button>Apply now</button></body></html>"
+        headers = {"Content-Encoding": "gzip", "Content-Type": "text/html; charset=utf-8"}
+        with http_server({"/job": (200, headers, gzip.compress(page.encode()))}) as (base, _):
+            self._allow(monkeypatch, base)
+            got = screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True)
+        assert got == ("active", "apply control visible", page)
+
+
+class TestGuardedSessionNeverFollows:
+    def test_a_redirect_comes_back_as_itself_unread(self, monkeypatch):
+        monkeypatch.setattr(net_guard, "_check_peer", lambda sock: None)
+        routes = {"/old": (302, {**BOMB_HEADERS, "Location": "/job"}, _gzip_bomb(16 << 20)),
+                  "/job": (200, {}, APPLY_PAGE)}
+        with http_server(routes) as (base, hits):
+            _allow_port(monkeypatch, int(base.rsplit(":", 1)[1]))
+            session = net_guard.guarded_session()
+            try:
+                resp = session.get(base + "/old", timeout=3, stream=True)
+                assert resp.status_code == 302
+                assert session.get_redirect_target(resp) == "/job"
+                assert resp.raw.tell() == 0     # not a byte of the body read
+                assert resp.next is None
+                resp.close()
+            finally:
+                session.close()
+        assert hits == ["/old"]
+
+
+class TestOpenedSockets:
+    @linux_shutdown
+    def test_abort_ends_a_read_blocked_on_another_descriptor(self):
+        opened = net_guard._OpenedSockets()
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            opened.add(ours)
+            got = []
+            reader = threading.Thread(target=lambda: got.append(ours.recv(10)))
+            reader.start()
+            time.sleep(0.1)
+            opened.abort()
+            reader.join(3)
+            assert not reader.is_alive()
+            assert got == [b""]
+
+    def test_a_connection_made_after_the_abort_is_closed(self):
+        opened = net_guard._OpenedSockets()
+        opened.abort()
+        ours, theirs = socket.socketpair()
+        with theirs:
+            with pytest.raises(ConnectionAbortedError):
+                opened.add(ours)
+            assert ours.fileno() == -1
+
+    def test_close_releases_the_duplicates(self):
+        opened = net_guard._OpenedSockets()
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            opened.add(ours)
+            dup = opened._dups[0]
+            opened.close()
+            assert dup.fileno() == -1 and opened._dups == []
+            assert ours.fileno() != -1   # the caller's own socket is the caller's
 
 
 class TestFetchUnguardedUnchanged:

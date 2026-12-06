@@ -388,12 +388,21 @@ board's owner do more from the page:
 In this version owner mode unlocks one thing: **+ Add job**, evaluating a job by
 its link. The server opens a link only at a public address on port 80 or 443,
 and re-checks every redirect, so a link can't be used to read the household's
-own services. When it can't read the page it says so and evaluates nothing, and
-the person can paste the job description into the form instead (on a server
-without the `requests` package the form asks for it up front). Before anything
-is spent it checks the AI provider's key and software, the person's profile on
-the board, that career-ops can merge the result, and that the job isn't already
-on the board. One evaluation runs at a time, and Refresh and Push are refused
+own services. On IPv6 a home network's addresses are public ones, so the server
+also refuses its own IPv6 networks, and any network listed in
+`MILLHAND_FETCH_DENY` on the board's service (addresses or CIDRs separated by
+commas or spaces): list the ISP's delegated IPv6 prefix and the household's
+public IPv4 address there. A malformed list makes the board refuse every link
+until it is fixed. Where the delegated prefix can't be listed, take IPv6 away
+from the board's service instead, since a LAN device outside every network the
+server knows of stays reachable. A page is given 45 seconds and 5 MB, so a slow
+or huge one can't hold the board. When it can't read the page it says so and
+evaluates nothing, and the person can paste the job description into the form
+instead (on a server without the `requests` package the form asks for it up
+front); a paste has to be the description itself, not the link again. Before
+anything is spent it checks the AI provider's key and software, the person's
+profile on the board, that career-ops can merge the result, and that the job
+isn't already on the board. One evaluation runs at a time, and Refresh and Push are refused
 until it finishes. Each refusal or failure is explained in a plain sentence, and
 the ones only the server's admin can fix say "Ask whoever runs this server".
 Everything else stays refused, and the page hides its buttons.
@@ -411,7 +420,7 @@ checkout has none of it and the GitHub secrets can't be read back.
 nix run .#board -- --host 127.0.0.1 --port 8801 --forwarded-allow-ips 127.0.0.1   # the server: uvicorn's own flags
 python -m pipeline.hosted provision   # career-ops at the career-ops.ref pin, plus the npm packages; repeats only what changed
 python -m pipeline.hosted check       # which AI features this board can offer, and why not (--json, --strict)
-python -m pipeline.hosted pack > seed.tgz   # on your laptop: the setup files, never .env or search.local.yml
+python -m pipeline.hosted pack > seed.tgz   # on your laptop: the setup files, never .env, search.local.yml or self-ID answers
 python -m pipeline.hosted seed < seed.tgz   # on the board: writes only those files; --replace to overwrite
 ```
 

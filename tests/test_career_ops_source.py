@@ -8,14 +8,18 @@ format. Both are upstream now (career-ops#738 and #3343), and the fork's runner
 had fallen strictly BEHIND upstream's — it still dropped `--model` for gemini and
 qwen — so the checkout tracks upstream and the fork is retired.
 
-Three sites fetch it, with no shared step: setup.sh, the daily workflow and the
+Four sites fetch it, with no shared step: setup.sh, the daily workflow, the
 contract gate (#192), which runs the contract tests against the pin and, weekly,
-against the branch. Nothing stops one of them drifting from the others — an old
-line pasted back from a branch that predates the move, or a pin done in one site
-and not the others — and the drift is invisible where it lands: a person's setup
-and the cloud daily would run different runners against the same tracker, and
-the daily would say nothing. So `career-ops.ref` states the source once,
-shell-sourceable, and the three sites are parsed back out and held to it.
+against the branch, and `python -m pipeline.hosted provision`, which lays the
+pin over each hosted board's career-ops/ before the board starts. Nothing stops
+one of them drifting from the others — an old line pasted back from a branch
+that predates the move, or a pin done in one site and not the others — and the
+drift is invisible where it lands: a person's setup and the cloud daily would
+run different runners against the same tracker, and the daily would say
+nothing. So `career-ops.ref` states the source once, shell-sourceable, and the
+four sites are held to it: the three shell sites parsed back out of their own
+text, and the Python one (TestHostedBoardFetchesThePin) read as Python, with its
+own ref reader run on the real file.
 
 The two audiences deliberately take different refs out of that one file. A
 person's checkout tracks `CAREER_OPS_BRANCH`: it is updated in place — by a
@@ -53,7 +57,10 @@ GATE = ".github/workflows/career-ops-contract.yml"
 # there is no second clone line to hold. Still a list, because the classes
 # below are parametrized over it and a second setup site would join it here.
 SETUP_SITES = ["setup.sh"]
-# Every site that fetches CAREER_OPS_COMMIT, each held to the same mechanism.
+# The workflow sites that fetch CAREER_OPS_COMMIT, each held to the same
+# mechanism by the YAML-reading classes below. Not every site that fetches it:
+# pipeline/hosted.py does too, and being Python rather than a workflow it is held
+# by a class of its own (TestHostedBoardFetchesThePin), to the same rules.
 PIN_SITES = [WORKFLOW, GATE]
 
 # Where a person or a run could pick up a career-ops URL. The docs are here

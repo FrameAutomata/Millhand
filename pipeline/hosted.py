@@ -19,8 +19,12 @@ them would go with them.
              cannot, why and who can fix it (pipeline/app/features.py).
   pack       a candidate's setup files from a laptop clone, as a gzip tar on
              stdout. A board's checkout has none of them, and the GitHub
-             secrets the cloud gets them from cannot be read back.
-  seed       that tar, read from stdin into the board's checkout.
+             secrets the cloud gets them from cannot be read back. The
+             self-identification answers #227 removes never travel: profile.yml
+             is scrubbed first, as every pipeline run scrubs it, and the
+             wizard's saved answers are packed without them.
+  seed       that tar, read from stdin into the board's checkout, staged
+             whole before any of the board's files is replaced.
 
 Standard library only, plus pipeline modules that are themselves standard
 library only: provision and check are what put a missing dependency right or
@@ -29,6 +33,7 @@ name it, so neither may need one to start.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib
 import io
@@ -39,9 +44,11 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zlib
 from pathlib import Path, PurePosixPath
 
+from pipeline import _batch_common
 from pipeline._batch_common import atomic_write_text, node_env
 from pipeline.stdio import line_buffer_stdout
 
@@ -98,6 +105,22 @@ REQUIRED_SOURCES = (
     "career-ops/cv.md",
     "career-ops/config/profile.yml",
 )
+# The two seed files that can hold self-identification answers (#227), which
+# never leave the laptop: since #227 they do not reach career-ops/ at all, and
+# on a board nothing would ever remove them — no pipeline run starts there to
+# scrub profile.yml, and nothing opens the wizard to clean its saved answers.
+PROFILE_YML_SEED = "career-ops/config/profile.yml"
+SIDECAR_SEED = ".ui-cache/onboarding.json"
+# What the wizard's saved answers never hold: onboard.SECRET_FORM_FIELDS (the
+# credentials) and onboard.RETIRED_FORM_FIELDS (the self-ID answers and the
+# consent toggles beside them), which save_sidecar drops on the write and
+# load_sidecar on the read. A copy, because onboard imports yaml and this
+# module may not; tests/test_hosted.py holds it to the two sets.
+SIDECAR_DROPPED_FIELDS = frozenset({
+    "api_key", "digest_discord_webhook", "digest_smtp_pass",
+    "eeo_gender", "eeo_race", "eeo_veteran", "eeo_disability",
+    "data_processing_consent", "save_answers", "share_answers",
+})
 
 
 class HostedError(Exception):
@@ -314,21 +337,31 @@ def provision(root: Path) -> int:
         print(f"career-ops -> {commit[:7]}" if moved else f"career-ops already at {commit[:7]}")
         state["commit"] = commit
         record()
-        # `ci` at the root: its package-lock.json is tracked, `npm install` may
-        # rewrite it, and the nightly updater refuses a checkout whose tracked
-        # files changed. career-ops ships no lockfile, so there it is `install`.
-        # --ignore-scripts on both: career-ops' postinstall downloads a browser
-        # nothing on a board launches, and no dependency here needs a script.
-        _npm(tools["npm"], "npm ci (root)", ["ci", "--ignore-scripts"], root,
-             root / "package-lock.json", "root_lock_sha256", state)
-        record()
-        _npm(tools["npm"], "npm install (career-ops)", ["install", "--ignore-scripts"],
-             career_ops, career_ops / "package.json", "career_ops_package_sha256", state)
-        record()
     except HostedError as exc:
         print(exc, file=sys.stderr)
         return 1
-    return 0
+    # `ci` at the root: its package-lock.json is tracked, `npm install` may
+    # rewrite it, and the nightly updater refuses a checkout whose tracked
+    # files changed. career-ops ships no lockfile, so there it is `install`.
+    # --ignore-scripts on both: career-ops' postinstall downloads a browser
+    # nothing on a board launches, and no dependency here needs a script.
+    # Independent of each other, and each recorded as it finishes: the root's
+    # packages serve setup-profile.mjs alone, while career-ops' are what every
+    # merge imports, so a root lockfile npm will not install must not cost the
+    # board the install Add-Job needs, or leave it named as the reason.
+    failed = False
+    for label, args, cwd, source, key in (
+            ("npm ci (root)", ["ci", "--ignore-scripts"], root,
+             root / "package-lock.json", "root_lock_sha256"),
+            ("npm install (career-ops)", ["install", "--ignore-scripts"], career_ops,
+             career_ops / "package.json", "career_ops_package_sha256")):
+        try:
+            _npm(tools["npm"], label, args, cwd, source, key, state)
+        except HostedError as exc:
+            print(exc, file=sys.stderr)
+            failed = True
+        record()
+    return 1 if failed else 0
 
 
 # ── check ────────────────────────────────────────────────────────────────────
@@ -355,13 +388,23 @@ def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
         print(json.dumps(report, indent=2))
     else:
         for name, feature in report.items():
-            if feature.get("available"):
-                print(f"{name}: ready")
-            else:
-                why = (feature.get("message")
-                       or "missing: " + ", ".join(feature.get("missing") or ["unknown"]))
+            missing = ", ".join(feature.get("missing") or [])
+            if not feature.get("available"):
+                why = feature.get("message") or f"missing: {missing or 'unknown'}"
                 print(f"{name}: not ready — {why}")
-    if strict and not all(feature.get("available") for feature in report.values()):
+            elif feature.get("paste_only"):
+                # The person's page already says links cannot be opened; the
+                # remedy is the admin's, so the admin is told too.
+                print(f"{name}: ready, paste only — this server cannot open links, so "
+                      f"a job description has to be pasted (missing: {missing})")
+            elif missing:
+                print(f"{name}: ready, with gaps (missing: {missing})")
+            else:
+                print(f"{name}: ready")
+    # Read hosted, every gap is the admin's to fix, so --strict counts a gap a
+    # feature works around (paste-only) as well as one that stops it.
+    if strict and not all(feature.get("available") and not feature.get("missing")
+                          for feature in report.values()):
         return 1
     return 0
 
@@ -448,18 +491,60 @@ def _pack_sources(root: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     return sorted(found), skipped
 
 
-def _archive(files: list[tuple[str, Path]]) -> bytes:
+def holds_self_id(raw: bytes) -> bool:
+    """Whether a profile.yml, as `raw` bytes, still holds the
+    `voluntary_disclosures:` section, commented out or not: the condition
+    under which `_batch_common.scrub_profile_yml_file` rewrites the file or
+    says to remove the section by hand, read the way it reads it — a file that
+    is not UTF-8, or holds a NUL (UTF-16 or UTF-32), through `_loose_text`."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None or "\x00" in text:
+        text = _batch_common._loose_text(raw)
+    return (_batch_common._redact_profile_yml_lines(text) != text
+            or _batch_common._yaml_holds_section(text))
+
+
+def sidecar_for_seed(raw: bytes) -> bytes | None:
+    """The wizard's saved answers as `raw` bytes, without SIDECAR_DROPPED_FIELDS:
+    unchanged when it holds none, else rewritten in save_sidecar's format. None
+    when it is not a JSON object, which load_sidecar would not read either."""
+    try:
+        saved = json.loads(raw.decode("utf-8"))
+    except ValueError:                  # bad JSON or bad UTF-8
+        return None
+    if not isinstance(saved, dict):
+        return None
+    kept = {k: v for k, v in saved.items() if k not in SIDECAR_DROPPED_FIELDS}
+    if len(kept) == len(saved):
+        return raw
+    return json.dumps(kept, indent=2).encode("utf-8")
+
+
+def _scrub_laptop_profile(root: Path) -> None:
+    """Remove the self-ID section from the profile.yml pack is about to read,
+    as every pipeline run and CLI-skill hand-out does (#227) — that is all it
+    takes, and the rest of the file stays as the person left it. Its one line
+    goes to stderr, since stdout may be the archive."""
+    # scrub_profile_yml_file takes the checkout and edits its config/profile.yml,
+    # which under root/career-ops is PROFILE_YML_SEED.
+    with contextlib.redirect_stdout(sys.stderr):
+        _batch_common.scrub_profile_yml_file(root / "career-ops")
+
+
+def _archive(members: list[tuple[str, bytes, int]]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for rel, src in files:
-            data = src.read_bytes()
+        for rel, data, mtime in members:
             # Built by hand rather than gettarinfo: a regular file at 0600 with
             # no owner, whatever the laptop's file was, so neither a link nor
             # the laptop's user name reaches the archive.
             info = tarfile.TarInfo(rel)
             info.size = len(data)
             info.mode = 0o600
-            info.mtime = int(src.stat().st_mtime)
+            info.mtime = mtime
             tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
@@ -483,7 +568,10 @@ def pack(root: Path, out: Path | None = None, stdout=None) -> int:
         print("pack writes a binary archive, so not to the terminal: redirect it "
               "(> seed.tgz) or name a file with --out.", file=sys.stderr)
         return 1
+    unreadable: list[str] = []
+    dropped = 0
     try:
+        _scrub_laptop_profile(root)
         files, skipped = _pack_sources(root)
         present = {rel for rel, _ in files}
         if not present & set(REQUIRED_SOURCES):
@@ -491,25 +579,73 @@ def pack(root: Path, out: Path | None = None, stdout=None) -> int:
                   f"{root}. Run setup on this machine first (the Setup wizard, or "
                   "node setup-profile.mjs).", file=sys.stderr)
             return 1
-        data = _archive(files)
+        members: list[tuple[str, bytes, int]] = []
+        for rel, src in files:
+            data = src.read_bytes()
+            if rel == PROFILE_YML_SEED and holds_self_id(data):
+                # The scrub could not remove it, and has said why above if it
+                # could tell.
+                print(f"Nothing packed: {rel} still holds the `voluntary_disclosures:` "
+                      "section (self-identification answers), which never leaves this "
+                      "machine (#227). Remove that section by hand, then pack again.",
+                      file=sys.stderr)
+                return 1
+            if rel == SIDECAR_SEED:
+                cleaned = sidecar_for_seed(data)
+                if cleaned is None:
+                    # Prefill only: a board without it loses nothing it could read.
+                    unreadable.append(rel)
+                    continue
+                if cleaned is not data:
+                    dropped = len(SIDECAR_DROPPED_FIELDS.intersection(json.loads(data)))
+                data = cleaned
+            members.append((rel, data, int(src.stat().st_mtime)))
+        archive = _archive(members)
         if out is not None:
-            _write_private(out, data)
+            _write_private(out, archive)
         else:
             sink = stdout if stdout is not None else sys.stdout.buffer
-            sink.write(data)
+            sink.write(archive)
             sink.flush()
     except OSError as exc:
         print(f"Could not pack: {exc}", file=sys.stderr)
         return 1
-    print(f"Packed {len(files)} files:", file=sys.stderr)
-    for rel, _ in files:
+    print(f"Packed {len(members)} files:", file=sys.stderr)
+    for rel, _, _ in members:
         print(f"  {rel}", file=sys.stderr)
+    if dropped:
+        print(f"Left out of {SIDECAR_SEED}: {dropped} saved answer(s) the wizard no longer "
+              "keeps (self-identification, consent toggles or credentials).", file=sys.stderr)
     missing = [rel for rel in REQUIRED_SOURCES if rel not in present]
     if missing:
         print(f"Not on this machine, so not packed: {', '.join(missing)}", file=sys.stderr)
     if skipped:
         print(f"Skipped, not regular files: {', '.join(skipped)}", file=sys.stderr)
+    if unreadable:
+        print(f"Skipped, not readable as the wizard's saved answers: {', '.join(unreadable)}",
+              file=sys.stderr)
     return 0
+
+
+def _board_problem(root: Path, rel: str, *, is_dir: bool) -> str | None:
+    """Why what is already on the board is in the way of writing `rel`, or None.
+    Asked before anything is written, because a file where a folder has to be,
+    or a folder where the file goes, fails only once writing has begun."""
+    parts = _parts(rel)
+    target = root.joinpath(*parts)
+    if not is_dir and os.path.isdir(target) and not os.path.islink(target):
+        return "a folder on this board is where this file goes"
+    folders = parts if is_dir else parts[:-1]
+    for i in range(1, len(folders) + 1):
+        if not _is_folder_or_absent(root.joinpath(*folders[:i])):
+            return f"{'/'.join(folders[:i])} on this board is not a folder"
+    return None
+
+
+def _is_folder_or_absent(path: Path) -> bool:
+    # isdir follows a link, as writing through it would; tarfile's filter
+    # below is what refuses a link that leads out of the checkout.
+    return not os.path.lexists(path) or os.path.isdir(path)
 
 
 def _member_problem(member: tarfile.TarInfo, root: Path) -> tuple[str | None, str]:
@@ -528,17 +664,65 @@ def _member_problem(member: tarfile.TarInfo, root: Path) -> tuple[str | None, st
     if member.isdir() and not _seed_allows_dir(path.parts):
         return "not a folder a seed writes into", rel
     if rel:
+        problem = _board_problem(root, rel, is_dir=member.isdir())
+        if problem:
+            return problem, rel
         # tarfile's own rules on top of ours. It also resolves what is already
         # on disk, so a folder here that is a link out of the checkout refuses
         # the archive now, before anything is written, not half-way through.
+        # Resolving can fail on its own account (a link loop, a name holding a
+        # NUL), and that is a refusal too, not a traceback.
         try:
             tarfile.data_filter(member.replace(name=rel, deep=False), str(root))
         except tarfile.FilterError as exc:
             return str(exc), rel
+        except OSError as exc:
+            return f"what is on this board there could not be checked ({exc.strerror or exc})", rel
+        except ValueError:
+            return "a name this board cannot use", rel
     return None, rel
 
 
-def _make_dirs(root: Path, target: Path) -> None:
+def _content_problem(rel: str, data: bytes) -> str | None:
+    """Why a seed file's contents may not be written, or None. pack never
+    produces either case (it scrubs and filters), so this is an older pack's
+    archive or one made by hand, and nothing on a board would ever remove what
+    it carried (#227)."""
+    if rel == PROFILE_YML_SEED and holds_self_id(data):
+        return ("holds the `voluntary_disclosures:` section (self-identification "
+                "answers), which a seed never writes (#227); pack again with this "
+                "version, which removes it")
+    if rel == SIDECAR_SEED:
+        cleaned = sidecar_for_seed(data)
+        if cleaned is None:
+            return "not readable as the wizard's saved answers (a JSON object)"
+        if cleaned is not data:
+            return ("holds saved answers the wizard no longer keeps (self-identification, "
+                    "consent toggles or credentials); pack again with this version, "
+                    "which leaves them out")
+    return None
+
+
+def _layout_problems(files: list[str], dirs: list[str]) -> list[str]:
+    """Members that cannot all exist at once: a path inside one the archive
+    also holds as a file, or a name that is both a file and a folder."""
+    file_set = set(files)
+    problems = []
+    for rel in [*files, *dict.fromkeys(dirs)]:
+        parts = _parts(rel)
+        for i in range(1, len(parts)):
+            outer = "/".join(parts[:i])
+            if outer in file_set:
+                problems.append(f"  {_printable(rel)}: inside {_printable(outer)}, which "
+                                "this archive also holds as a file")
+                break
+    for rel in dict.fromkeys(dirs):
+        if rel in file_set:
+            problems.append(f"  {_printable(rel)}: both a file and a folder in this archive")
+    return problems
+
+
+def _make_dirs(root: Path, target: Path, created: list[Path]) -> None:
     missing = []
     p = target
     while p != root and not os.path.lexists(p):
@@ -546,6 +730,55 @@ def _make_dirs(root: Path, target: Path) -> None:
         p = p.parent
     for d in reversed(missing):
         os.mkdir(d, 0o700)
+        created.append(d)
+
+
+def _discard(paths) -> None:
+    for p in paths:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def _stage(tar: tarfile.TarFile, root: Path, files: list[tuple[str, tarfile.TarInfo]],
+           dirs: list[str]) -> list[tuple[Path, str]]:
+    """Write every file to a temp file beside its target, owner-only from its
+    first byte (mkstemp: 0600, O_EXCL, never through a link), and flushed to
+    disk; [(temp, repo-relative name)]. Nothing of the board's is touched. On
+    any failure every temp and every folder made here is removed again, and
+    the error goes up."""
+    created: list[Path] = []
+    staged: list[tuple[Path, str]] = []
+    try:
+        for rel in dirs:
+            _make_dirs(root, root / rel, created)
+        for rel, member in files:
+            target = root / rel
+            _make_dirs(root, target.parent, created)
+            fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".seed",
+                                        dir=target.parent)
+            staged.append((Path(name), rel))
+            with os.fdopen(fd, "wb") as f:
+                src = tar.extractfile(member)
+                if src is None:
+                    raise tarfile.ExtractError(f"{rel} could not be read from the archive")
+                shutil.copyfileobj(src, f)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.utime(name, (member.mtime, member.mtime))
+            except (OSError, OverflowError, ValueError):
+                pass                    # tarfile ignores this too
+    except BaseException:
+        _discard(tmp for tmp, _ in staged)
+        for d in reversed(created):
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+        raise
+    return staged
 
 
 def seed(root: Path, *, replace: bool = False, stdin=None) -> int:
@@ -568,22 +801,34 @@ def seed(root: Path, *, replace: bool = False, stdin=None) -> int:
         dirs: list[str] = []
         problems: list[str] = []
         seen: set[str] = set()
-        # Every member is judged before anything is written: a seed lands whole
-        # or not at all.
+        # Every member, and what is already on the board in its way, is judged
+        # before anything is written; then every file is staged in a temp file
+        # beside its target before any target is replaced. So a refusal, or a
+        # failure while writing (a full disk, a quota), leaves the board as it
+        # was. Only the final renames, one per file, can stop part-way, and the
+        # message then names which landed.
         for member in members:
             problem, rel = _member_problem(member, root)
             if problem is None and member.isreg():
                 if rel in seen:
                     problem = "in the archive twice"
                 seen.add(rel)
+            if problem is None and member.isreg() and rel in (PROFILE_YML_SEED, SIDECAR_SEED):
+                try:
+                    data = tar.extractfile(member).read()
+                except unreadable:
+                    print(not_an_archive, file=sys.stderr)
+                    return 1
+                problem = _content_problem(rel, data)
             if problem:
                 problems.append(f"  {_printable(member.name)}: {problem}")
             elif member.isreg():
                 files.append((rel, member))
             elif rel:
                 dirs.append(rel)
+        problems += _layout_problems([rel for rel, _ in files], dirs)
         if problems:
-            print("Nothing was written: this archive holds things a seed never writes.\n"
+            print("Nothing was written: this archive cannot be seeded as it is.\n"
                   + "\n".join(problems), file=sys.stderr)
             return 1
         if not files:
@@ -596,19 +841,26 @@ def seed(root: Path, *, replace: bool = False, stdin=None) -> int:
                   + "\n".join(f"  {rel}" for rel in existing)
                   + "\nRun seed again with --replace to overwrite them.", file=sys.stderr)
             return 1
-        written: list[str] = []
         try:
-            for rel in dirs:
-                _make_dirs(root, root / rel)
-            for rel, member in files:
-                _make_dirs(root, (root / rel).parent)
-                tar.extract(member.replace(name=rel, mode=0o600, deep=False),
-                            path=root, filter="data")
-                written.append(rel)
-        except (OSError, tarfile.TarError) as exc:
-            print(f"Seeding stopped part-way ({exc}). Written before it stopped: "
-                  f"{', '.join(written) or 'nothing'}.", file=sys.stderr)
+            staged = _stage(tar, root, files, dirs)
+        except unreadable as exc:
+            print(f"Nothing was written: seeding failed before any of this board's files "
+                  f"was replaced ({exc}), and what it had staged was removed.",
+                  file=sys.stderr)
             return 1
+    written: list[str] = []
+    try:
+        for tmp, rel in staged:
+            os.replace(tmp, root / rel)
+            written.append(rel)
+    except OSError as exc:
+        _discard(tmp for tmp, _ in staged[len(written):])
+        left = [rel for _, rel in staged[len(written):]]
+        print(f"Seeding stopped part-way ({exc}). Every file had been staged whole, and "
+              f"these landed before it stopped: {', '.join(written) or 'none'}. Not "
+              f"written: {', '.join(left)}. Run the same seed again with --replace to "
+              "finish.", file=sys.stderr)
+        return 1
     print(f"Wrote {len(written)} files:")
     for rel in written:
         print(f"  {rel}")
@@ -634,8 +886,10 @@ def main(argv=None) -> int:
     c = command("check", "say which AI features this board can offer")
     c.add_argument("--json", action="store_true", help="print the readiness as JSON")
     c.add_argument("--strict", action="store_true",
-                   help="exit 1 when any feature is not ready")
-    p = command("pack", "write this clone's setup files as a gzip tar, to stdout")
+                   help="exit 1 when any feature is not ready, or ready only in part "
+                        "(paste only)")
+    p = command("pack", "write this clone's setup files as a gzip tar, to stdout "
+                        "(profile.yml's self-identification section is removed first)")
     p.add_argument("--out", type=Path, help="write the archive here instead")
     s = command("seed", "read a pack archive from stdin into this checkout")
     s.add_argument("--replace", action="store_true",

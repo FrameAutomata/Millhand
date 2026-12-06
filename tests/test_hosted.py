@@ -7,6 +7,7 @@ the least the real tool would, so the tests see exactly which commands a run
 starts and never touch the network. pack and seed run against tmp checkouts."""
 
 import ast
+import errno
 import hashlib
 import io
 import json
@@ -63,7 +64,7 @@ else:
 '''
 
 FAKE_NPM = r'''
-if os.environ.get("FAKE_NPM_FAIL"):
+if os.environ.get("FAKE_NPM_FAIL") or os.environ.get("FAKE_NPM_FAIL_IN") == os.getcwd():
     sys.exit("npm ERR! the fake install failed")
 (Path.cwd() / "node_modules").mkdir(exist_ok=True)
 '''
@@ -133,6 +134,7 @@ def board(tmp_path, monkeypatch):
     monkeypatch.delenv("CAREER_OPS_PATH", raising=False)
     monkeypatch.delenv("FAKE_GIT_REFUSE", raising=False)
     monkeypatch.delenv("FAKE_NPM_FAIL", raising=False)
+    monkeypatch.delenv("FAKE_NPM_FAIL_IN", raising=False)
     # Credentials the board's process may hold, none of which a git or npm
     # subprocess is handed.
     monkeypatch.setenv("GH_TOKEN", "ghp_not_for_npm")
@@ -253,8 +255,28 @@ class TestProvision:
         monkeypatch.setenv("FAKE_NPM_FAIL", "1")
         assert hosted.provision(board.root) == 1
         assert "npm ERR! the fake install failed" in capsys.readouterr().err
-        # The checkout finished, so it is recorded; the install did not.
+        # The checkout finished, so it is recorded; the installs did not.
         assert board.state == {"commit": PIN_A}
+
+    def test_a_failed_root_install_still_installs_career_ops(self, board, monkeypatch, capsys):
+        """The root's packages serve setup-profile.mjs alone; career-ops' are
+        what every merge, and so Add-Job, needs. One failing must not cost the
+        board the other, or leave career-ops' packages named as the gap."""
+        monkeypatch.setenv("FAKE_NPM_FAIL_IN", str(board.root))
+        assert hosted.provision(board.root) == 1
+        assert [(c[1][0], c[2]) for c in board.calls() if c[0] == "npm"] == [
+            ("ci", board.root), ("install", board.co)]
+        assert "`npm ci (root)` failed" in capsys.readouterr().err
+        assert (board.co / "node_modules").is_dir()
+        assert board.state == {"commit": PIN_A,
+                               "career_ops_package_sha256": _sha(board.co / "package.json")}
+
+    def test_a_missing_root_lockfile_still_installs_career_ops(self, board, capsys):
+        (board.root / "package-lock.json").unlink()
+        assert hosted.provision(board.root) == 1
+        assert [c[1][0] for c in board.calls() if c[0] == "npm"] == ["install"]
+        assert "package-lock.json is missing" in capsys.readouterr().err
+        assert "career_ops_package_sha256" in board.state
 
     @pytest.mark.parametrize("ref", [
         _ref_text(url="http://example.invalid/career-ops"),
@@ -373,6 +395,52 @@ class TestCheck:
         monkeypatch.setitem(sys.modules, "pipeline.app.features", None)
         assert hosted.check(tmp_path) == 1
         assert "features.py would not load" in capsys.readouterr().err
+
+    PASTE_ONLY = {"add_job": {"available": True, "missing": ["requests"], "who": "admin",
+                              "message": "", "paste_only": True}}
+
+    def test_paste_only_says_the_board_cannot_open_links(self, features, tmp_path, capsys):
+        """The person's page says links cannot be opened, and the remedy is the
+        admin's: a bare "ready" told the admin nothing was wrong."""
+        features.result = self.PASTE_ONLY
+        assert hosted.check(tmp_path) == 0
+        out = capsys.readouterr().out.strip()
+        assert out.startswith("add_job: ready, paste only — ")
+        assert "cannot open links" in out and "missing: requests" in out
+
+    def test_strict_counts_paste_only_as_not_ready(self, features, tmp_path):
+        features.result = self.PASTE_ONLY
+        assert hosted.check(tmp_path, strict=True) == 1
+
+    def test_any_other_gap_on_a_ready_feature_is_named(self, features, tmp_path, capsys):
+        features.result = {"add_job": {"available": True, "missing": ["node"],
+                                       "who": "admin", "message": "", "paste_only": False}}
+        assert hosted.check(tmp_path, strict=True) == 1
+        assert capsys.readouterr().out.strip() == "add_job: ready, with gaps (missing: node)"
+
+
+def test_check_reads_the_boards_dotenv(tmp_path, monkeypatch, capsys):
+    """The server loads .env at import, provider keys included, so a key only
+    the board's .env holds is one the page is ready with — and check, reading
+    the real features module, must say so rather than "no AI provider"."""
+    pytest.importorskip("dotenv")
+    from pipeline import batch_evaluate
+    from pipeline.app import features
+    # setenv first so the teardown restores "unset", undoing what load_dotenv
+    # puts in os.environ; then gone, so only the .env can supply it.
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    monkeypatch.delenv("GEMINI_API_KEY")
+    monkeypatch.delenv("CAREER_OPS_PATH", raising=False)
+    monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda provider: None)
+    monkeypatch.setattr(features, "_importable", lambda module: True)
+    monkeypatch.setattr(features.shutil, "which",
+                        lambda name, *a, **k: f"/usr/bin/{name}" if name == "node" else None)
+    co = tmp_path / "career-ops"
+    _plant(co, {"cv.md": b"# Pat Doe", "merge-tracker.mjs": b"// stand-in"})
+    (co / "node_modules").mkdir()
+    (tmp_path / ".env").write_text("GEMINI_API_KEY=from-dotenv\n", encoding="utf-8")
+    assert hosted.check(tmp_path, strict=True) == 0
+    assert capsys.readouterr().out.strip() == "add_job: ready"
 
 
 # ── pack and seed ────────────────────────────────────────────────────────────
@@ -524,6 +592,99 @@ class TestPack:
         assert "--out" in capsys.readouterr().err
 
 
+# ── Self-identification answers never travel (#227) ──────────────────────────
+
+WITH_SELF_ID = (b"candidate:\n  full_name: Jane Doe\n"
+                b"voluntary_disclosures:\n  gender: Female\n  veteran: No\n"
+                b"narrative:\n  headline: Patient access lead\n")
+WITHOUT_SELF_ID = (b"candidate:\n  full_name: Jane Doe\n"
+                   b"narrative:\n  headline: Patient access lead\n")
+SIDECAR_WITH_SELF_ID = {"name": "Jane", "results_wanted": 50, "eeo_gender": "Female",
+                        "eeo_race": "X", "share_answers": True, "api_key": "sk-x"}
+
+
+def _packed(data: bytes, rel: str) -> bytes:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        return tar.extractfile(rel).read()
+
+
+class TestPackLeavesSelfIdBehind:
+    """Since #227 the answers do not reach career-ops/ at all, and on a board
+    nothing would ever remove them: no pipeline run starts there to scrub
+    profile.yml, and nothing opens the wizard to clean its saved answers."""
+
+    def test_profile_yml_is_scrubbed_before_it_is_packed(self, laptop, capsys):
+        profile = laptop / hosted.PROFILE_YML_SEED
+        profile.write_bytes(WITH_SELF_ID)
+        data = _pack(laptop)
+        assert _packed(data, hosted.PROFILE_YML_SEED) == WITHOUT_SELF_ID
+        # The laptop's own file too, as every pipeline run there scrubs it.
+        assert profile.read_bytes() == WITHOUT_SELF_ID
+        out, err = capsys.readouterr()
+        # The scrub's line is on stderr: stdout may be the archive.
+        assert out == "" and "voluntary_disclosures" in err
+        assert "Female" not in err
+
+    def test_a_commented_out_section_goes_too(self, laptop):
+        (laptop / hosted.PROFILE_YML_SEED).write_bytes(
+            b"candidate:\n  full_name: Jane Doe\n# voluntary_disclosures:\n#   gender: Female\n")
+        assert b"Female" not in _packed(_pack(laptop), hosted.PROFILE_YML_SEED)
+
+    def test_the_scrub_keeps_the_archive_off_stdout_from_the_command_line(self, laptop,
+                                                                           capsysbinary):
+        (laptop / hosted.PROFILE_YML_SEED).write_bytes(WITH_SELF_ID)
+        assert hosted.main(["pack", "--root", str(laptop)]) == 0
+        out = capsysbinary.readouterr().out
+        assert _packed(out, hosted.PROFILE_YML_SEED) == WITHOUT_SELF_ID
+
+    def test_a_section_the_scrub_cannot_remove_stops_the_pack(self, laptop, tmp_path, capsys):
+        """Not UTF-8, so the scrub will not rewrite it and says to remove the
+        section by hand. Packing it anyway would carry the answers off."""
+        (laptop / hosted.PROFILE_YML_SEED).write_bytes(
+            b"candidate:\n  full_name: Ren\xe9e\nvoluntary_disclosures:\n  gender: Female\n")
+        sink = io.BytesIO()
+        assert hosted.pack(laptop, stdout=sink) == 1
+        assert sink.getvalue() == b""
+        out = tmp_path / "seed.tgz"
+        assert hosted.pack(laptop, out=out) == 1
+        assert not out.exists()
+        err = capsys.readouterr().err
+        assert "Nothing packed" in err and "by hand" in err
+        assert "Female" not in err
+
+    def test_the_wizards_saved_answers_travel_without_them(self, laptop, capsys):
+        sidecar = laptop / hosted.SIDECAR_SEED
+        original = json.dumps(SIDECAR_WITH_SELF_ID).encode()
+        sidecar.write_bytes(original)
+        assert json.loads(_packed(_pack(laptop), hosted.SIDECAR_SEED)) == {
+            "name": "Jane", "results_wanted": 50}
+        # The laptop's sidecar is the wizard's to clean, on its next read.
+        assert sidecar.read_bytes() == original
+        err = capsys.readouterr().err
+        assert f"Left out of {hosted.SIDECAR_SEED}: 4 " in err
+        assert "Female" not in err and "sk-x" not in err
+
+    def test_a_sidecar_holding_none_of_them_travels_byte_for_byte(self, laptop):
+        assert _packed(_pack(laptop), hosted.SIDECAR_SEED) == LAPTOP_FILES[hosted.SIDECAR_SEED]
+
+    @pytest.mark.parametrize("raw", [b"{not json, eeo_gender: Female", b'["Female"]',
+                                     b'{"name": "Ren\xe9e"}'], ids=["bad-json", "a-list", "latin-1"])
+    def test_an_unreadable_sidecar_is_left_behind_and_named(self, laptop, raw, capsys):
+        (laptop / hosted.SIDECAR_SEED).write_bytes(raw)
+        names = {m.name for m in _members(_pack(laptop))}
+        assert names == set(LAPTOP_FILES) - {hosted.SIDECAR_SEED}
+        assert (f"not readable as the wizard's saved answers: {hosted.SIDECAR_SEED}"
+                in capsys.readouterr().err)
+
+    def test_what_pack_makes_of_them_seeds(self, laptop, new_board):
+        (laptop / hosted.PROFILE_YML_SEED).write_bytes(WITH_SELF_ID)
+        (laptop / hosted.SIDECAR_SEED).write_bytes(json.dumps(SIDECAR_WITH_SELF_ID).encode())
+        assert hosted.seed(new_board, stdin=io.BytesIO(_pack(laptop))) == 0
+        assert (new_board / hosted.PROFILE_YML_SEED).read_bytes() == WITHOUT_SELF_ID
+        assert json.loads((new_board / hosted.SIDECAR_SEED).read_bytes()) == {
+            "name": "Jane", "results_wanted": 50}
+
+
 class TestSeed:
     def test_round_trip(self, laptop, new_board, capsys):
         assert hosted.seed(new_board, stdin=io.BytesIO(_pack(laptop))) == 0
@@ -617,6 +778,192 @@ class TestSeed:
         assert hosted.seed(new_board, stdin=io.BytesIO(_archive([("resumes", "dir")]))) == 1
         assert "holds no files" in capsys.readouterr().err
 
+    # A seed lands whole or not at all.
+
+    BOARD_OWN = {"career-ops/cv.md": b"the board's own CV, which is precious\n",
+                 "config/search.yml": b"searches: [board]\n"}
+
+    def test_a_write_that_fails_part_way_leaves_the_board_as_it_was(
+            self, laptop, new_board, monkeypatch, capsys):
+        """A full disk on the CV, after files before it in the archive were
+        written: with --replace the board's own CV used to be truncated in
+        place and the message named only what had finished."""
+        _plant(new_board, self.BOARD_OWN)
+        data = _pack(laptop)
+        before = sorted(p.relative_to(new_board).as_posix() for p in new_board.rglob("*"))
+        real = shutil.copyfileobj
+
+        def full_disk(src, dst, *args, **kwargs):
+            if src.name == "career-ops/cv.md":     # the member being copied
+                dst.write(src.read(5))
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(src, dst, *args, **kwargs)
+        monkeypatch.setattr(hosted.shutil, "copyfileobj", full_disk)
+        assert hosted.seed(new_board, replace=True, stdin=io.BytesIO(data)) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and "No space left" in err
+        # Every file as it was, and no temp file or new folder left behind.
+        assert _tree(new_board) == self.BOARD_OWN
+        assert sorted(p.relative_to(new_board).as_posix()
+                      for p in new_board.rglob("*")) == before
+
+    def test_a_failed_seed_on_a_fresh_board_can_simply_be_run_again(
+            self, laptop, new_board, monkeypatch, capsys):
+        """Its partial output used to stay, unnamed, and the rerun was refused
+        with that output listed as the board's own files."""
+        data = _pack(laptop)
+        real = shutil.copyfileobj
+        calls = []
+
+        def full_disk(src, dst, *args, **kwargs):
+            calls.append(src.name)
+            if len(calls) == 3:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(src, dst, *args, **kwargs)
+        monkeypatch.setattr(hosted.shutil, "copyfileobj", full_disk)
+        assert hosted.seed(new_board, stdin=io.BytesIO(data)) == 1
+        assert list(new_board.iterdir()) == []
+        monkeypatch.setattr(hosted.shutil, "copyfileobj", real)
+        assert hosted.seed(new_board, stdin=io.BytesIO(data)) == 0
+        assert _tree(new_board) == LAPTOP_FILES
+
+    @needs_posix
+    def test_a_real_file_size_limit_leaves_the_board_as_it_was(self, new_board, tmp_path):
+        """The kernel's own refusal, whatever writes the files: RLIMIT_FSIZE
+        stands in for a full disk or a quota, in a child so the limit stays
+        there."""
+        pytest.importorskip("resource")
+        _plant(new_board, self.BOARD_OWN)
+        archive = tmp_path / "seed.tgz"
+        archive.write_bytes(_archive([("config/search.yml", b"searches: [new]\n"),
+                                      ("career-ops/cv.md", b"x" * 200_000)]))
+        probe = ("import io, resource, signal, sys\n"
+                 "from pathlib import Path\n"
+                 "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                 "from pipeline import hosted\n"
+                 "data = Path(sys.argv[2]).read_bytes()\n"
+                 "hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]\n"
+                 "limit = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)\n"
+                 "resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))\n"
+                 "sys.exit(hosted.seed(Path(sys.argv[1]), replace=True, "
+                 "stdin=io.BytesIO(data)))\n")
+        res = subprocess.run([sys.executable, "-B", "-c", probe, str(new_board), str(archive)],
+                             cwd=ROOT, capture_output=True, text=True)
+        assert res.returncode == 1, res.stderr
+        assert "Nothing was written" in res.stderr
+        assert _tree(new_board) == self.BOARD_OWN
+
+    def test_a_rename_that_fails_names_exactly_what_landed(
+            self, laptop, new_board, monkeypatch, capsys):
+        data = _pack(laptop)
+        real = os.replace
+        landed = []
+
+        def flaky(src, dst):
+            if len(landed) == 2:
+                raise OSError(errno.EIO, "Input/output error")
+            landed.append(Path(dst).relative_to(new_board).as_posix())
+            return real(src, dst)
+        monkeypatch.setattr(hosted.os, "replace", flaky)
+        assert hosted.seed(new_board, stdin=io.BytesIO(data)) == 1
+        monkeypatch.setattr(hosted.os, "replace", real)
+        err = capsys.readouterr().err
+        rest = sorted(set(LAPTOP_FILES) - set(landed))
+        assert f"before it stopped: {', '.join(landed)}." in err
+        assert f"Not written: {', '.join(rest)}." in err
+        # What landed is whole, and nothing staged for the rest is left over.
+        assert _tree(new_board) == {rel: LAPTOP_FILES[rel] for rel in landed}
+
+    @needs_posix
+    def test_replace_replaces_a_link_rather_than_writing_through_it(self, new_board):
+        _plant(new_board, self.BOARD_OWN)
+        search = new_board / "config" / "search.yml"
+        search.unlink()
+        search.symlink_to(Path("..") / "career-ops" / "cv.md")
+        data = _archive([("config/search.yml", b"searches: [new]\n")])
+        assert hosted.seed(new_board, replace=True, stdin=io.BytesIO(data)) == 0
+        assert not search.is_symlink() and search.read_bytes() == b"searches: [new]\n"
+        assert (new_board / "career-ops" / "cv.md").read_bytes() == self.BOARD_OWN["career-ops/cv.md"]
+
+    @pytest.mark.parametrize("members", [
+        [("resumes/resume.txt", b"Jane\n"), ("resumes/x", "dir"), ("resumes/x", b"a file")],
+        [("resumes/resume.txt", b"Jane\n"), ("resumes/x", b"a file"), ("resumes/x/y", b"inside")],
+        [("resumes/resume.txt", b"Jane\n"), ("resumes/x/y", b"inside"), ("resumes/x", b"a file")],
+    ], ids=["file-and-folder", "file-then-inside", "inside-then-file"])
+    def test_members_that_cannot_all_exist_are_refused(self, new_board, members, capsys):
+        assert hosted.seed(new_board, stdin=io.BytesIO(_archive(members))) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and "resumes/x" in err
+        assert list(new_board.iterdir()) == []
+
+    def test_a_folder_on_the_board_where_a_file_goes_refuses_before_writing(
+            self, new_board, capsys):
+        (new_board / "career-ops" / "cv.md").mkdir(parents=True)
+        _plant(new_board, {"config/search.yml": b"searches: [board]\n"})
+        data = _archive([("config/search.yml", b"searches: [new]\n"),
+                         ("career-ops/cv.md", b"# CV\n")])
+        assert hosted.seed(new_board, replace=True, stdin=io.BytesIO(data)) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and "a folder on this board" in err
+        assert (new_board / "config" / "search.yml").read_bytes() == b"searches: [board]\n"
+
+    @pytest.mark.parametrize("members", [
+        [("config/search.yml", b"searches: []\n"), ("resumes/resume.txt", b"Jane\n")],
+        [("config/search.yml", b"searches: []\n"), ("resumes", "dir")],
+        [("config/search.yml", b"searches: []\n"), ("resumes/old", "dir")],
+    ], ids=["file-inside", "the-folder", "a-folder-inside"])
+    def test_a_file_on_the_board_where_a_folder_goes_is_a_sentence(
+            self, new_board, members, capsys):
+        """It used to escape as NotADirectoryError from tarfile's filter."""
+        _plant(new_board, {"resumes": b"not a folder\n"})
+        assert hosted.seed(new_board, stdin=io.BytesIO(_archive(members))) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and "resumes on this board is not a folder" in err
+        assert not (new_board / "config").exists()
+
+    def test_a_name_holding_a_nul_is_a_sentence(self, new_board, capsys):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+            info = tarfile.TarInfo("resumes/placeholder")
+            info.pax_headers = {"path": "resumes/a\x00b"}
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        assert hosted.seed(new_board, stdin=io.BytesIO(buf.getvalue())) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and "cannot use" in err
+        assert list(new_board.iterdir()) == []
+
+    @pytest.mark.parametrize("profile", [
+        WITH_SELF_ID,
+        b"candidate: {}\n# voluntary_disclosures:\n#   gender: Female\n",
+        WITH_SELF_ID.decode().encode("utf-16"),
+    ], ids=["section", "commented-out", "utf-16"])
+    def test_an_archive_carrying_self_id_answers_is_refused(self, new_board, profile, capsys):
+        """An older pack's archive, or one made by hand: on the board nothing
+        would ever remove them (#227)."""
+        data = _archive([("resumes/resume.txt", b"Jane\n"), (hosted.PROFILE_YML_SEED, profile)])
+        assert hosted.seed(new_board, stdin=io.BytesIO(data)) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and "#227" in err and "pack again" in err
+        assert "Female" not in err
+        assert list(new_board.iterdir()) == []
+
+    @pytest.mark.parametrize("sidecar", [
+        b'{"name": "Jane", "eeo_gender": "Female"}',
+        b'{"name": "Jane", "save_answers": true}',
+        b'{"name": "Jane", "api_key": "sk-x"}',
+        b"not json",
+        b'["a list"]',
+    ], ids=["self-id", "consent", "a-credential", "bad-json", "a-list"])
+    def test_a_sidecar_holding_what_the_wizard_never_keeps_is_refused(
+            self, new_board, sidecar, capsys):
+        data = _archive([("resumes/resume.txt", b"Jane\n"), (hosted.SIDECAR_SEED, sidecar)])
+        assert hosted.seed(new_board, stdin=io.BytesIO(data)) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and hosted.SIDECAR_SEED in err
+        assert "Female" not in err and "sk-x" not in err
+        assert list(new_board.iterdir()) == []
+
 
 def _archive(members: list[tuple[str, object]]) -> bytes:
     """A gzip tar from (name, content) pairs: bytes for a regular file, "dir",
@@ -676,7 +1023,25 @@ class TestSeedListMirrors:
         strings = sorted((n.lineno, n.col_offset, n.value) for n in ast.walk(value)
                          if isinstance(n, ast.Constant) and isinstance(n.value, str))
         assert len(strings) == 2, ast.unparse(value)
-        assert "/".join(s for *_, s in strings) in hosted.SEED_FILES
+        assert "/".join(s for *_, s in strings) == hosted.SIDECAR_SEED
+        assert hosted.SIDECAR_SEED in hosted.SEED_FILES
+
+    def test_profile_yml_is_the_one_the_cloud_gets(self):
+        secret_files = ast.literal_eval(_assigned_literal("app/onboard.py", "SECRET_FILES"))
+        assert hosted.PROFILE_YML_SEED == secret_files["PROFILE_YML_B64"]
+        assert hosted.PROFILE_YML_SEED in hosted.SEED_FILES
+
+    def test_the_sidecar_leaves_out_what_onboard_leaves_out(self):
+        """save_sidecar drops SECRET_FORM_FIELDS | RETIRED_FORM_FIELDS, and
+        load_sidecar the second set: a field added to either must not reach a
+        board through a sidecar saved before the wizard knew to drop it."""
+        def frozen(name):
+            value = _assigned_literal("app/onboard.py", name)
+            assert (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                    and value.func.id == "frozenset" and len(value.args) == 1), ast.unparse(value)
+            return frozenset(ast.literal_eval(value.args[0]))
+        assert hosted.SIDECAR_DROPPED_FIELDS == (frozen("SECRET_FORM_FIELDS")
+                                                 | frozen("RETIRED_FORM_FIELDS"))
 
     @pytest.mark.parametrize("name", ["HANDOFF_PROFILE", "HANDOFF_PROFILE_SEED_MARK"])
     def test_the_handoff_files_are_the_ones_handoff_names(self, name):

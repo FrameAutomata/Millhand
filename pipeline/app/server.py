@@ -38,7 +38,7 @@ _NOT_FROM_DOTENV = (UI_REMOTE_OWNER_ENV,)
 _PRESENT_BEFORE_DOTENV = frozenset(n for n in _NOT_FROM_DOTENV if n in os.environ)
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -503,20 +503,22 @@ def _caller_kind(request) -> str:
 
 
 def _peer_refusal(method: str, path: str) -> str:
-    """The 403 detail for a request the peer rule refused. The LAN half is
-    built from _LAN_MUTABLE, so it cannot contradict the set; under owner mode
-    one plain sentence follows, because the reader is then a signed-in person
-    rather than whoever started the server."""
+    """The 403 detail for a request the peer rule refused. Under owner mode it
+    is one plain sentence, because the reader is then a signed-in person, and
+    nothing about loopback or the port is true there: owner mode refuses to
+    start beside loopback trust, so no peer is the admin and the port refuses
+    exactly as the proxy does. Otherwise the reader is whoever started the
+    server, and the LAN half is built from _LAN_MUTABLE, so it cannot
+    contradict the set."""
+    if _remote_owner():
+        if (method, path) in _OWNER_MUTABLE:
+            return ("Only this board's owner can do that, and this sign-in isn't "
+                    "theirs. If it should be, ask whoever runs this server.")
+        return "That isn't available on the hosted board."
     allowed = ", ".join(sorted(_LAN_MUTABLE))
-    detail = (f"{path} is loopback-only. From the LAN this UI allows: {allowed}. "
-              "(If you are on the server itself, use the port directly rather than "
-              "the proxy.)")
-    if not _remote_owner():
-        return detail
-    if (method, path) in _OWNER_MUTABLE:
-        return (detail + " Only this board's owner can do that, and this sign-in "
-                "isn't theirs. If it should be, ask whoever runs this server.")
-    return detail + " This isn't available on the hosted board."
+    return (f"{path} is loopback-only. From the LAN this UI allows: {allowed}. "
+            "(If you are on the server itself, use the port directly rather than "
+            "the proxy.)")
 
 
 try:
@@ -593,6 +595,16 @@ async def _security_headers(request, call_next):
     for name, value in _SECURITY_HEADERS.items():
         response.headers[name] = value
     return response
+
+
+# A route that raises never reaches the middleware above on its way out:
+# Starlette places every app middleware inside ServerErrorMiddleware, which
+# sends the 500 itself, from this handler. So the headers are set here too, or
+# the one response nothing planned for would be the one without them.
+@app.exception_handler(Exception)
+async def _server_error(request, exc):
+    return PlainTextResponse("Internal Server Error", status_code=500,
+                             headers=_SECURITY_HEADERS)
 
 
 if _lan_enabled():
@@ -851,6 +863,12 @@ def run_local(req: LocalRunRequest) -> JSONResponse:
         raise HTTPException(status_code=409,
                             detail="A work-order build is in progress. Wait for it to "
                                    "finish — the pipeline run would rewrite the tracker under it.")
+    # And an Add-Job: both mint report and tracker numbers from disk, and the
+    # one in flight has minted its own before its report exists to be counted
+    # — the mirror of _add_job_preflight's _refuse_during_local_run.
+    with _add_job_lock:
+        if _add_job_running is not None:
+            raise HTTPException(status_code=409, detail=_SYNC_DURING_ADD_JOB)
     try:
         state = local_run.start({"passes": req.passes, "evaluate": req.evaluate})
     except RuntimeError as e:
@@ -1209,10 +1227,16 @@ def run_skill(req: SkillRequest) -> JSONResponse:
             )
         provider = skills.detect_provider()
         if provider is None:
+            # detect_provider also says None for a key whose SDK is missing,
+            # and telling that person to set a key they have sends them the
+            # wrong way: features words the SDK case, as Add-Job's refusal does.
+            sdk = [g for g in features.provider_gaps(hosted=False)
+                   if g.code == features.PROVIDER_SDK]
             raise HTTPException(
                 status_code=400,
-                detail="No LLM API key configured. Set one (e.g. GEMINI_API_KEY) "
-                       "or use the CLI path.",
+                detail=(f"{sdk[0].message.rstrip('.')}, or use the CLI path." if sdk else
+                        "No LLM API key configured. Set one (e.g. GEMINI_API_KEY) "
+                        "or use the CLI path."),
             )
         # The report (resolved above) is the JD signal.
         role_context = report_file.read_text(encoding="utf-8") if report_file else \
@@ -2126,6 +2150,12 @@ _GAP_STATUS = {features.CANDIDATE_PROFILE: 409}
 _JD_UNREADABLE = "Couldn't read that page. Paste the job description and try again."
 _JD_THROTTLED = ("The job site wouldn't let the server read that page. Paste the job "
                  "description into the box and try again.")
+# A hosted owner's paste that cannot be a description (_add_job_preflight).
+_PASTE_TOO_SHORT = ("That's too short to be the job description — paste the posting's "
+                    "full text.")
+_PASTE_IS_A_LINK = ("That's a link, not the job description — paste the posting's "
+                    "full text.")
+_BARE_LINK_RE = re.compile(r"(?:https?://|www\.)\S*", re.IGNORECASE)
 
 # What a hosted owner is told when the evaluation itself fails. Its own text
 # (an SDK error, a stack's last line) is for whoever runs the server, so it goes
@@ -2187,11 +2217,15 @@ class _JdUnreadable(Exception):
     """The posting could not be read well enough to evaluate. `sentence` is what
     a hosted owner is told; `why` is the short reason a local note quotes;
     `text` is whatever description did come back, which a local evaluation
-    uses; `status` is the HTTP status a refusal carries."""
+    uses; `status` is the HTTP status a refusal carries; `closed` is why the
+    posting looks closed, said for a person, when that is what went wrong —
+    then `text` may be the whole description."""
 
-    def __init__(self, sentence: str, why: str, text: str = "", status: int = 502):
+    def __init__(self, sentence: str, why: str, text: str = "", status: int = 502,
+                 closed: str = ""):
         super().__init__(sentence)
         self.sentence, self.why, self.text, self.status = sentence, why, text, status
+        self.closed = closed
 
 
 def _closed_because(reason: str) -> str:
@@ -2207,7 +2241,55 @@ def _closed_because(reason: str) -> str:
     return reason
 
 
-def _fetch_jd(url: str, *, public_only: bool = False, timeout: int = 20) -> str:
+# How long reading a posting may take in all, which requests' own `timeout` is
+# not: that bounds each connect and each read, so a page that sends a byte
+# every few seconds, or a link to a large file, keeps the fetch going for as
+# long as the far end likes — while the evaluation holds the slot above, so
+# every Add-Job, Refresh and Push is refused until a restart. Well above what a
+# real posting takes, which is a few seconds. Read at call time, so a test can
+# shorten it.
+_JD_FETCH_DEADLINE = 45.0
+_JD_TOO_SLOW = ("That page took too long to load. Paste the job description and try "
+                "again.")
+
+
+def _fetch_by_deadline(fetch_url: str, *, timeout: int, public_only: bool,
+                       deadline: float):
+    """fetch_and_classify's answer for `fetch_url`, or None when it has not come
+    back within `deadline` seconds. Its exceptions are raised here, as a direct
+    call would raise them.
+
+    The fetch runs in a thread of its own, and one that misses the deadline is
+    abandoned rather than stopped: nothing outside fetch_and_classify can reach
+    its socket. It ends when the far end stops sending or a read times out, and
+    its answer is dropped; a daemon thread, so it never holds the process
+    open. An owner's fetch (`public_only`) bounds itself as well — screen's
+    `_PUBLIC_FETCH_SECONDS` for the whole chain, then an abort, and a body cap
+    — so on a hosted board an abandoned thread ends soon after; the
+    unguarded local fetch has no such bound, and reads until the far end
+    stops."""
+    answer: dict = {}
+    finished = threading.Event()
+
+    def fetch():
+        try:
+            answer["value"] = fetch_and_classify(fetch_url, timeout=timeout,
+                                                 public_only=public_only)
+        except BaseException as exc:  # handed to the caller, which sorts them
+            answer["error"] = exc
+        finally:
+            finished.set()
+
+    threading.Thread(target=fetch, name="add-job-fetch", daemon=True).start()
+    if not finished.wait(deadline):
+        return None
+    if "error" in answer:
+        raise answer["error"]
+    return answer["value"]
+
+
+def _fetch_jd(url: str, *, public_only: bool = False, timeout: int = 20,
+              deadline: float | None = None) -> str:
     """The job description behind `url`, or _JdUnreadable saying why there is
     none worth evaluating.
 
@@ -2216,21 +2298,28 @@ def _fetch_jd(url: str, *, public_only: bool = False, timeout: int = 20) -> str:
     redirects included, so a link cannot be a way to read the household's own
     services. This used to swallow every failure into "", a missing `requests`
     included, and the evaluation then scored the job from its link alone with
-    nothing anywhere saying so."""
+    nothing anywhere saying so. `deadline` bounds the whole fetch
+    (_JD_FETCH_DEADLINE by default)."""
     fetch_url = linkedin_guest_jd_url(url) or url
+    deadline = _JD_FETCH_DEADLINE if deadline is None else deadline
     try:
-        result, reason, body = fetch_and_classify(fetch_url, timeout=timeout,
-                                                  public_only=public_only)
+        fetched = _fetch_by_deadline(fetch_url, timeout=timeout, public_only=public_only,
+                                     deadline=deadline)
     except net_guard.BlockedURL as exc:
         raise _JdUnreadable(exc.reason, exc.reason, status=400) from None
     except ImportError:
         raise _JdUnreadable(features.NO_LINKS, "the requests package isn't installed") from None
     except Exception as exc:
         raise _JdUnreadable(_JD_UNREADABLE, f"{type(exc).__name__}: {exc}") from None
+    if fetched is None:
+        raise _JdUnreadable(_JD_TOO_SLOW, f"the page took more than {deadline:g} s to load",
+                            status=504)
+    result, reason, body = fetched
     text = extract_description(body)
     if result == "expired":
-        raise _JdUnreadable(f"This posting looks closed ({_closed_because(reason)}).",
-                            f"the posting looks closed: {reason}", text)
+        closed = _closed_because(reason)
+        raise _JdUnreadable(f"This posting looks closed ({closed}).",
+                            f"the posting looks closed: {closed}", text, closed=closed)
     if result == "throttled":
         raise _JdUnreadable(_JD_THROTTLED, f"the site wouldn't serve it: {reason}", text)
     # screen's own floor for a page worth judging: a real description is longer,
@@ -2274,11 +2363,21 @@ class _AddJobPlan(NamedTuple):
     owner: bool
 
 
+# A fragment that can carry a job id. Fragment-routed career sites keep it
+# there — BrassRing's `…/Home?partnerid=…#jobDetails=1474445_5313`, Bullhorn's
+# `https://jobs.<agency>.com/#/jobs/12345` — so dropping every fragment read
+# two of their jobs as one, and refused the second as already on the board
+# with no way past it. A fragment with none of these is an in-page anchor
+# (`#app`, `#top`) and is dropped. The asymmetry is the point: keeping one
+# fragment too many costs a second evaluation, dropping one too many hides a job.
+_POSTING_FRAGMENT_RE = re.compile(r"[/=\d]")
+
+
 def _posting_key(url: str) -> str:
     """One key per posting however its link is spelled: a LinkedIn job by its id
     (the guest URL is built from nothing else), an Indeed one by its job key,
-    anything else by the URL without case in its host, its fragment or a
-    trailing slash."""
+    anything else by the URL without case in its host, a trailing slash or an
+    in-page anchor (_POSTING_FRAGMENT_RE says which fragments are kept)."""
     url = (url or "").strip()
     guest = linkedin_guest_jd_url(url)
     if guest:
@@ -2290,8 +2389,9 @@ def _posting_key(url: str) -> str:
         p = urllib.parse.urlsplit(url)
     except ValueError:
         return url
+    fragment = p.fragment if _POSTING_FRAGMENT_RE.search(p.fragment) else ""
     return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(),
-                                    p.path.rstrip("/"), p.query, ""))
+                                    p.path.rstrip("/"), p.query, fragment))
 
 
 def _row_with_posting(url: str) -> dict | None:
@@ -2332,6 +2432,15 @@ def _add_job_preflight(req: AddJobRequest, request: Request) -> _AddJobPlan:
     jd_text = req.jd_text.strip()[:_MAX_DESCRIPTION_CHARS]
     if owner and not jd_text and any(g.code == features.REQUESTS for g in gaps):
         raise HTTPException(status_code=400, detail=features.NO_LINKS)
+    # The fetch's own floor, held to a paste too: an owner is never evaluated
+    # blind, and the likeliest wrong paste is the link again, which scored
+    # from nothing looks like a real score. A link is refused at any length,
+    # since a tracking-laden one can outrun the floor.
+    if owner and jd_text:
+        if _BARE_LINK_RE.fullmatch(jd_text):
+            raise HTTPException(status_code=400, detail=_PASTE_IS_A_LINK)
+        if len(jd_text) < _MIN_CONTENT_CHARS:
+            raise HTTPException(status_code=400, detail=_PASTE_TOO_SHORT)
     if owner:
         row = _row_with_posting(url)
         if row:
@@ -2389,8 +2498,16 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
             if plan.owner:
                 raise HTTPException(status_code=exc.status, detail=exc.sentence) from None
             jd_text = exc.text
-            jd_note = (f"Couldn't read the job description ({exc.why}), so the score may be "
-                       "off — paste the description and evaluate again for a better one.")
+            if exc.closed and len(jd_text) >= _MIN_CONTENT_CHARS:
+                # The description was read in full (a closed LinkedIn posting
+                # keeps its JD under the banner), so pasting it again buys
+                # nothing; what the person needs to know is the closure.
+                jd_note = (f"This posting looks closed ({exc.closed}) — check it's still "
+                           "open before you apply.")
+            else:
+                jd_note = (f"Couldn't read the job description ({exc.why}), so the score "
+                           "may be off — paste the description and evaluate again for a "
+                           "better one.")
     system = _load_eval_system_prompt(hosted=plan.owner)
 
     co = _career_ops_local()

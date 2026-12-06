@@ -412,9 +412,16 @@ tbody tr.selected { background: #233047; }
 #add-job-form input:focus,
 #add-job-form textarea:focus { outline: none; border-color: var(--accent); }
 /* iOS Safari zooms into a focused field set under 16px and does not zoom back,
-   leaving the modal half off screen on the phones the board is used from. */
+   leaving the modal half off screen on the phones the board is used from.
+   The selectors repeat the 13px rule's exactly: a media query adds no
+   specificity, so a plain `#add-job-form input` (1,0,1) here lost to
+   `#add-job-form input[type="url"]` (1,1,1) and only the textarea grew —
+   while the URL field, the one the modal focuses, stayed at 13px. Equal
+   specificity and the later position are what make this win
+   (tests/test_app_static_mode.py). */
 @media (max-width: 600px) {
-  #add-job-form input,
+  #add-job-form input[type="url"],
+  #add-job-form input[type="text"],
   #add-job-form textarea { font-size: 16px; }
 }
 
@@ -447,22 +454,24 @@ tbody tr.selected { background: #233047; }
 .add-job-status.error { border-color: var(--bad);  color: var(--bad);  }
 .add-job-status.warn  { border-color: var(--warn); color: var(--warn); }
 
+/* In the header, beside #action-msg, not in the table pane: the Board view
+   hides the table pane, and an evaluation's outcome (the pending dot, a merge
+   that did not finish, an error) must reach whoever submitted from either view. */
 .eval-status {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  padding: 10px 14px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
   font-size: 13px;
   background: var(--panel);
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
   color: var(--muted);
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.eval-status.ok    { color: var(--good); background: rgba(63,185,80,0.08); border-bottom-color: rgba(63,185,80,0.3); }
-.eval-status.error { color: var(--bad);  background: rgba(248,81,73,0.08); border-bottom-color: rgba(248,81,73,0.3); }
-.eval-status.warn  { color: var(--warn); background: rgba(210,153,34,0.08); border-bottom-color: rgba(210,153,34,0.3); }
+.eval-status.ok    { color: var(--good); background: rgba(63,185,80,0.08); border-color: rgba(63,185,80,0.3); }
+.eval-status.error { color: var(--bad);  background: rgba(248,81,73,0.08); border-color: rgba(248,81,73,0.3); }
+.eval-status.warn  { color: var(--warn); background: rgba(210,153,34,0.08); border-color: rgba(210,153,34,0.3); }
 .eval-status-dot {
   width: 8px; height: 8px; border-radius: 50%;
   background: var(--accent);

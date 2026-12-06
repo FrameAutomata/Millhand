@@ -21,6 +21,7 @@ disabled (or `screen:` is absent) the stage is a no-op.
 import html
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
@@ -379,8 +380,10 @@ def fetch_and_classify(url: str, timeout: int = 8, *,
     A refusal raises `net_guard.BlockedURL` rather than folding into
     "uncertain", because the caller owes the person its sentence, and an
     "uncertain" would read as a posting we could not judge and send the
-    evaluation on blind. Without it the fetch is exactly what it always was:
-    the screen stage and the local UI may read any address, loopback included."""
+    evaluation on blind. It is also bounded, in time and in size, where the
+    unguarded fetch is not (see `_PUBLIC_FETCH_SECONDS`). Without it the fetch
+    is exactly what it always was: the screen stage and the local UI may read
+    any address, loopback included."""
     import requests  # transitive dep via python-jobspy
 
     if public_only:
@@ -400,10 +403,63 @@ def fetch_and_classify(url: str, timeout: int = 8, *,
         return "uncertain", f"request error: {exc}", ""
 
 
+# The guarded fetch's bounds. Hosted owner mode's Add-Job holds the board's one
+# evaluation slot across this fetch, and Refresh and Push answer 409 until it
+# returns, so it must return — and a page that is hostile, broken or a tarpit
+# must not decide when, nor how much of a shared server's memory it takes.
+# requests' `timeout` limits each socket read, not the fetch, so a server
+# sending a byte at a time never trips it; the whole chain therefore gets one
+# deadline. And the body is read in pieces up to a cap measured AFTER
+# decompression, because a few hundred bytes of nested gzip unpack to
+# gigabytes. A job posting is far below the cap (a LinkedIn guest page is
+# ~100 KB, a heavy career site 1-2 MB); a page cut there is judged on what was
+# read.
+_PUBLIC_FETCH_SECONDS = 60
+_MAX_PUBLIC_BODY_BYTES = 5 * 1024 * 1024
+_PUBLIC_READ_CHUNK = 64 * 1024
+
+
+def _too_slow() -> str:
+    return f"the page took longer than {_PUBLIC_FETCH_SECONDS:g} seconds to load"
+
+
 def _fetch_public(url: str, timeout: int) -> tuple[str, str, str]:
+    """`fetch_and_classify(..., public_only=True)`: the guarded chain, run on
+    a worker thread that the caller waits on until the deadline and no longer.
+
+    The chain watches the clock itself between hops and between reads, but
+    some waits are out of its reach — connecting to each of the many addresses
+    a name may resolve to, or a TLS handshake or response headers sent a byte
+    at a time — so the deadline is the caller's too. Past it the session is
+    aborted, which shuts down every connection the worker opened so that it
+    ends rather than lingers, and the caller gets "uncertain" on time."""
+    session = net_guard.guarded_session()
+    deadline = time.monotonic() + _PUBLIC_FETCH_SECONDS
+    outcome = {}
+
+    def work():
+        try:
+            outcome["value"] = _fetch_public_chain(session, url, timeout, deadline)
+        except BaseException as exc:  # handed to the caller, which raises it
+            outcome["error"] = exc
+        finally:
+            session.close()
+
+    worker = threading.Thread(target=work, name="guarded-fetch", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        session.abort()
+        return "uncertain", f"request error: {_too_slow()}", ""
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def _fetch_public_chain(session, url: str, timeout: int,
+                        deadline: float) -> tuple[str, str, str]:
     import requests
 
-    session = net_guard.guarded_session()
     try:
         current = url
         # One request per hop, and as many hops as the unguarded path's
@@ -411,16 +467,28 @@ def _fetch_public(url: str, timeout: int) -> tuple[str, str, str]:
         # same "Exceeded N redirects." reason.
         for _ in range(_MAX_REDIRECTS + 1):
             net_guard.check_url(current)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise requests.Timeout(_too_slow())
+            # Streamed, so nothing is read before we ask: a redirect's body is
+            # never read at all (the guarded session does not pre-read it).
             resp = session.get(
-                current, headers={"User-Agent": _UA}, timeout=timeout,
-                allow_redirects=False,
+                current, headers={"User-Agent": _UA}, timeout=min(timeout, left),
+                allow_redirects=False, stream=True,
             )
-            location = session.get_redirect_target(resp)
-            if location is None:
-                result, reason = classify_liveness(
-                    resp.status_code, str(resp.url), resp.text)
-                return result, reason, resp.text
-            current = urljoin(str(resp.url), location)
+            try:
+                location = session.get_redirect_target(resp)
+                if location is None:
+                    body = _read_capped(resp, deadline)
+                    result, reason = classify_liveness(resp.status_code, str(resp.url), body)
+                    return result, reason, body
+                current = urljoin(str(resp.url), location)
+            finally:
+                # Close the connection rather than pool it: a body left unread
+                # (a redirect's, or the rest past the cap) must not be what
+                # the next request on it reads.
+                resp.raw.close()
+                resp.close()
         raise requests.TooManyRedirects(f"Exceeded {_MAX_REDIRECTS} redirects.")
     except net_guard.BlockedURL:
         raise
@@ -429,8 +497,33 @@ def _fetch_public(url: str, timeout: int) -> tuple[str, str, str]:
         if blocked is not None:
             raise blocked from None
         return "uncertain", f"request error: {exc}", ""
-    finally:
-        session.close()
+
+
+def _read_capped(resp, deadline: float) -> str:
+    """A streamed response's body as text, at most _MAX_PUBLIC_BODY_BYTES of
+    it after decompression, given up at `deadline`.
+
+    `read1`, not `iter_content` or `read(n)`: it returns once a socket read
+    has produced something rather than waiting for `n` bytes, so the clock is
+    looked at between a slow server's bytes (compressed bytes that unpack to
+    nothing keep it reading, and are the session abort's to stop), and urllib3
+    (2.6 and later) bounds what one call may decompress to the size asked for,
+    so the cap holds before the memory is spent rather than after —
+    `TestFetchPublicIsBounded` measures that against the installed urllib3.
+    The text is decoded by requests' own `.text`, so a guarded body reads
+    exactly as an unguarded one does."""
+    import requests
+
+    buf = bytearray()
+    while len(buf) < _MAX_PUBLIC_BODY_BYTES:
+        if time.monotonic() > deadline:
+            raise requests.Timeout(_too_slow())
+        chunk = resp.raw.read1(_PUBLIC_READ_CHUNK, decode_content=True)
+        if not chunk:
+            break
+        buf += chunk
+    resp._content = bytes(buf[:_MAX_PUBLIC_BODY_BYTES])
+    return resp.text
 
 
 def _blocked_cause(exc: BaseException):

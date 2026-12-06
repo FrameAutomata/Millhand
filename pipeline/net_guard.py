@@ -8,6 +8,21 @@ must not be a way to read those services. Only the hosted owner mode asks for
 this (`screen.fetch_and_classify(..., public_only=True)`); the pipeline and the
 local UI fetch exactly as they always have.
 
+"Public" is narrower than Python's `is_global`, because a home network on IPv6
+is not private: the server and every device beside it hold global addresses in
+the ISP's prefix. So an address is also refused when it is in one of the
+server's own IPv6 networks (`_local_networks`, read from the kernel on every
+check, so it covers the server's own addresses and the LAN's /64 wherever the
+address came from SLAAC), or in a network the operator lists in
+`MILLHAND_FETCH_DENY` — the delegated prefix (a /56 or /48 no interface on the
+server carries, which is what a DHCPv6-only LAN needs) and the household's
+public IPv4 address, which a router doing hairpin NAT may answer itself on
+80/443. Neither covers a LAN device whose global address is outside every
+prefix the server holds and every network listed — on a DHCPv6-only LAN, where
+the server's own address is a /128, that is every other device until the
+delegated prefix is listed — so a host that cannot list it should take IPv6
+away from the board instead.
+
 Two checks, because one cannot close the gap alone. `check_url` refuses a link
 before any request: the wrong scheme, credentials in it, an unusual port, or a
 host that resolves to ANY non-public address. But the connection resolves the
@@ -25,7 +40,9 @@ imports this, and a hosted board's runtime may not have `requests` at all.
 """
 
 import ipaddress
+import os
 import socket
+import threading
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -40,6 +57,8 @@ R_MALFORMED = "That doesn't look like a complete web link — check it and try a
 R_USERINFO = "That link has a username or password in it, so the server won't open it."
 R_PORT = "That link uses an unusual port number, so the server won't open it."
 R_PROXY = "The server won't open links through a proxy — ask whoever runs this server."
+R_SETTINGS = ("The server's list of addresses it must not open can't be read, so it won't "
+              "open any link — ask whoever runs this server.")
 
 _SCHEMES = ("http", "https")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -47,17 +66,31 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Ports, not just addresses: the household's own public IP is a public address,
 # and a router doing hairpin NAT forwards a request to it on, say, 8443 straight
 # to the vault behind it. Job postings live on 80 and 443. The connection checks
-# this set too, so a caller that lets requests follow redirects itself still
-# cannot reach a forwarded port. One constant, so check_url and the connection
-# cannot disagree.
+# this set too, so a URL that reaches a guarded session without `check_url`
+# still cannot reach a forwarded port. One constant, so check_url and the
+# connection cannot disagree.
 _ALLOWED_PORTS = frozenset({80, 443})
 
 # Addresses that carry an IPv4 address inside them and reach it: NAT64's
 # well-known prefix is translated by the network's gateway to the embedded
 # address, which on a home network is the home LAN, and Python calls the prefix
-# global. The deprecated IPv4-compatible block is caught the same way.
+# global. The deprecated IPv4-compatible block and SIIT's IPv4-translated block
+# (RFC 2765, which Python also calls global) are caught the same way.
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
+_EMBEDS_IPV4 = (_NAT64, _IPV4_COMPATIBLE, _IPV4_TRANSLATED)
+
+# Linux's list of this machine's IPv6 addresses, one per line: the address as
+# 32 hex digits, the interface index, the prefix length in hex, the scope, the
+# flags and the interface name. Absent elsewhere, where only the operator's list
+# applies. A module constant so a test can point it at a fixture.
+_IF_INET6 = "/proc/net/if_inet6"
+
+# The operator's own networks the server must not fetch from: CIDRs or bare
+# addresses, separated by commas or whitespace. Read on every check, like the
+# kernel's list, so the guard never holds a stale copy of either.
+FETCH_DENY_ENV = "MILLHAND_FETCH_DENY"
 
 
 class BlockedURL(ValueError):
@@ -68,28 +101,95 @@ class BlockedURL(ValueError):
         self.reason = reason
 
 
-def is_public_address(ip) -> bool:
-    """True only for an address on the public internet.
+def _local_networks() -> tuple:
+    """This machine's own IPv6 networks: each address it holds, widened to the
+    prefix it was configured with — a SLAAC address's /64 is the LAN segment
+    the server shares with every other device on it, a DHCPv6 address's /128
+    the server alone. Re-read on every call, because SLAAC's temporary
+    addresses rotate. An unreadable file or line is skipped: the operator's
+    list is the other half, and refusing every IPv6 host because /proc was
+    hidden would refuse most job sites, since every address a name resolves to
+    must pass."""
+    try:
+        with open(_IF_INET6, encoding="ascii") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeError):
+        return ()
+    nets = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        try:
+            address = ipaddress.IPv6Address(int(fields[0], 16))
+            nets.append(ipaddress.IPv6Network((address, int(fields[2], 16)), strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _deny_networks() -> tuple:
+    """The networks in MILLHAND_FETCH_DENY. Raises ValueError naming the entry
+    when one is not a network: a deny list with a typo in it is a hole its
+    operator believes is closed, so the guard refuses everything instead."""
+    raw = os.environ.get(FETCH_DENY_ENV, "")
+    nets = []
+    for entry in raw.replace(",", " ").split():
+        try:
+            nets.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            raise ValueError(f"{FETCH_DENY_ENV}: {entry!r} is not an address or network") from None
+    return tuple(nets)
+
+
+def _internal_networks() -> tuple:
+    """Every network a guarded fetch must stay out of beyond what `is_global`
+    already excludes. Raises ValueError when the operator's list is unreadable."""
+    return _deny_networks() + _local_networks()
+
+
+def _is_public(addr, internal) -> bool:
+    """The rule for one parsed address, embedded addresses already unpacked."""
+    if addr.is_multicast or not addr.is_global:
+        return False
+    if addr.version == 6 and addr.is_site_local:
+        # fec0::/10, deprecated (RFC 3879) but still routed on some old
+        # networks, and Python's `is_global` does not exclude it.
+        return False
+    return not any(addr.version == net.version and addr in net for net in internal)
+
+
+def is_public_address(ip, *, internal=None) -> bool:
+    """True only for an address on the public internet, and not this server's
+    own network or one the operator listed.
 
     `is_global` already rules out RFC 1918, loopback, link-local, unique-local,
     unspecified and the tailnet's 100.64.0.0/10 (shared address space); it does
-    NOT rule out multicast, so that is excluded by hand. An IPv4-mapped IPv6
-    address is judged as the IPv4 address it reaches, since whether Python does
-    that itself depends on the patch release. Anything unparseable is not
-    public — the guard fails closed."""
+    NOT rule out multicast or the deprecated site-local block, so those are
+    excluded by hand. An IPv4-mapped IPv6 address is judged as the IPv4 address
+    it reaches, since whether Python does that itself depends on the patch
+    release; an address in a block that embeds an IPv4 address is judged as both.
+    `internal` is `_internal_networks()`, passed by a caller judging several
+    addresses at once. Anything unparseable is not public, and nor is anything
+    while the operator's list is unreadable — the guard fails closed."""
     try:
         addr = ipaddress.ip_address(ip)
     except (TypeError, ValueError):
         return False
+    if internal is None:
+        try:
+            internal = _internal_networks()
+        except ValueError:
+            return False
     if addr.version == 6:
         mapped = addr.ipv4_mapped
         if mapped is not None:
             addr = mapped
-        elif addr in _NAT64 or addr in _IPV4_COMPATIBLE:
+        elif any(addr in net for net in _EMBEDS_IPV4):
             embedded = ipaddress.IPv4Address(int(addr) & 0xFFFF_FFFF)
-            if not (embedded.is_global and not embedded.is_multicast):
+            if not _is_public(embedded, internal):
                 return False
-    return addr.is_global and not addr.is_multicast
+    return _is_public(addr, internal)
 
 
 def check_url(url: str) -> None:
@@ -119,6 +219,10 @@ def check_url(url: str) -> None:
     if not host:
         raise BlockedURL(R_MALFORMED)
     try:
+        internal = _internal_networks()
+    except ValueError:
+        raise BlockedURL(R_SETTINGS) from None
+    try:
         infos = socket.getaddrinfo(
             host, port or _DEFAULT_PORTS[scheme], type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -133,7 +237,7 @@ def check_url(url: str) -> None:
         raise BlockedURL(R_NOT_FOUND) from None
     if not infos:
         raise BlockedURL(R_NOT_FOUND)
-    if not all(is_public_address(info[4][0]) for info in infos):
+    if not all(is_public_address(info[4][0], internal=internal) for info in infos):
         raise BlockedURL(R_INTERNAL)
 
 
@@ -150,6 +254,56 @@ def _check_peer(sock) -> None:
         raise BlockedURL(R_INTERNAL)
 
 
+class _OpenedSockets:
+    """The connections one guarded session has opened, held as duplicates of
+    their sockets so that another thread can stop them (`abort`).
+
+    `shutdown` on any descriptor of a socket ends a read blocked on another, so
+    this reaches what no read loop of the caller's can put a clock on: a TLS
+    handshake or response headers sent a byte at a time, each byte inside the
+    per-read timeout. A duplicate, because urllib3 wraps the socket it opened
+    in TLS by detaching it, after which that object no longer names a socket.
+    The duplicates are closed with the session, which is also when the kernel
+    finally lets the connections go."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._dups = []
+        self.aborted = False
+
+    def add(self, sock) -> None:
+        """Hold a freshly connected socket, or close it and raise if the
+        session was stopped while it was connecting — a connection that took
+        that long has nobody waiting for it."""
+        with self._lock:
+            if not self.aborted:
+                try:
+                    self._dups.append(sock.dup())
+                    return
+                except OSError:
+                    sock.close()
+                    raise
+        sock.close()
+        raise ConnectionAbortedError("the fetch was stopped")
+
+    def abort(self) -> None:
+        with self._lock:
+            self.aborted = True
+            dups, self._dups = self._dups, []
+        for dup in dups:
+            try:
+                dup.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # the peer already closed it
+            dup.close()
+
+    def close(self) -> None:
+        with self._lock:
+            dups, self._dups = self._dups, []
+        for dup in dups:
+            dup.close()
+
+
 @lru_cache(maxsize=None)
 def _guarded_adapter_class():
     """Build the adapter class on first use, so urllib3 and requests are
@@ -159,6 +313,10 @@ def _guarded_adapter_class():
     from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
     class _PeerChecked:
+        # Set on the per-adapter subclass `_bind` makes, so every connection
+        # joins its own session's registry.
+        _guard_sockets = None
+
         # `_new_conn` is where urllib3 opens the TCP socket, for plain HTTP and
         # (before the TLS handshake) for HTTPS alike, in both 1.26 and 2.x. A
         # BlockedURL raised here is a ValueError, which neither urllib3's
@@ -169,6 +327,8 @@ def _guarded_adapter_class():
                 raise BlockedURL(R_PORT)
             sock = super()._new_conn()
             _check_peer(sock)
+            if self._guard_sockets is not None:
+                self._guard_sockets.add(sock)
             return sock
 
     class GuardedHTTPConnection(_PeerChecked, HTTPConnection):
@@ -183,14 +343,24 @@ def _guarded_adapter_class():
     class GuardedHTTPSConnectionPool(HTTPSConnectionPool):
         ConnectionCls = GuardedHTTPSConnection
 
+    def _bind(pool_cls, opened):
+        conn_cls = type(pool_cls.ConnectionCls.__name__, (pool_cls.ConnectionCls,),
+                        {"_guard_sockets": opened})
+        return type(pool_cls.__name__, (pool_cls,), {"ConnectionCls": conn_cls})
+
     class GuardedAdapter(HTTPAdapter):
+        def __init__(self, *args, **kwargs):
+            # Before super().__init__, which is what calls init_poolmanager.
+            self.opened = _OpenedSockets()
+            super().__init__(*args, **kwargs)
+
         def init_poolmanager(self, *args, **kwargs):
             super().init_poolmanager(*args, **kwargs)
             # PoolManager copies the scheme->pool table onto the instance so
             # that a subclass or caller can swap it; this is that swap.
             self.poolmanager.pool_classes_by_scheme = {
-                "http": GuardedHTTPConnectionPool,
-                "https": GuardedHTTPSConnectionPool,
+                "http": _bind(GuardedHTTPConnectionPool, self.opened),
+                "https": _bind(GuardedHTTPSConnectionPool, self.opened),
             }
 
         def proxy_manager_for(self, proxy, **proxy_kwargs):
@@ -198,24 +368,56 @@ def _guarded_adapter_class():
             # whatever it is asked to — the check above would vouch for it.
             raise BlockedURL(R_PROXY)
 
+        def close(self):
+            super().close()
+            self.opened.close()
+
     return GuardedAdapter
+
+
+@lru_cache(maxsize=None)
+def _guarded_session_class():
+    import requests
+
+    class GuardedSession(requests.Session):
+        def resolve_redirects(self, *args, **kwargs):
+            # requests calls this even with allow_redirects=False, to fill in
+            # `Response.next`, and the first thing it does with a redirect is
+            # read its whole body — however large, however compressed and
+            # however slowly sent, `stream=True` or not. Redirects through
+            # this session are the caller's to follow, `check_url` on each.
+            return iter(())
+
+        def abort(self) -> None:
+            """Stop this session's fetch from any thread: every connection it
+            has opened is shut down, and one still connecting is closed as
+            soon as it connects."""
+            for adapter in self.adapters.values():
+                opened = getattr(adapter, "opened", None)
+                if opened is not None:
+                    opened.abort()
+
+    return GuardedSession
 
 
 def guarded_session():
     """A `requests.Session` whose every new connection must reach a public
     address on port 80 or 443.
 
+    It never follows a redirect, nor reads one: a response with a Location
+    comes back as itself, its body unread, `allow_redirects` or not. Pair it
+    with `check_url` on every URL, the redirects the caller follows included:
+    this catches the address a connection really reached, while `check_url` is
+    what refuses scheme and credentials, and refuses before anything connects.
+    `abort()` stops a fetch from another thread, wherever it is blocked once a
+    connection is open.
+
     `trust_env` is off so no `HTTP(S)_PROXY` in the server's environment routes
     around the check (and no `.netrc` hands a stranger's site credentials).
     The same switch stops `REQUESTS_CA_BUNDLE` being read, so certificates are
     verified against certifi's bundle — worth knowing before blaming a TLS
-    error on the site. Pair it with `check_url` on every URL, redirects
-    included: this catches the address a connection really reached, while
-    `check_url` is what refuses scheme and credentials, and refuses before
-    anything connects."""
-    import requests
-
-    session = requests.Session()
+    error on the site."""
+    session = _guarded_session_class()()
     session.trust_env = False
     adapter = _guarded_adapter_class()()
     session.mount("http://", adapter)

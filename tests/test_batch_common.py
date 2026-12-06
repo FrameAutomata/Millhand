@@ -802,6 +802,40 @@ class TestNodeEnv:
         env["MILLHAND_PLAIN_VALUE"] = "changed"
         assert os.environ["MILLHAND_PLAIN_VALUE"] == "kept"
 
+    # What the scrub cannot reach. node runs as the same user, in career-ops/
+    # inside the checkout, so a dependency that goes looking still reads the
+    # checkout's .env, gh's token store under the HOME kept above, and its
+    # parent's starting environment. An account that leaves those out reads as
+    # containment of career-ops' unpinned dependencies, which only a separate
+    # user or a sandbox gives — the first account of this said "none of them
+    # reach it", and CLAUDE.md "node runs without credentials".
+    _STILL_READABLE = (".env", "hosts.yml", "/proc/<pid>/environ")
+    _OVERCLAIMS = ("none of them reach it", "node runs without credentials",
+                   # The token a hosted board carries in M1 cannot; it widens later.
+                   "write the repository's secrets")
+
+    @staticmethod
+    def _account(where: str) -> str:
+        if where == "docstring":
+            text = _batch_common.node_env.__doc__
+        else:
+            claude = (Path(__file__).resolve().parent.parent / "CLAUDE.md").read_text(
+                encoding="utf-8")
+            [text] = [line for line in claude.splitlines() if "node_env()" in line]
+        return " ".join(text.split())
+
+    @pytest.mark.parametrize("where", ["docstring", "CLAUDE.md"])
+    def test_every_account_names_what_stays_readable(self, where):
+        text = self._account(where)
+        missing = [route for route in self._STILL_READABLE if route not in text]
+        assert not missing, f"node_env's {where} no longer names {missing}"
+
+    @pytest.mark.parametrize("where", ["docstring", "CLAUDE.md"])
+    def test_no_account_promises_more_than_the_environment(self, where):
+        text = self._account(where).lower()
+        found = [claim for claim in self._OVERCLAIMS if claim in text]
+        assert not found, f"node_env's {where} claims {found}"
+
 
 class TestRunMergeTracker:
     def test_returns_false_when_script_missing(self, tmp_path, capsys):
