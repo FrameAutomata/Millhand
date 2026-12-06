@@ -921,7 +921,62 @@ class TestSeed:
         assert "Nothing was written" in err and "resumes on this board is not a folder" in err
         assert not (new_board / "config").exists()
 
-    def test_a_name_holding_a_nul_is_a_sentence(self, new_board, capsys):
+    @needs_posix
+    @pytest.mark.parametrize("target", ["search.yml", "missing.yml"], ids=["a-file", "dangling"])
+    def test_replace_replaces_a_link_leading_out_of_the_checkout(
+            self, new_board, tmp_path, target, capsys):
+        """It was refused with tarfile's "would be extracted to <outside>",
+        a write seed never makes: the link is replaced, so where it leads is
+        not written. Unasked, it is the board's own file, as any other."""
+        data_folder = tmp_path / "data"
+        data_folder.mkdir()
+        (data_folder / "search.yml").write_bytes(b"the data folder's own\n")
+        (new_board / "config").mkdir()
+        search = new_board / "config" / "search.yml"
+        search.symlink_to(data_folder / target)
+        data = _archive([("config/search.yml", b"searches: [new]\n")])
+        assert hosted.seed(new_board, stdin=io.BytesIO(data)) == 1
+        err = capsys.readouterr().err
+        assert "already on this board" in err and "--replace" in err
+        assert "outside the destination" not in err and search.is_symlink()
+        assert hosted.seed(new_board, replace=True, stdin=io.BytesIO(data)) == 0
+        assert not search.is_symlink() and search.read_bytes() == b"searches: [new]\n"
+        assert sorted(p.name for p in data_folder.iterdir()) == ["search.yml"]
+        assert (data_folder / "search.yml").read_bytes() == b"the data folder's own\n"
+
+    @needs_posix
+    def test_a_link_in_a_folder_linking_out_of_the_checkout_still_refuses(
+            self, new_board, tmp_path, capsys):
+        """Only the link itself is let off: the folder it sits in is judged."""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "search.yml").symlink_to(outside / "elsewhere.yml")
+        (new_board / "config").symlink_to(outside, target_is_directory=True)
+        data = _archive([("config/search.yml", b"searches: [new]\n")])
+        assert hosted.seed(new_board, replace=True, stdin=io.BytesIO(data)) == 1
+        err = capsys.readouterr().err
+        assert "Nothing was written" in err and "outside the destination" in err
+        assert sorted(p.name for p in outside.iterdir()) == ["search.yml"]
+        assert (outside / "search.yml").is_symlink()
+
+    @pytest.mark.parametrize("realpath", ["this-platform", "raises-oserror", "returns-the-name"])
+    def test_a_name_holding_a_nul_is_a_sentence(self, new_board, monkeypatch, realpath, capsys):
+        """Refused on the name, before the board is looked up. Only posixpath's
+        realpath raises ValueError on a NUL; Windows' raises OSError under
+        tarfile's strict (3.12.11 on), which read as "could not be checked",
+        and hands the name back without it (3.12.10, what the Windows leg
+        runs), which let the member through to a ValueError traceback from
+        mkstemp. Both are simulated, since only Windows does them."""
+        real = os.path.realpath
+
+        def windows(path, *args, **kwargs):
+            if "\x00" not in os.fspath(path):
+                return real(path, *args, **kwargs)
+            if realpath == "raises-oserror":
+                raise OSError("_getfinalpathname: embedded null character in path")
+            return os.path.normpath(path)
+        if realpath != "this-platform":
+            monkeypatch.setattr(tarfile.os.path, "realpath", windows)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
             info = tarfile.TarInfo("resumes/placeholder")

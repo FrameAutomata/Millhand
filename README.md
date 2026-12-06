@@ -420,9 +420,19 @@ checkout has none of it and the GitHub secrets can't be read back.
 nix run .#board -- --host 127.0.0.1 --port 8801 --forwarded-allow-ips 127.0.0.1   # the server: uvicorn's own flags
 python -m pipeline.hosted provision   # career-ops at the career-ops.ref pin, plus the npm packages; repeats only what changed
 python -m pipeline.hosted check       # which AI features this board can offer, and why not (--json, --strict)
-python -m pipeline.hosted pack > seed.tgz   # on your laptop: the setup files, never .env, search.local.yml or self-ID answers
+python -m pipeline.hosted pack > seed.tgz   # on your laptop: the setup files, never .env or search.local.yml
 python -m pipeline.hosted seed < seed.tgz   # on the board: writes only those files; --replace to overwrite
 ```
+
+`pack` keeps your self-identification answers (gender, race or ethnicity,
+veteran and disability status) out of two of the files it packs: it removes them
+from `profile.yml` first, as every pipeline run does, and packs nothing if it
+can't, and the Setup wizard's saved answers travel without them. Your
+`PROFILE.md` travels as it is, because it is yours, and an older one can still
+hold those answers under Standing answers: setup wrote any you had given it
+there until mid-September 2026, and until late November 2026 the browser agent
+was told to add them. Delete those lines by hand before you pack, since nothing
+on the board would ever remove them.
 
 ### Running career-ops skills from the UI
 

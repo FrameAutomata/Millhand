@@ -8,9 +8,10 @@
 # for Nix, and tests/test_board_package_deps.py holds the two together.
 -r requirements-ui.txt
 requests       # fetching the posting behind a link (pipeline/screen.py)
-urllib3>=2.6   # requests brings it; 2.6 is what bounds how much one streamed read
-               # decompresses, which the guarded fetch's body cap rests on
-               # (screen._read_capped; tests/test_net_guard.py measures it)
+urllib3>=2.6   # requests brings it; listed because pipeline/net_guard.py imports it
+               # itself. The guarded fetch reads through HTTPResponse.read1 and
+               # unpacks the body with its own bounded decoders (screen._Inflate),
+               # so its body cap no longer rests on the urllib3 release
 pyyaml         # pyyaml and python-dotenv also come with uvicorn[standard];
 python-dotenv  # listed because the board's code imports them itself
 anthropic      # the three provider SDKs pipeline/batch_evaluate.py calls

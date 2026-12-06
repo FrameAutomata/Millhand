@@ -218,7 +218,26 @@ def _font_px(body: str) -> float | None:
 
 
 _FIELD = re.compile(r"#add-job-form\s+(input|textarea|select)\b")
-_PHONE = re.compile(r"@media\s*\(\s*max-width:\s*600px\s*\)")
+_COARSE = re.compile(r"\(\s*pointer:\s*coarse\s*\)")
+
+
+def _is_phone_query(prelude: str) -> bool:
+    """An @media whose query list has `(pointer: coarse)` as a member of its
+    own — an OR, so no width condition beside it can narrow it. Safari zooms a
+    focused field under 16px whatever the viewport is, and a phone held in
+    landscape is wider than any phone breakpoint."""
+    if not prelude.startswith("@media"):
+        return False
+    return any(_COARSE.fullmatch(q.strip()) for q in prelude[len("@media"):].split(","))
+
+
+def test_the_phone_query_is_not_a_width_gate():
+    assert _is_phone_query("@media (pointer: coarse), (max-width: 600px)")
+    assert _is_phone_query("@media (pointer:coarse)")
+    # a landscape iPhone is 812-932 CSS px wide: a width gate misses it
+    assert not _is_phone_query("@media (max-width: 600px)")
+    assert not _is_phone_query("@media (pointer: coarse) and (max-width: 600px)")
+    assert not _is_phone_query("@supports (pointer: coarse)")
 
 
 def test_specificity_reads_the_selectors_it_is_used_on():
@@ -232,17 +251,20 @@ def test_the_phone_rule_reaches_every_add_job_field():
     A media query adds no specificity, so the phone rule wins only where its
     selector matches the 13px rule's weight and comes later — a plain
     `#add-job-form input` (1,0,1) lost to `input[type="url"]` (1,1,1), and the
-    URL field, the one the modal focuses, stayed at 13px on every phone."""
+    URL field, the one the modal focuses, stayed at 13px on every phone. And
+    the rule must reach a phone in landscape too, so it is found only under a
+    `(pointer: coarse)` query (`_is_phone_query`), never a width gate alone."""
     blocks = _css_blocks(_css())
     small = [(sel.strip(), at) for prelude, body, at in blocks
              if not prelude.startswith("@") and (_font_px(body) or 16) < 16
              for sel in prelude.split(",") if _FIELD.search(sel)]
     assert small, "no Add Job field rule sets a font-size under 16px — the parse is stale"
-    phone = [(sel.strip(), at) for prelude, body, at in blocks if _PHONE.match(prelude)
+    phone = [(sel.strip(), at) for prelude, body, at in blocks if _is_phone_query(prelude)
              for inner, inner_body, _ in _css_blocks(body)
              if (_font_px(inner_body) or 0) >= 16
              for sel in inner.split(",")]
-    assert phone, "styles.css has no 16px Add Job rule for phones"
+    assert phone, ("styles.css has no 16px Add Job rule under a (pointer: coarse) query — "
+                   "a width gate alone misses a phone in landscape")
 
     def norm(sel: str) -> str:
         return re.sub(r"\s+", " ", sel).strip()

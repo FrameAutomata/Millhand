@@ -5489,6 +5489,76 @@ class TestScrubEveryCheckout:
         assert path.read_text(encoding="utf-8") == PROFILE_KEPT
 
 
+class TestPackAccountOfProfileMd:
+    """What README and CLAUDE.md say `hosted pack` does with a PROFILE.md that
+    still holds self-ID answers, held to what it does. render_profile_md seeded
+    them into Standing answers from #90 until #175, and nothing removes them
+    from that file on disk, since it is redacted on every prompt read instead
+    (`redact_profile_master`, the repo's own reading of self-ID in it). pack
+    scrubs profile.yml and filters the wizard's sidecar but copies PROFILE.md
+    byte for byte, and the first account of that said in both places that the
+    answers never travel. If pack starts redacting it, the caveat goes from
+    both accounts and this test says so."""
+
+    OLD_SEED = ("# Jane Doe\n\n## Standing answers\n\n"
+                "- **Work authorization:** US citizen\n"
+                "- **Gender:** Female\n"
+                "- **Race / ethnicity:** Asian\n"
+                "- **Veteran status:** Not a veteran\n"
+                "- **Disability status:** No\n")
+    # What the accounts must not say while PROFILE.md travels as it is.
+    _OVERCLAIMS = ("search.local.yml or self-id answers",
+                   "the self-identification answers never travel")
+    _CAVEAT = "travels as it is"
+
+    @staticmethod
+    def _account(where: str) -> str:
+        root = Path(__file__).resolve().parent.parent
+        lines = (root / where).read_text(encoding="utf-8").splitlines()
+        if where == "CLAUDE.md":
+            [text] = [line for line in lines if line.startswith("| `pipeline/hosted.py`")]
+        else:
+            # From the pack command to the next heading: the code block and the
+            # paragraph under it.
+            start = next(i for i, line in enumerate(lines) if "pipeline.hosted pack >" in line)
+            end = next(i for i in range(start, len(lines)) if lines[i].startswith("#"))
+            text = "\n".join(lines[start:end])
+        return " ".join(text.split())
+
+    @pytest.fixture
+    def travels(self, tmp_path, monkeypatch):
+        """Whether pack carries the old seed's answers off the laptop."""
+        import io
+        import tarfile
+        from pipeline import hosted
+        monkeypatch.delenv("HANDOFF_OUT_DIR", raising=False)
+        monkeypatch.delenv("CAREER_OPS_PATH", raising=False)
+        assert _batch_common.redact_profile_master(self.OLD_SEED) != self.OLD_SEED
+        for rel, text in {"career-ops/cv.md": "# Jane Doe\n",
+                          hosted.PROFILE_YML_SEED: "candidate:\n  full_name: Jane Doe\n",
+                          "output/handoff/PROFILE.md": self.OLD_SEED}.items():
+            path = tmp_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        sink = io.BytesIO()
+        assert hosted.pack(tmp_path, stdout=sink) == 0
+        with tarfile.open(fileobj=io.BytesIO(sink.getvalue()), mode="r:gz") as tar:
+            packed = tar.extractfile("output/handoff/PROFILE.md").read().decode("utf-8")
+        return _batch_common.redact_profile_master(packed) != packed
+
+    @pytest.mark.parametrize("where", ["README.md", "CLAUDE.md"])
+    def test_the_account_matches_what_pack_does(self, travels, where):
+        text = self._account(where)
+        if travels:
+            found = [claim for claim in self._OVERCLAIMS if claim in text.lower()]
+            assert not found, f"{where} claims {found}, but pack copies PROFILE.md as it is"
+            assert "PROFILE.md" in text and self._CAVEAT in text, (
+                f"{where} no longer says PROFILE.md {self._CAVEAT}, which pack does")
+        else:
+            assert self._CAVEAT not in text, (
+                f"pack now removes the answers from PROFILE.md: drop the caveat from {where}")
+
+
 class TestGeographyRuleInThePrompt:
     """The belt half of #180's belt-and-braces. `work_location` is what the code
     gates on, and the code degrades to "leave it alone" when the field is absent

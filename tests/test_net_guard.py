@@ -7,18 +7,21 @@ address the guard exists to refuse, so each test that needs to reach one
 switches off the one check it is not about. The exception proves the rule:
 the tests about this machine's own IPv6 networks serve on one of its own
 global addresses, and expect the guard to refuse it with nothing switched off
-but the port rule.
+but the port rule (and, for the connect-time case, `check_url`, which stands
+in for a rebinding answer).
 """
 
 import gzip
 import ipaddress
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
 import time
 import tracemalloc
+import zlib
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -310,6 +313,25 @@ class TestTheServersOwnNetworks:
         assert is_public_address("2603:8080:7000:ceb::77") is False
         assert is_public_address("8.8.8.8") is True
 
+    @pytest.mark.parametrize("ifname", [
+        "brü".encode(),         # UTF-8, as `ip link add brü` leaves it
+        b"wan\xff",             # not UTF-8 at all: the kernel takes any byte
+    ])
+    def test_an_interface_named_outside_ascii_costs_no_other_line(
+            self, monkeypatch, tmp_path, ifname):
+        """The kernel writes an interface's name into the file as raw bytes.
+        Decoded as text, one such name failed the whole file, and the server's
+        own /64 on an ordinary `eth9` read as public: the guard open."""
+        named = _if_inet6_line("fe80::1", 64, "").rstrip().encode() + b" " + ifname
+        path = tmp_path / "if_inet6"
+        path.write_bytes(_if_inet6_line("2606:4700:9:9::5", 64, "eth9").encode() + b"\n"
+                         + named + b"\n")
+        monkeypatch.setattr(net_guard, "_IF_INET6", str(path))
+        assert ipaddress.ip_network("2606:4700:9:9::/64") in net_guard._local_networks()
+        assert is_public_address("2606:4700:9:9::77") is False
+        assert is_public_address("2606:4700:9:9::5") is False
+        assert is_public_address("2606:4700:9:a::1") is True
+
     def test_check_url_refuses_a_name_on_the_servers_own_prefix(self, interfaces, resolver):
         interfaces(_if_inet6_line("2603:8080:7000:ceb::5", 64))
         resolver({"printer.example": ["8.8.8.8", "2603:8080:7000:ceb::20"]})
@@ -431,6 +453,18 @@ class TestTheOperatorsDenyList:
         assert is_public_address(ip) is True
         monkeypatch.setenv(net_guard.FETCH_DENY_ENV, self.HOME_V4)
         assert is_public_address(ip) is False
+
+    @pytest.mark.parametrize("entry, inside, outside", [
+        ("::ffff:81.2.69.142", ["81.2.69.142", "::ffff:81.2.69.142"], ["81.2.69.143"]),
+        ("::ffff:81.2.69.0/120", ["81.2.69.200", "::ffff:81.2.69.1"], ["81.2.70.1"]),
+    ])
+    def test_an_entry_in_ipv4_mapped_form_is_its_ipv4_network(
+            self, monkeypatch, entry, inside, outside):
+        # How a dual-stack server logs an IPv4 client, so how the household's
+        # address may be copied in. Kept as IPv6 it parsed, and matched nothing.
+        monkeypatch.setenv(net_guard.FETCH_DENY_ENV, entry)
+        assert [ip for ip in inside if is_public_address(ip)] == []
+        assert all(is_public_address(ip) for ip in outside)
 
     def test_whitespace_and_a_host_address_with_its_prefix(self, monkeypatch):
         # An address with its prefix is how `ip addr` prints it, and is taken
@@ -816,6 +850,39 @@ def _gzip_bomb(size: int) -> bytes:
 
 BOMB_HEADERS = {"Content-Encoding": "gzip, gzip", "Content-Type": "text/html"}
 
+# An empty stored deflate block, 4,096 times: valid for as long as it lasts, and
+# unpacks to nothing.
+EMPTY_BLOCKS = b"\x00\x00\x00\xff\xff" * 4096
+
+
+def _empty_deflate(layers: int, size: int) -> bytes:
+    """A zlib header and `size` bytes of empty blocks, deflated `layers - 1`
+    more times — a body for `Content-Encoding: deflate` repeated `layers`
+    times that decodes to nothing, which is what urllib3's deflate decoder
+    buffered without limit while waiting for its first output."""
+    compressors = [zlib.compressobj(9) for _ in range(layers - 1)]
+    out = bytearray()
+
+    def through(chunk, i=0, final=False):
+        if i == len(compressors):
+            out.extend(chunk)
+            return
+        data = compressors[i].compress(chunk)
+        through(data + compressors[i].flush() if final else data, i + 1, final)
+
+    through(b"\x78\x9c")
+    for _ in range(size // len(EMPTY_BLOCKS)):
+        through(EMPTY_BLOCKS)
+    through(b"", final=True)
+    return bytes(out)
+
+
+def _deflate(data: bytes, *, wrapped: bool) -> bytes:
+    """`data` deflated with the zlib wrapper, or as the bare stream some
+    servers send under `Content-Encoding: deflate` all the same."""
+    c = zlib.compressobj(6, zlib.DEFLATED, zlib.MAX_WBITS if wrapped else -zlib.MAX_WBITS)
+    return c.compress(data) + c.flush()
+
 
 def _peak_bytes(fn):
     """(fn(), the peak Python memory allocated while it ran, on any thread)."""
@@ -863,7 +930,8 @@ class TestFetchPublicIsBounded:
                 lambda: screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True))
         assert len(body) == cap, reason
         # The page unpacks to 64 MB; reading it whole, or decompressing a
-        # whole socket read at once, peaks well past this.
+        # whole socket read at once, peaks well past this. The decoders are
+        # the guard's own, so this holds whatever urllib3 is installed.
         assert peak < 16 << 20
 
     def test_a_redirects_body_is_never_read(self, monkeypatch):
@@ -979,6 +1047,188 @@ class TestFetchPublicIsBounded:
             self._allow(monkeypatch, base)
             got = screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True)
         assert got == ("active", "apply control visible", page)
+
+    @pytest.mark.parametrize("layers", [1, 2, 3])
+    def test_deflate_that_unpacks_to_nothing_ends_on_its_own(self, monkeypatch, layers):
+        """urllib3's deflate decoder held every byte it was given until it
+        produced output, inside one read where neither the cap nor the clock
+        could look: one `deflate` of empty blocks buffered 52 MB in a minute,
+        and behind `deflate, deflate` the worker outlived the deadline by half
+        a minute at forty times the cap, decompressing bytes already read,
+        where the abort had no socket read to stop. Each stage now hands on at
+        most four times the cap, so the fetch ends by itself, long before the
+        deadline, having held a few hundred KB."""
+        cap = 256 << 10
+        monkeypatch.setattr(screen_mod, "_MAX_PUBLIC_BODY_BYTES", cap)
+        monkeypatch.setattr(screen_mod, "_PUBLIC_FETCH_SECONDS", 10)
+        # One layer is sent without end, so only the socket's share stops it;
+        # behind more, a few KB on the wire unpack to 32 MB, far past the 1 MB
+        # any stage may hand on.
+        payload = None if layers == 1 else _empty_deflate(layers, 32 << 20)
+
+        def send(handler, stop):
+            handler.send_response(200)
+            handler.send_header("Content-Encoding", ", ".join(["deflate"] * layers))
+            if payload is not None:
+                handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            try:
+                if payload is not None:
+                    handler.wfile.write(payload)
+                else:
+                    handler.wfile.write(b"\x78\x9c")
+                    while not stop.is_set():
+                        handler.wfile.write(EMPTY_BLOCKS)
+            except OSError:
+                pass  # the fetch stopped reading, as it should
+
+        before = set(_guarded_fetch_threads())
+        with scripted_server(send) as (base, _):
+            self._allow(monkeypatch, base)
+            started = time.monotonic()
+            (result, reason, body), peak = _peak_bytes(
+                lambda: screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True))
+            elapsed = time.monotonic() - started
+        assert body == "", reason
+        assert "took longer" not in reason
+        assert elapsed < 5
+        assert peak < 4 << 20
+        assert [t for t in _guarded_fetch_threads() if t not in before] == []
+
+    def test_a_decoder_looks_at_the_clock_between_its_own_reads(self):
+        """Behind one socket read that unpacks to a great deal, a decoder can
+        spin on input that unpacks to nothing with no socket read at all — the
+        `deflate, deflate, deflate` worker that ran on two minutes past its
+        deadline. So every stage looks at the clock, not just the socket."""
+        class Endless:
+            def read(self, n):
+                return EMPTY_BLOCKS
+
+        inflate = screen_mod._Inflate(Endless(), "deflate", time.monotonic() + 0.3, 1 << 62)
+        started = time.monotonic()
+        with pytest.raises(requests.Timeout):
+            inflate.read(1024)
+        assert time.monotonic() - started < 2
+
+    def test_a_decoder_hands_on_no_more_than_its_share(self):
+        """A decoder between two others can unpack without end — into empty
+        blocks for the one after it, which then never produces a byte — so
+        each stops at its share, as the socket does, rather than at the
+        clock. A bare deflate stream of stored blocks that never ends."""
+        data = b"x" * 60_000
+        block = b"\x00" + struct.pack("<HH", len(data), len(data) ^ 0xFFFF) + data
+
+        class Endless:
+            def read(self, n):
+                return block
+
+        inflate = screen_mod._Inflate(Endless(), "deflate", time.monotonic() + 5, 100_000)
+        total = 0
+        while chunk := inflate.read(64 << 10):
+            total += len(chunk)
+        assert total == 100_000
+
+    PAGE = "<html><body>" + "lorem ipsum dolor " * 20_000 + "<button>Apply now</button></body></html>"
+
+    @pytest.mark.parametrize("coding, encode", [
+        ("deflate", lambda b: _deflate(b, wrapped=True)),
+        ("deflate", lambda b: _deflate(b, wrapped=False)),
+        ("x-gzip", gzip.compress),
+        ("gzip, deflate", lambda b: _deflate(gzip.compress(b), wrapped=True)),
+        ("gzip, gzip, gzip, gzip, gzip",
+         lambda b: gzip.compress(gzip.compress(gzip.compress(gzip.compress(gzip.compress(b)))))),
+        ("gzip", lambda b: gzip.compress(b[:1000]) + gzip.compress(b[1000:])),
+        ("gzip", lambda b: gzip.compress(b) + b"\x00\x00 trailing bytes"),
+        ("identity", lambda b: b),
+        ("utf-8", lambda b: b),
+    ], ids=["deflate-zlib", "deflate-bare", "x-gzip", "two-codings", "five-codings",
+            "two-gzip-members", "gzip-then-junk", "identity", "unknown-coding"])
+    def test_a_page_reads_as_the_unguarded_fetch_reads_it(self, monkeypatch, coding, encode):
+        """The guard unpacks its own bodies now, so it is held to what urllib3
+        makes of the same bytes on the unguarded path: bare deflate under the
+        name `deflate`, gzip members one after another, junk after a complete
+        member ignored, and a coding nobody defines passed over."""
+        headers = {"Content-Encoding": coding, "Content-Type": "text/html; charset=utf-8"}
+        with http_server({"/job": (200, headers, encode(self.PAGE.encode()))}) as (base, _):
+            self._allow(monkeypatch, base)
+            guarded = screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True)
+            unguarded = screen_mod.fetch_and_classify(base + "/job", timeout=5)
+        assert guarded == ("active", "apply control visible", self.PAGE)
+        assert unguarded == guarded
+
+    @pytest.mark.parametrize("coding, wbits", [
+        ("deflate", -zlib.MAX_WBITS),
+        ("gzip", 16 + zlib.MAX_WBITS),
+    ])
+    def test_output_the_decoder_holds_back_at_the_end_is_not_lost(self, coding, wbits):
+        """Asked for a few bytes at a time, zlib can take in the last of its
+        input and still hold output back — a long match half copied — so a
+        call that filled its output is followed by another before the stream
+        is called over. Whether a stream ends that way is a matter of where
+        its last match falls in its last byte, so it is cut at every byte, and
+        each cut read in 7-byte pieces must give what zlib gives the same
+        bytes all at once — a body cut short, by a connection that closed
+        early, is read as far as it goes."""
+        page = b"".join(bytes([65 + i % 26]) * (50 + 37 * i % 200) for i in range(40))
+        whole = (_deflate(page, wrapped=False) if coding == "deflate"
+                 else gzip.compress(page))
+
+        class Pieces:
+            def __init__(self, data):
+                self.data, self.pos = data, 0
+
+            def read(self, n):
+                chunk = self.data[self.pos:self.pos + min(n, 7)]
+                self.pos += len(chunk)
+                return chunk
+
+        lost = []
+        for cut in range(2, len(whole) + 1):
+            inflate = screen_mod._Inflate(Pieces(whole[:cut]), coding,
+                                          time.monotonic() + 30, 1 << 30)
+            got = bytearray()
+            while chunk := inflate.read(7):
+                got += chunk
+            if bytes(got) != zlib.decompressobj(wbits).decompress(whole[:cut]):
+                lost.append(cut)
+        assert lost == []
+
+    def test_more_codings_than_urllib3_allows_are_refused(self, monkeypatch):
+        payload = APPLY_PAGE.encode()
+        for _ in range(6):
+            payload = gzip.compress(payload)
+        headers = {"Content-Encoding": ", ".join(["gzip"] * 6)}
+        with http_server({"/job": (200, headers, payload)}) as (base, _):
+            self._allow(monkeypatch, base)
+            got = screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True)
+        assert got == ("uncertain", "request error: the page is compressed 6 times over", "")
+
+    def test_a_body_that_is_not_what_it_says_is_unreadable(self, monkeypatch):
+        with http_server({"/job": (200, {"Content-Encoding": "gzip"}, APPLY_PAGE)}) as (base, _):
+            self._allow(monkeypatch, base)
+            got = screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True)
+        assert got == ("uncertain", "request error: the page is marked gzip-compressed "
+                                    "but could not be unpacked", "")
+
+    def test_it_asks_only_for_the_codings_it_unpacks(self, monkeypatch):
+        # requests adds br and zstd to its default whenever their modules are
+        # installed, and a server is entitled to answer in either.
+        monkeypatch.setattr(requests.utils, "DEFAULT_ACCEPT_ENCODING", "gzip, deflate, br, zstd")
+        asked = []
+
+        def record(handler, stop):
+            asked.append(handler.headers.get("Accept-Encoding"))
+            payload = APPLY_PAGE.encode()
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+
+        with scripted_server(record) as (base, _):
+            self._allow(monkeypatch, base)
+            got = screen_mod.fetch_and_classify(base + "/job", timeout=5, public_only=True)
+        assert got == ("active", "apply control visible", APPLY_PAGE)
+        assert asked == ["gzip, deflate"]
 
 
 class TestGuardedSessionNeverFollows:

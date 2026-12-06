@@ -865,16 +865,20 @@ def run_local(req: LocalRunRequest) -> JSONResponse:
                                    "finish — the pipeline run would rewrite the tracker under it.")
     # And an Add-Job: both mint report and tracker numbers from disk, and the
     # one in flight has minted its own before its report exists to be counted
-    # — the mirror of _add_job_preflight's _refuse_during_local_run.
+    # — the mirror of _add_job_preflight's _refuse_during_local_run. The check
+    # and the start share the slot's lock, and _claim_add_job asks about a
+    # local run under it too, so a run and an evaluation asked for together
+    # cannot both pass: each sees the other or is seen by it. Starting is a
+    # process spawn, so the lock is held for milliseconds.
     with _add_job_lock:
         if _add_job_running is not None:
             raise HTTPException(status_code=409, detail=_SYNC_DURING_ADD_JOB)
-    try:
-        state = local_run.start({"passes": req.passes, "evaluate": req.evaluate})
-    except RuntimeError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except OSError as e:
-        raise HTTPException(status_code=500, detail=f"could not start the pipeline: {e}")
+        try:
+            state = local_run.start({"passes": req.passes, "evaluate": req.evaluate})
+        except RuntimeError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except OSError as e:
+            raise HTTPException(status_code=500, detail=f"could not start the pipeline: {e}")
     # NB: status()'s own "ok" field means "run succeeded" (None while running) —
     # the request-level acknowledgement gets its own key.
     return JSONResponse({"started": True, **state})
@@ -2168,13 +2172,17 @@ _OWNER_CRASHED = ("Something went wrong while evaluating this job — try again,
 
 
 def _claim_add_job(job_id: str) -> None:
-    """Take the one evaluation slot for `job_id`, or 409."""
+    """Take the one evaluation slot for `job_id`, or 409. A local run is asked
+    about again here, under the lock run_local starts one under: the
+    pre-flight's own check comes before the readiness and duplicate checks, so
+    a run started in between would otherwise mint numbers beside this one."""
     global _add_job_running
     with _add_job_lock:
         if _add_job_running is not None:
             raise HTTPException(status_code=409, detail=_ADD_JOB_BUSY)
         if _tracker_syncs:
             raise HTTPException(status_code=409, detail=_ADD_JOB_DURING_SYNC)
+        _refuse_during_local_run()
         _add_job_running = job_id
 
 
@@ -2218,8 +2226,11 @@ class _JdUnreadable(Exception):
     a hosted owner is told; `why` is the short reason a local note quotes;
     `text` is whatever description did come back, which a local evaluation
     uses; `status` is the HTTP status a refusal carries; `closed` is why the
-    posting looks closed, said for a person, when that is what went wrong —
-    then `text` may be the whole description."""
+    posting looks closed, said for a person, when the page that said so was
+    the posting itself (a closure banner, which a closed LinkedIn posting
+    shows above its whole description) — then `text` may be the description.
+    A closure read off some other page (a 404, an error redirect, a list of
+    jobs) leaves it empty, since that page's text is not the posting's."""
 
     def __init__(self, sentence: str, why: str, text: str = "", status: int = 502,
                  closed: str = ""):
@@ -2265,9 +2276,13 @@ def _fetch_by_deadline(fetch_url: str, *, timeout: int, public_only: bool,
     its answer is dropped; a daemon thread, so it never holds the process
     open. An owner's fetch (`public_only`) bounds itself as well — screen's
     `_PUBLIC_FETCH_SECONDS` for the whole chain, then an abort, and a body cap
-    — so on a hosted board an abandoned thread ends soon after; the
-    unguarded local fetch has no such bound, and reads until the far end
-    stops."""
+    — so on a hosted board an abandoned thread ends at most that long after it
+    began, plus whatever connect attempt is under way then, which an abort
+    cannot reach (each lasts up to `timeout`, one per address the name
+    resolves to). That bound is screen's and not this deadline: when it is the
+    longer of the two, the thread outlives the slot it was holding, reading
+    into a capped buffer nobody will look at. The unguarded local fetch has no
+    such bound, and reads until the far end stops."""
     answer: dict = {}
     finished = threading.Event()
 
@@ -2293,13 +2308,15 @@ def _fetch_jd(url: str, *, public_only: bool = False, timeout: int = 20,
     """The job description behind `url`, or _JdUnreadable saying why there is
     none worth evaluating.
 
-    LinkedIn jobs are read through the guest endpoint, which has no login wall.
-    `public_only` is a hosted owner's request: the fetch goes through net_guard,
-    redirects included, so a link cannot be a way to read the household's own
-    services. This used to swallow every failure into "", a missing `requests`
-    included, and the evaluation then scored the job from its link alone with
-    nothing anywhere saying so. `deadline` bounds the whole fetch
-    (_JD_FETCH_DEADLINE by default)."""
+    LinkedIn jobs are read through the guest endpoint, which has no login wall
+    (screen.linkedin_guest_jd_url says which links name one: a job-alert
+    email's and a search page's too). `public_only` is a hosted
+    owner's request: the fetch goes through net_guard, redirects included, so a
+    link cannot be a way to read the household's own services. This used to
+    swallow every failure into "", a missing `requests` included, and the
+    evaluation then scored the job from its link alone with nothing anywhere
+    saying so. `deadline` bounds the whole fetch (_JD_FETCH_DEADLINE by
+    default)."""
     fetch_url = linkedin_guest_jd_url(url) or url
     deadline = _JD_FETCH_DEADLINE if deadline is None else deadline
     try:
@@ -2318,8 +2335,13 @@ def _fetch_jd(url: str, *, public_only: bool = False, timeout: int = 20,
     text = extract_description(body)
     if result == "expired":
         closed = _closed_because(reason)
+        # Only a closure banner is read off the posting's own page; a 404, an
+        # error redirect and a listing page are some other page, whatever its
+        # length, so their text is never the description (_JdUnreadable.closed).
+        on_posting = reason.startswith("body:")
         raise _JdUnreadable(f"This posting looks closed ({closed}).",
-                            f"the posting looks closed: {closed}", text, closed=closed)
+                            f"the posting looks closed: {closed}", text,
+                            closed=closed if on_posting else "")
     if result == "throttled":
         raise _JdUnreadable(_JD_THROTTLED, f"the site wouldn't serve it: {reason}", text)
     # screen's own floor for a page worth judging: a real description is longer,
@@ -2368,28 +2390,53 @@ class _AddJobPlan(NamedTuple):
 # `https://jobs.<agency>.com/#/jobs/12345` — so dropping every fragment read
 # two of their jobs as one, and refused the second as already on the board
 # with no way past it. A fragment with none of these is an in-page anchor
-# (`#app`, `#top`) and is dropped. The asymmetry is the point: keeping one
+# (`#app`, `#top`) and is dropped; one with a digit is kept even when it is a
+# numbered anchor (`#section-2`). The asymmetry is the point: keeping one
 # fragment too many costs a second evaluation, dropping one too many hides a job.
+# A text-fragment directive (`#:~:text=…`, which Chrome and Google add to a link
+# copied from a highlight) is never part of a site's routing, so it is cut off
+# before the fragment is judged (_TEXT_DIRECTIVE).
 _POSTING_FRAGMENT_RE = re.compile(r"[/=\d]")
+_TEXT_DIRECTIVE = ":~:"
+
+
+def _indeed_key(url: str) -> str | None:
+    """The Indeed job key in `url`: its `jk`, else the `vjk` a search page uses
+    for the job it has open, read under indeed_job_key's own host and charset
+    rules."""
+    jk = indeed_job_key(url)
+    if jk:
+        return jk
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    vjk = urllib.parse.parse_qs(p.query).get("vjk")
+    if not vjk:
+        return None
+    return indeed_job_key(urllib.parse.urlunsplit(
+        (p.scheme, p.netloc, p.path, urllib.parse.urlencode({"jk": vjk[0]}), "")))
 
 
 def _posting_key(url: str) -> str:
     """One key per posting however its link is spelled: a LinkedIn job by its id
-    (the guest URL is built from nothing else), an Indeed one by its job key,
-    anything else by the URL without case in its host, a trailing slash or an
-    in-page anchor (_POSTING_FRAGMENT_RE says which fragments are kept)."""
+    (the guest URL is built from nothing else; screen.linkedin_guest_jd_url
+    says which links name one), an Indeed one by its job key, anything else by the URL
+    without case in its host, a trailing slash, a text-fragment directive or a
+    fragment with no `/`, `=` or digit in it (_POSTING_FRAGMENT_RE says why)."""
     url = (url or "").strip()
     guest = linkedin_guest_jd_url(url)
     if guest:
         return guest
-    jk = indeed_job_key(url)
+    jk = _indeed_key(url)
     if jk:
         return f"indeed:{jk}"
     try:
         p = urllib.parse.urlsplit(url)
     except ValueError:
         return url
-    fragment = p.fragment if _POSTING_FRAGMENT_RE.search(p.fragment) else ""
+    fragment = p.fragment.split(_TEXT_DIRECTIVE, 1)[0]
+    fragment = fragment if _POSTING_FRAGMENT_RE.search(fragment) else ""
     return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(),
                                     p.path.rstrip("/"), p.query, fragment))
 
@@ -2499,9 +2546,11 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
                 raise HTTPException(status_code=exc.status, detail=exc.sentence) from None
             jd_text = exc.text
             if exc.closed and len(jd_text) >= _MIN_CONTENT_CHARS:
-                # The description was read in full (a closed LinkedIn posting
-                # keeps its JD under the banner), so pasting it again buys
-                # nothing; what the person needs to know is the closure.
+                # A banner on the posting's own page, with the description
+                # read in full under it (a closed LinkedIn posting keeps its
+                # JD), so pasting it again buys nothing; what the person needs
+                # to know is the closure. Any other closure's text is another
+                # page's, and gets the note below whatever its length.
                 jd_note = (f"This posting looks closed ({exc.closed}) — check it's still "
                            "open before you apply.")
             else:

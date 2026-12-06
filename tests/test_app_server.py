@@ -2323,6 +2323,19 @@ ADD_JOB_ANSWER = ("<evaluation><report># Globex — Dev\n\nA fair match.</report
 READABLE_PAGE = ("<html><body><div id=\"jobDescriptionText\">"
                  + "Analyse claims data and report on trends. " * 20
                  + "</div><button>Apply now</button></body></html>")
+# One LinkedIn job, linked as a job-alert email links it and as a search page's
+# address bar carries it, and the guest endpoint both are read through.
+LINKEDIN_ALERT_LINK = ("https://www.linkedin.com/comm/jobs/view/4419521927/"
+                       "?trackingId=abc%3D%3D&refId=xyz&midToken=AQ")
+LINKEDIN_SEARCH_LINK = ("https://www.linkedin.com/jobs/search/?currentJobId=4419521927"
+                        "&keywords=registered%20nurse&location=Dallas")
+LINKEDIN_GUEST_URL = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/4419521927"
+# A company's job board, which is where an error redirect from a closed posting
+# lands: well past the floor, and none of it the posting's description.
+LISTING_PAGE = ("<html><body><h1>Careers at Acme</h1>"
+                + "".join(f"<a href=\"/jobs/{i}\">Role number {i} — Dallas, TX</a> "
+                          for i in range(30))
+                + "</body></html>")
 # A paste long enough to be a description (a hosted owner's floor is the fetch's).
 PASTED_JD = "Pasted: coordinate patient intake and registration for the clinic. " * 6
 # ADD_JOB_ANSWER's row as merge-tracker would land it.
@@ -2482,6 +2495,55 @@ class TestAddJobOneAtATime:
         assert adding.client.post("/api/run-local", json={}).status_code == 200
         assert len(started) == 1
 
+    def test_a_local_run_started_after_the_preflight_is_seen_by_the_claim(self, adding,
+                                                                          monkeypatch):
+        """The pre-flight asks about a local run before its readiness and
+        duplicate checks, so a run started in that window was missed and both
+        minted numbers from disk; the claim asks again under the slot's lock."""
+        asked = []
+
+        def is_running():
+            asked.append(1)
+            return len(asked) > 1          # not running at the pre-flight, then running
+        monkeypatch.setattr(adding.server.local_run, "is_running", is_running)
+        r = adding.start()
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"].startswith("A local pipeline run is in progress.")
+        assert adding.server._add_job_running is None
+        assert adding.server._add_job_tasks == {} and adding.fetches == []
+
+    def test_an_add_job_claimed_while_a_local_run_starts_is_refused(self, adding,
+                                                                    monkeypatch):
+        """run_local checks the slot and starts the run under the slot's lock,
+        so a claim arriving mid-start waits for it and then sees the run."""
+        import threading
+        from fastapi import HTTPException
+        server = adding.server
+        running, racers, outcome = [], [], {}
+        monkeypatch.setattr(server.local_run, "is_running", lambda: bool(running))
+
+        def claim():
+            try:
+                server._claim_add_job("racer")
+                outcome["claim"] = "claimed"
+            except HTTPException as exc:
+                outcome["claim"] = exc.status_code
+
+        def start(opts):
+            racer = threading.Thread(target=claim)
+            racers.append(racer)
+            racer.start()
+            racer.join(0.3)                # the claim lands while the run is starting
+            running.append(opts)
+            return {"running": True}
+        monkeypatch.setattr(server.local_run, "start", start)
+        try:
+            assert adding.client.post("/api/run-local", json={}).status_code == 200
+            racers[0].join(5)
+        finally:
+            server._release_add_job("racer")
+        assert outcome == {"claim": 409}
+
 
 @pytest.fixture
 def dripping():
@@ -2616,6 +2678,26 @@ class TestAddJobLocal:
         assert note.startswith("Couldn't read the job description (the posting looks "
                                "closed: the page says it's no longer open)"), note
         assert "body:" not in note and ".*" not in note
+
+    @pytest.mark.parametrize("reason, said", [
+        ("error redirect: https://boards.greenhouse.io/acme?error=true",
+         "the site sends that link to an error page"),
+        ("HTTP 404", "HTTP 404"),
+        (r"listing page: \d+ jobs found", "the link now opens a list of jobs instead"),
+    ], ids=["error-redirect", "http-404", "listing-page"])
+    def test_a_closure_read_off_another_page_says_the_description_was_not_read(
+            self, adding, reason, said):
+        """Only a closure banner sits on the posting's own page. An error
+        redirect lands on the company's job board, a 404 on its error page,
+        and their text — long enough to pass the floor — is never the
+        description, so the score is still one that may be off."""
+        from pipeline.screen import extract_description
+        adding.fetch = ("expired", reason, LISTING_PAGE)
+        assert len(extract_description(LISTING_PAGE)) >= adding.server._MIN_CONTENT_CHARS
+        note = adding.run()["result"]["jd_note"]
+        assert note == (f"Couldn't read the job description (the posting looks closed: "
+                        f"{said}), so the score may be off — paste the description and "
+                        "evaluate again for a better one.")
 
     def test_an_unclean_merge_says_where_the_role_waits(self, adding):
         adding.merged = False
@@ -2776,7 +2858,23 @@ class TestAddJobOwner:
          "#jobDetails=1474445_5313",
          "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
          "#jobDetails=1474445_5313"),
-    ], ids=["indeed-tracking-link", "host-case-slash-anchor", "same-fragment-route"])
+        ("https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313",
+         "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313:~:text=Registered%20Nurse"),
+        ("https://careers.example.com/jobs/42",
+         "https://careers.example.com/jobs/42#:~:text=Registered%20Nurse"),
+        ("https://www.linkedin.com/jobs/view/4419521927/", LINKEDIN_ALERT_LINK),
+        ("https://www.linkedin.com/jobs/view/4419521927/", LINKEDIN_SEARCH_LINK),
+        ("https://www.linkedin.com/jobs/view/4419521927/",
+         "https://www.linkedin.com/jobs/collections/recommended/?currentJobId=4419521927"),
+        (LINKEDIN_ALERT_LINK, "https://www.linkedin.com/jobs/view/4419521927"),
+        ("https://www.indeed.com/viewjob?jk=abc123def4567890",
+         "https://www.indeed.com/jobs?q=nurse&l=Dallas%2C+TX&vjk=abc123def4567890"),
+    ], ids=["indeed-tracking-link", "host-case-slash-anchor", "same-fragment-route",
+            "fragment-route-highlighted", "highlighted", "linkedin-alert-email",
+            "linkedin-search-page", "linkedin-collection", "added-from-an-alert-email",
+            "indeed-search-page"])
     def test_the_same_posting_spelled_another_way_is_refused(self, hosted, on_board, asked):
         _put_on_board(hosted.co, on_board)
         r = hosted.start(hosted.c, url=asked)
@@ -2798,6 +2896,17 @@ class TestAddJobOwner:
         _put_on_board(hosted.co, on_board)
         done = hosted.run(hosted.c, url=asked, jd_text=PASTED_JD)
         assert done["status"] == "done", done
+
+    @pytest.mark.parametrize("asked", [
+        LINKEDIN_ALERT_LINK, LINKEDIN_SEARCH_LINK,
+    ], ids=["alert-email", "search-page"])
+    def test_a_linkedin_job_however_linked_is_read_through_the_guest_endpoint(self, hosted,
+                                                                               asked):
+        """Fetched as pasted, both read LinkedIn's sign-in page, which is long
+        enough to pass the floor, so the job was scored on a login wall."""
+        done = hosted.run(hosted.c, url=asked)
+        assert done["status"] == "done", done
+        assert hosted.fetches == [(LINKEDIN_GUEST_URL, True)]
 
     def test_a_pasted_description_skips_the_fetch(self, hosted):
         done = hosted.run(hosted.c, jd_text=PASTED_JD)
@@ -2911,6 +3020,26 @@ class TestAddJobOwner:
         assert result["merged"] is False
         assert result["merge_note"] == ("It's on your board, but the server's tracker needs "
                                         "a look. Ask whoever runs this server to check it.")
+
+
+@pytest.mark.parametrize("url", [
+    "https://jobs.example.com/search/?currentJobId=4419521927",
+    "https://linkedin.com.example.net/jobs/search/?currentJobId=4419521927",
+    "https://www.linkedin.com/jobs/search/?currentJobId=4419521927x",
+    "https://notlinkedin.com/comm/jobs/view/4419521927",
+    "https://jobs.example.com/search?vjk=abc123def4567890",
+    "https://www.indeed.com/jobs?q=nurse&vjk=abc%27%20OR%201",
+], ids=["currentjobid-elsewhere", "lookalike-host", "not-a-number", "comm-elsewhere",
+        "vjk-elsewhere", "vjk-not-a-key"])
+def test_a_job_id_counts_only_on_its_own_site(url):
+    """The two LinkedIn spellings and Indeed's `vjk` are read under the same
+    host and charset rules as the links screen.py already reads, so another
+    site's parameter never makes two postings one."""
+    from pipeline.app import server
+    from pipeline.screen import linkedin_guest_jd_url
+    key = server._posting_key(url)
+    assert "jobs-guest" not in key and not key.startswith("indeed:"), key
+    assert linkedin_guest_jd_url(url) is None
 
 
 def test_closed_reasons_are_said_for_a_person():

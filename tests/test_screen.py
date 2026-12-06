@@ -67,6 +67,31 @@ class TestLinkedInGuestUrl:
         assert linkedin_guest_jd_url("") is None
         assert linkedin_guest_jd_url(None) is None
 
+    @pytest.mark.parametrize("url", [
+        # A job-alert email's link.
+        "https://www.linkedin.com/comm/jobs/view/4419521927/?trackingId=abc%3D%3D&refId=x",
+        "https://linkedin.com/comm/jobs/view/software-engineer-at-acme-4419521927",
+        # The job a search or collection page has open.
+        "https://www.linkedin.com/jobs/search/?currentJobId=4419521927&keywords=nurse",
+        "https://www.linkedin.com/jobs/collections/recommended/?currentJobId=4419521927",
+    ], ids=["alert-email", "alert-email-slug", "search-page", "collection-page"])
+    def test_the_other_spellings_of_a_job_a_person_pastes(self, url):
+        # Fetched as pasted, each reads LinkedIn's sign-in page.
+        assert linkedin_guest_jd_url(url) == self.GUEST
+
+    @pytest.mark.parametrize("url", [
+        "https://jobs.example.com/search/?currentJobId=4419521927",
+        "https://linkedin.com.example.net/jobs/search/?currentJobId=4419521927",
+        "https://notlinkedin.com/comm/jobs/view/4419521927",
+        "https://www.linkedin.com/jobs/search/?currentJobId=4419521927x",
+        "https://www.linkedin.com/jobs/search/?currentJobId=%D9%A4%D9%A4",  # Arabic-Indic digits
+        "https://www.linkedin.com/comm/feed/",
+        "https://[::1/jobs/search/?currentJobId=1",                         # not a URL at all
+    ], ids=["other-site", "lookalike-host", "comm-elsewhere", "not-a-number",
+            "not-ascii-digits", "comm-not-a-job", "unparseable"])
+    def test_the_other_spellings_count_only_on_linkedin(self, url):
+        assert linkedin_guest_jd_url(url) is None
+
 
 class TestIndeedJobKey:
     """Extract the `jk` job key from an Indeed posting URL. The key is what the
@@ -910,6 +935,11 @@ class TestIsLivenessVerifiable:
         from pipeline.screen import is_liveness_verifiable
         assert is_liveness_verifiable("https://www.linkedin.com/jobs/view/4342114687/")
         assert is_liveness_verifiable("https://linkedin.com/jobs/view/eng-at-acme-555")
+        # A link added by hand from a job-alert email or a search page names
+        # the same job, read through the same guest endpoint.
+        assert is_liveness_verifiable("https://www.linkedin.com/comm/jobs/view/4342114687/")
+        assert is_liveness_verifiable(
+            "https://www.linkedin.com/jobs/search/?currentJobId=4342114687")
 
     def test_indeed_viewjob_is_verifiable(self):
         from pipeline.screen import is_liveness_verifiable

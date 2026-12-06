@@ -659,6 +659,12 @@ def _member_problem(member: tarfile.TarInfo, root: Path) -> tuple[str | None, st
     if ".." in path.parts:
         return 'a path with a ".." in it', name
     rel = "/".join(path.parts)
+    if "\x00" in rel:
+        # Refused on the name, before anything is looked up on the board:
+        # what a lookup does with a NUL is the platform's (posixpath raises
+        # ValueError, Windows' realpath raises OSError or hands the name back,
+        # by Python version), so only this answer is the same everywhere.
+        return "a name this board cannot use", rel
     if member.isreg() and not seed_allows_file(rel):
         return "not one of the setup files a seed writes", rel
     if member.isdir() and not _seed_allows_dir(path.parts):
@@ -670,10 +676,21 @@ def _member_problem(member: tarfile.TarInfo, root: Path) -> tuple[str | None, st
         # tarfile's own rules on top of ours. It also resolves what is already
         # on disk, so a folder here that is a link out of the checkout refuses
         # the archive now, before anything is written, not half-way through.
-        # Resolving can fail on its own account (a link loop, a name holding a
-        # NUL), and that is a refusal too, not a traceback.
+        # Resolving can fail on its own account (a link loop), and that is a
+        # refusal too, not a traceback.
+        judged = member.replace(name=rel, deep=False)
+        parts = _parts(rel)
+        if member.isreg() and os.path.islink(root.joinpath(*parts)):
+            # A file on the board that is a link is replaced, never written
+            # through (_stage writes beside it, then os.replace swaps the link
+            # out), so where the link leads is nothing a seed writes to; only
+            # the folder it sits in is. Judged on the link, a link to a data
+            # folder was refused as a write outside the checkout that seed
+            # would never make.
+            judged = tarfile.TarInfo("/".join(parts[:-1]))
+            judged.type = tarfile.DIRTYPE
         try:
-            tarfile.data_filter(member.replace(name=rel, deep=False), str(root))
+            tarfile.data_filter(judged, str(root))
         except tarfile.FilterError as exc:
             return str(exc), rel
         except OSError as exc:

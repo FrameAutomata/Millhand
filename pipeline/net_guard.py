@@ -75,7 +75,10 @@ _ALLOWED_PORTS = frozenset({80, 443})
 # well-known prefix is translated by the network's gateway to the embedded
 # address, which on a home network is the home LAN, and Python calls the prefix
 # global. The deprecated IPv4-compatible block and SIIT's IPv4-translated block
-# (RFC 2765, which Python also calls global) are caught the same way.
+# (RFC 2765, which Python also calls global) are caught the same way. The
+# IPv4-mapped block is the plainest case and is judged as the IPv4 address
+# outright (`is_public_address`); it is named here for the deny list.
+_IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
 _IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
@@ -109,11 +112,18 @@ def _local_networks() -> tuple:
     addresses rotate. An unreadable file or line is skipped: the operator's
     list is the other half, and refusing every IPv6 host because /proc was
     hidden would refuse most job sites, since every address a name resolves to
-    must pass."""
+    must pass.
+
+    Read as bytes, because the kernel writes each interface's name as it was
+    given, and a name may hold any byte but '/', ':' and whitespace. Decoded as
+    text, one interface named `brü` failed the whole file and with it every
+    network on every other interface — the guard open on a server whose
+    networks were all perfectly readable. Only the two hex fields are used, and
+    those are ASCII on every line."""
     try:
-        with open(_IF_INET6, encoding="ascii") as fh:
+        with open(_IF_INET6, "rb") as fh:
             lines = fh.read().splitlines()
-    except (OSError, UnicodeError):
+    except OSError:
         return ()
     nets = []
     for line in lines:
@@ -131,14 +141,24 @@ def _local_networks() -> tuple:
 def _deny_networks() -> tuple:
     """The networks in MILLHAND_FETCH_DENY. Raises ValueError naming the entry
     when one is not a network: a deny list with a typo in it is a hole its
-    operator believes is closed, so the guard refuses everything instead."""
+    operator believes is closed, so the guard refuses everything instead.
+
+    An entry in IPv4-mapped form (`::ffff:203.0.113.5`, how a dual-stack
+    server logs an IPv4 client, so a plausible thing to copy into the list) is
+    taken as the IPv4 network it names. Kept as IPv6 it parsed and matched
+    nothing, since a mapped peer is judged as its IPv4 address — the same hole
+    as a typo, with nothing to say so."""
     raw = os.environ.get(FETCH_DENY_ENV, "")
     nets = []
     for entry in raw.replace(",", " ").split():
         try:
-            nets.append(ipaddress.ip_network(entry, strict=False))
+            net = ipaddress.ip_network(entry, strict=False)
         except ValueError:
             raise ValueError(f"{FETCH_DENY_ENV}: {entry!r} is not an address or network") from None
+        if net.version == 6 and net.subnet_of(_IPV4_MAPPED):
+            net = ipaddress.IPv4Network(
+                (net.network_address.ipv4_mapped, net.prefixlen - 96))
+        nets.append(net)
     return tuple(nets)
 
 
@@ -404,8 +424,11 @@ def guarded_session():
     """A `requests.Session` whose every new connection must reach a public
     address on port 80 or 443.
 
-    It never follows a redirect, nor reads one: a response with a Location
-    comes back as itself, its body unread, `allow_redirects` or not. Pair it
+    It never follows a redirect, `allow_redirects` or not: a response with a
+    Location comes back as itself. Its body is left unread only when the
+    request passes `stream=True` — without it requests reads every body
+    whole, uncapped, before returning, a redirect's included — so a caller
+    reading a stranger's page passes it, as screen's guarded fetch does. Pair it
     with `check_url` on every URL, the redirects the caller follows included:
     this catches the address a connection really reached, while `check_url` is
     what refuses scheme and credentials, and refuses before anything connects.

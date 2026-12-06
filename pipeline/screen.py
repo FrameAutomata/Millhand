@@ -23,10 +23,11 @@ import re
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse, urlsplit
 
 from pipeline.stdio import line_buffer_stdout
 
@@ -212,10 +213,15 @@ _BODY_RE = re.compile(r"<body[^>]*>(.*?)</body>", re.DOTALL | re.IGNORECASE)
 _LINKEDIN_VIEW_RE = re.compile(
     r"linkedin\.com/jobs/view/(?:[^?#/]*?)(\d+)(?:[/?#]|$)", re.IGNORECASE
 )
+# Two more spellings of one job, read on a linkedin.com host only: the
+# /comm/jobs/view/<id> a job-alert email links to, and the currentJobId=<id> a
+# search or collection page carries in the address bar.
+_LINKEDIN_COMM_PATH_RE = re.compile(r"/comm(/jobs/view/[^?#]*)", re.IGNORECASE)
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 
 
 def linkedin_guest_jd_url(url: str) -> str | None:
-    """Map a LinkedIn /jobs/view/{id} URL to the public guest job-posting API
+    """Map a LinkedIn URL that names a job to the public guest job-posting API
     endpoint, which returns the full JD HTML without authentication.
 
     The regular /jobs/view/ page is login-walled when fetched from a
@@ -224,11 +230,34 @@ def linkedin_guest_jd_url(url: str) -> str | None:
     (jobs-guest/jobs/api/jobPosting/{id}) returns the complete JD reliably and
     is the same mechanism JobSpy uses for linkedin_fetch_description. Returns
     None for non-LinkedIn or unparseable URLs so callers fall back to the
-    original URL."""
+    original URL.
+
+    A scraped URL is always /jobs/view/<id>. A link a person pastes (the UI's
+    Add-Job) may be one of two other spellings of the same job — a job-alert
+    email's /comm/jobs/view/<id>, or a search page's currentJobId=<id> — and
+    fetched as pasted, each read LinkedIn's sign-in page, long enough to pass
+    for a description. Those two are host-checked, so another site's
+    `currentJobId` never names a LinkedIn job."""
     m = _LINKEDIN_VIEW_RE.search(url or "")
-    if not m:
+    if m:
+        return _linkedin_guest(m.group(1))
+    try:
+        parts = urlsplit(url or "")
+        host = (parts.hostname or "").lower()
+    except ValueError:
         return None
-    return f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m.group(1)}"
+    if host != "linkedin.com" and not host.endswith(".linkedin.com"):
+        return None
+    comm = _LINKEDIN_COMM_PATH_RE.fullmatch(parts.path)
+    if comm:
+        m = _LINKEDIN_VIEW_RE.search("linkedin.com" + comm.group(1))
+        return _linkedin_guest(m.group(1)) if m else None
+    job_id = (parse_qs(parts.query).get("currentJobId") or [""])[0]
+    return _linkedin_guest(job_id) if _ASCII_DIGITS_RE.fullmatch(job_id) else None
+
+
+def _linkedin_guest(job_id: str) -> str:
+    return f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
 
 
 # Every job key is interpolated into the jobData GraphQL query string, so this
@@ -267,7 +296,8 @@ def indeed_job_key(url: str | None) -> str | None:
 def is_liveness_verifiable(url: str | None) -> bool:
     """Whether a posting URL has a working unauthenticated liveness path.
 
-    That's LinkedIn /jobs/view/ URLs (mappable to the guest JD endpoint) and
+    That's LinkedIn URLs naming a job (mappable to the guest JD endpoint,
+    `linkedin_guest_jd_url`) and
     Indeed URLs carrying a `jk` job key (checkable via the jobData GraphQL API —
     the Cloudflare wall only guards the website, not the API the scraper already
     uses). Glassdoor still serves a JS / anti-bot interstitial to a plain HTTP
@@ -403,20 +433,44 @@ def fetch_and_classify(url: str, timeout: int = 8, *,
         return "uncertain", f"request error: {exc}", ""
 
 
-# The guarded fetch's bounds. Hosted owner mode's Add-Job holds the board's one
-# evaluation slot across this fetch, and Refresh and Push answer 409 until it
-# returns, so it must return — and a page that is hostile, broken or a tarpit
-# must not decide when, nor how much of a shared server's memory it takes.
-# requests' `timeout` limits each socket read, not the fetch, so a server
-# sending a byte at a time never trips it; the whole chain therefore gets one
-# deadline. And the body is read in pieces up to a cap measured AFTER
-# decompression, because a few hundred bytes of nested gzip unpack to
-# gigabytes. A job posting is far below the cap (a LinkedIn guest page is
-# ~100 KB, a heavy career site 1-2 MB); a page cut there is judged on what was
-# read.
+# The guarded fetch's bounds. It runs on a server other services share, so a
+# page that is hostile, broken or a tarpit must not decide how long it runs,
+# nor how much of the memory it takes. requests' `timeout` limits each socket
+# read, not the fetch, so a server sending a byte at a time never trips it; the
+# whole chain therefore gets one deadline. Hosted owner mode's Add-Job does not
+# wait that long: it gives the fetch its own, shorter deadline
+# (server._JD_FETCH_DEADLINE), then frees the board's evaluation slot, tells the
+# owner the page was too slow and abandons the thread — so this deadline does
+# not decide what the owner sees. It is what then ends that abandoned thread
+# and its connections, rather than leaving them for the far end to close.
+#
+# The body is read in pieces up to a cap measured AFTER decompression, because a
+# few hundred bytes of nested gzip unpack to gigabytes. A job posting is far
+# below the cap (a LinkedIn guest page is ~100 KB, a heavy career site 1-2 MB);
+# a page cut there is judged on what was read. No stage of the read — the
+# socket, or any decoder — hands on more than _PUBLIC_WORK_FACTOR times the cap,
+# which is what ends a stream that decodes to nothing: compressed text is a
+# fraction of its size, so a real page never comes near that at any stage.
 _PUBLIC_FETCH_SECONDS = 60
 _MAX_PUBLIC_BODY_BYTES = 5 * 1024 * 1024
 _PUBLIC_READ_CHUNK = 64 * 1024
+_PUBLIC_WORK_FACTOR = 4
+
+# The content-codings the guarded fetch asks for, and unpacks itself rather
+# than leaving it to urllib3, whose decoders are not bounded the way the cap
+# needs: its `deflate` decoder buffers every byte it is given until its first
+# attempt produces output, so a zlib header followed by endless empty blocks
+# grew without limit inside a single read, where neither the cap nor the clock
+# could look; and whether one read's output is bounded at all depends on the
+# release. Asked for by name, because requests' default adds `br` and `zstd`
+# whenever their modules happen to be installed. A coding the guard does not
+# know is passed over, as urllib3 passes one over, so a page mislabelled
+# `Content-Encoding: utf-8` still reads. More than five in one header is
+# refused, urllib3's own limit (`MultiDecoder.max_decode_links`), since each
+# holds a decoder's state.
+_PUBLIC_ACCEPT_ENCODING = "gzip, deflate"
+_PUBLIC_CODINGS = {"gzip": "gzip", "x-gzip": "gzip", "deflate": "deflate"}
+_MAX_PUBLIC_CODINGS = 5
 
 
 def _too_slow() -> str:
@@ -473,8 +527,9 @@ def _fetch_public_chain(session, url: str, timeout: int,
             # Streamed, so nothing is read before we ask: a redirect's body is
             # never read at all (the guarded session does not pre-read it).
             resp = session.get(
-                current, headers={"User-Agent": _UA}, timeout=min(timeout, left),
-                allow_redirects=False, stream=True,
+                current,
+                headers={"User-Agent": _UA, "Accept-Encoding": _PUBLIC_ACCEPT_ENCODING},
+                timeout=min(timeout, left), allow_redirects=False, stream=True,
             )
             try:
                 location = session.get_redirect_target(resp)
@@ -503,27 +558,159 @@ def _read_capped(resp, deadline: float) -> str:
     """A streamed response's body as text, at most _MAX_PUBLIC_BODY_BYTES of
     it after decompression, given up at `deadline`.
 
-    `read1`, not `iter_content` or `read(n)`: it returns once a socket read
-    has produced something rather than waiting for `n` bytes, so the clock is
-    looked at between a slow server's bytes (compressed bytes that unpack to
-    nothing keep it reading, and are the session abort's to stop), and urllib3
-    (2.6 and later) bounds what one call may decompress to the size asked for,
-    so the cap holds before the memory is spent rather than after —
-    `TestFetchPublicIsBounded` measures that against the installed urllib3.
-    The text is decoded by requests' own `.text`, so a guarded body reads
-    exactly as an unguarded one does."""
-    import requests
-
+    The bytes come off the socket as sent (`read1(decode_content=False)`, one
+    socket read per call, so the clock is looked at between a slow server's
+    bytes) and are unpacked here, one `_Inflate` per content-coding, each
+    asked for no more than the reader still wants — so the cap holds before
+    the memory is spent rather than after, and every stage is bounded by
+    `_PUBLIC_WORK_FACTOR` and looks at the clock however little its input
+    unpacks to. None of that rests on how the installed urllib3 decodes;
+    `TestFetchPublicIsBounded` measures it. The text is decoded by requests'
+    own `.text`, so a guarded body reads exactly as an unguarded one does."""
+    cap = _MAX_PUBLIC_BODY_BYTES
+    limit = _PUBLIC_WORK_FACTOR * cap
+    source = _SocketBody(resp.raw, deadline, limit)
+    for coding in _content_codings(resp.headers.get("Content-Encoding", "")):
+        source = _Inflate(source, coding, deadline, limit)
     buf = bytearray()
-    while len(buf) < _MAX_PUBLIC_BODY_BYTES:
-        if time.monotonic() > deadline:
-            raise requests.Timeout(_too_slow())
-        chunk = resp.raw.read1(_PUBLIC_READ_CHUNK, decode_content=True)
+    while len(buf) < cap:
+        chunk = source.read(min(_PUBLIC_READ_CHUNK, cap - len(buf)))
         if not chunk:
             break
         buf += chunk
-    resp._content = bytes(buf[:_MAX_PUBLIC_BODY_BYTES])
+    resp._content = bytes(buf)
     return resp.text
+
+
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        import requests
+        raise requests.Timeout(_too_slow())
+
+
+def _undecodable(detail: str):
+    import requests
+    return requests.exceptions.ContentDecodingError(detail)
+
+
+def _content_codings(header: str) -> list:
+    """The codings in a Content-Encoding header that the guard undoes, in the
+    order they must be undone — the last one applied first, as RFC 9110 lists
+    them in the order they were applied. `identity` and a coding the guard
+    does not know are passed over (see `_PUBLIC_ACCEPT_ENCODING`); a header
+    naming more than _MAX_PUBLIC_CODINGS raises."""
+    names = [name.strip().lower() for name in header.split(",")]
+    names = [name for name in names if name]
+    if len(names) > _MAX_PUBLIC_CODINGS:
+        raise _undecodable(f"the page is compressed {len(names)} times over")
+    return [_PUBLIC_CODINGS[name] for name in reversed(names) if name in _PUBLIC_CODINGS]
+
+
+class _SocketBody:
+    """The body as it came off the wire, one socket read per `read`, at most
+    `limit` bytes in all; the clock is looked at before each read."""
+
+    def __init__(self, raw, deadline: float, limit: int):
+        self._raw = raw
+        self._deadline = deadline
+        self._left = limit
+
+    def read(self, n: int) -> bytes:
+        if self._left <= 0:
+            return b""
+        _check_deadline(self._deadline)
+        data = self._raw.read1(min(n, self._left), decode_content=False) or b""
+        self._left -= len(data)
+        return data
+
+
+def _zlib_wrapped(head: bytes) -> bool:
+    """Whether a `deflate` body opens with the zlib wrapper the coding is
+    defined as (RFC 9110), rather than the bare deflate stream some servers
+    send under the same name. urllib3 tells them apart by trying the first and
+    falling back — which is the buffer that had no limit. Two bytes settle it
+    instead: a bare stream can only look wrapped if it opens with a stored
+    block whose padding bits are not zero, and encoders write zeros."""
+    cmf, flg = head[0], head[1]
+    return cmf & 0x0F == 8 and cmf >> 4 <= 7 and (cmf << 8 | flg) % 31 == 0
+
+
+class _Inflate:
+    """One gzip or deflate coding undone, pulled from: `read(n)` returns at
+    most `n` bytes, b"" once the stream is over, and hands on at most `limit`
+    bytes in all.
+
+    Each zlib call is asked for no more than `n` (`max_length`), so what it
+    holds back is input not yet consumed (`unconsumed_tail`) or, when it
+    filled its output, output it has not handed over yet — which is why a full
+    call is followed by another before more input is read, however empty the
+    tail. Its input is one read from the stage below, so nothing here grows
+    past that. A stream that ends early (a truncated body) ends with what it
+    decoded, and gzip members after the first are read as other clients read
+    them — trailing bytes that are not one are ignored — as urllib3 does."""
+
+    def __init__(self, source, coding: str, deadline: float, limit: int):
+        self._source = source
+        self._coding = coding
+        self._deadline = deadline
+        self._left = limit
+        self._z = None
+        self._head = b""      # deflate: the first byte, until a second says which form
+        self._tail = b""      # input the decoder has not consumed
+        self._full = False    # the last call filled its output; more may be held back
+        self._later_member = False
+        self._over = False
+
+    def _start(self, data: bytes) -> bytes:
+        if self._coding == "gzip":
+            self._z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            return data
+        head = self._head + data
+        if len(head) < 2:
+            self._head = head
+            return b""
+        self._head = b""
+        self._z = zlib.decompressobj(zlib.MAX_WBITS if _zlib_wrapped(head) else -zlib.MAX_WBITS)
+        return head
+
+    def read(self, n: int) -> bytes:
+        while not self._over and self._left > 0:
+            _check_deadline(self._deadline)
+            if self._tail or self._full:
+                data, self._tail = self._tail, b""
+            else:
+                data = self._source.read(_PUBLIC_READ_CHUNK)
+                if not data:
+                    break
+            if self._z is None:
+                data = self._start(data)
+                if self._z is None:
+                    continue
+            want = max(1, min(n, self._left))
+            try:
+                out = self._z.decompress(data, want)
+            except zlib.error:
+                if self._later_member:
+                    break
+                raise _undecodable(
+                    f"the page is marked {self._coding}-compressed but could not be unpacked"
+                ) from None
+            self._full = len(out) >= want
+            self._tail = self._z.unconsumed_tail
+            if self._z.eof:
+                self._full = False
+                if self._coding != "gzip":
+                    self._over = True
+                else:
+                    # Another member may follow (`cat a.gz b.gz` is one valid body).
+                    self._tail = self._z.unused_data
+                    self._z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    self._later_member = True
+            if out:
+                self._left -= len(out)
+                return out
+        self._over = True
+        return b""
 
 
 def _blocked_cause(exc: BaseException):

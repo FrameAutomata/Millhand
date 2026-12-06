@@ -133,8 +133,8 @@
           # they are listed because the board's own code imports them, and an
           # extra is uvicorn's to change. tests/test_board_package_deps.py
           # holds this list to that file. urllib3 arrives with requests too; it
-          # is named because the guarded fetch's body cap needs 2.6 or later
-          # (requirements-board.txt pins it for pip; here it is the pinned
+          # is named because pipeline/net_guard.py imports it itself
+          # (requirements-board.txt pins a floor for pip; here it is the pinned
           # nixpkgs' version, 2.6.3 when this was written).
           boardPythonDeps =
             ps: with ps; [
