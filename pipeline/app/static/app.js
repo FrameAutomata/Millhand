@@ -274,10 +274,16 @@ async function changeStatus(job, newStatus) {
   if (job.skip_decided) job.skip_decided = false;
   render();
   try {
+    // The row's identity, posting URL and req id ride with its number: a
+    // Refresh renumbers rows the cloud lacks, so in a tab opened before it the
+    // number can name another row, even a second req with the same title —
+    // the server checks them all, and answers 409 (we reload) if the row is gone.
     const resp = await fetch("/api/status", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ num: String(job.num), status: newStatus }),
+      body: JSON.stringify({ num: String(job.num), status: newStatus,
+                             company: job.company || "", role: job.role || "",
+                             url: job.posting_url || "", req: job.req_id || "" }),
     });
     const body = await resp.json();
     if (!resp.ok) throw new Error(body.detail || "status update failed");
@@ -428,7 +434,22 @@ refreshBtn.addEventListener("click", async () => {
   try {
     const r = await postAction("/api/refresh");
     await loadJobs();
-    showAction(`Loaded results from run #${r.run_id}${r.title ? " — " + r.title : ""}.`, "ok");
+    let msg = `Loaded results from run #${r.run_id}${r.title ? " — " + r.title : ""}.`;
+    if (r.kept_statuses) {
+      // A status set here on a role the cloud has only now picked up: the
+      // cloud's copy still says Evaluated, so it is kept as a pending change.
+      msg += ` Kept ${r.kept_statuses} status${r.kept_statuses === 1 ? "" : "es"} you set ` +
+             "on roles the cloud just picked up — press Push to send them.";
+    }
+    if (r.requeued) {
+      // Changes already pushed or saved that did not land where they were
+      // meant to (a renumbered cloud row, a tracker rewritten after a save).
+      msg += ` ${r.requeued} change${r.requeued === 1 ? " you" : "s you"} pushed or saved ` +
+             "earlier didn't stick and " + (r.requeued === 1 ? "is" : "are") +
+             " pending again — press Push to send " + (r.requeued === 1 ? "it." : "them.");
+    }
+    if (r.warning) msg += ` ${r.warning}`;
+    showAction(msg, r.warning ? "error" : "ok");
   } catch (e) {
     showAction(String(e.message || e), "error");
   } finally {
@@ -792,22 +813,39 @@ els.pushBtn.addEventListener("click", async () => {
   try {
     const r = await postAction("/api/push-status");
     await loadJobs();  // the pushed-override overlay keeps the change shown here
-    let msg;
+    const parts = [];
     if (r.pushed > 0) {
       // The cloud cache is updated immediately by edit-tracker, but it only
       // shows up in a downloaded artifact after the next pipeline run — so set
       // that expectation instead of implying it's instantly visible on Refresh.
-      msg = `Pushed ${r.pushed} change${r.pushed === 1 ? "" : "s"} to the cloud tracker. ` +
-            "They stay shown here and will appear in the tracker after the next pipeline run.";
-    } else {
-      msg = "Nothing pushed — none of the pending changes matched a row in the current cloud tracker.";
+      parts.push(`Pushed ${r.pushed} change${r.pushed === 1 ? "" : "s"} to the cloud tracker. ` +
+                 "They stay shown here and will appear in the tracker after the next pipeline run.");
     }
+    if (r.saved_locally > 0) {
+      // Roles only this board has (added here, or from a local run): the cloud
+      // tracker has no row to send them to, so they are saved here instead.
+      parts.push(`Saved ${r.saved_locally} change${r.saved_locally === 1 ? "" : "s"} on this ` +
+                 "board — roles the cloud tracker doesn't have yet.");
+    }
+    if (r.save_failed > 0) {
+      // They matched a row only this board has, and the tracker file could not
+      // be written (another program holding it open): a disk problem, not a row one.
+      parts.push(`${r.save_failed} change${r.save_failed === 1 ? "" : "s"} couldn't be saved ` +
+                 "on this board — kept; press Push again.");
+    }
+    let msg = parts.join(" ") ||
+      "Nothing pushed — none of the pending changes matched a row in the current cloud tracker.";
     if (r.unresolved) {
       msg += ` (${r.unresolved} couldn't be matched to a current row and were kept for a later push.)`;
     }
-    showAction(msg, r.pushed > 0 ? "ok" : "");
+    if (r.warning) msg += ` ${r.warning}`;
+    showAction(msg, r.save_failed > 0 || r.warning ? "error" : r.pushed > 0 || r.saved_locally > 0 ? "ok" : "");
   } catch (e) {
     showAction(String(e.message || e), "error");
+    // A failed Push may still have changed things: its pull merged the newest
+    // artifact, and changes to roles the cloud lacks were saved on this board
+    // before the dispatch failed — so the count and pending flags are stale.
+    await loadJobs();
   } finally {
     els.pushBtn.disabled = false;
   }

@@ -312,3 +312,43 @@ class TestRefreshVsLivenessSweep:
         assert client.post("/api/refresh", json={}).status_code == 404
         # ...and again, which a leaked lock would turn into a 409.
         assert client.post("/api/refresh", json={}).status_code == 404
+
+    def test_a_sweep_between_its_progress_reports_is_still_running(self, client, monkeypatch):
+        """The sweep holds the lock only while it reports progress, so taking
+        the lock proved nothing: a Refresh or a Push landing between two
+        reports replaced the tracker under the Discards being written."""
+        from pipeline.app import server
+        monkeypatch.setitem(server._recheck_state, "running", True)
+        for route in ("/api/refresh", "/api/push-status"):
+            r = client.post(route, json={})
+            assert r.status_code == 409 and "liveness re-check" in r.json()["detail"], route
+
+    def test_push_refused_while_the_sweep_holds_the_lock(self, client):
+        from pipeline.app import server
+        assert server._recheck_lock.acquire(blocking=False)
+        try:
+            assert client.post("/api/push-status", json={}).status_code == 409
+        finally:
+            server._recheck_lock.release()
+
+
+class TestPushVsOtherTrackerWriters:
+    """Push writes the tracker as Refresh does — its pull — and then some: the
+    statuses of the roles only this board has, whose pending changes it then
+    clears. A writer that read the tracker before that write and replaces it
+    after erased them, so Push takes Refresh's guards."""
+
+    def test_push_refused_during_local_run(self, client, fake_popen):
+        from pipeline.app import data
+        data.record_status_override("1", "Applied")
+        assert client.post("/api/run-local", json={}).status_code == 200
+        r = client.post("/api/push-status", json={})
+        assert r.status_code == 409 and "local pipeline run" in r.json()["detail"]
+        assert data.load_status_overrides() == {"1": "Applied"}
+
+    def test_push_and_refresh_refused_during_a_work_order_build(self, client, monkeypatch):
+        from pipeline.app import server
+        monkeypatch.setattr(server, "_handoff_task", {"id": "x", "status": "running"})
+        for route in ("/api/refresh", "/api/push-status"):
+            r = client.post(route, json={})
+            assert r.status_code == 409 and "work-order build" in r.json()["detail"], route

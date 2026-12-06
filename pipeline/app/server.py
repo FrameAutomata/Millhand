@@ -128,6 +128,17 @@ for _name in _undo_dotenv(_PRESENT_BEFORE_DOTENV):
 class StatusChange(BaseModel):
     num: str
     status: str
+    # The company, role, posting URL and req id the board showed for the row.
+    # A tab left open across a Refresh holds numbers the Refresh has since
+    # given to other rows (it renumbers every row the cloud tracker lacks), so
+    # the number alone can name a stranger's row — even one with the same
+    # company and role, a second req for the same title, which the URL or the
+    # req id tells apart (data.row_locator). Optional so an older cached app.js
+    # still works.
+    company: str | None = None
+    role: str | None = None
+    url: str | None = None
+    req: str | None = None
 
 
 def _career_ops_local() -> Path:
@@ -147,16 +158,17 @@ def _career_ops() -> Path:
     return _career_ops_local()
 
 
-def _refuse_during_local_run() -> None:
+def _refuse_during_local_run(detail: str | None = None) -> None:
     """409 if a local pipeline run is in progress. Add-job mints the next
     report/tracker number in THIS process while a local run's eval stage mints
     them in its subprocess — running both at once collides the numbering
-    (overwritten reports, duplicate tracker rows). They must not overlap."""
+    (overwritten reports, duplicate tracker rows). They must not overlap.
+    `detail` words the refusal for a caller with another reason."""
     if local_run.is_running():
         raise HTTPException(
             status_code=409,
-            detail="A local pipeline run is in progress. Wait for it to finish — "
-                   "adding a job now would collide on report/tracker numbering.",
+            detail=detail or "A local pipeline run is in progress. Wait for it to finish — "
+                             "adding a job now would collide on report/tracker numbering.",
         )
 
 
@@ -637,41 +649,13 @@ def list_jobs() -> JSONResponse:
 
     state_sync.apply_pushed_overlay(rows)
 
-    # Apply pending-overrides: local kanban drags + recheck discards not yet
-    # pushed. A plain (num-keyed) override lands on the row with that num; an
-    # identity-anchored one (from the liveness recheck, whose num may be from a
-    # different tracker) lands on the row matching its company/role — so it
-    # marks the intended row, not whichever row coincidentally shares the num.
-    #
-    # Prebuild O(1) lookups so the overlay is O(rows + overrides), not
-    # O(rows x overrides): identity anchors are keyed by (norm_company, norm_role),
-    # with a company-only anchor under (norm_company, "").
+    # Apply pending-overrides: local kanban drags, recheck discards and handoff
+    # outcomes not yet pushed, each on the row it targets — placed by the
+    # company/role and posting URL it was recorded with (data.row_locator), so
+    # a Refresh that renumbered the row does not move the status onto
+    # whichever row took the number.
     overrides = data.load_status_overrides()
-    if overrides:
-        by_num: dict[str, object] = {}
-        by_identity: dict[tuple[str, str], object] = {}
-        for key, value in overrides.items():
-            ident = data.override_identity(value)
-            if ident:
-                company, role = ident
-                by_identity[(data.normalize_company(company),
-                             data.normalize_company(role))] = value
-            else:
-                by_num[key] = value
-        for row in rows:
-            value = by_num.get(str(row.get("num")))
-            if value is None:
-                nc = data.normalize_company(row.get("company", ""))
-                value = (by_identity.get((nc, data.normalize_company(row.get("role", ""))))
-                         or by_identity.get((nc, "")))
-            if value is not None:
-                status = data.override_status(value)
-                row["status"] = status
-                row["status_canonical"] = data.canonical_status(status)
-                row["pending"] = True
-                # A by-hand lift is a Notes mark (#183): show its effect now,
-                # not after the next daily's artifact carries the note.
-                data.apply_override_note(row, data.override_note(value))
+    data.apply_pending_overlay(rows, overrides)
     payload["pending"] = len(overrides)
     return JSONResponse(payload)
 
@@ -680,22 +664,32 @@ def list_jobs() -> JSONResponse:
 def set_status(change: StatusChange) -> JSONResponse:
     """Record a pending status change (from a kanban drag). Doesn't touch any
     file or the cloud yet — that happens on push. Validates against the
-    canonical states so a typo can't poison the tracker."""
+    canonical states so a typo can't poison the tracker, and refuses (409) a
+    row the board's number and identity no longer name, rather than mark
+    another."""
     states = data.canonical_states()
     if change.status not in states:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown status {change.status!r}. Valid: {', '.join(states)}",
         )
+    rows = data.load_jobs(_career_ops())["rows"]
+    row = data.target_row(rows, change.num, change.company, change.role, change.url,
+                          change.req)
+    if row is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The board changed since this page loaded (a Refresh brought new roles) — "
+                   "it has been reloaded; set the status again.",
+        )
     # A write on a row whose newest mark is the re-check's Closed one carries a
     # by-hand mark, so the decision reads as a person's downstream (#163) —
     # bridge keeps deduping the role and the merge does not bounce it.
-    rows = data.load_jobs(_career_ops())["rows"]
-    row = next((r for r in rows if str(r.get("num")) == str(change.num)), None)
-    note = data.by_hand_note_for(row.get("notes", ""), change.status) if row else ""
+    note = data.by_hand_note_for(row.get("notes", ""), change.status)
     # Through the locked read/modify/write accessor so a concurrent push or
-    # recheck discard can't lose this drag (or be lost by it).
-    data.record_status_override(str(change.num), change.status, note=note or None)
+    # recheck discard can't lose this drag (or be lost by it), and anchored to
+    # the row's identity so the next Refresh's renumbering cannot move it.
+    data.record_row_status(rows, row, change.status, note=note or None)
     return JSONResponse({"ok": True, "pending": len(data.load_status_overrides())})
 
 
@@ -708,14 +702,62 @@ def _sync(core) -> JSONResponse:
         raise HTTPException(status_code=e.status, detail=e.detail) from e
 
 
+def _recheck_busy(doing: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail=f"A liveness re-check is in progress. Wait for it to finish — {doing} now "
+               "would overwrite the marks it is writing.")
+
+
+@contextlib.contextmanager
+def _no_other_tracker_writer(doing: str):
+    """Held by Refresh and Push for their whole run: 409 while another writer
+    of applications.md is in flight here — a local run (its subprocess), a
+    liveness re-check sweep, a work-order build. Each replaces the tracker
+    from a read it made earlier, and so does a sync, so one landing between
+    the other's read and write erases what the other wrote: a merge, the
+    re-check's marks, or a status a Push saved on a role only this board has
+    (#234; that last is also put back by the next pull,
+    state_sync.SAVED_OVERRIDES_FILE).
+
+    REFUSED rather than queued: `with _recheck_lock` would block the request
+    for as long as the sweep runs (a drain is minutes), and the caller is a
+    browser — a hung tab says nothing, a 409 says come back. The re-check lock
+    is held for the whole sync, so a sweep cannot start meanwhile either
+    (recheck_liveness sets `running` under it, and run_local asks under it);
+    and `running` is asked under it, because a sweep in flight holds the lock
+    only while it reports progress, so acquiring it proves nothing on its
+    own. An Add-Job's merge, the remaining writer, has its own guard held
+    beside this one (_no_add_job_in_flight). The order is fixed: this one's
+    non-blocking acquire, then that one's brief _add_job_lock; nothing takes
+    _add_job_lock and then waits on _recheck_lock."""
+    _refuse_during_local_run(f"A local pipeline run is in progress. Wait for it to finish — "
+                             f"{doing} now would overwrite what it writes to the tracker.")
+    if _handoff_running():
+        raise HTTPException(
+            status_code=409,
+            detail=f"A work-order build is in progress. Wait for it to finish — {doing} now "
+                   "would overwrite the outcomes it writes to the tracker.")
+    if not _recheck_lock.acquire(blocking=False):
+        raise _recheck_busy(doing)
+    try:
+        if _recheck_state.get("running"):
+            raise _recheck_busy(doing)
+        yield
+    finally:
+        _recheck_lock.release()
+
+
 @app.post("/api/push-status")
 def push_status() -> JSONResponse:
     """Push pending status changes to the cloud tracker via the edit-tracker
     workflow — `state_sync.push_pending`, which pulls the latest artifact into
     the local tracker first so the overrides resolve against current cloud
-    numbers. Offline (no runs / gh error) → pushes against the last-synced
-    local tracker. Refused while an Add-Job is in flight (_add_job_running)."""
-    with _no_add_job_in_flight():
+    numbers, and saves a change to a role the cloud lacks into the local
+    tracker instead. Offline (no runs / gh error) → resolves against the last
+    pulled cloud tracker. Behind the same guards as Refresh, since it writes
+    the tracker as Refresh does and then some."""
+    with _no_other_tracker_writer("pushing"), _no_add_job_in_flight():
         return _sync(state_sync.push_pending)
 
 
@@ -743,37 +785,15 @@ def health() -> dict:
 
 @app.post("/api/refresh")
 def refresh() -> JSONResponse:
-    """Wrapper over state_sync.refresh, behind the two guards below."""
-    # Every other route that rewrites applications.md takes this first. Refresh
-    # did not, and it is the one a REMOTE user can now reach: mid-run,
-    # sync_pulled_tracker would replace the tracker wholesale and rename report
-    # files under the subprocess minting new ones — the numbering collision
-    # _refuse_during_local_run exists to prevent.
-    _refuse_during_local_run()
-    # ...and the in-process liveness sweep, which rewrites the same
-    # applications.md from a background thread. Without this a remote Refresh
-    # mid-sweep drops the Discarded marks written so far and renames reports
-    # under it.
-    #
-    # REFUSED rather than queued: `with _recheck_lock` would block the request
-    # for as long as the sweep runs (a drain is minutes), and the caller is a
-    # browser — a hung tab says nothing, a 409 says come back. It matches
-    # `_refuse_during_local_run`, which is the same hazard from the other
-    # process. Held for the whole merge, not just the download.
-    #
-    # ...and an Add-Job between minting its numbers and merging its row, on
-    # the same terms (_add_job_running says why).
-    with _no_add_job_in_flight():
-        if not _recheck_lock.acquire(blocking=False):
-            raise HTTPException(
-                status_code=409,
-                detail="A liveness re-check is in progress. Wait for it to finish — "
-                       "refreshing now would overwrite the marks it is writing.",
-            )
-        try:
-            return _sync(state_sync.refresh)
-        finally:
-            _recheck_lock.release()
+    """Wrapper over state_sync.refresh, behind _no_other_tracker_writer and
+    _no_add_job_in_flight: it is the route a REMOTE user can reach, and mid-run
+    sync_pulled_tracker would replace the tracker wholesale and rename report
+    files under the subprocess minting new ones — the numbering collision
+    _refuse_during_local_run exists to prevent — mid-sweep it drops the
+    Discarded marks written so far, and between an Add-Job minting its numbers
+    and merging its row it collides with those numbers (_add_job_running)."""
+    with _no_other_tracker_writer("refreshing"), _no_add_job_in_flight():
+        return _sync(state_sync.refresh)
 
 
 @app.post("/api/run")
@@ -827,7 +847,16 @@ def reset_search(req: ResetRequest) -> JSONResponse:
 
     ui_root = state_sync.UI_CACHE.parent     # .ui-cache/ (UI_CACHE is .ui-cache/latest)
     backup = ui_root / "backups" / f"reset-{datetime.datetime.now():%Y%m%d-%H%M%S}"
-    summary = reset.reset_job_search(_career_ops_local(), ROOT, ui_root, backup)
+    # Never beside a Refresh or Push (the hourly one included): a pull that read
+    # the tracker before the wipe would write it back — old local-only rows and
+    # all — with the cloud tracker copy and the override files after it.
+    try:
+        with state_sync.one_sync_at_a_time():
+            summary = reset.reset_job_search(_career_ops_local(), ROOT, ui_root, backup)
+    except state_sync.SyncError as e:
+        raise HTTPException(status_code=e.status,
+                            detail="A Refresh or Push is running — wait for it to finish; "
+                                   "nothing was reset.") from e
     if req.clear_cloud:
         try:
             summary["cloud"] = reset.clear_cloud_caches()

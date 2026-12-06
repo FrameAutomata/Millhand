@@ -65,6 +65,8 @@ def _build(tmp):
     uic.mkdir(parents=True)
     (uic / "status-overrides.json").write_text("{}", encoding="utf-8")
     (uic / "pushed-overrides.json").write_text("{}", encoding="utf-8")
+    (uic / "cloud-applications.md").write_text("cloud", encoding="utf-8")
+    (uic / "saved-overrides.json").write_text("{}", encoding="utf-8")
     (uic / "onboarding.json").write_text("{}", encoding="utf-8")              # keep
     (uic / "latest" / "data").mkdir(parents=True)
     (uic / "latest" / "data" / "applications.md").write_text("cloud", encoding="utf-8")
@@ -88,6 +90,7 @@ class TestResetJobSearch:
             repo / "output" / "jobs.csv", repo / "output" / "filtered_jobs.csv",
             repo / "output" / "_keywords.json", repo / "output" / "pipeline-output-123",
             uic / "status-overrides.json", uic / "pushed-overrides.json",
+            uic / "cloud-applications.md", uic / "saved-overrides.json",
             uic / "latest", uic / "apply",
         ]:
             assert not p.exists(), f"should be wiped: {p}"

@@ -483,7 +483,7 @@ class TestRecordStatusOverride:
 
     def test_record_status_changes_carries_the_note_into_the_override(self, tmp_path):
         apps = tmp_path / "applications.md"
-        apps.write_text(TestResolveOverridesForPush.APPS, encoding="utf-8")
+        apps.write_text(TestPushPayload.APPS, encoding="utf-8")
         mark = "Closed 2026-09-06 (liveness re-check: HTTP 404)"
         data.record_status_changes(apps, [("3", "Discarded", "Acme", "Engineer")], notes={"3": mark})
         assert data.load_status_overrides()["3"] == {
@@ -605,7 +605,15 @@ class TestOverrideMatchesRow:
         assert data.override_matches_row("Applied", {"company": "Acme", "role": "Eng"}) is False
 
 
-class TestResolveNumByIdentity:
+def _num_by_identity(md, company, role):
+    """The num of the ONE row a company (+ role) names — `row_locator`'s
+    identity half, which Push places every override with — or None."""
+    row = data.row_locator(data.parse_applications_text(md))(
+        None, {"status": "", "company": company, "role": role})
+    return row and row["num"]
+
+
+class TestIdentityLookup:
     APPS = (
         "# Applications Tracker\n\n"
         "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
@@ -615,18 +623,25 @@ class TestResolveNumByIdentity:
     )
 
     def test_resolves_to_correct_num(self):
-        assert data.resolve_num_by_identity(self.APPS, "Globex", "Dev") == "12"
+        assert _num_by_identity(self.APPS, "Globex", "Dev") == "12"
 
     def test_company_only(self):
-        assert data.resolve_num_by_identity(self.APPS, "Acme", "") == "11"
+        assert _num_by_identity(self.APPS, "Acme", "") == "11"
 
     def test_no_match_returns_none(self):
-        assert data.resolve_num_by_identity(self.APPS, "Initech", "QA") is None
+        assert _num_by_identity(self.APPS, "Initech", "QA") is None
+
+    def test_two_rows_sharing_it_are_no_answer(self):
+        """Two reqs with one title: the first is a guess, and a wrong one marks
+        the application the person did not touch."""
+        two = self.APPS + ("| 13 | 2026-06-01 | Globex | Dev | 4.5/5 | Evaluated | ❌ "
+                           "| [013](reports/013.md) | z |\n")
+        assert _num_by_identity(two, "Globex", "Dev") is None
 
 
-class TestResolveOverridesForPush:
+class TestPushPayload:
     """#1: building the push payload. An identity-anchored override that DOESN'T
-    resolve in the base tracker must NOT fall back to its (foreign) num and mark
+    resolve in the tracker must NOT fall back to its (foreign) num and mark
     a different company — and must be reported unresolved so the caller doesn't
     clear it (losing the real pending Applied forever)."""
 
@@ -640,39 +655,38 @@ class TestResolveOverridesForPush:
         "| 5 | 2026-06-01 | Globex | Dev | 4.5/5 | Evaluated | ❌ | [005](reports/005.md) | b |\n"
     )
 
-    def test_unresolved_identity_is_not_applied_or_dispatched(self):
+    def _plan(self, overrides, apps=None):
+        return data.plan_push(apps or self.APPS, apps or self.APPS, overrides)
+
+    def test_unresolved_identity_is_not_dispatched(self):
         base_no_acme = (
             "# Applications Tracker\n\n"
             "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
             "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
             "| 5 | 2026-06-01 | Globex | Dev | 4.5/5 | Evaluated | ❌ | [005](reports/005.md) | b |\n"
         )
-        overrides = {"5": {"status": "Applied", "company": "Acme", "role": "Engineer"}}
-        new_text, cloud_payload, unresolved = data.resolve_overrides_for_push(base_no_acme, overrides)
-        assert cloud_payload == {}            # nothing dispatched to the cloud
-        assert unresolved == ["5"]            # flagged so the caller won't clear it
-        assert new_text == base_no_acme       # Globex (num 5) left untouched
+        plan = self._plan({"5": {"status": "Applied", "company": "Acme", "role": "Engineer"}},
+                          base_no_acme)
+        assert plan["payload"] == {}          # nothing dispatched to the cloud
+        assert plan["unresolved"] == ["5"]    # flagged so the caller won't clear it
+        assert plan["local"] == []            # and Globex (num 5) is not written either
 
-    def test_resolved_identity_marks_correct_row(self):
-        overrides = {"99": {"status": "Applied", "company": "Acme", "role": "Engineer"}}
-        new_text, cloud_payload, unresolved = data.resolve_overrides_for_push(self.APPS, overrides)
-        assert cloud_payload == {"3": "Applied"}     # resolved to Acme's real num
-        assert unresolved == []
-        assert "| Applied |" in new_text and "Acme" in new_text
+    def test_resolved_identity_targets_the_correct_row(self):
+        plan = self._plan({"99": {"status": "Applied", "company": "Acme", "role": "Engineer"}})
+        assert plan["payload"] == {"3": "Applied"}     # resolved to Acme's real num
+        assert plan["dispatched"] == ["99"] and plan["unresolved"] == []
 
-    def test_plain_override_applied_by_num(self):
-        overrides = {"5": "SKIP"}
-        new_text, cloud_payload, unresolved = data.resolve_overrides_for_push(self.APPS, overrides)
-        assert cloud_payload == {"5": "SKIP"}
-        assert unresolved == []
+    def test_plain_override_by_num(self):
+        assert self._plan({"5": "SKIP"})["payload"] == {"5": "SKIP"}
 
-    def test_a_noted_override_is_applied_and_dispatched_with_its_note(self):
+    def test_a_noted_override_is_dispatched_with_its_note(self):
         mark = "Closed 2026-09-06 (liveness re-check: HTTP 404)"
-        overrides = {"99": {"status": "Discarded", "company": "Acme", "role": "Engineer", "note": mark}}
-        new_text, cloud_payload, unresolved = data.resolve_overrides_for_push(self.APPS, overrides)
-        assert cloud_payload == {"3": {"status": "Discarded", "note": mark}}
-        assert unresolved == []
-        row = {r["num"]: r for r in data.parse_applications_text(new_text)}["3"]
+        plan = self._plan({"99": {"status": "Discarded", "company": "Acme", "role": "Engineer",
+                                  "note": mark}})
+        assert plan["payload"] == {"3": {"status": "Discarded", "note": mark}}
+        text, applied = data.apply_cloud_overrides(self.APPS, plan["payload"])
+        row = {r["num"]: r for r in data.parse_applications_text(text)}["3"]
+        assert applied == 1
         assert row["status_canonical"] == "Discarded" and row["notes"] == f"a — {mark}"
 
     def test_apply_cloud_overrides_reads_both_payload_shapes(self):
@@ -689,16 +703,488 @@ class TestResolveOverridesForPush:
         again, applied = data.apply_cloud_overrides(text, {"5": {"status": "Evaluated", "note": mark}})
         assert again == text and applied == 0
 
-    def test_build_text_false_keeps_payload_but_skips_rebuild(self):
-        # The refreshed-artifact push only needs cloud_payload (it doesn't persist
-        # the merged text), so build_text=False leaves the base unchanged while
-        # still resolving + dispatching the same payload.
-        overrides = {"99": {"status": "Applied", "company": "Acme", "role": "Engineer"}}
-        new_text, cloud_payload, unresolved = data.resolve_overrides_for_push(
-            self.APPS, overrides, build_text=False)
-        assert cloud_payload == {"3": "Applied"}   # resolution unaffected
-        assert unresolved == []
-        assert new_text == self.APPS               # base text untouched
+
+def _apps(*rows):
+    """A tracker from (num, company, role, status[, notes]) rows."""
+    head = ("# Applications Tracker\n\n"
+            "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+            "|---|------|---------|------|-------|--------|-----|--------|-------|\n")
+    return head + "".join(
+        f"| {n} | 2026-12-01 | {c} | {r} | 4.0/5 | {s} | ❌ | [{n:03d}](reports/{n:03d}.md) "
+        f"| {notes[0] if notes else 'x'} |\n" for n, c, r, s, *notes in rows)
+
+
+def _ident(status, company, role, **extra):
+    return {"status": status, "company": company, "role": role, **extra}
+
+
+class TestRowLocator:
+    """Which row an override targets. Its key is the number it was recorded
+    against — a slot a Refresh can hand to another row — so it is placed by
+    its identity and the posting URL its row had, and by the key only where
+    no URL is on record."""
+
+    @property
+    def ROWS(self):
+        return data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated"), (2, "Acme", "Eng", "Evaluated"),
+            (3, "Gamma", "New", "Evaluated"), (4, "Beta", "Analyst", "Evaluated")))
+
+    def _num(self, key, value):
+        row = data.row_locator(self.ROWS)(key, value)
+        return row and row["num"]
+
+    def test_the_row_at_the_key_when_it_is_the_one(self):
+        assert self._num("4", _ident("Applied", "Beta", "Analyst")) == "4"
+
+    def test_a_renumbered_row_is_found_by_its_identity(self):
+        # Recorded as #3 before a Refresh gave #3 to Gamma.
+        assert self._num("3", _ident("Applied", "Beta", "Analyst")) == "4"
+
+    def test_with_no_url_two_reqs_sharing_a_title_are_told_apart_by_the_key(self):
+        assert self._num("2", _ident("Applied", "Acme", "Eng")) == "2"
+
+    def test_a_shared_title_away_from_its_key_is_no_guess(self):
+        assert self._num("3", _ident("Applied", "Acme", "Eng")) is None
+
+    def test_an_identity_no_row_has(self):
+        assert self._num("4", _ident("Applied", "Initech", "QA")) is None
+
+    def test_a_bare_status_means_the_row_at_its_key(self):
+        assert self._num("3", "Applied") == "3"
+        assert self._num("9", "Applied") is None
+
+    def test_target_row_checks_what_the_board_showed(self):
+        assert data.target_row(self.ROWS, "3", "Beta", "Analyst")["num"] == "4"
+        assert data.target_row(self.ROWS, "3")["num"] == "3"            # an older client
+        assert data.target_row(self.ROWS, "1", "Initech", "QA") is None
+
+
+    def test_a_blank_company_is_an_identity_too(self):
+        """A Company cell left blank (a pre-#6062 headerless merge, a hand
+        edit): override_matches_row matches "" to "", so the locator must too,
+        or every drag on the row is refused as a stale tab."""
+        rows = data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated"), (2, "", "Analyst", "Evaluated", "https://x/b")))
+        assert data.target_row(rows, "2", "", "Analyst", "https://x/b")["num"] == "2"
+        assert data.row_locator(rows)("7", _ident("Applied", "", "Analyst"))["num"] == "2"
+        assert data.target_row(rows, "2", "", "Engineer", "https://x/b") is None
+
+
+class TestRowLocatorPostingUrl:
+    """Two reqs sharing a company::role, both only on this board: a Refresh
+    that gives the cloud as many new rows as lie between them hands the second
+    one's old number to the first, so the key would put a status set on one req
+    on the other. The posting URL the value was recorded with is the witness a
+    renumber does not touch."""
+
+    R100, R200 = "https://jobs.example/mercy/r-100", "https://jobs.example/mercy/r-200"
+
+    @property
+    def ROWS(self):
+        # After the renumber: R-100 now holds #3, the number R-200 was recorded under.
+        return data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated"), (2, "Gamma", "New", "Evaluated"),
+            (3, "Mercy", "Rep", "Evaluated", f"req R-100 — {self.R100}"),
+            (4, "Mercy", "Rep", "Evaluated", f"req R-200 — {self.R200}")))
+
+    def _num(self, key, value):
+        row = data.row_locator(self.ROWS)(key, value)
+        return row and row["num"]
+
+    def test_the_url_outranks_a_key_with_the_same_identity(self):
+        assert self._num("3", _ident("Applied", "Mercy", "Rep", url=self.R200)) == "4"
+        assert self._num("3", _ident("Applied", "Mercy", "Rep", url=self.R100)) == "3"
+
+    def test_away_from_any_key_it_still_finds_its_req(self):
+        assert self._num("9", _ident("Applied", "Mercy", "Rep", url=self.R200)) == "4"
+
+    def test_a_url_no_row_has_falls_back_to_a_lone_identity_and_no_further(self):
+        # Re-evaluated onto another posting, or the cloud's copy under another
+        # board's URL: the one row with the identity, but never one of two.
+        assert self._num("1", _ident("Applied", "Gamma", "New", url="https://other/9")) == "2"
+        assert self._num("3", _ident("Applied", "Mercy", "Rep", url="https://other/9")) is None
+
+    def test_parsed_rows_carry_it_for_the_board_to_send_back(self):
+        assert [r["posting_url"] for r in self.ROWS] == ["", "", self.R100, self.R200]
+
+    def test_target_row_takes_it_from_a_stale_tab(self):
+        assert data.target_row(self.ROWS, "3", "Mercy", "Rep", self.R200)["num"] == "4"
+
+    def test_the_writers_record_it(self, tmp_path):
+        rows = self.ROWS
+        data.record_row_status(rows, rows[3], "Applied")
+        assert data.load_status_overrides() == {
+            "4": _ident("Applied", "Mercy", "Rep", url=self.R200, req="R-200")}
+        apps = tmp_path / "applications.md"
+        apps.write_text(_apps(*[(int(r["num"]), r["company"], r["role"], "Evaluated", r["notes"])
+                                for r in rows]), encoding="utf-8")
+        data.record_status_changes(apps, [("3", "Discarded", "Mercy", "Rep")])
+        assert data.load_status_overrides() == {
+            "4": _ident("Applied", "Mercy", "Rep", url=self.R200, req="R-200"),   # the other req's, kept
+            "3": _ident("Discarded", "Mercy", "Rep", url=self.R100, req="R-100")}
+
+
+    def test_a_posting_moved_on_is_found_in_its_rows_notes(self):
+        """A re-evaluation onto a re-post keeps the old Notes first, so the
+        posting the change was made on is still in its row's cell — the witness
+        when two rows share the title and neither req id was recorded."""
+        r300 = "https://jobs.example/mercy/r-300"
+        rows = data.parse_applications_text(_apps(
+            (2, "Mercy", "Rep", "Evaluated", self.R100),
+            (3, "Mercy", "Rep", "Evaluated", f"{self.R200} — Re-eval 2026-12-04 (4.0→4.2): {r300}")))
+        assert [r["posting_url"] for r in rows] == [self.R100, r300]
+        locate = data.row_locator(rows)
+        assert locate("3", _ident("Applied", "Mercy", "Rep", url=self.R200))["num"] == "3"
+        assert locate("2", _ident("Applied", "Mercy", "Rep", url=self.R200))["num"] == "3"
+
+    def test_a_req_id_tells_apart_what_the_url_no_longer_does(self):
+        rows = data.parse_applications_text(_apps(
+            (2, "Mercy", "Rep", "Evaluated", "https://x/1"),
+            (3, "Mercy", "Rep", "Evaluated", "req R-200 — https://x/3"),
+            (4, "Mercy", "Rep", "Evaluated", "https://x/4")))
+        assert data.row_locator(rows)("9", _ident("Applied", "Mercy", "Rep", url="https://x/gone",
+                                                  req="R-200"))["num"] == "3"
+
+    def test_a_req_id_that_disagrees_is_another_opening(self):
+        """The cloud kept R-100 and the board's R-200 went with the merge: by
+        title alone the change fell back onto R-100, the one row left — on the
+        board, in a stale tab's write, and in what Push sent."""
+        rows = data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Evaluated", f"req R-100 — {self.R100}")))
+        locate = data.row_locator(rows)
+        assert locate("3", _ident("Applied", "Mercy", "Rep", url=self.R200, req="R-200")) is None
+        assert locate("2", _ident("Applied", "Mercy", "Rep", req="R-200")) is None
+        assert data.target_row(rows, "3", "Mercy", "Rep", self.R200, "R-200") is None
+        # A row with no req id says nothing either way; the lone fallback stands.
+        assert locate("3", _ident("Applied", "Acme", "Eng", url="https://x/9", req="R-1"))["num"] == "1"
+
+    def test_two_rows_sharing_identity_and_posting_are_told_apart_by_the_key(self):
+        rows = data.parse_applications_text(_apps(
+            (2, "Mercy", "Rep", "Evaluated", self.R100), (3, "Mercy", "Rep", "Evaluated", self.R100)))
+        locate = data.row_locator(rows)
+        assert locate("3", _ident("Applied", "Mercy", "Rep", url=self.R100))["num"] == "3"
+        assert locate("9", _ident("Applied", "Mercy", "Rep", url=self.R100)) is None
+
+    def test_parsed_rows_carry_the_req_id_merge_tracker_reads(self):
+        assert [r["req_id"] for r in self.ROWS] == ["", "", "R-100", "R-200"]
+
+
+class TestPutOverride:
+    """Keys are slots, so a write must neither overwrite another row's pending
+    change nor leave an older change to the same row racing it."""
+
+    @property
+    def ROWS(self):
+        return data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated"), (2, "Gamma", "New", "Evaluated"),
+            (3, "Beta", "Analyst", "Evaluated")))
+
+    def test_another_rows_change_in_the_slot_is_moved_not_lost(self):
+        overrides = {"2": _ident("Applied", "Beta", "Analyst")}          # Beta, before a renumber
+        data._put_override(overrides, "2", _ident("Rejected", "Gamma", "New"),
+                           data.row_locator(self.ROWS))
+        assert overrides == {"2": _ident("Rejected", "Gamma", "New"),
+                             "2~1": _ident("Applied", "Beta", "Analyst")}
+        assert data.row_locator(self.ROWS)("2~1", overrides["2~1"])["num"] == "3"
+
+    def test_an_older_change_to_the_same_row_is_superseded(self):
+        overrides = {"2": _ident("Applied", "Beta", "Analyst")}
+        data._put_override(overrides, "3", _ident("Interview", "Beta", "Analyst"),
+                           data.row_locator(self.ROWS))
+        assert overrides == {"3": _ident("Interview", "Beta", "Analyst")}
+
+    def test_without_a_tracker_the_identity_decides(self):
+        overrides = {"2": _ident("Applied", "Beta", "Analyst")}
+        data._put_override(overrides, "2", _ident("Rejected", "Gamma", "New"))
+        assert set(overrides) == {"2", "2~1"}
+        data._put_override(overrides, "2", _ident("Offer", "Gamma", "New"))
+        assert overrides["2"] == _ident("Offer", "Gamma", "New") and len(overrides) == 2
+
+    def test_a_bare_change_moved_out_of_its_slot_is_given_its_rows_identity(self):
+        """A bare value means "the row at this key", which names nothing in a
+        spare slot — so it would be dropped as "no row has that number"."""
+        overrides = {"2": "Applied"}                                     # a drag from before, on Gamma
+        data._put_override(overrides, "2", _ident("Rejected", "Beta", "Analyst"),
+                           data.row_locator(self.ROWS))
+        assert overrides == {"2": _ident("Rejected", "Beta", "Analyst"),
+                             "2~1": _ident("Applied", "Gamma", "New")}
+        assert data.stamp_bare_overrides(overrides, self.ROWS) == []
+
+    def test_without_a_tracker_two_reqs_with_one_title_are_two_rows(self):
+        overrides = {"2": _ident("Applied", "Mercy", "Rep", url="https://x/100")}
+        data._put_override(overrides, "2", _ident("Rejected", "Mercy", "Rep", url="https://x/200"))
+        assert set(overrides) == {"2", "2~1"}
+
+    def test_record_status_changes_anchors_a_change_that_names_no_row(self, tmp_path):
+        apps = tmp_path / "applications.md"
+        apps.write_text(_apps(*[(int(r["num"]), r["company"], r["role"], "Evaluated")
+                                for r in self.ROWS]), encoding="utf-8")
+        data.record_status_changes(apps, [("3", "Discarded", "", "")])
+        assert data.load_status_overrides() == {"3": _ident("Discarded", "Beta", "Analyst")}
+
+
+    def test_a_persons_write_replaces_a_change_no_row_can_be_told_to_be(self):
+        """Two rows share the title and the recorded posting is in neither: the
+        old change is shown nowhere and pushed nowhere, so moved aside to `3~1`
+        it would sit in the map for good."""
+        rows = data.parse_applications_text(_apps(
+            (2, "Mercy", "Rep", "Evaluated", "https://x/100"),
+            (3, "Mercy", "Rep", "Evaluated", "https://x/300")))
+        overrides = {"3": _ident("Applied", "Mercy", "Rep", url="https://x/200"),
+                     "9": _ident("Offer", "Mercy", "Rep", url="https://x/gone")}
+        data._put_override(overrides, "3", data._row_value("Applied", rows[1]),
+                           data.row_locator(rows), replace_stranded=True)
+        assert overrides == {"3": _ident("Applied", "Mercy", "Rep", url="https://x/300")}
+
+    def test_record_row_status_is_that_persons_write(self):
+        rows = data.parse_applications_text(_apps(
+            (2, "Mercy", "Rep", "Evaluated", "https://x/100"),
+            (3, "Mercy", "Rep", "Evaluated", "https://x/300")))
+        data.save_status_overrides({"3": _ident("Applied", "Mercy", "Rep", url="https://x/200")})
+        data.record_row_status(rows, rows[1], "Applied")
+        assert list(data.load_status_overrides()) == ["3"]
+
+    def test_another_writer_leaves_a_stranded_change_alone(self):
+        rows = data.parse_applications_text(_apps(
+            (2, "Mercy", "Rep", "Evaluated", "https://x/100"),
+            (3, "Mercy", "Rep", "Evaluated", "https://x/300")))
+        overrides = {"9": _ident("Offer", "Mercy", "Rep", url="https://x/gone")}
+        data._put_override(overrides, "3", data._row_value("Discarded", rows[1]),
+                           data.row_locator(rows))
+        assert set(overrides) == {"3", "9"}
+
+    def test_record_status_changes_supersedes_an_older_change_to_the_row(self, tmp_path):
+        """Beta's drag is still under #2, the slot it had before a Refresh;
+        the handoff's outcome on Beta (#3) must replace it, not race it."""
+        apps = tmp_path / "applications.md"
+        apps.write_text(_apps(*[(int(r["num"]), r["company"], r["role"], "Evaluated")
+                                for r in self.ROWS]), encoding="utf-8")
+        data.save_status_overrides({"2": _ident("Applied", "Beta", "Analyst")})
+        data.record_status_changes(apps, [("3", "Interview", "Beta", "Analyst")])
+        assert data.load_status_overrides() == {"3": _ident("Interview", "Beta", "Analyst")}
+
+
+class TestPlanPush:
+    """What Push does with each override: placed on its local row, as the
+    board places it, then dispatched only when the CLOUD tracker has that row
+    under that number — edit-tracker applies a payload by number alone — and
+    written locally when the cloud lacks the role."""
+
+    CLOUD = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Acme", "Eng", "Evaluated"),
+                  (3, "Gamma", "New", "Evaluated"))
+    LOCAL = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Acme", "Eng", "Evaluated"),
+                  (3, "Gamma", "New", "Evaluated"), (4, "Beta", "Analyst", "Evaluated"))
+
+    def test_the_second_of_two_same_titled_reqs_gets_its_own_number(self):
+        plan = data.plan_push(self.LOCAL, self.CLOUD, {"2": _ident("Applied", "Acme", "Eng")})
+        assert plan["payload"] == {"2": "Applied"} and plan["dispatched"] == ["2"]
+
+    def test_a_local_only_row_is_written_locally_never_dispatched(self):
+        plan = data.plan_push(self.LOCAL, self.CLOUD, {"4": _ident("Applied", "Beta", "Analyst"),
+                                                       "3": "SKIP"})
+        assert plan["payload"] == {"3": "SKIP"}
+        assert plan["local"] == [("4", "4", _ident("Applied", "Beta", "Analyst"))]
+
+    def test_a_bare_local_only_row_is_written_locally(self):
+        plan = data.plan_push(self.LOCAL, self.CLOUD, {"4": "Applied"})
+        assert plan["payload"] == {} and plan["local"][0][:2] == ("4", "4")
+
+    def test_what_names_nothing_is_dropped_or_kept(self):
+        plan = data.plan_push(self.LOCAL, self.CLOUD, {
+            "9": "Applied",                                           # bare, no row
+            "90": _ident("Discarded", "GhostCo", "Closed"),           # a closed role, gone
+            "91": _ident("Applied", "OtherCo", "Dev"),                # may appear later
+        })
+        assert sorted(plan["dropped"]) == ["9", "90"] and plan["unresolved"] == ["91"]
+        assert plan["payload"] == {} and plan["local"] == []
+
+    def test_a_row_the_cloud_has_under_another_number_is_kept(self):
+        """A third Acme/Eng req added here since the last pull: the cloud has
+        the identity, so the next Refresh settles whether this row is the
+        cloud's copy or another req — written locally now, that Refresh would
+        replace it, and resolved in the cloud by title it would mark a req the
+        person did not touch."""
+        cloud = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Acme", "Eng", "Evaluated"))
+        local = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Acme", "Eng", "Evaluated"),
+                      (3, "Acme", "Eng", "Evaluated"))
+        plan = data.plan_push(local, cloud, {"3": _ident("Applied", "Acme", "Eng")})
+        assert plan["local"] == [] and plan["unresolved"] == ["3"] and plan["payload"] == {}
+
+    def test_it_acts_on_the_row_the_board_shows_it_on(self):
+        """The board places an override over the local tracker; Push must not
+        resolve it a second way. Here the only Acme/Eng req the cloud has is
+        not the one the person moved, which the posting URL says."""
+        cloud = _apps((1, "Acme", "Eng", "Evaluated", "https://x/a"))
+        local = cloud + "| 2 | 2026-12-01 | Acme | Eng | 4.0/5 | Evaluated | ❌ | [002](reports/002.md) | https://x/b |\n"
+        value = _ident("Applied", "Acme", "Eng", url="https://x/b")
+        rows = data.parse_applications_text(local)
+        data.apply_pending_overlay(rows, {"2": value})
+        assert [r["status_canonical"] for r in rows] == ["Evaluated", "Applied"]
+        plan = data.plan_push(local, cloud, {"2": value})
+        assert plan["payload"] == {} and plan["unresolved"] == ["2"]
+
+    def test_write_local_statuses_checks_the_row_is_still_the_one(self, tmp_path):
+        apps = tmp_path / "applications.md"
+        apps.write_text(self.LOCAL, encoding="utf-8")
+        written = data.write_local_statuses(apps, [
+            ("4", "4", _ident("Applied", "Beta", "Analyst")),
+            ("x", "3", _ident("Applied", "Beta", "Analyst")),         # #3 is Gamma
+        ])
+        assert written == ["4"]
+        rows = {r["num"]: r for r in data.parse_applications(apps, commutable=())}
+        assert rows["4"]["status_canonical"] == "Applied"
+        assert rows["3"]["status_canonical"] == "Evaluated"
+
+
+    def test_a_local_number_the_cloud_gives_another_role_is_not_dispatched(self):
+        """The local #2 is Beta, the cloud's #2 Gamma (a copy pulled before the
+        board's last merge, or one whose merge failed): the number alone would
+        send Beta's change to Gamma."""
+        cloud = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Gamma", "New", "Evaluated"))
+        local = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Beta", "Analyst", "Evaluated"))
+        plan = data.plan_push(local, cloud, {"2": _ident("Applied", "Beta", "Analyst")})
+        assert plan["payload"] == {} and plan["local"] == [("2", "2", _ident("Applied", "Beta", "Analyst"))]
+
+    def test_one_number_holding_two_reqs_is_not_one_row(self):
+        cloud = _apps((1, "Mercy", "Rep", "Evaluated", "req R-100 — https://x/1"))
+        local = _apps((1, "Mercy", "Rep", "Evaluated", "req R-200 — https://x/2"))
+        value = _ident("Applied", "Mercy", "Rep", url="https://x/2", req="R-200")
+        plan = data.plan_push(local, cloud, {"1": value})
+        assert plan["payload"] == {} and plan["unresolved"] == ["1"]
+
+    def test_a_discard_on_a_row_the_board_shows_is_kept_like_any_status(self):
+        """Dropping a Discard is for one whose row is gone; a person's own
+        Discard on a row the cloud has under another number is kept, as every
+        other status there is."""
+        cloud = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Acme", "Eng", "Evaluated"))
+        local = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Acme", "Eng", "Evaluated"),
+                      (3, "Acme", "Eng", "Evaluated"))
+        plan = data.plan_push(local, cloud, {"3": _ident("Discarded", "Acme", "Eng")})
+        assert plan["unresolved"] == ["3"] and plan["dropped"] == []
+
+    def test_write_local_statuses_saves_nothing_from_a_tracker_it_cannot_read(self, tmp_path):
+        assert data.write_local_statuses(tmp_path / "missing.md", [
+            ("4", "4", _ident("Applied", "Beta", "Analyst"))]) == []
+
+
+class TestPersonStatusCarryovers:
+    """A status only a person sets, on a row the cloud now has at only the
+    pipeline's status, is carried instead of overwritten."""
+
+    CLOSED = "x — Closed 2026-12-01 (liveness re-check: HTTP 404)"
+
+    def _carry(self, local_status, cloud_status, local_notes="x", cloud_notes="x"):
+        local = data.parse_applications_text(_apps((7, "Beta", "Analyst", local_status, local_notes)))
+        cloud = data.parse_applications_text(_apps((3, "Beta", "Analyst", cloud_status, cloud_notes)))
+        return [(row["num"], value) for row, value in
+                data.person_status_carryovers(local, cloud, today="2026-12-05")]
+
+    def test_applied_over_the_evaluators_statuses(self):
+        assert self._carry("Applied", "Evaluated") == [("3", _ident("Applied", "Beta", "Analyst"))]
+        assert self._carry("Interview", "SKIP") == [("3", _ident("Interview", "Beta", "Analyst"))]
+
+    def test_a_persons_discard_is_carried_and_the_rechecks_is_not(self):
+        assert self._carry("Discarded", "Evaluated")[0][1]["status"] == "Discarded"
+        assert self._carry("Discarded", "Evaluated", local_notes=self.CLOSED) == []
+
+    def test_over_a_recheck_discard_it_carries_the_by_hand_mark(self):
+        ((num, value),) = self._carry("Applied", "Discarded", cloud_notes=self.CLOSED)
+        assert value["note"] == "Set Applied 2026-12-05 (by hand)"
+
+    def test_nothing_where_the_cloud_holds_a_persons_status_or_the_local_one_is_not(self):
+        assert self._carry("Applied", "Rejected") == []
+        assert self._carry("SKIP", "Evaluated") == []
+        assert self._carry("Evaluated", "SKIP") == []
+        assert self._carry("Applied", "Applied") == []
+
+    def test_a_cloud_discard_with_no_recheck_mark_is_a_persons_and_kept(self):
+        # Deliberate: only the re-check's own Discard is the pipeline's to overrule.
+        assert self._carry("Applied", "Discarded") == []
+
+    def test_nothing_for_a_title_two_reqs_share(self):
+        local = data.parse_applications_text(_apps((7, "Beta", "Analyst", "Applied")))
+        cloud = data.parse_applications_text(_apps((3, "Beta", "Analyst", "Evaluated"),
+                                                   (4, "Beta", "Analyst", "Evaluated")))
+        assert data.person_status_carryovers(local, cloud) == []
+        # ...on either side.
+        local = data.parse_applications_text(_apps((7, "Beta", "Analyst", "Evaluated"),
+                                                   (8, "Beta", "Analyst", "Applied")))
+        cloud = data.parse_applications_text(_apps((3, "Beta", "Analyst", "Evaluated")))
+        assert data.person_status_carryovers(local, cloud) == []
+
+    def test_not_a_status_the_last_pulled_cloud_tracker_held(self):
+        """Then the local Applied was the cloud's, mirrored, and the cloud moved
+        it since — another board, a hand-run Edit Tracker — which is that
+        writer's change, not this board's to undo."""
+        local = data.parse_applications_text(_apps((3, "Beta", "Analyst", "Applied")))
+        cloud = data.parse_applications_text(_apps((3, "Beta", "Analyst", "Evaluated")))
+        def carry(*previous):
+            return data.person_status_carryovers(
+                local, cloud, previous_rows=data.parse_applications_text(_apps(*previous)))
+        assert carry((3, "Beta", "Analyst", "Applied")) == []
+        assert len(carry((3, "Beta", "Analyst", "Evaluated"))) == 1   # set here, not yet sent
+        assert len(carry((1, "Acme", "Eng", "Evaluated"))) == 1       # the cloud just picked it up
+
+    def test_stamp_bare_overrides_needs_rows_to_judge_by(self):
+        overrides = {"7": "Applied"}
+        assert data.stamp_bare_overrides(overrides, []) == [] and overrides == {"7": "Applied"}
+
+    def test_pushed_off_their_row(self):
+        local = data.parse_applications_text(_apps((1, "Acme", "Eng", "Evaluated"),
+                                                   (2, "Beta", "Analyst", "Evaluated")))
+        cloud = data.parse_applications_text(_apps((1, "Acme", "Eng", "Evaluated"),
+                                                   (2, "Gamma", "New", "Evaluated")))
+        off = data.pushed_off_their_row({"1": "Applied", "2": "Applied", "5": "SKIP"}, local, cloud)
+        assert [(k, v) for k, _, v in off] == [("2", _ident("Applied", "Beta", "Analyst")),
+                                               ("5", None)]
+
+
+class TestTwoReqsOneTitle:
+    """merge-tracker keeps two rows apart when their Notes carry req ids that
+    differ; a carry or a pushed entry judged by title alone treated them as
+    one and marked the req the person never touched."""
+
+    def test_a_status_is_not_carried_onto_another_req(self):
+        local = data.parse_applications_text(_apps((7, "Mercy", "Rep", "Applied", "req R-200")))
+        cloud = data.parse_applications_text(_apps((3, "Mercy", "Rep", "Evaluated", "req R-100")))
+        assert data.person_status_carryovers(local, cloud) == []
+        same = data.parse_applications_text(_apps((3, "Mercy", "Rep", "Evaluated", "req R-200")))
+        assert len(data.person_status_carryovers(local, same)) == 1
+
+    def test_a_pushed_entry_on_another_req_is_off_its_row(self):
+        local = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-200")))
+        cloud = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-100")))
+        ((key, _, value),) = data.pushed_off_their_row({"2": "Applied"}, local, cloud)
+        assert key == "2" and value == _ident("Applied", "Mercy", "Rep", req="R-200")
+
+
+class TestLocalSaveReceipts:
+    """Push's receipts for the statuses it saved on this board, judged at the
+    next pull: confirmed where the row carries them, put back where not."""
+
+    ROWS_MD = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Beta", "Analyst", "Applied"))
+
+    def test_a_receipt_is_anchored_to_its_row_and_superseded(self, tmp_path):
+        apps, path = tmp_path / "applications.md", tmp_path / "saved.json"
+        apps.write_text(self.ROWS_MD, encoding="utf-8")
+        data.note_local_saves(path, apps, [("9", "Applied")])          # bare: no row at #9
+        assert data.load_status_overrides(path) == {}
+        data.note_local_saves(path, apps, [("2", "Applied")])
+        data.note_local_saves(path, apps, [("2", _ident("Interview", "Beta", "Analyst"))])
+        assert data.load_status_overrides(path) == {"2": _ident("Interview", "Beta", "Analyst")}
+        # ...and under another slot (a receipt recorded before a renumber).
+        data.save_status_overrides({"7": _ident("Applied", "Beta", "Analyst")}, path)
+        data.note_local_saves(path, apps, [("2", _ident("Offer", "Beta", "Analyst"))])
+        assert data.load_status_overrides(path) == {"2": _ident("Offer", "Beta", "Analyst")}
+
+    def test_settling(self):
+        rows = data.parse_applications_text(self.ROWS_MD)
+        saved = {"2": _ident("Applied", "Beta", "Analyst"),
+                 "5": _ident("Applied", "Acme", "Eng"),                # overwritten
+                 "8": _ident("Applied", "Gone", "Role")}               # row gone
+        assert data.settle_local_saves(saved, rows) == [
+            ("5", rows[0], _ident("Applied", "Acme", "Eng"))]
 
 
 class TestRenderReportHtml:
@@ -922,8 +1408,7 @@ class TestViaColumnLayout:
         assert row["notes"] == "fintech"
 
     def test_identity_lookup_reads_the_role_column(self, tmp_path):
-        assert data.resolve_num_by_identity(
-            self.VIA, "Acme Corp", "Senior Software Engineer") == "1"
+        assert _num_by_identity(self.VIA, "Acme Corp", "Senior Software Engineer") == "1"
 
     def test_canonical_layout_is_unaffected(self, tmp_path):
         p = tmp_path / "applications.md"
@@ -1074,7 +1559,7 @@ class TestLayoutEdgeCases:
         md = ("| Date | # | Company | Role | Score | Status | Report |\n"
               "|---|---|---|---|---|---|---|\n"
               "| 2026-08-25 | 7 | Acme | SWE | 4.5/5 | Applied | [7](reports/7.md) |\n")
-        assert data.resolve_num_by_identity(md, "Acme", "SWE") == "7"
+        assert _num_by_identity(md, "Acme", "SWE") == "7"
 
 
 class TestHeaderAliasesComeFromCareerOps:

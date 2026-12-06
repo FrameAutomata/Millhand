@@ -36,7 +36,13 @@ _CO_DIRS = [
 _REPO_FILES = ["output/jobs.csv", "output/filtered_jobs.csv", "output/_keywords.json"]
 _REPO_GLOBS = [("output", "pipeline-output-*")]
 # .ui-cache overlays (files) + cache dirs (removed wholesale — no .gitkeep).
-_UI_FILES = ["status-overrides.json", "pushed-overrides.json"]
+# cloud-applications.md is the last pulled cloud tracker Push resolves against
+# (state_sync.CLOUD_TRACKER_FILE): after a reset that may also clear the cloud,
+# a stale one would name rows that no longer exist; and saved-overrides.json
+# holds receipts for statuses saved into the tracker this wipes
+# (state_sync.SAVED_OVERRIDES_FILE).
+_UI_FILES = ["status-overrides.json", "pushed-overrides.json", "cloud-applications.md",
+             "saved-overrides.json"]
 _UI_DIRS = ["latest", "apply"]
 
 

@@ -217,7 +217,10 @@ class TestRecheckMarking:
         recheck.run(co, applications_md=apps)
         override = _overrides()["6"]
         assert override.pop("note").startswith("Closed ")   # the mark rides to the cloud (#163)
-        assert override == {"status": "Discarded", "company": "Vandelay", "role": "Importer"}
+        # The posting URL rides too: it places the Discard on this req, not a
+        # same-titled one, after a Refresh renumbers it (data.row_locator).
+        assert override == {"status": "Discarded", "company": "Vandelay", "role": "Importer",
+                            "url": "https://www.linkedin.com/jobs/view/666"}
 
     def test_only_expired_among_mixed_results(self, tracker, fake_fetch):
         co, apps = tracker
@@ -318,7 +321,8 @@ class TestIndeedRecheck:
         # Identity-anchored override, same channel the LinkedIn path writes.
         override = _overrides()["8"]
         assert override.pop("note").startswith("Closed ")
-        assert override == {"status": "Discarded", "company": "Globo Gym", "role": "Trainer"}
+        assert override == {"status": "Discarded", "company": "Globo Gym", "role": "Trainer",
+                            "url": "https://www.indeed.com/viewjob?jk=888"}
 
     def test_removed_indeed_marked_discarded(self, tmp_path, fake_fetch):
         """A key absent from a batch that returned others = removed from Indeed

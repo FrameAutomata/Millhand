@@ -40,6 +40,7 @@ from pipeline._batch_common import (
     build_user_message,
     eval_system_prompt,
     extract_req_id,
+    tracker_req_id,
     extract_tag,
     load_pending,
     load_state,
@@ -2337,6 +2338,21 @@ class TestExtractReqId:
         assert extract_req_id("https://www.linkedin.com/jobs/view/4123456789/") == ""
 
 
+class TestTrackerReqId:
+    """The req id a tracker row's Notes carry, read as merge-tracker reads it
+    (`extractReqNumber`: the first match, uppercased)."""
+
+    def test_what_we_write_and_what_a_person_writes(self):
+        assert tracker_req_id("req R-2291 — https://x/j — APPLY") == "R-2291"
+        assert tracker_req_id("Job ID: 88214, applied via site") == "88214"
+        assert tracker_req_id("first req a12, then req b34") == "A12"
+
+    def test_none_where_merge_tracker_reads_none(self):
+        assert tracker_req_id("") == ""
+        assert tracker_req_id("required: 3 years; a great job overall") == ""
+        assert tracker_req_id("https://www.linkedin.com/jobs/view/4123456789/") == ""
+
+
 class TestInjectReqIdIntoNotes:
     def test_leads_the_cell(self):
         """Ahead of the URL: merge-tracker's extractReqNumber takes the FIRST
@@ -4013,7 +4029,9 @@ class TestReopenRepostedDiscards:
         assert data.extract_url(row["notes"]) == "https://new"          # the next re-check verifies the LIVE posting
         override = json.loads(data.STATUS_OVERRIDES_FILE.read_text(encoding="utf-8"))["5"]
         assert override.pop("note").startswith("Reopened ")   # the mark rides to the cloud with the status
-        assert override == {"status": "Evaluated", "company": "Acme", "role": "Nurse"}
+        # Placed by the row's identity and posting URL wherever a Refresh renumbers it.
+        assert override == {"status": "Evaluated", "company": "Acme", "role": "Nurse",
+                            "url": "https://new"}
         assert "reopened 1 role" in capsys.readouterr().out
 
     def test_reopens_under_the_older_notes_replacing_merge(self, tmp_path, mocker):

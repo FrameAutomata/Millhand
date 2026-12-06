@@ -411,7 +411,7 @@ def _isolate_status_overrides(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _isolate_state_sync(monkeypatch, tmp_path):
-    """Redirect Push/Refresh's two .ui-cache paths to tmp, for EVERY test.
+    """Redirect Push/Refresh's .ui-cache paths to tmp, for EVERY test.
     UI_CACHE is rmtree'd before each artifact download, so a Push or Refresh
     test reaching it unpatched deletes the developer's real .ui-cache/latest.
     Three client fixtures used to assign these on pipeline.app.server; when the
@@ -422,6 +422,14 @@ def _isolate_state_sync(monkeypatch, tmp_path):
     monkeypatch.setattr(state_sync, "UI_CACHE", tmp_path / ".ui-cache" / "latest")
     monkeypatch.setattr(state_sync, "PUSHED_OVERRIDES_FILE",
                         tmp_path / ".ui-cache" / "pushed-overrides.json")
+    # The last pulled cloud tracker Push resolves against, and the lock that
+    # keeps a Push and a Refresh from running at once.
+    monkeypatch.setattr(state_sync, "CLOUD_TRACKER_FILE",
+                        tmp_path / ".ui-cache" / "cloud-applications.md")
+    # Receipts for the statuses a Push saved into the local tracker.
+    monkeypatch.setattr(state_sync, "SAVED_OVERRIDES_FILE",
+                        tmp_path / ".ui-cache" / "saved-overrides.json")
+    monkeypatch.setattr(state_sync, "SYNC_LOCK_FILE", tmp_path / ".ui-cache" / "sync.lock")
 
 
 @pytest.fixture(autouse=True)
