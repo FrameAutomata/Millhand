@@ -61,7 +61,7 @@ from pipeline._batch_common import (
     _warn_on_lost_additions, DECISION_SKIP_MARK, by_hand_mark, closed_by_recheck,
     companies_match_ignoring_corporate_form, jd_cache_path, labelled_addition,
     liveness_closed_mark, queued_additions, reads_labelled_additions, report_header_url,
-    run_merge_tracker, sanitize_addition,
+    run_merge_tracker, sanitize_addition, TRACKER_REQ_RE,
 )
 from pipeline.tracker_layout import career_ops_dir, data_rows
 from pipeline.work_location import work_location_from_notes
@@ -415,6 +415,21 @@ class TestReqIdOverridesTheFuzzyTitleMatch:
         sides, and the row it just added is one of them."""
         added = [l for l in distinct_reqs.tracker.splitlines() if f"| {VARIANT} |" in l]
         assert added and "req 5002" in added[0]
+
+
+def test_the_req_id_reader_is_the_checkouts():
+    """`TRACKER_REQ_RE` is a verbatim port of the REQ_NUMBER_RE merge-tracker
+    keeps two same-titled rows apart by; the UI places a status and the pull
+    carries one by the same reading, so a drifted port would mark the req
+    merge-tracker kept separate."""
+    # Wherever the checkout keeps it: merge-tracker.mjs once, tracker-parse.mjs
+    # (which merge-tracker imports it from) at the pin.
+    defs = [(f.name, m) for f in sorted(career_ops_dir().glob("*.mjs"))
+            for m in [re.search(r"^(?:export\s+)?const REQ_NUMBER_RE = /(.+)/(\w*);$",
+                                f.read_text(encoding="utf-8"), re.M)] if m]
+    assert len(defs) == 1, f"expected one REQ_NUMBER_RE regex literal, found {[n for n, _ in defs]}"
+    _, m = defs[0]
+    assert (m.group(1), "i" in m.group(2)) == (TRACKER_REQ_RE.pattern, True)
 
 
 # ── A corporate-form fold is a landing (#272) ───────────────────────────────

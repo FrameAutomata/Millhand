@@ -60,6 +60,16 @@ def test_health(client):
     assert body["applications_md_exists"] is True
 
 
+def _pulled_before():
+    """A cloud tracker an earlier pull left (state_sync.CLOUD_TRACKER_FILE),
+    matching the local one — what an offline Push tells cloud rows from local
+    ones by. Without one it sends nothing and keeps everything."""
+    from pipeline.app import server
+    state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(server._career_ops_local() / "data" / "applications.md",
+                    state_sync.CLOUD_TRACKER_FILE)
+
+
 def test_list_jobs(client):
     r = client.get("/api/jobs")
     assert r.status_code == 200
@@ -149,6 +159,107 @@ def test_set_status_records_override(client):
     row = jobs["rows"][0]
     assert row["status_canonical"] == "Applied"
     assert row["pending"] is True
+
+
+def _add_local_only_row(num=2, company="Beta", role="Analyst", notes="x"):
+    """Append a row only this board has (an Add-Job) to the client's tracker."""
+    from pipeline.app import server
+    apps = server._career_ops_local() / "data" / "applications.md"
+    apps.write_text(apps.read_text(encoding="utf-8") +
+                    f"| {num} | 2026-12-01 | {company} | {role} | 4.0/5 | Evaluated | ❌ "
+                    f"| [{num:03d}](reports/{num:03d}-b.md) | {notes} |\n", encoding="utf-8")
+
+
+def test_set_status_follows_the_identity_a_stale_tab_sent(client):
+    """A tab opened before a Refresh holds Beta as #1; the Refresh renumbered
+    Beta to #2 and gave #1 to another role. The write lands on Beta."""
+    from pipeline.app import data
+    _add_local_only_row()
+    r = client.post("/api/status", json={"num": "1", "status": "Applied",
+                                         "company": "Beta", "role": "Analyst"})
+    assert r.status_code == 200
+    assert data.load_status_overrides() == {
+        "2": {"status": "Applied", "company": "Beta", "role": "Analyst"}}
+    rows = {row["company"]: row for row in client.get("/api/jobs").json()["rows"]}
+    assert rows["Beta"]["status_canonical"] == "Applied" and rows["Beta"]["pending"] is True
+    assert rows["Acme"]["status_canonical"] == "Evaluated"
+
+
+def test_set_status_tells_apart_two_reqs_sharing_a_title_by_the_posting(client):
+    """The stale tab's number names R-100 now, which has the same company and
+    role as the R-200 the person moved; the posting URL it sent decides."""
+    from pipeline.app import data
+    r100, r200 = "https://jobs.example/mercy/r-100", "https://jobs.example/mercy/r-200"
+    _add_local_only_row(2, "Mercy", "Rep", notes=r100)
+    _add_local_only_row(3, "Mercy", "Rep", notes=r200)
+    r = client.post("/api/status", json={"num": "2", "status": "Applied", "company": "Mercy",
+                                         "role": "Rep", "url": r200})
+    assert r.status_code == 200
+    assert data.load_status_overrides() == {
+        "3": {"status": "Applied", "company": "Mercy", "role": "Rep", "url": r200}}
+    rows = {row["posting_url"]: row["status_canonical"]
+            for row in client.get("/api/jobs").json()["rows"] if row["posting_url"]}
+    assert rows == {r100: "Evaluated", r200: "Applied"}
+
+
+def test_set_status_refuses_a_stale_tabs_write_on_a_req_now_gone(client):
+    """The tab showed R-200; a Refresh since kept only the cloud's R-100 for
+    the title. Its req id is what says the one row left is another opening —
+    by title alone the write landed on R-100."""
+    from pipeline.app import data
+    _add_local_only_row(2, "Mercy", "Rep", notes="req R-100 — https://jobs.example/mercy/r-100")
+    r = client.post("/api/status", json={"num": "3", "status": "Applied", "company": "Mercy",
+                                         "role": "Rep", "url": "https://jobs.example/mercy/r-200",
+                                         "req": "R-200"})
+    assert r.status_code == 409 and data.load_status_overrides() == {}
+
+
+def test_set_status_on_a_row_that_is_gone_is_a_409(client):
+    from pipeline.app import data
+    r = client.post("/api/status", json={"num": "1", "status": "Applied",
+                                         "company": "Initech", "role": "QA"})
+    assert r.status_code == 409 and "reloaded" in r.json()["detail"]
+    assert data.load_status_overrides() == {}
+
+
+def test_push_saves_a_local_only_rows_status_and_says_so(client, mocker):
+    from pipeline.app import data, server
+    _pulled_before()                                # the cloud has Acme alone
+    _add_local_only_row()
+    client.post("/api/status", json={"num": "2", "status": "Applied",
+                                     "company": "Beta", "role": "Analyst"})
+    mocker.patch.object(server.gh, "latest_successful_run", return_value=None)
+    trigger = mocker.patch.object(server.gh, "trigger_workflow")
+    body = client.post("/api/push-status").json()
+    assert (body["pushed"], body["saved_locally"]) == (0, 1)
+    trigger.assert_not_called()
+    jobs = client.get("/api/jobs").json()
+    assert jobs["pending"] == 0
+    beta = next(row for row in jobs["rows"] if row["company"] == "Beta")
+    assert beta["status_canonical"] == "Applied" and not beta.get("pending")
+    assert data.load_status_overrides() == {}
+
+
+def test_the_board_sends_the_rows_identity_and_reports_local_saves():
+    """The two halves of the fix the server cannot do alone: the identity a
+    stale tab's write is checked by, and a Push that saved everything locally
+    not reading as "Nothing pushed"."""
+    js = (Path(__file__).resolve().parent.parent / "pipeline" / "app" / "static" / "app.js"
+          ).read_text(encoding="utf-8")
+    change = js[js.index("async function changeStatus("):js.index("function updatePushButton(")]
+    assert "company: job.company" in change and "role: job.role" in change
+    assert "url: job.posting_url" in change and "req: job.req_id" in change
+    push = js[js.index('els.pushBtn.addEventListener("click"'):]
+    push = push[:push.index("// ── browser-agent handoff")]
+    assert "r.saved_locally" in push and "doesn't have yet" in push
+    # A save that failed is a disk problem, not a row that matched nothing.
+    assert "r.save_failed" in push and "couldn't be saved" in push
+    assert "r.warning" in push
+    # A failed Push may have merged an artifact and saved local changes first.
+    assert "await loadJobs()" in push[push.index("catch (e)"):]
+    refresh = js[js.index('refreshBtn.addEventListener("click"'):]
+    refresh = refresh[:refresh.index("runBtn.addEventListener(")]
+    assert "r.kept_statuses" in refresh and "r.requeued" in refresh and "r.warning" in refresh
 
 
 def test_set_status_rejects_unknown(client):
@@ -245,6 +356,23 @@ def test_reset_local_only(client, mocker):
     cc.assert_not_called()
 
 
+def test_reset_waits_for_no_refresh_or_push(client, mocker):
+    """A pull that read the tracker before the wipe writes it back after —
+    old local-only rows and all — with the cloud tracker copy and the override
+    files the reset just deleted. The hourly refresh makes that a real race."""
+    from pipeline.app import server
+    rj = mocker.patch.object(server.reset, "reset_job_search", return_value={"removed": []})
+    assert state_sync._sync_lock.acquire(blocking=False)
+    try:
+        r = client.post("/api/reset", json={"confirm": "RESET", "clear_cloud": False})
+    finally:
+        state_sync._sync_lock.release()
+    assert r.status_code == 409 and "nothing was reset" in r.json()["detail"]
+    rj.assert_not_called()
+    assert client.post("/api/reset", json={"confirm": "RESET",
+                                           "clear_cloud": False}).status_code == 200
+
+
 def test_reset_succeeds_even_if_cloud_clear_fails(client, mocker):
     from pipeline.app import server
     mocker.patch.object(server.reset, "reset_job_search", return_value={"removed": []})
@@ -329,6 +457,7 @@ def test_a_pushed_lift_holds_until_the_tracker_carries_its_mark(client, monkeypa
     until the next artifact. The pushed entry keeps its note and is caught up
     only when the row carries it."""
     from pipeline import state_sync
+    _pulled_before()
     from pipeline.app import data, server
     apps = server._career_ops() / "data" / "applications.md"
     skip_text = apps.read_text(encoding="utf-8").replace(
@@ -353,9 +482,11 @@ def test_a_pushed_lift_holds_until_the_tracker_carries_its_mark(client, monkeypa
 
 
 def test_an_ordinary_drag_stays_unmarked(client):
+    """No Notes mark — and the row's identity rides along, so the change follows
+    the row through a Refresh's renumbering."""
     from pipeline.app import data
     client.post("/api/status", json={"num": "1", "status": "Applied"})
-    assert data.load_status_overrides()["1"] == "Applied"
+    assert data.load_status_overrides()["1"] == {"status": "Applied", "company": "Acme", "role": "Eng"}
 
 
 def test_push_status_400_when_nothing_pending(client):
@@ -410,6 +541,7 @@ def test_push_carries_a_recheck_mark_to_the_cloud(client, mocker):
     post-push overlay stays status-only."""
     import json
     from pipeline import state_sync
+    _pulled_before()
     from pipeline.app import data, server
     mark = "Closed 2026-09-06 (liveness re-check: HTTP 404)"
     local_apps = server._career_ops_local() / "data" / "applications.md"
@@ -467,6 +599,7 @@ def test_pushed_change_survives_post_push_reload_and_refresh(client, tmp_path, m
 
 def test_push_status_falls_back_to_local_when_refresh_fails(client, mocker):
     from pipeline.app import server
+    _pulled_before()
     client.post("/api/status", json={"num": "1", "status": "Interview"})
     # No runs available → refresh can't produce a fresh base.
     mocker.patch.object(server.gh, "latest_successful_run", return_value=None)
@@ -482,6 +615,7 @@ def test_push_status_falls_back_to_local_when_refresh_fails(client, mocker):
 
 def test_push_status_surfaces_gh_error(client, mocker):
     from pipeline.app import server
+    _pulled_before()
     client.post("/api/status", json={"num": "1", "status": "Applied"})
     mocker.patch.object(server.gh, "latest_successful_run", return_value=None)
     mocker.patch.object(server.gh, "trigger_workflow",
@@ -2045,6 +2179,71 @@ class TestRemoteOwnerEnv:
             importlib.reload(server)
 
 
+class TestLocalOnlyReads:
+    """A read is open to whoever has the password, except the few whose answer
+    exists for a control only the person at the machine is shown. Hiding the
+    control hid nothing a URL could not fetch: a viewer on a hosted board read
+    the hand-off prompt (with this server's paths), the wizard's prefill (the
+    candidate's name, email and location), and ran `gh` on the server's
+    credentials through the wizard's and the template check's probes."""
+
+    @staticmethod
+    def _no_gh(server, monkeypatch):
+        """Nothing real runs if a read gets through: each stand-in fails as an
+        unreachable gh would."""
+        def offline(*a, **k):
+            raise server.gh.GhError("offline")
+        for name in ("current_repo", "repo_visibility", "list_secret_names", "list_variables"):
+            monkeypatch.setattr(server.gh, name, offline)
+        monkeypatch.setattr(server.self_update, "update_available", offline)
+
+    @staticmethod
+    def _urls(server):
+        return [re.sub(r"\{[^}]*\}", "1", path) for path in sorted(server._LOCAL_ONLY_READS)]
+
+    def test_a_lan_viewer_is_refused_each(self, lan, monkeypatch):
+        self._no_gh(lan.module, monkeypatch)
+        c = lan.peer(LAN_PEER)
+        for url in self._urls(lan.module):
+            r = c.get(url)
+            assert r.status_code == 403, f"{url} -> {r.status_code}"
+            assert "loopback-only" in r.json()["detail"], url
+
+    @pytest.mark.parametrize("login", [OWNER_LOGIN, None], ids=["the-owner", "a-viewer"])
+    def test_on_a_hosted_board_everyone_is_refused_each(self, owner, monkeypatch, login):
+        self._no_gh(owner.module, monkeypatch)
+        c = owner.client(login=login)
+        for url in self._urls(owner.module):
+            r = c.get(url)
+            assert r.status_code == 403, f"{url} -> {r.status_code}"
+            assert r.json()["detail"] == "That isn't available on the hosted board.", url
+
+    def test_the_admin_and_a_local_page_still_get_them(self, lan, monkeypatch):
+        server = lan.module
+        self._no_gh(server, monkeypatch)
+        monkeypatch.setenv(server.UI_TRUST_LOOPBACK_PEER_ENV, "1")
+        admin = lan.peer(LOOPBACK_PEER)
+        for url in self._urls(server):
+            assert admin.get(url).status_code not in (401, 403), url
+        monkeypatch.setenv(server.UI_LAN_ENV, "")                       # no LAN mode at all
+        local = TestClient(server.app)
+        for url in self._urls(server):
+            assert local.get(url).status_code not in (401, 403), url
+
+    def test_the_board_itself_stays_open(self, owner):
+        c = owner.client(login=None)
+        for url in ("/", "/api/jobs", "/api/reports/001", "/api/capabilities",
+                    "/api/recheck-liveness/status", "/api/run-local/status", "/api/health"):
+            assert c.get(url).status_code == 200, url
+
+    def test_the_set_names_registered_read_routes(self, client):
+        from starlette.routing import Route
+        from pipeline.app import server
+        reads = {r.path for r in server.app.routes
+                 if isinstance(r, Route) and "GET" in (r.methods or ())}
+        assert server._LOCAL_ONLY_READS <= reads
+
+
 class TestCapabilitiesMode:
     """/api/capabilities' `mode` tells the page which controls this caller
     cannot use. `hide` is derived from the gate's own predicate, so the page
@@ -2108,13 +2307,15 @@ class TestGateTables:
 
     def test_owner_routes_are_posts(self):
         """Ids ride in the body; polling and downloads are GETs, which the gate
-        never peer-gates, so nothing but a POST belongs in the owner's set."""
+        peer-gates only to keep a few reads for the machine (_LOCAL_ONLY_READS),
+        so nothing but a POST belongs in the owner's set."""
         from pipeline.app import server
         assert {m for m, _ in server._OWNER_MUTABLE} == {"POST"}
 
     def test_no_route_takes_a_read_method_and_a_mutating_one(self, client):
-        """The gate never peer-gates GET or HEAD, which is sound only while
-        neither reaches a handler that changes state."""
+        """The gate lets GET and HEAD through to everything but a few reads
+        (_LOCAL_ONLY_READS), which is sound only while neither reaches a
+        handler that changes state."""
         from starlette.routing import Route
         from pipeline.app import server
         for r in server.app.routes:
@@ -2931,6 +3132,21 @@ class TestAddJobOwner:
         assert r.json()["detail"] == detail
         assert hosted.calls == [] and hosted.server._add_job_tasks == {}
 
+    @pytest.mark.parametrize("paste", ["", "Analyst role at Globex, hybrid.",
+                                       "https://www.linkedin.com/jobs/view/4419521927"],
+                             ids=["no-paste-and-no-links", "a-few-words", "the-link"])
+    def test_a_job_on_the_board_is_said_so_before_anything_about_the_paste(
+            self, hosted, monkeypatch, paste):
+        """The answer does not depend on the paste: told to paste the full
+        text first, the owner did, and was then told the job was there."""
+        from pipeline.app import features
+        monkeypatch.setattr(features, "_importable", lambda module: module != "requests")
+        _put_on_board(hosted.co, "https://www.linkedin.com/jobs/view/4419521927/")
+        r = hosted.start(hosted.c, url="https://www.linkedin.com/jobs/view/4419521927",
+                         jd_text=paste)
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "That job is already on your board (#001, Acme — Eng)."
+
     def test_without_requests_a_link_alone_is_refused(self, hosted, monkeypatch):
         from pipeline.app import features
         monkeypatch.setattr(features, "_importable", lambda module: module != "requests")
@@ -3036,9 +3252,9 @@ def test_a_job_id_counts_only_on_its_own_site(url):
     """The two LinkedIn spellings and Indeed's `vjk` are read under the same
     host and charset rules as the links screen.py already reads, so another
     site's parameter never makes two postings one."""
-    from pipeline.app import server
-    from pipeline.screen import linkedin_guest_jd_url
-    key = server._posting_key(url)
+    from pipeline.screen import board_posting_key, linkedin_guest_jd_url, posting_key
+    key = posting_key(url)
+    assert board_posting_key(url) is None
     assert "jobs-guest" not in key and not key.startswith("indeed:"), key
     assert linkedin_guest_jd_url(url) is None
 

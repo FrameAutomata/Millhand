@@ -44,6 +44,14 @@ def offline(monkeypatch):
     return sent
 
 
+@pytest.fixture
+def pulled():
+    """A cloud tracker an earlier pull left (state_sync.CLOUD_TRACKER_FILE), the
+    same rows as the local one — what an offline Push resolves against."""
+    state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    state_sync.CLOUD_TRACKER_FILE.write_text(TRACKER, encoding="utf-8")
+
+
 # ── Import shape ─────────────────────────────────────────────────────────────
 
 def test_importable_without_ui_deps():
@@ -68,8 +76,10 @@ class TestPathIsolation:
     server module; it is one conftest autouse fixture now, and these hold it."""
 
     def test_both_paths_point_into_this_tests_tmp(self, tmp_path):
-        assert state_sync.UI_CACHE.is_relative_to(tmp_path)
-        assert state_sync.PUSHED_OVERRIDES_FILE.is_relative_to(tmp_path)
+        for path in (state_sync.UI_CACHE, state_sync.PUSHED_OVERRIDES_FILE,
+                     state_sync.CLOUD_TRACKER_FILE, state_sync.SYNC_LOCK_FILE,
+                     state_sync.SAVED_OVERRIDES_FILE):
+            assert path.is_relative_to(tmp_path)
 
     def test_the_server_binds_no_copy_of_them(self):
         """A copy bound in server.py is one a test could redirect while the
@@ -84,7 +94,8 @@ class TestPathIsolation:
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 bound |= {a.asname or a.name for a in node.names}
         assert "state_sync" in bound, "the scan stopped seeing the server's imports"
-        assert not bound & {"UI_CACHE", "PUSHED_OVERRIDES_FILE"}
+        assert not bound & {"UI_CACHE", "PUSHED_OVERRIDES_FILE", "CLOUD_TRACKER_FILE",
+                            "SYNC_LOCK_FILE", "SAVED_OVERRIDES_FILE"}
 
 
 # ── Push ─────────────────────────────────────────────────────────────────────
@@ -102,16 +113,17 @@ class TestPushPending:
             state_sync.push_pending(tmp_path / "no-career-ops")
         assert e.value.status == 409
 
-    def test_dispatches_and_moves_the_edit_to_the_pushed_overlay(self, career_ops, offline):
+    def test_dispatches_and_moves_the_edit_to_the_pushed_overlay(self, career_ops, offline, pulled):
         data.record_status_override("1", "Applied")
-        assert state_sync.push_pending(career_ops) == {"pushed": 1, "unresolved": 0, "base": "local"}
+        assert state_sync.push_pending(career_ops) == {
+            "pushed": 1, "saved_locally": 0, "unresolved": 0, "save_failed": 0, "base": "local"}
         ((workflow, fields),) = offline
         assert workflow == state_sync.EDIT_WORKFLOW
         assert json.loads(fields["status_overrides_json"]) == {"1": "Applied"}
         assert data.load_status_overrides() == {}
         assert state_sync.load_pushed_overrides() == {"1": "Applied"}
 
-    def test_an_edit_made_during_the_dispatch_stays_pending(self, career_ops, monkeypatch):
+    def test_an_edit_made_during_the_dispatch_stays_pending(self, career_ops, monkeypatch, pulled):
         # The card is dragged again while gh is dispatching: the cloud receives
         # the old status, so the new one must survive the clear for the next push.
         monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: None)
@@ -137,7 +149,8 @@ class TestPushPending:
             state_sync.push_pending(career_ops)
         assert data.load_status_overrides() == {"1": "Applied"}
 
-    def test_a_failed_dispatch_is_a_502_and_the_edit_stays_pending(self, career_ops, monkeypatch):
+    def test_a_failed_dispatch_is_a_502_and_the_edit_stays_pending(self, career_ops, monkeypatch,
+                                                                  pulled):
         monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: None)
 
         def fail(*a):
@@ -150,7 +163,7 @@ class TestPushPending:
         assert data.load_status_overrides() == {"1": "Applied"}
 
     def test_both_override_files_are_written_under_their_process_lock(self, career_ops, offline,
-                                                                      monkeypatch):
+                                                                      pulled, monkeypatch):
         """The overrides are edited from more than one process (the UI, a local
         run's subprocess, a Push outside the UI), and the thread lock alone
         serializes only threads."""
@@ -233,3 +246,951 @@ class TestRefresh:
         result = state_sync.refresh(career_ops)
         assert (result["run_id"], result["created_at"], result["title"]) == (7, "t", "Daily")
         assert "Refreshed Co" in (career_ops / "data" / "applications.md").read_text(encoding="utf-8")
+
+
+# ── Rows the cloud tracker does not have (M2) ────────────────────────────────
+
+HEADER = (
+    "# Applications Tracker\n"
+    "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+    "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
+)
+
+
+def _tracker(*rows):
+    """rows: (num, company, role, status[, notes])."""
+    lines = []
+    for num, company, role, status, *notes in rows:
+        lines.append(f"| {num} | 2026-12-01 | {company} | {role} | 4.2/5 | {status} | ❌ "
+                     f"| [{num:03d}](reports/{num:03d}-x.md) | {notes[0] if notes else 'APPLY'} |\n")
+    return HEADER + "".join(lines)
+
+
+ACME = (1, "Acme", "Eng", "Evaluated")
+# Two reqs for one title at one employer — several sites of one hospital, the
+# case merge-tracker keeps apart by their req ids and posting URLs.
+MERCY = ("Mercy Health", "Patient Access Rep")
+R100, R200 = "https://jobs.example/mercy/r-100", "https://jobs.example/mercy/r-200"
+
+
+class TestLocalOnlyRows:
+    """A role only this board has — an Add-Job, a local run — has a number
+    every Refresh may change (reconcile_trackers renumbers it after the cloud's
+    max) and no row in the cloud for Push to send its status to: edit-tracker
+    applies a payload by number alone, so a local number marks someone else's
+    role there (#254)."""
+
+    @pytest.fixture
+    def board(self, tmp_path, monkeypatch):
+        """Local: Acme (shared with the cloud, #1) and Beta (Add-Job, #2). The
+        cloud as last pulled: Acme alone. `cloud(...)` sets what the next pull
+        downloads; `sent` collects the dispatches."""
+        co = tmp_path / "career-ops"
+        (co / "data").mkdir(parents=True)
+        (co / "data" / "applications.md").write_text(
+            _tracker(ACME, (2, "Beta", "Analyst", "Evaluated")), encoding="utf-8")
+        state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(ACME), encoding="utf-8")
+        sent = []
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow", lambda *a: sent.append(a))
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: None)
+
+        class Board:
+            career_ops = co
+            dispatches = sent
+
+            @staticmethod
+            def cloud(*rows):
+                art = tmp_path / f"dl-{len(rows)}-{id(rows)}" / "pipeline-output-1"
+                (art / "data").mkdir(parents=True)
+                (art / "data" / "applications.md").write_text(_tracker(*rows), encoding="utf-8")
+                monkeypatch.setattr(state_sync.gh, "latest_successful_run",
+                                    lambda *a, **k: {"databaseId": 1})
+                monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
+
+            @staticmethod
+            def rows():
+                return data.parse_applications(co / "data" / "applications.md", commutable=())
+
+            @classmethod
+            def shown(cls):
+                """{company: (num, status)} as the board shows them."""
+                rows = cls.rows()
+                state_sync.apply_pushed_overlay(rows)
+                data.apply_pending_overlay(rows, data.load_status_overrides())
+                return {r["company"]: (r["num"], r["status_canonical"]) for r in rows}
+
+            @classmethod
+            def by_url(cls):
+                """{posting URL: (num, status)} as the board shows them, for
+                rows a company name cannot tell apart."""
+                rows = cls.rows()
+                state_sync.apply_pushed_overlay(rows)
+                data.apply_pending_overlay(rows, data.load_status_overrides())
+                return {r["posting_url"]: (r["num"], r["status_canonical"])
+                        for r in rows if r["posting_url"]}
+
+            @classmethod
+            def drag(cls, company, status):
+                rows = cls.rows()
+                row = next(r for r in rows if r["company"] == company)
+                data.record_row_status(rows, row, status)
+
+            @classmethod
+            def drag_num(cls, num, status):
+                rows = cls.rows()
+                data.record_row_status(rows, next(r for r in rows if r["num"] == num), status)
+
+            @staticmethod
+            def twins():
+                """Both Mercy reqs, only on this board, at #2 and #3."""
+                (co / "data" / "applications.md").write_text(_tracker(
+                    ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"),
+                    (3, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+
+        return Board
+
+    def test_two_reqs_sharing_a_title_keep_their_own_status_through_a_renumber(self, board):
+        """The cloud gains one row — the gap between the two — so R-200's old
+        number now names R-100, which has the same company and role. The
+        Applied stays on the req it was set on, on the board and in the file
+        Push writes; on the key alone it moved to R-100."""
+        board.twins()
+        board.drag_num("3", "Applied")                                 # R-200
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert board.by_url() == {R100: ("3", "Evaluated"), R200: ("4", "Applied")}
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert board.dispatches == [] and data.load_status_overrides() == {}
+        assert board.by_url() == {R100: ("3", "Evaluated"), R200: ("4", "Applied")}
+
+    def test_and_when_the_shift_is_not_the_gap(self, board):
+        """The old number then names a cloud row and the title two rows: on the
+        title alone the change was placed on neither, unseen and never sent."""
+        board.twins()
+        board.drag_num("3", "Applied")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"), (3, "Delta", "Ops", "Evaluated"),
+                    (4, "Eps", "QA", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert board.by_url() == {R100: ("5", "Evaluated"), R200: ("6", "Applied")}
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["saved_locally"], result["unresolved"]) == (1, 0)
+        assert board.by_url() == {R100: ("5", "Evaluated"), R200: ("6", "Applied")}
+
+    def test_a_drag_follows_its_row_through_a_renumber(self, board):
+        board.drag("Beta", "Applied")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))       # takes Beta's number
+        state_sync.refresh(board.career_ops)
+        assert board.shown() == {"Acme": ("1", "Evaluated"), "Gamma": ("2", "Evaluated"),
+                                 "Beta": ("3", "Applied")}
+
+    def test_push_saves_it_locally_and_dispatches_nothing_for_it(self, board):
+        board.drag("Beta", "Applied")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        result = state_sync.push_pending(board.career_ops)
+        assert result == {"pushed": 0, "saved_locally": 1, "unresolved": 0, "save_failed": 0,
+                          "base": "refreshed"}
+        assert board.dispatches == []
+        assert data.load_status_overrides() == {}
+        assert state_sync.load_pushed_overrides() == {}            # never a cloud number
+        assert board.shown()["Beta"] == ("3", "Applied")           # in the file now
+        # The next Refresh keeps a local-only row's cells, status included.
+        state_sync.refresh(board.career_ops)
+        assert board.shown()["Beta"] == ("3", "Applied")
+
+    def test_push_reads_the_overrides_after_its_own_pull(self, board):
+        """The daily's artifact lands and the person pushes before the hourly
+        Refresh, so the Push's own pull is the one that renumbers. It anchors a
+        bare entry (a drag from before drags carried identity) to Beta before
+        renumbering; a snapshot taken before the pull still held the bare #2,
+        which then named the cloud's new #2 and was dispatched there."""
+        data.save_status_overrides({"2": "Applied"})
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert board.dispatches == []
+        assert board.shown() == {"Acme": ("1", "Evaluated"), "Gamma": ("2", "Evaluated"),
+                                 "Beta": ("3", "Applied")}
+
+    def test_a_cloud_row_drag_still_dispatches_beside_it(self, board):
+        board.drag("Acme", "Interview")
+        board.drag("Beta", "Applied")
+        result = state_sync.push_pending(board.career_ops)      # offline: the last pulled cloud tracker
+        assert (result["pushed"], result["saved_locally"], result["base"]) == (1, 1, "local")
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"1": "Interview"}
+        assert state_sync.load_pushed_overrides() == {"1": "Interview"}
+
+    def test_an_identity_override_on_a_local_only_row_is_saved_not_dispatched(self, board):
+        """Handoff outcomes, re-check Discards and merge reopens queue
+        identity-anchored overrides; one on a local-only row used to dispatch
+        its local number — and kept as unresolved, it would nag "Push 1 change"
+        after every Push."""
+        apps = board.career_ops / "data" / "applications.md"
+        data.record_status_changes(apps, [("2", "Applied", "Beta", "Analyst")])
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert board.dispatches == []
+        assert data.load_status_overrides() == {}
+        assert board.shown()["Beta"] == ("3", "Applied")
+
+    def test_a_pending_drag_reaches_the_row_when_the_cloud_picks_the_role_up(self, board):
+        """The daily scraped the same job: Beta is now a cloud row, #3, and the
+        cloud's new #2 sits where Beta was. The drag still names Beta."""
+        board.drag("Beta", "Applied")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"), (3, "Beta", "Analyst", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert board.shown()["Gamma"] == ("2", "Evaluated")
+        assert board.shown()["Beta"] == ("3", "Applied")
+        state_sync.push_pending(board.career_ops)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+
+    def test_a_status_set_here_is_kept_when_the_cloud_picks_the_role_up(self, board):
+        """The cloud wins a shared row verbatim, so the Applied a Push saved on
+        Beta went back to Evaluated — and the person might apply twice."""
+        board.drag("Beta", "Applied")
+        state_sync.push_pending(board.career_ops)                  # saved locally
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"), (3, "Beta", "Analyst", "Evaluated"))
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 1
+        assert board.shown()["Beta"] == ("3", "Applied")
+        assert data.override_identity(data.load_status_overrides()["3"]) == ("Beta", "Analyst")
+        state_sync.push_pending(board.career_ops)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+
+    def test_a_newer_pending_change_is_not_overwritten_by_the_carry(self, board):
+        """Applied was saved here, then the person moved Beta on to Interview;
+        when the cloud picks Beta up, the carry of the file's Applied must not
+        land beside the pending Interview, or the older status is what Push
+        sends."""
+        board.drag("Beta", "Applied")
+        state_sync.push_pending(board.career_ops)                  # saved locally
+        board.drag("Beta", "Interview")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"), (3, "Beta", "Analyst", "Evaluated"))
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 0
+        assert board.shown()["Beta"] == ("3", "Interview")
+        state_sync.push_pending(board.career_ops)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"3": "Interview"}
+
+    def test_a_second_drag_after_a_renumber_replaces_the_first(self, board):
+        """Beta's first change is still under #2, which the Refresh gave to
+        Gamma. The second drag on Beta must replace it, and a drag on Gamma must
+        not push it somewhere it is walked after the newer one."""
+        board.drag("Beta", "Applied")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        board.drag("Beta", "Interview")
+        board.drag("Gamma", "Rejected")
+        assert board.shown() == {"Acme": ("1", "Evaluated"), "Gamma": ("2", "Rejected"),
+                                 "Beta": ("3", "Interview")}
+
+    def test_a_handoff_outcome_under_a_renumbered_slot_keeps_the_pending_drag(self, board):
+        board.drag("Beta", "Applied")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        data.record_status_changes(board.career_ops / "data" / "applications.md",
+                                   [("2", "Discarded", "Gamma", "New")])
+        assert board.shown() == {"Acme": ("1", "Evaluated"), "Gamma": ("2", "Discarded"),
+                                 "Beta": ("3", "Applied")}
+
+    def test_a_status_the_cloud_moved_since_the_last_pull_is_not_carried_back(self, board):
+        """Another board on the same copy (or a hand-run Edit Tracker) moved
+        Acme back to Evaluated. The Applied here was the cloud's, mirrored at
+        the last pull — not set on this board — and offering it to Push as
+        "roles the cloud just picked up" would undo that writer's change."""
+        applied = _tracker((1, "Acme", "Eng", "Applied"))
+        (board.career_ops / "data" / "applications.md").write_text(applied, encoding="utf-8")
+        state_sync.CLOUD_TRACKER_FILE.write_text(applied, encoding="utf-8")
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 0
+        assert data.load_status_overrides() == {}
+        assert board.shown()["Acme"] == ("1", "Evaluated")
+
+    def test_a_carry_onto_a_number_an_old_push_holds_is_still_queued(self, board):
+        """An old Push sent Beta's local #2, and the cloud's #2 is now Gamma, a
+        role this board saved Applied on. Both come back as pending: the push
+        meant for Beta, and Gamma's Applied, which that entry must not mask."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, "Beta", "Analyst", "Evaluated"), (3, "Gamma", "New", "Applied")),
+            encoding="utf-8")
+        data.save_status_overrides({"2": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert board.shown() == {"Acme": ("1", "Evaluated"), "Gamma": ("2", "Applied"),
+                                 "Beta": ("3", "Applied")}
+
+    def test_a_pushed_revert_is_not_carried_back(self, board):
+        """The person moved a cloud row back to Evaluated and pushed; the next
+        artifact shows Evaluated while the local file still holds the Applied
+        the last artifact had. That is their revert, not a status to keep."""
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker((1, "Acme", "Eng", "Applied")), encoding="utf-8")
+        data.save_status_overrides({"1": "Evaluated"}, state_sync.PUSHED_OVERRIDES_FILE)
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 0
+        assert data.load_status_overrides() == {}
+
+    def test_a_legacy_bare_entry_is_anchored_before_the_renumber(self, board):
+        data.save_status_overrides({"2": "Applied"})               # a drag from before
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert data.load_status_overrides()["2"] == {
+            "status": "Applied", "company": "Beta", "role": "Analyst"}
+        assert board.shown()["Gamma"] == ("2", "Evaluated")
+        assert board.shown()["Beta"] == ("3", "Applied")
+
+    def test_a_pushed_entry_off_its_row_goes_back_to_pending(self, board, capsys):
+        """A Push from before this fix sent Beta's local number; the overlay
+        would paint Applied on the cloud's #2 for good. Reported as a change
+        put back, not as a status kept for a role the cloud just picked up."""
+        data.save_status_overrides({"2": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        result = state_sync.refresh(board.career_ops)
+        assert (result["requeued"], result["kept_statuses"]) == (1, 0)
+        assert "number the cloud has given another role" in capsys.readouterr().out
+        assert state_sync.load_pushed_overrides() == {}
+        assert board.shown()["Gamma"] == ("2", "Evaluated")
+        assert board.shown()["Beta"] == ("3", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert board.dispatches == []
+
+    def test_a_pushed_entry_on_its_own_row_stays(self, board):
+        data.save_status_overrides({"1": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert state_sync.load_pushed_overrides() == {"1": "Applied"}
+        assert data.load_status_overrides() == {}
+
+    def test_a_bare_key_naming_no_row_is_dropped_at_push(self, board, capsys):
+        data.save_status_overrides({"9": "Applied"})
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (0, 0, 0)
+        assert data.load_status_overrides() == {}
+        assert "no row has that number" in capsys.readouterr().out
+
+    def test_offline_with_no_pulled_cloud_tracker_keeps_everything(self, board):
+        """Nothing can be told to be a cloud row, and guessing "local" would
+        save a cloud row's change here, where the next Refresh reverts it."""
+        state_sync.CLOUD_TRACKER_FILE.unlink()
+        board.drag("Acme", "Interview")
+        board.drag("Beta", "Applied")
+        before = data.load_status_overrides()
+        apps_before = (board.career_ops / "data" / "applications.md").read_text(encoding="utf-8")
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(board.career_ops)
+        assert e.value.status == 409 and "2 changes are kept" in e.value.detail
+        assert board.dispatches == []
+        assert data.load_status_overrides() == before
+        assert (board.career_ops / "data" / "applications.md").read_text(encoding="utf-8") == apps_before
+
+    def test_a_failed_download_leaves_the_last_pulled_cloud_tracker(self, board, monkeypatch):
+        """UI_CACHE is wiped before every download; the snapshot lives beside
+        it, as the override files do, and the wipe must not reach them."""
+        (state_sync.UI_CACHE / "pipeline-output-0").mkdir(parents=True)   # an earlier download
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run",
+                            lambda *a, **k: {"databaseId": 1})
+
+        def fail(*a, **k):
+            raise state_sync.gh.GhError("artifact expired")
+        monkeypatch.setattr(state_sync.gh, "download_artifact", fail)
+        board.drag("Beta", "Applied")
+        board.drag("Acme", "Interview")
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["saved_locally"], result["pushed"], result["base"]) == (1, 1, "local")
+        assert not state_sync.UI_CACHE.exists()                        # it did wipe
+        assert state_sync.CLOUD_TRACKER_FILE.exists()
+        assert state_sync.load_pushed_overrides() == {"1": "Interview"}
+        assert data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE) != {}
+
+    def test_a_dispatch_failure_still_saves_the_local_change_and_says_so(self, board, monkeypatch):
+        def fail(*a):
+            raise state_sync.gh.GhError("edit-tracker.yml not found")
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow", fail)
+        board.drag("Acme", "Interview")
+        board.drag("Beta", "Applied")
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(board.career_ops)
+        assert e.value.status == 502 and "1 change to roles the cloud doesn't have" in e.value.detail
+        assert board.shown()["Beta"] == ("2", "Applied")
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == ["Interview"]
+
+    def test_a_merge_that_fails_leaves_the_last_cloud_tracker(self, board, monkeypatch):
+        """The cloud tracker Push resolves against moves with the local one.
+        Written ahead of a merge that then failed, an offline Push dispatched
+        cloud numbers the local rows did not hold yet, the pushed overlay
+        painted them on the wrong role, and the next pull queued that status
+        on a role nobody touched."""
+        before = state_sync.CLOUD_TRACKER_FILE.read_text(encoding="utf-8")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+
+        def fail(*a):
+            raise PermissionError(13, "a report is open in another program")
+        monkeypatch.setattr(state_sync.data, "sync_pulled_tracker", fail)
+        with pytest.raises(PermissionError):
+            state_sync.refresh(board.career_ops)
+        assert state_sync.CLOUD_TRACKER_FILE.read_text(encoding="utf-8") == before
+
+    def test_an_artifact_without_a_tracker_keeps_the_last_cloud_tracker(self, board, tmp_path,
+                                                                       monkeypatch):
+        """The merge skips it, so it must not blank the snapshot either: every
+        Push after it would refuse with "no copy of the cloud tracker"."""
+        before = state_sync.CLOUD_TRACKER_FILE.read_text(encoding="utf-8")
+        art = tmp_path / "dl-reports-only" / "pipeline-output-1"
+        (art / "reports").mkdir(parents=True)
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: {"databaseId": 1})
+        monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
+        state_sync.refresh(board.career_ops)
+        assert state_sync.CLOUD_TRACKER_FILE.read_text(encoding="utf-8") == before
+
+    @staticmethod
+    def _snapshot_fails(monkeypatch):
+        write = state_sync.atomic_write_text
+
+        def full_disk(path, text):
+            if Path(path) == state_sync.CLOUD_TRACKER_FILE:
+                raise OSError(28, "No space left on device")
+            write(path, text)
+        monkeypatch.setattr(state_sync, "atomic_write_text", full_disk)
+        return write
+
+    def test_a_cloud_tracker_that_cannot_be_saved_is_not_left_behind(self, board, monkeypatch):
+        """The merge has written, so the Refresh succeeds — and says what it
+        could not do. The older copy left behind read Gamma as this board's own,
+        so a Push saved a SKIP set on it here, where the next Refresh's
+        cloud-wins put Evaluated back (a SKIP is the pipeline's, never carried)."""
+        self._snapshot_fails(monkeypatch)
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        result = state_sync.refresh(board.career_ops)
+        assert "Couldn't save a copy of the cloud tracker" in result["warning"]
+        assert not state_sync.CLOUD_TRACKER_FILE.exists()
+        assert board.shown()["Gamma"] == ("2", "Evaluated")
+        # Offline, there is now nothing to tell cloud rows by: refused, all kept.
+        board.drag("Gamma", "SKIP")
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: None)
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(board.career_ops)
+        assert e.value.status == 409 and board.dispatches == []
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == ["SKIP"]
+
+    def test_a_push_plans_against_the_tracker_its_own_pull_merged(self, board, monkeypatch):
+        """Even when that pull could not save its copy either: re-read from
+        disk, the plan saw the older copy and saved Gamma's SKIP here."""
+        self._snapshot_fails(monkeypatch)
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        board.drag("Gamma", "SKIP")
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["saved_locally"]) == (1, 0)
+        assert "Couldn't save a copy of the cloud tracker" in result["warning"]
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"2": "SKIP"}
+
+    def test_a_carried_status_that_cannot_be_saved_leaves_the_tracker_unmerged(self, board,
+                                                                                monkeypatch):
+        """This pull is the only one that sees the local Applied beside the
+        cloud's Evaluated; once the merge writes, it is gone."""
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(ACME, (2, "Beta", "Analyst", "Applied")), encoding="utf-8")
+        before = apps.read_text(encoding="utf-8")
+        write = data.atomic_write_text
+
+        def full_disk(path, text):
+            if Path(path) == data.STATUS_OVERRIDES_FILE:
+                raise OSError(28, "No space left on device")
+            write(path, text)
+        monkeypatch.setattr(data, "atomic_write_text", full_disk)
+        board.cloud(ACME, (2, "Beta", "Analyst", "Evaluated"))
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.refresh(board.career_ops)
+        assert e.value.status == 500
+        assert apps.read_text(encoding="utf-8") == before
+
+
+    # ── review round 2 ──────────────────────────────────────────────────────
+
+    def test_a_cloud_twins_change_survives_a_re_evaluation_onto_another_posting(self, board):
+        """Two cloud reqs share a title and say nothing else apart; the daily
+        re-evaluates #3 onto a re-post, so its newest posting is not the one
+        the drag recorded. The old one is still in its Notes (merge-tracker
+        keeps them first), and that is where the change stays — it used to
+        vanish from the board and sit unpushable for good."""
+        r300 = "https://jobs.example/mercy/r-300"
+        twins = (ACME, (2, *MERCY, "Evaluated", R100), (3, *MERCY, "Evaluated", R200))
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(*twins), encoding="utf-8")
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(*twins), encoding="utf-8")
+        board.drag_num("3", "Applied")
+        board.cloud(ACME, (2, *MERCY, "Evaluated", R100),
+                    (3, *MERCY, "Evaluated", f"{R200} — Re-eval 2026-12-04 (4.2→4.4): {r300}"))
+        state_sync.refresh(board.career_ops)
+        assert board.by_url() == {R100: ("2", "Evaluated"), r300: ("3", "Applied")}
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["unresolved"]) == (1, 0)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+
+    def test_dragging_a_twin_again_replaces_a_change_nothing_can_place(self, board):
+        """With no trace of its posting left (an older merge-tracker replaces
+        Notes on an update), nothing says which twin the change was set on: it
+        is not shown, and it is not guessed. Setting the card again is the
+        person's word on it, and must replace it, not strand it as `3~1`."""
+        r300 = "https://jobs.example/mercy/r-300"
+        twins = (ACME, (2, *MERCY, "Evaluated", R100), (3, *MERCY, "Evaluated", R200))
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(*twins), encoding="utf-8")
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(*twins), encoding="utf-8")
+        board.drag_num("3", "Applied")
+        board.cloud(ACME, (2, *MERCY, "Evaluated", R100), (3, *MERCY, "Evaluated", r300))
+        state_sync.refresh(board.career_ops)
+        assert board.by_url() == {R100: ("2", "Evaluated"), r300: ("3", "Evaluated")}
+        board.drag_num("3", "Applied")
+        assert list(data.load_status_overrides()) == ["3"]
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["unresolved"]) == (1, 0)
+        assert data.load_status_overrides() == {}
+
+    def _cloud_has_r100(self, board):
+        """The cloud as last pulled, and the board: Acme and Mercy R-100 (#2)."""
+        both = (ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"))
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(*both), encoding="utf-8")
+        return both
+
+    def test_a_second_req_only_this_board_has_never_reaches_the_clouds_first(self, board):
+        """An Add-Job brought R-200 (#3) beside the cloud's R-100. Its change
+        used to fall back onto R-100 by title at the next pull — and be sent
+        to the cloud as an Applied on a req the person never touched. The req
+        ids say it is another opening, so it is this board's alone: saved here,
+        and kept, cells and all, beside the cloud's R-100 by every pull."""
+        both = self._cloud_has_r100(board)
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            *both, (3, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+        board.drag_num("3", "Applied")
+        result = state_sync.push_pending(board.career_ops)              # offline
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (0, 1, 0)
+        board.cloud(*both)
+        state_sync.refresh(board.career_ops)
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+        assert data.load_status_overrides() == {} and board.dispatches == []
+
+    def test_and_not_in_one_push_whose_own_pull_drops_it(self, board):
+        both = self._cloud_has_r100(board)
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            *both, (3, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+        board.drag_num("3", "Applied")
+        board.cloud(*both)
+        assert state_sync.push_pending(board.career_ops)["pushed"] == 0
+        assert board.dispatches == []
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+
+    def test_a_status_saved_on_one_req_is_not_carried_onto_another(self, board):
+        """Applied was saved on R-200, a req only this board had; the daily then
+        picked up R-100 — the same title, another req. Carried by title, the
+        Applied landed on R-100 and Push sent it; refused but merged by title,
+        R-200's row was dropped and the Applied with it, with nothing pending
+        and no word said. R-200 is another opening, and its row stays."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"))
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 0
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+        assert data.load_status_overrides() == {}
+
+    def test_and_a_pending_one_stays_on_its_req_through_a_drag_on_the_other(self, board):
+        """Not yet pushed: the change was placed on no row once its row was
+        dropped, and the next drag on the cloud's req discarded it as
+        stranded."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"))
+        state_sync.refresh(board.career_ops)
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+        board.drag_num("2", "SKIP")                                     # R-100
+        assert board.by_url() == {R100: ("2", "SKIP"), R200: ("3", "Applied")}
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (1, 1, 0)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"2": "SKIP"}
+
+    def test_and_carried_when_the_cloud_picks_that_req_up_too(self, board):
+        """Kept beside the cloud's other req, the row's status must still be
+        carried the day the cloud gets this req as well — paired by req id,
+        not refused for sharing a title — or that pull drops the row and the
+        status with it."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"))
+        state_sync.refresh(board.career_ops)
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"),
+                    (3, *MERCY, "Evaluated", f"req R-200 — {R200}"))
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 1
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+        state_sync.push_pending(board.career_ops)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+
+    # One posting, evaluated by an Add-Job here and by the daily, whose Notes
+    # merge-tracker's req pattern happens to read two ids out of ("posting
+    # 30+ days old", "job 2 of 3"). The posting both name is one role, and
+    # the Add-Job's link is the one the person pasted, as pasted, where the
+    # daily's is the canonical one JobSpy builds.
+    DAILY = "https://www.linkedin.com/jobs/view/4012345678"
+    PASTED = [DAILY, f"{DAILY}/", f"{DAILY}/?trackingId=abc&refId=def"]
+
+    @staticmethod
+    def _here(url):
+        return f"{url} — strong fit; posting 30+ days old"
+
+    @staticmethod
+    def _in_cloud(url):
+        return f"{url} — good match, job 2 of 3 openings"
+
+    @pytest.mark.parametrize("pasted", PASTED, ids=["canonical", "trailing-slash", "tracking"])
+    def test_one_posting_read_as_two_reqs_is_one_role_at_the_pull(self, board, pasted):
+        """Told apart by those ids, the merge kept the board's row as a second
+        card for the posting, and the Applied saved on it was never carried
+        onto the cloud's."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", self._here(pasted))), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        board.cloud(ACME, (2, *MERCY, "Evaluated", self._in_cloud(self.DAILY)))
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 1
+        assert [r["req_id"] for r in board.rows()] == ["", "2"]          # the cloud's row alone
+        assert board.by_url() == {self.DAILY: ("2", "Applied")}
+        state_sync.push_pending(board.career_ops)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"2": "Applied"}
+
+    @pytest.mark.parametrize("pasted", PASTED, ids=["canonical", "trailing-slash", "tracking"])
+    def test_and_a_pending_change_on_it_reaches_the_clouds_row(self, board, pasted):
+        """Not yet pushed: the change was placed on the board's row only, and
+        Push saved it there rather than sending it."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", self._here(pasted))), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        board.cloud(ACME, (2, *MERCY, "Evaluated", self._in_cloud(self.DAILY)))
+        state_sync.refresh(board.career_ops)
+        assert [r["req_id"] for r in board.rows()] == ["", "2"]
+        assert board.by_url() == {self.DAILY: ("2", "Applied")}
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (1, 0, 0)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"2": "Applied"}
+
+    def test_two_reqs_behind_one_careers_page_stay_two_at_the_pull(self, board):
+        """A careers page names no one posting, so req ids that disagree behind
+        it still make two openings: the cloud picking up one req keeps the
+        other's row and the status saved on it."""
+        page = "https://careers.mercyhealth.example/"
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", f"req R-200 — {page}")), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {page}"))
+        state_sync.refresh(board.career_ops)
+        assert [(r["num"], r["req_id"], r["status_canonical"]) for r in board.rows()] == [
+            ("1", "", "Evaluated"), ("2", "R-100", "Evaluated"), ("3", "R-200", "Applied")]
+        assert data.load_status_overrides() == {} and board.dispatches == []
+
+    def test_a_blank_company_row_takes_a_drag_and_a_legacy_entry(self, board):
+        """A row whose Company cell is blank (a pre-#6062 headerless merge, a
+        hand edit). Its identity is "" and a role, which no row matched — so a
+        drag with its posting URL got 409 every time, and a legacy bare entry
+        was stamped at the first pull into a change nothing could show or
+        push."""
+        url = "https://jobs.example/blank/1"
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, "", "Analyst", "Evaluated", url)), encoding="utf-8")
+        rows = board.rows()
+        assert data.target_row(rows, "2", "", "Analyst", url)["num"] == "2"
+        data.save_status_overrides({"2": "Applied"})                  # a drag from before
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert board.by_url()[url] == ("3", "Applied")
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["saved_locally"], result["unresolved"]) == (1, 0)
+        assert board.by_url()[url] == ("3", "Applied") and data.load_status_overrides() == {}
+
+    def test_a_local_save_overwritten_after_the_push_comes_back(self, board):
+        """Push clears a change it saved on this board, so the tracker cell is
+        its only copy; a writer that read the tracker before the save and
+        replaces it after (a re-check sweep, a handoff build, a merge) erased
+        it for good. Its receipt puts it back at the next pull."""
+        apps = board.career_ops / "data" / "applications.md"
+        board.drag("Beta", "Applied")
+        before = apps.read_text(encoding="utf-8")                      # the other writer's read
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        apps.write_text(before, encoding="utf-8")                      # ...and its write
+        assert board.shown()["Beta"] == ("2", "Evaluated")
+        board.cloud(ACME)
+        result = state_sync.refresh(board.career_ops)
+        assert (result["requeued"], result["kept_statuses"]) == (1, 0)
+        assert board.shown()["Beta"] == ("2", "Applied")
+        assert data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE) == {}
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert board.shown()["Beta"] == ("2", "Applied")
+
+    def test_a_local_save_comes_back_beside_a_change_pending_on_its_twin(self, board):
+        """Two reqs only this board has; Applied saved on R-100, then erased by
+        a writer that read the tracker first, while R-200 has a change of its
+        own pending. Judged by title, that change counted as R-100's, the
+        receipt was skipped and then settled all the same, and R-100's Applied
+        was gone."""
+        apps = board.career_ops / "data" / "applications.md"
+        board.twins()
+        before = apps.read_text(encoding="utf-8")
+        board.drag_num("2", "Applied")                                 # R-100
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        apps.write_text(before, encoding="utf-8")
+        board.drag_num("3", "Interview")                               # R-200
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        assert board.by_url() == {R100: ("2", "Applied"), R200: ("3", "Interview")}
+        assert data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE) == {}
+
+    def test_and_without_req_ids_too(self, board):
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(ACME, (2, *MERCY, "Evaluated", R100),
+                                 (3, *MERCY, "Evaluated", R200)), encoding="utf-8")
+        before = apps.read_text(encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        apps.write_text(before, encoding="utf-8")
+        board.drag_num("3", "Interview")
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        assert board.by_url() == {R100: ("2", "Applied"), R200: ("3", "Interview")}
+
+    def test_a_pushed_entry_comes_back_beside_a_change_pending_on_its_twin(self, board):
+        """The same rule for a pushed-overlay entry taken back: a change
+        pending on the other req is not this one's."""
+        twins = (ACME, (2, *MERCY, "Evaluated", R100), (3, *MERCY, "Evaluated", R200))
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(*twins), encoding="utf-8")
+        data.save_status_overrides({"2": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        board.drag_num("3", "Interview")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        assert board.by_url() == {R100: ("3", "Applied"), R200: ("4", "Interview")}
+        assert data.load_status_overrides(state_sync.PUSHED_OVERRIDES_FILE) == {}
+
+    def test_an_erased_skip_lift_comes_back(self, board):
+        """A by-hand lift of an evaluator Skip (#183) keeps the row's status,
+        Evaluated, and is nothing but its Notes mark. Erased by a writer that
+        read the tracker first, it passed the receipt check on status alone,
+        and the Skip tag came back with nothing pending."""
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(ACME, (2, "Beta", "Analyst", "Evaluated",
+                                        "https://x/beta — Decision: Skip")), encoding="utf-8")
+        before = apps.read_text(encoding="utf-8")
+        rows = board.rows()
+        row = next(r for r in rows if r["company"] == "Beta")
+        assert row["skip_decided"]
+        data.record_row_status(rows, row, "Evaluated",
+                               note=data.by_hand_note_for(row["notes"], "Evaluated"))
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert not next(r for r in board.rows() if r["company"] == "Beta")["skip_decided"]
+        apps.write_text(before, encoding="utf-8")
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        rows = board.rows()
+        data.apply_pending_overlay(rows, data.load_status_overrides())
+        assert not next(r for r in rows if r["company"] == "Beta")["skip_decided"]
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert state_sync.refresh(board.career_ops)["requeued"] == 0     # and it stays
+        assert not next(r for r in board.rows() if r["company"] == "Beta")["skip_decided"]
+
+    def test_a_local_save_the_pull_sees_is_confirmed(self, board):
+        board.drag("Beta", "Applied")
+        state_sync.push_pending(board.career_ops)
+        assert len(data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE)) == 1
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 0
+        assert data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE) == {}
+        assert data.load_status_overrides() == {}
+        assert board.shown()["Beta"] == ("2", "Applied")
+
+    def test_a_newer_save_supersedes_the_older_receipt(self, board):
+        """Saved Applied, then Interview: a receipt for each would put Applied
+        back over the Interview the file now holds."""
+        board.drag("Beta", "Applied")
+        state_sync.push_pending(board.career_ops)
+        board.drag("Beta", "Interview")
+        state_sync.push_pending(board.career_ops)
+        receipts = data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE)
+        assert [data.override_status(v) for v in receipts.values()] == ["Interview"]
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 0
+        assert board.shown()["Beta"] == ("2", "Interview")
+
+    def test_a_local_save_with_no_receipt_stays_pending(self, board, monkeypatch):
+        write = data.atomic_write_text
+
+        def full(path, text):
+            if Path(path) == state_sync.SAVED_OVERRIDES_FILE:
+                raise OSError(28, "No space left on device")
+            write(path, text)
+        monkeypatch.setattr(data, "atomic_write_text", full)
+        board.drag("Beta", "Applied")
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["saved_locally"], result["save_failed"]) == (0, 1)
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == ["Applied"]
+
+    def test_a_local_save_that_cannot_be_written_stays_pending(self, board, monkeypatch):
+        """Reported as a save that failed, not as a change matching no row."""
+        board.drag("Beta", "Applied")
+        real, apps = data.atomic_write_text, board.career_ops / "data" / "applications.md"
+
+        def full(path, text):
+            if Path(path) == apps:
+                raise OSError(28, "No space left on device")
+            real(path, text)
+        monkeypatch.setattr(data, "atomic_write_text", full)
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["saved_locally"], result["save_failed"], result["unresolved"]) == (0, 1, 0)
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == ["Applied"]
+        monkeypatch.setattr(data, "atomic_write_text", real)
+        assert board.shown()["Beta"] == ("2", "Applied")
+
+    def test_a_pushed_entry_that_cannot_be_taken_back_leaves_the_tracker_unmerged(
+            self, board, monkeypatch):
+        """Once the merge has written, the board's row at a pushed entry's
+        number IS the cloud's, so no later pull can see the entry is off its
+        row: saved best-effort, a failure left it painting Applied on Gamma."""
+        data.save_status_overrides({"2": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        apps = board.career_ops / "data" / "applications.md"
+        before = apps.read_text(encoding="utf-8")
+        write = data.atomic_write_text
+
+        def locked(path, text):
+            if Path(path) == state_sync.PUSHED_OVERRIDES_FILE:
+                raise PermissionError(13, "the file is open in another program")
+            write(path, text)
+        monkeypatch.setattr(data, "atomic_write_text", locked)
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.refresh(board.career_ops)
+        assert e.value.status == 500 and apps.read_text(encoding="utf-8") == before
+        monkeypatch.setattr(data, "atomic_write_text", write)
+        state_sync.refresh(board.career_ops)                           # the retry
+        assert board.shown() == {"Acme": ("1", "Evaluated"), "Gamma": ("2", "Evaluated"),
+                                 "Beta": ("3", "Applied")}
+        assert state_sync.load_pushed_overrides() == {}
+
+    def test_a_bare_entry_naming_no_row_is_dropped_before_the_renumber(self, board):
+        """Kept to the merge, the bare #3 would name the cloud's new #3."""
+        data.save_status_overrides({"3": "Applied"})
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"), (3, "Delta", "Ops", "Evaluated"))
+        state_sync.push_pending(board.career_ops)
+        assert board.dispatches == [] and data.load_status_overrides() == {}
+        assert board.shown()["Delta"] == ("3", "Evaluated")
+
+    def test_an_artifact_without_a_tracker_takes_back_no_pushed_entry(self, board, tmp_path,
+                                                                       monkeypatch):
+        """With no cloud rows to judge by, every pushed entry would read as off
+        its row and go back to pending — and the next Push send it twice."""
+        data.save_status_overrides({"1": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        art = tmp_path / "dl-no-tracker" / "pipeline-output-1"
+        (art / "reports").mkdir(parents=True)
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: {"databaseId": 1})
+        monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
+        state_sync.refresh(board.career_ops)
+        assert state_sync.load_pushed_overrides() == {"1": "Applied"}
+        assert data.load_status_overrides() == {}
+
+    def test_a_pushed_entry_rewritten_meanwhile_is_not_taken_back(self, board, monkeypatch):
+        """Only an entry still holding the value the pull judged is removed."""
+        data.save_status_overrides({"2": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        settle = data.settle_local_saves
+
+        def rewrite_meanwhile(*a):
+            data.save_status_overrides({"2": "Rejected"}, state_sync.PUSHED_OVERRIDES_FILE)
+            return settle(*a)
+        monkeypatch.setattr(data, "settle_local_saves", rewrite_meanwhile)
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert state_sync.load_pushed_overrides() == {"2": "Rejected"}
+
+    def test_legacy_entries_land_on_their_rows_through_a_renumber_and_a_push(self, board):
+        """Every shape an older board left in the file: a bare status, a
+        note-only by-hand mark (a drag on a re-check-closed row before drags
+        carried identity) and an identity without a URL — each kept on its row
+        through the renumbering Refresh, and sent as exactly {num: status} /
+        {num: {status, note}}."""
+        mark = "Set Discarded 2026-11-30 (by hand)"
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, "Beta", "Analyst", "Evaluated"), (3, "Delta", "Ops", "Evaluated"),
+            (4, "Eps", "QA", "Evaluated")), encoding="utf-8")
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(
+            ACME, (2, "Beta", "Analyst", "Evaluated")), encoding="utf-8")
+        data.save_status_overrides({
+            "1": {"status": "Discarded", "company": "", "role": "", "note": mark},
+            "2": "Interview",
+            "3": {"status": "Discarded", "company": "", "role": "", "note": mark},
+            "4": {"status": "Applied", "company": "Eps", "role": "QA"},
+        })
+        board.cloud(ACME, (2, "Beta", "Analyst", "Evaluated"), (3, "Gamma", "New", "Evaluated"))
+        state_sync.refresh(board.career_ops)
+        assert board.shown() == {"Acme": ("1", "Discarded"), "Beta": ("2", "Interview"),
+                                 "Gamma": ("3", "Evaluated"), "Delta": ("4", "Discarded"),
+                                 "Eps": ("5", "Applied")}
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (2, 2, 0)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {
+            "1": {"status": "Discarded", "note": mark}, "2": "Interview"}
+        rows = {r["company"]: r for r in board.rows()}
+        assert rows["Delta"]["status_canonical"] == "Discarded" and mark in rows["Delta"]["notes"]
+        assert board.shown()["Eps"] == ("5", "Applied")
+
+
+class TestOneSyncAtATime:
+    """A Push now writes Status cells of its own and clears the overrides it
+    wrote, so a Refresh merging from a tracker read before that write would
+    lose the only copy; and both wipe the one UI_CACHE."""
+
+    def test_a_refresh_while_another_runs_is_a_409(self, career_ops, offline):
+        state_sync._sync_lock.acquire()
+        try:
+            with pytest.raises(state_sync.SyncError) as e:
+                state_sync.refresh(career_ops)
+        finally:
+            state_sync._sync_lock.release()
+        assert e.value.status == 409 and e.value.detail == state_sync.SYNC_BUSY
+
+    def test_another_process_holding_it_is_a_409(self, career_ops, offline, pulled):
+        import time
+        data.record_status_override("1", "Applied")
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            state_sync.SYNC_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+            state_sync.SYNC_LOCK_FILE.write_text(f"{live.pid} {time.time()}", encoding="utf-8")
+            with pytest.raises(state_sync.SyncError) as e:
+                state_sync.push_pending(career_ops)
+        finally:
+            live.kill()
+            live.wait()
+        assert e.value.status == 409
+        assert offline == [] and data.load_status_overrides() == {"1": "Applied"}
+
+    def test_a_lock_file_that_cannot_be_written_is_no_refusal(self, career_ops, offline, pulled,
+                                                              monkeypatch):
+        def unwritable(*a, **k):
+            raise PermissionError(13, "read-only .ui-cache")
+        monkeypatch.setattr(state_sync, "acquire_process_lock", unwritable)
+        data.record_status_override("1", "Applied")
+        assert state_sync.push_pending(career_ops)["pushed"] == 1
+
+    def test_it_is_released_after_a_sync(self, career_ops, offline, pulled):
+        data.record_status_override("1", "Applied")
+        state_sync.push_pending(career_ops)
+        assert not state_sync.SYNC_LOCK_FILE.exists()
+        assert state_sync._sync_lock.acquire(blocking=False)
+        state_sync._sync_lock.release()

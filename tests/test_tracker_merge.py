@@ -81,10 +81,12 @@ class TestReconcileTrackers:
         local = _tracker(_row(1, "Acme", "Eng", report="10"),
                          _row(3, "Zeta", "Ops", report="10"))  # report 10 collides
         merged, renames = data.reconcile_trackers(cloud, local, {"10", "20"})
-        assert ("10-x.md", "21-x.md") in renames     # max(10,20)+1
+        # max(10,20)+1, zero-padded as every report number is minted: a
+        # renumbered row read "#21" beside the board's "#004" and "#012".
+        assert ("10-x.md", "021-x.md") in renames
         by = _by_company(merged)
-        assert by["Zeta"]["report_num"] == "21"
-        assert by["Zeta"]["report_path"].startswith("reports/21-")
+        assert by["Zeta"]["report_num"] == "021"
+        assert by["Zeta"]["report_path"].startswith("reports/021-")
         assert by["Zeta"]["num"] == "3"              # cloud max row # (2) + 1
 
     def test_cloud_row_reserves_its_number_without_the_file(self):
@@ -98,8 +100,8 @@ class TestReconcileTrackers:
         local = _tracker(_row(3, "Zeta", "Ops", report="11"))
         # Only report 10 rode along in today's artifact; 11 is older.
         merged, renames = data.reconcile_trackers(cloud, local, {"10"})
-        assert ("11-x.md", "12-x.md") in renames
-        assert _by_company(merged)["Zeta"]["report_num"] == "12"
+        assert ("11-x.md", "012-x.md") in renames
+        assert _by_company(merged)["Zeta"]["report_num"] == "012"
 
     def test_slugless_report_filename_is_renumbered_too(self):
         """`NNN.md` is a shape _REPORT_FILE_RE accepts and reports/ can hold.
@@ -113,21 +115,22 @@ class TestReconcileTrackers:
         local = _tracker(_row(9, "Zeta", "Ops", report="5").replace(
             "reports/5-x.md", "reports/5.md"))
         merged, renames = data.reconcile_trackers(cloud, local, {"5"})
-        assert renames == [("5.md", "6.md")]
-        assert _by_company(merged)["Zeta"]["report_path"] == "reports/6.md"
+        assert renames == [("5.md", "006.md")]
+        assert _by_company(merged)["Zeta"]["report_path"] == "reports/006.md"
 
     def test_collision_is_tested_on_the_number_not_its_spelling(self):
         """The pipeline mints report numbers zero-padded (`f"{n:03d}"`) while a
-        renumber here emits `str(n)`, so a merge can hand out `43` against a
-        cloud holding `042`. Compared as strings, the next merge reads that `43`
-        as unclaimed when the cloud mints `043` — two live reports for one
-        number, and find_report_file (which int-normalizes) picks by glob order."""
+        renumber here used to emit `str(n)`, and trackers still hold those, so
+        a merge meets `43` against a cloud holding `042`. Compared as strings,
+        the next merge reads that `43` as unclaimed when the cloud mints `043`
+        — two live reports for one number, and find_report_file (which
+        int-normalizes) picks by glob order."""
         cloud = _tracker(_row(1, "Acme", "Eng", report="042"),
                          _row(2, "Beta", "Dev", report="043"))
         local = _tracker(_row(9, "Zeta", "Ops", report="43"))
         merged, renames = data.reconcile_trackers(cloud, local, {"042", "043"})
-        assert renames == [("43-x.md", "44-x.md")]
-        assert _by_company(merged)["Zeta"]["report_num"] == "44"
+        assert renames == [("43-x.md", "044-x.md")]
+        assert _by_company(merged)["Zeta"]["report_num"] == "044"
 
     def test_local_only_report_no_collision_kept(self):
         cloud = _tracker(_row(1, "Acme", "Eng", report="10"))
@@ -147,8 +150,8 @@ class TestReconcileTrackers:
         assert by["Yota"]["num"] == "3"
         # Yota keeps 50; Zeta's collision -> max(used incl. kept 50)+1 = 51
         assert by["Yota"]["report_num"] == "50"
-        assert by["Zeta"]["report_num"] == "51"
-        assert ("10-x.md", "51-x.md") in renames
+        assert by["Zeta"]["report_num"] == "051"
+        assert ("10-x.md", "051-x.md") in renames
 
 
 class TestSyncPulledTracker:
@@ -187,8 +190,8 @@ class TestSyncPulledTracker:
         by = {r["company"]: r for r in data.parse_applications(loc / "data" / "applications.md")}
         assert set(by) == {"Acme", "Beta", "Zeta"}
         # Zeta's report renamed (2 -> 3) and its content preserved (not clobbered by cloud's 2).
-        assert by["Zeta"]["report_num"] == "3"
-        assert (loc / "reports" / "3-x.md").read_text(encoding="utf-8") == "ZETA-REPORT"
+        assert by["Zeta"]["report_num"] == "003"
+        assert (loc / "reports" / "003-x.md").read_text(encoding="utf-8") == "ZETA-REPORT"
         # Cloud reports synced into local (canonical for shared numbers).
         assert (loc / "reports" / "1-x.md").read_text(encoding="utf-8") == "cloudA"
         assert (loc / "reports" / "2-x.md").read_text(encoding="utf-8") == "cloudB"
@@ -229,8 +232,8 @@ class TestSyncPulledTracker:
 
         by = {r["company"]: r for r in data.parse_applications(loc / "data" / "applications.md")}
         # The local-only row moved; the cloud row's file stayed where its link says.
-        assert by["Zeta"]["report_num"] == "3"
-        assert (loc / "reports" / "3-zeta.md").read_text(encoding="utf-8") == "ZETA-LOCAL"
+        assert by["Zeta"]["report_num"] == "003"
+        assert (loc / "reports" / "003-zeta.md").read_text(encoding="utf-8") == "ZETA-LOCAL"
         assert by["Globex"]["report_path"] == "reports/2-x.md"
         assert (loc / "reports" / "2-x.md").read_text(encoding="utf-8") == "GLOBEX-CLOUD"
         # Every row the merged tracker holds resolves to a file that exists.
@@ -280,7 +283,7 @@ class TestSyncPulledTracker:
         data.sync_pulled_tracker(art, loc)
 
         by = {r["company"]: r for r in data.parse_applications(loc / "data" / "applications.md")}
-        assert by["Zeta"]["report_num"] == "3"                       # avoids cloud 1 AND local 2
-        assert (loc / "reports" / "3-x.md").read_text(encoding="utf-8") == "ZETA"
+        assert by["Zeta"]["report_num"] == "003"                     # avoids cloud 1 AND local 2
+        assert (loc / "reports" / "003-x.md").read_text(encoding="utf-8") == "ZETA"
         assert (loc / "reports" / "2-x.md").read_text(encoding="utf-8") == "acme-local"  # not clobbered
         assert (loc / "reports" / "1-x.md").read_text(encoding="utf-8") == "cloudA"      # cloud copied in

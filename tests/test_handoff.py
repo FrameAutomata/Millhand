@@ -1105,14 +1105,14 @@ class TestTrackerStatusSync:
     def test_queued_override_reanchors_on_a_renumbered_tracker(self, tmp_path):
         # The point of identity anchoring: the queued override carries
         # company/role, so a push re-resolves it onto the correct row even when
-        # the cloud tracker numbers that role differently (8 locally -> 42 cloud).
+        # the cloud tracker numbers that role differently (8 locally -> 42 cloud;
+        # the Push's pull merges the cloud's rows in under the cloud's numbers).
         apps = self._apps(tmp_path)
         handoff.sync_tracker_statuses([self._wb("Globex", "Backend Engineer", "applied")], apps)
         cloud = self.APPS.replace("| 8 |", "| 42 |")
-        _, payload, unresolved = app_data.resolve_overrides_for_push(
-            cloud, app_data.load_status_overrides())
-        assert not unresolved
-        assert payload.get("42") == "Applied"      # re-anchored onto the cloud's num
+        plan = app_data.plan_push(cloud, cloud, app_data.load_status_overrides())
+        assert not plan["unresolved"] and not plan["local"]
+        assert plan["payload"].get("42") == "Applied"      # re-anchored onto the cloud's num
 
     def test_role_absent_from_tracker_is_skipped(self, tmp_path):
         apps = self._apps(tmp_path)

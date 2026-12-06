@@ -1516,6 +1516,34 @@ def _first_url(notes: str, start: int = 0) -> str:
     return m.group(0).rstrip(_URL_TRAILING) if m else ""
 
 
+def notes_urls(notes: str) -> set[str]:
+    """Every URL in a Notes cell, each trimmed as `_first_url` trims one."""
+    return {u.rstrip(_URL_TRAILING) for u in _NOTES_URL_RE.findall(notes or "")}
+
+
+# career-ops' REQ_NUMBER_RE, verbatim (tracker-parse.mjs at the pin; it lived
+# in merge-tracker.mjs before): the req id merge-tracker reads out of a tracker
+# row's Notes, and treats — when two rows both carry one and they differ — as
+# proof that they are two openings. The UI's override placement and the pull's
+# status carry ask the same question of the same cells, so they read it the
+# way merge-tracker does, not through `_NOTES_REQ_ID_RE`, which only checks
+# that our own `req <id>` is there. re.ASCII for JS's ASCII `\b`; JS's `\s` is
+# the wider one, so a non-ASCII space between a label and its id is the one
+# spelling the two read differently. `tests/test_merge_tracker_contract.py`
+# holds the two patterns together, wherever the checkout defines it.
+TRACKER_REQ_RE = re.compile(
+    r"\b(?:job\s*id|posting\s*id|requisition|req|jr|job|posting|ref(?:erence)?|r_)"
+    r"(?:[\s:#-]+(?:gh_jid|(?:job|req|requisition|posting)_id)(?=[\s:#-]))?"
+    r"[\s:#_-]*([a-z][a-z0-9-]*\d[a-z0-9-]*|\d[a-z0-9-]*)\b", re.I | re.A)
+
+
+def tracker_req_id(notes: str) -> str:
+    """The req id a tracker Notes cell carries, as merge-tracker's
+    `extractReqNumber` reads it — the first match, uppercased — or ""."""
+    m = TRACKER_REQ_RE.search(notes or "")
+    return m.group(1).upper() if m else ""
+
+
 def _prepend_to_notes(tracker_tsv: str, text: str, already_present) -> str:
     """Put `text` at the front of the notes cell, unless it is already there.
 
@@ -3138,12 +3166,11 @@ def _backfill_report_urls(career_ops: Path) -> None:
     has (`data.reconcile_trackers`), so the URL survives. Every merge runs it,
     the daily's included, so a cloud row is repaired in the cloud and reaches a
     local copy by Refresh. The override channel is the wrong carrier besides —
-    every value it holds is a STATUS that Push writes into the cloud row, it is
-    keyed by the row number a pending drag of that row already occupies, and
-    the cloud applies it by number alone (#254), where a local-only row's
-    number names no row or someone else's. Written through the row editor every
-    local write uses (`data.append_note_in_text`), byte for byte apart from the
-    rows it edits.
+    every value it holds is a STATUS for Push to deliver, and one on a
+    local-only row is never sent to the cloud, which applies a payload by
+    number alone (#254): Push writes it back into this same file. Written
+    through the row editor every local write uses (`data.append_note_in_text`),
+    byte for byte apart from the rows it edits.
 
     **Optimistic, because the lock that matters is not ours.** The caller's
     `_merge_lock` serializes our merges only; career-ops' writers —

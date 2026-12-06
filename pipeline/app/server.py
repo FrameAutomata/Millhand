@@ -41,6 +41,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.routing import Match
 from pydantic import BaseModel
 
 from pipeline.app import data, features, gh, local_run, onboard, reset, self_update, skills
@@ -75,8 +76,8 @@ from pipeline.screen import (
     _MIN_CONTENT_CHARS,
     extract_description,
     fetch_and_classify,
-    indeed_job_key,
     linkedin_guest_jd_url,
+    posting_key,
 )
 from pipeline.search_config import LOCAL_SEARCH_CONFIG, SHARED_SEARCH_CONFIG
 from pipeline.sites import (
@@ -128,6 +129,17 @@ for _name in _undo_dotenv(_PRESENT_BEFORE_DOTENV):
 class StatusChange(BaseModel):
     num: str
     status: str
+    # The company, role, posting URL and req id the board showed for the row.
+    # A tab left open across a Refresh holds numbers the Refresh has since
+    # given to other rows (it renumbers every row the cloud tracker lacks), so
+    # the number alone can name a stranger's row — even one with the same
+    # company and role, a second req for the same title, which the URL or the
+    # req id tells apart (data.row_locator). Optional so an older cached app.js
+    # still works.
+    company: str | None = None
+    role: str | None = None
+    url: str | None = None
+    req: str | None = None
 
 
 def _career_ops_local() -> Path:
@@ -147,16 +159,17 @@ def _career_ops() -> Path:
     return _career_ops_local()
 
 
-def _refuse_during_local_run() -> None:
+def _refuse_during_local_run(detail: str | None = None) -> None:
     """409 if a local pipeline run is in progress. Add-job mints the next
     report/tracker number in THIS process while a local run's eval stage mints
     them in its subprocess — running both at once collides the numbering
-    (overwritten reports, duplicate tracker rows). They must not overlap."""
+    (overwritten reports, duplicate tracker rows). They must not overlap.
+    `detail` words the refusal for a caller with another reason."""
     if local_run.is_running():
         raise HTTPException(
             status_code=409,
-            detail="A local pipeline run is in progress. Wait for it to finish — "
-                   "adding a job now would collide on report/tracker numbering.",
+            detail=detail or "A local pipeline run is in progress. Wait for it to finish — "
+                             "adding a job now would collide on report/tracker numbering.",
         )
 
 
@@ -237,8 +250,16 @@ def _is_loopback_origin(origin: str) -> bool:
 # until someone adds it to a set on purpose (tests/test_app_server.py pins both
 # to registered routes). _OWNER_MUTABLE is keyed by (method, path), since one
 # path can carry two methods, and holds exact paths: an owner route is a
-# fixed-path POST with its ids in the body, and polling and downloads are GETs,
-# which the peer rule never judges.
+# fixed-path POST with its ids in the body, and polling and downloads are GETs.
+# A read is open to every caller who has the password — the board, its
+# reports, the status polls, the page itself — except those in
+# _LOCAL_ONLY_READS, which answer for a control only the person at this machine
+# is shown: the per-role hand-off prompt (it names paths on this server's
+# disk), the Setup wizard's prefill (the candidate's name, email and location)
+# and its two probes, and the template check (those last three run `gh` on the
+# server's credentials). Hiding the control hid nothing a URL could not fetch,
+# so they are judged by caller too, by route template, since one carries a path
+# parameter. Those are enumerated, because a read is open by default.
 # Basic auth over plain HTTP is for a trusted home network: stop the server
 # before joining another one. Outside UI_LAN the guard is byte-for-byte the
 # loopback-only one above. Every name here is read from os.environ at request
@@ -257,11 +278,20 @@ DEPLOYMENT_ENV_VARS = (UI_TRUST_LOOPBACK_PEER_ENV, UI_REMOTE_OWNER_ENV)
 OWNER_LOGIN_HEADER = "X-Millhand-Login"
 _LAN_MUTABLE = frozenset({"/api/status", "/api/push-status", "/api/refresh"})
 _OWNER_MUTABLE = frozenset({("POST", "/api/jobs/add-async")})
-# The methods the peer rule never judges: the router hands them only to read
-# routes and the static files (tests/test_app_server.py holds every route that
-# takes one to taking no other). Every other method is judged, OPTIONS and any
-# this file has never heard of included, so an unknown one is refused rather
-# than trusted; the case is compared as sent, exactly as the router compares it.
+# Route templates, as the router matches them (_route_template).
+_LOCAL_ONLY_READS = frozenset({
+    "/api/handoff/role-prompt/{num}",
+    "/api/onboard/status",
+    "/api/onboard/load-config",
+    "/api/onboard/providers",
+    "/api/template/status",
+})
+# The methods the peer rule judges only for _LOCAL_ONLY_READS: the router hands
+# them only to read routes and the static files (tests/test_app_server.py holds
+# every route that takes one to taking no other). Every other method is judged,
+# OPTIONS and any this file has never heard of included, so an unknown one is
+# refused rather than trusted; the case is compared as sent, exactly as the
+# router compares it.
 _SAFE_METHODS = frozenset({"GET", "HEAD"})
 _AUTH_CHALLENGE = 'Basic realm="Millhand"'
 _TRUTHY = ("1", "true", "yes", "on")
@@ -482,9 +512,12 @@ def _caller_may(request, method: str, path: str) -> bool:
     route path `path`. The one predicate behind both the guard and
     /api/capabilities' `mode.hide`, so the page cannot offer a control the
     guard refuses, or hide one it allows. Outside UI_LAN there is no peer rule
-    (the localhost guard is about the browser's Origin, not the caller)."""
-    if not _lan_enabled() or method in _SAFE_METHODS:
+    (the localhost guard is about the browser's Origin, not the caller). A read
+    is judged by its route's template, which is what _LOCAL_ONLY_READS holds."""
+    if not _lan_enabled():
         return True
+    if method in _SAFE_METHODS:
+        return path not in _LOCAL_ONLY_READS or _peer_is_local_admin(request)
     if path in _LAN_MUTABLE or _peer_is_local_admin(request):
         return True
     return (method, path) in _OWNER_MUTABLE and _is_remote_owner(request)
@@ -535,6 +568,20 @@ def _route_path(scope) -> str:
     return _starlette_route_path(scope) if _starlette_route_path else scope["path"]
 
 
+def _route_template(scope) -> str | None:
+    """The path template of the route the router will hand `scope` to
+    ("/api/handoff/role-prompt/{num}"), found the way the router finds it — the
+    first full match, else the first partial one — or None for none."""
+    partial = None
+    for route in app.router.routes:
+        match, _ = route.matches(scope)
+        if match is Match.FULL:
+            return getattr(route, "path", None)
+        if match is Match.PARTIAL and partial is None:
+            partial = route
+    return getattr(partial, "path", None)
+
+
 @app.middleware("http")
 async def _same_origin_guard(request, call_next):
     if not _lan_enabled():
@@ -546,8 +593,9 @@ async def _same_origin_guard(request, call_next):
                     content={"detail": "Cross-origin request refused (this UI is localhost-only)."},
                 )
         return await call_next(request)
-    # LAN mode: password first (a 401 must not leak which routes exist), then
-    # the Origin/Host rule, then the peer rule for everything but the board.
+    # LAN mode: password first (a 401 must not leak which routes exist); then a
+    # read meets only the peer rule's local-only reads, and anything else the
+    # Origin/Host rule and then the peer rule for everything but the board.
     if not _basic_auth_ok(request):
         return JSONResponse(
             status_code=401,
@@ -555,13 +603,17 @@ async def _same_origin_guard(request, call_next):
             headers={"WWW-Authenticate": _AUTH_CHALLENGE},
         )
     method, path = request.method, _route_path(request.scope)
-    if method not in _SAFE_METHODS:
-        why = _lan_origin_refusal(request.headers.get("origin"), request.headers.get("host", ""))
-        if why:
-            return JSONResponse(status_code=403, content={"detail": why})
-        if not _caller_may(request, method, path):
+    if method in _SAFE_METHODS:
+        if not _caller_may(request, method, _route_template(request.scope) or path):
             return JSONResponse(status_code=403,
                                 content={"detail": _peer_refusal(method, path)})
+        return await call_next(request)
+    why = _lan_origin_refusal(request.headers.get("origin"), request.headers.get("host", ""))
+    if why:
+        return JSONResponse(status_code=403, content={"detail": why})
+    if not _caller_may(request, method, path):
+        return JSONResponse(status_code=403,
+                            content={"detail": _peer_refusal(method, path)})
     return await call_next(request)
 
 
@@ -637,41 +689,13 @@ def list_jobs() -> JSONResponse:
 
     state_sync.apply_pushed_overlay(rows)
 
-    # Apply pending-overrides: local kanban drags + recheck discards not yet
-    # pushed. A plain (num-keyed) override lands on the row with that num; an
-    # identity-anchored one (from the liveness recheck, whose num may be from a
-    # different tracker) lands on the row matching its company/role — so it
-    # marks the intended row, not whichever row coincidentally shares the num.
-    #
-    # Prebuild O(1) lookups so the overlay is O(rows + overrides), not
-    # O(rows x overrides): identity anchors are keyed by (norm_company, norm_role),
-    # with a company-only anchor under (norm_company, "").
+    # Apply pending-overrides: local kanban drags, recheck discards and handoff
+    # outcomes not yet pushed, each on the row it targets — placed by the
+    # company/role and posting URL it was recorded with (data.row_locator), so
+    # a Refresh that renumbered the row does not move the status onto
+    # whichever row took the number.
     overrides = data.load_status_overrides()
-    if overrides:
-        by_num: dict[str, object] = {}
-        by_identity: dict[tuple[str, str], object] = {}
-        for key, value in overrides.items():
-            ident = data.override_identity(value)
-            if ident:
-                company, role = ident
-                by_identity[(data.normalize_company(company),
-                             data.normalize_company(role))] = value
-            else:
-                by_num[key] = value
-        for row in rows:
-            value = by_num.get(str(row.get("num")))
-            if value is None:
-                nc = data.normalize_company(row.get("company", ""))
-                value = (by_identity.get((nc, data.normalize_company(row.get("role", ""))))
-                         or by_identity.get((nc, "")))
-            if value is not None:
-                status = data.override_status(value)
-                row["status"] = status
-                row["status_canonical"] = data.canonical_status(status)
-                row["pending"] = True
-                # A by-hand lift is a Notes mark (#183): show its effect now,
-                # not after the next daily's artifact carries the note.
-                data.apply_override_note(row, data.override_note(value))
+    data.apply_pending_overlay(rows, overrides)
     payload["pending"] = len(overrides)
     return JSONResponse(payload)
 
@@ -680,22 +704,32 @@ def list_jobs() -> JSONResponse:
 def set_status(change: StatusChange) -> JSONResponse:
     """Record a pending status change (from a kanban drag). Doesn't touch any
     file or the cloud yet — that happens on push. Validates against the
-    canonical states so a typo can't poison the tracker."""
+    canonical states so a typo can't poison the tracker, and refuses (409) a
+    row the board's number and identity no longer name, rather than mark
+    another."""
     states = data.canonical_states()
     if change.status not in states:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown status {change.status!r}. Valid: {', '.join(states)}",
         )
+    rows = data.load_jobs(_career_ops())["rows"]
+    row = data.target_row(rows, change.num, change.company, change.role, change.url,
+                          change.req)
+    if row is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The board changed since this page loaded (a Refresh brought new roles) — "
+                   "it has been reloaded; set the status again.",
+        )
     # A write on a row whose newest mark is the re-check's Closed one carries a
     # by-hand mark, so the decision reads as a person's downstream (#163) —
     # bridge keeps deduping the role and the merge does not bounce it.
-    rows = data.load_jobs(_career_ops())["rows"]
-    row = next((r for r in rows if str(r.get("num")) == str(change.num)), None)
-    note = data.by_hand_note_for(row.get("notes", ""), change.status) if row else ""
+    note = data.by_hand_note_for(row.get("notes", ""), change.status)
     # Through the locked read/modify/write accessor so a concurrent push or
-    # recheck discard can't lose this drag (or be lost by it).
-    data.record_status_override(str(change.num), change.status, note=note or None)
+    # recheck discard can't lose this drag (or be lost by it), and anchored to
+    # the row's identity so the next Refresh's renumbering cannot move it.
+    data.record_row_status(rows, row, change.status, note=note or None)
     return JSONResponse({"ok": True, "pending": len(data.load_status_overrides())})
 
 
@@ -708,14 +742,81 @@ def _sync(core) -> JSONResponse:
         raise HTTPException(status_code=e.status, detail=e.detail) from e
 
 
+def _recheck_busy(doing: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail=f"A liveness re-check is in progress. Wait for it to finish — {doing} now "
+               "would overwrite the marks it is writing.")
+
+
+@contextlib.contextmanager
+def _no_other_tracker_writer(doing: str):
+    """Held by Refresh and Push for their whole run: 409 while another writer
+    of applications.md is in flight here — another Refresh or Push, a local
+    run (its subprocess), a liveness re-check sweep, a work-order build, or an
+    Add-Job between minting its numbers and merging its row. Each replaces the
+    tracker from a read it made earlier, and so does a sync, so one landing
+    between the other's read and write erases what the other wrote: a merge,
+    the re-check's marks, or a status a Push saved on a role only this board
+    has (#234; that last is also put back by the next pull,
+    state_sync.SAVED_OVERRIDES_FILE).
+
+    REFUSED rather than queued: `with _recheck_lock` would block the request
+    for as long as the other writer runs (a drain is minutes, a pull's download
+    up to five), and the caller is a browser — a hung tab says nothing, a 409
+    says come back. And each refusal names the writer actually in flight.
+    _recheck_lock is held for the whole sync, and otherwise only for the
+    instant a re-check takes to mark itself running (its progress has a lock of
+    its own, _recheck_state_lock, so a status poll never waits on a sync): a
+    sync that cannot take it is therefore told another sync is running
+    (state_sync.SYNC_BUSY), not that a re-check is — which is what the hourly
+    Refresh's every collision with a person's Push used to say, on a board
+    that cannot start a re-check at all. A sweep in flight does not hold the
+    lock, so `running` is asked once it is held; and since recheck_liveness
+    marks itself running under it, no sweep can start meanwhile.
+
+    The local run, the work-order build and the Add-Job are asked only AFTER
+    this sync has counted itself in _tracker_syncs (_no_add_job_in_flight),
+    and each of them counts itself first and then asks about _tracker_syncs:
+    set, then check, from both sides, so two asked for together cannot both
+    go ahead — one sees the other, or each sees the other and both are
+    refused. Lock order: this one's non-blocking acquire, then _add_job_lock
+    briefly, then the others' locks one at a time; nothing takes _add_job_lock
+    and then waits on _recheck_lock."""
+    global _sync_in_flight
+    if not _recheck_lock.acquire(blocking=False):
+        if _sync_in_flight:
+            raise HTTPException(status_code=409, detail=state_sync.SYNC_BUSY)
+        raise _recheck_busy(doing)
+    _sync_in_flight = True
+    try:
+        if _recheck_running():
+            raise _recheck_busy(doing)
+        with _no_add_job_in_flight():
+            _refuse_during_local_run(f"A local pipeline run is in progress. Wait for it to "
+                                     f"finish — {doing} now would overwrite what it writes to "
+                                     f"the tracker.")
+            if _handoff_running():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"A work-order build is in progress. Wait for it to finish — {doing} "
+                           "now would overwrite the outcomes it writes to the tracker.")
+            yield
+    finally:
+        _sync_in_flight = False
+        _recheck_lock.release()
+
+
 @app.post("/api/push-status")
 def push_status() -> JSONResponse:
     """Push pending status changes to the cloud tracker via the edit-tracker
     workflow — `state_sync.push_pending`, which pulls the latest artifact into
     the local tracker first so the overrides resolve against current cloud
-    numbers. Offline (no runs / gh error) → pushes against the last-synced
-    local tracker. Refused while an Add-Job is in flight (_add_job_running)."""
-    with _no_add_job_in_flight():
+    numbers, and saves a change to a role the cloud lacks into the local
+    tracker instead. Offline (no runs / gh error) → resolves against the last
+    pulled cloud tracker. Behind the same guards as Refresh, since it writes
+    the tracker as Refresh does and then some."""
+    with _no_other_tracker_writer("pushing"):
         return _sync(state_sync.push_pending)
 
 
@@ -743,37 +844,15 @@ def health() -> dict:
 
 @app.post("/api/refresh")
 def refresh() -> JSONResponse:
-    """Wrapper over state_sync.refresh, behind the two guards below."""
-    # Every other route that rewrites applications.md takes this first. Refresh
-    # did not, and it is the one a REMOTE user can now reach: mid-run,
-    # sync_pulled_tracker would replace the tracker wholesale and rename report
-    # files under the subprocess minting new ones — the numbering collision
-    # _refuse_during_local_run exists to prevent.
-    _refuse_during_local_run()
-    # ...and the in-process liveness sweep, which rewrites the same
-    # applications.md from a background thread. Without this a remote Refresh
-    # mid-sweep drops the Discarded marks written so far and renames reports
-    # under it.
-    #
-    # REFUSED rather than queued: `with _recheck_lock` would block the request
-    # for as long as the sweep runs (a drain is minutes), and the caller is a
-    # browser — a hung tab says nothing, a 409 says come back. It matches
-    # `_refuse_during_local_run`, which is the same hazard from the other
-    # process. Held for the whole merge, not just the download.
-    #
-    # ...and an Add-Job between minting its numbers and merging its row, on
-    # the same terms (_add_job_running says why).
-    with _no_add_job_in_flight():
-        if not _recheck_lock.acquire(blocking=False):
-            raise HTTPException(
-                status_code=409,
-                detail="A liveness re-check is in progress. Wait for it to finish — "
-                       "refreshing now would overwrite the marks it is writing.",
-            )
-        try:
-            return _sync(state_sync.refresh)
-        finally:
-            _recheck_lock.release()
+    """Wrapper over state_sync.refresh, behind _no_other_tracker_writer (which
+    holds _no_add_job_in_flight): it is the route a REMOTE user can reach, and mid-run
+    sync_pulled_tracker would replace the tracker wholesale and rename report
+    files under the subprocess minting new ones — the numbering collision
+    _refuse_during_local_run exists to prevent — mid-sweep it drops the
+    Discarded marks written so far, and between an Add-Job minting its numbers
+    and merging its row it collides with those numbers (_add_job_running)."""
+    with _no_other_tracker_writer("refreshing"):
+        return _sync(state_sync.refresh)
 
 
 @app.post("/api/run")
@@ -827,7 +906,16 @@ def reset_search(req: ResetRequest) -> JSONResponse:
 
     ui_root = state_sync.UI_CACHE.parent     # .ui-cache/ (UI_CACHE is .ui-cache/latest)
     backup = ui_root / "backups" / f"reset-{datetime.datetime.now():%Y%m%d-%H%M%S}"
-    summary = reset.reset_job_search(_career_ops_local(), ROOT, ui_root, backup)
+    # Never beside a Refresh or Push (the hourly one included): a pull that read
+    # the tracker before the wipe would write it back — old local-only rows and
+    # all — with the cloud tracker copy and the override files after it.
+    try:
+        with state_sync.one_sync_at_a_time():
+            summary = reset.reset_job_search(_career_ops_local(), ROOT, ui_root, backup)
+    except state_sync.SyncError as e:
+        raise HTTPException(status_code=e.status,
+                            detail="A Refresh or Push is running — wait for it to finish; "
+                                   "nothing was reset.") from e
     if req.clear_cloud:
         try:
             summary["cloud"] = reset.clear_cloud_caches()
@@ -852,11 +940,10 @@ def run_local(req: LocalRunRequest) -> JSONResponse:
         raise HTTPException(status_code=400, detail=f"unknown passes value: {req.passes}")
     # A pipeline run rewrites the tracker wholesale; a recheck sweep edits it
     # concurrently. Refuse to overlap (recheck refuses during a run too).
-    with _recheck_lock:
-        if _recheck_state.get("running"):
-            raise HTTPException(status_code=409,
-                                detail="A liveness re-check is in progress. Wait for it to "
-                                       "finish — both write the tracker.")
+    if _recheck_running():
+        raise HTTPException(status_code=409,
+                            detail="A liveness re-check is in progress. Wait for it to "
+                                   "finish — both write the tracker.")
     # Same for a work-order build: it reads the tracker (and may be tailoring
     # for minutes) — the mirror of handoff_build's _refuse_during_local_run.
     if _handoff_running():
@@ -868,7 +955,10 @@ def run_local(req: LocalRunRequest) -> JSONResponse:
     # — the mirror of _add_job_preflight's _refuse_during_local_run. The check
     # and the start share the slot's lock, and _claim_add_job asks about a
     # local run under it too, so a run and an evaluation asked for together
-    # cannot both pass: each sees the other or is seen by it. Starting is a
+    # cannot both pass: each sees the other or is seen by it. A Refresh or a
+    # Push is asked here too, by the count it raises under this lock before it
+    # asks about a local run (_no_other_tracker_writer), so a run and a sync
+    # asked for together cannot both go ahead either. Starting is a
     # process spawn, so the lock is held for milliseconds — except when Run is
     # pressed while a Cancel waits for the run it stopped to exit: start()
     # waits on local_run's lock for that, up to local_run.cancel's 10 s, and
@@ -878,6 +968,8 @@ def run_local(req: LocalRunRequest) -> JSONResponse:
     with _add_job_lock:
         if _add_job_running is not None:
             raise HTTPException(status_code=409, detail=_SYNC_DURING_ADD_JOB)
+        if _tracker_syncs:
+            raise HTTPException(status_code=409, detail=_BOARD_SYNCING)
         try:
             state = local_run.start({"passes": req.passes, "evaluate": req.evaluate})
         except RuntimeError as e:
@@ -1040,8 +1132,23 @@ def local_search_delete() -> JSONResponse:
 # marks closed ones Discarded — the UI counterpart of orchestrate's
 # --recheck-liveness. Single-flight (one sweep at a time) and refused while a
 # local pipeline run holds the tracker, since both mutate applications.md.
+#
+# Two locks. _recheck_lock keeps a sweep and a sync apart: a Refresh or a Push
+# holds it for its whole run (_no_other_tracker_writer), and a sweep marks
+# itself running under it. _recheck_state_lock guards the progress dict alone,
+# for the status poll, the sweep's progress reports and those two checks: the
+# page asks for the status on every load, hosted boards included, and asked
+# under _recheck_lock it waited for a whole pull's download. _sync_in_flight is
+# whether a sync holds _recheck_lock, for the refusal a second sync is given.
 _recheck_lock = threading.Lock()
+_recheck_state_lock = threading.Lock()
 _recheck_state: dict = {}
+_sync_in_flight = False
+
+
+def _recheck_running() -> bool:
+    with _recheck_state_lock:
+        return bool(_recheck_state.get("running"))
 
 
 def _recheck_idle() -> dict:
@@ -1054,7 +1161,7 @@ def _run_recheck() -> None:
     """Worker: run the core sweep against the active tracker, folding live
     progress and the final summary into _recheck_state for the status poll."""
     def _progress(checked, total, discarded):
-        with _recheck_lock:
+        with _recheck_state_lock:
             _recheck_state.update(checked=checked, total=total, discarded=discarded)
     try:
         # drain() loops budgeted sweeps until the backlog is covered (it
@@ -1062,7 +1169,7 @@ def _run_recheck() -> None:
         # backlog larger than one budget is fully gone through from the UI
         # instead of stopping at one budget with hundreds deferred.
         summary = recheck.drain(_career_ops(), progress=_progress)
-        with _recheck_lock:
+        with _recheck_state_lock:
             # A drain that hit an error mid-way still returns the completed
             # cycles' partial counts (already written to disk) — surface those
             # AND ok=False, rather than a zeroed failure.
@@ -1075,7 +1182,7 @@ def _run_recheck() -> None:
                 deferred=summary.get("deferred", 0),
                 unverifiable=summary.get("unverifiable", 0), dead=summary["dead"])
     except Exception as e:  # surface failure to the UI rather than hang on running
-        with _recheck_lock:
+        with _recheck_state_lock:
             _recheck_state.update(running=False, done=True, ok=False, error=str(e))
 
 
@@ -1085,7 +1192,9 @@ def recheck_liveness() -> JSONResponse:
     one is already running or a local pipeline run is in progress. Poll
     /api/recheck-liveness/status for progress + the dead list."""
     _refuse_during_local_run()
-    with _recheck_lock:
+    # Under _recheck_lock, which a sync holds for its whole run: a sweep never
+    # starts beside one (this waits for it to end instead).
+    with _recheck_lock, _recheck_state_lock:
         if _recheck_state.get("running"):
             raise HTTPException(status_code=409, detail="A liveness re-check is already running.")
         _recheck_state.clear()
@@ -1098,7 +1207,7 @@ def recheck_liveness() -> JSONResponse:
 
 @app.get("/api/recheck-liveness/status")
 def recheck_liveness_status() -> JSONResponse:
-    with _recheck_lock:
+    with _recheck_state_lock:
         return JSONResponse(dict(_recheck_state) if _recheck_state else _recheck_idle())
 
 
@@ -1144,7 +1253,9 @@ def _cli_skill_command(skill: str, company: str, title: str, report_file: Path |
 # cannot make, judged by the guard's own predicate (_caller_may), so the list of
 # what is hidden is derived from the gate and never kept by hand beside it.
 # skill-actions also holds the per-role hand-off prompt, whose text names paths
-# on this server's disk, so it goes with the skills for every non-local caller.
+# on this server's disk, so it goes with the skills for every non-local caller
+# — and so does its route (_LOCAL_ONLY_READS), since hiding a button is not
+# refusing the request behind it.
 _CONTROL_ROUTES = {
     "add-job-btn": ("POST", "/api/jobs/add-async"),
     "run-btn": ("POST", "/api/run"),
@@ -2134,7 +2245,8 @@ async def onboard_submit(
 _add_job_running: str | None = None   # the id of the evaluation holding the slot
 _tracker_syncs = 0                    # Refresh and Push requests in progress
 _ADD_JOB_BUSY = "Another job is still being evaluated — wait for it to finish."
-_ADD_JOB_DURING_SYNC = "The board is syncing with the cloud right now — try again in a minute."
+# What an Add-Job, a local run or a work-order build asked for during a sync is told.
+_BOARD_SYNCING = "The board is syncing with the cloud right now — try again in a minute."
 _SYNC_DURING_ADD_JOB = "A job is still being evaluated — wait for it to finish, then try again."
 
 # The tasks the page polls: job_id → {status, result?, error?}. Bounded,
@@ -2186,7 +2298,7 @@ def _claim_add_job(job_id: str) -> None:
         if _add_job_running is not None:
             raise HTTPException(status_code=409, detail=_ADD_JOB_BUSY)
         if _tracker_syncs:
-            raise HTTPException(status_code=409, detail=_ADD_JOB_DURING_SYNC)
+            raise HTTPException(status_code=409, detail=_BOARD_SYNCING)
         _refuse_during_local_run()
         _add_job_running = job_id
 
@@ -2202,8 +2314,10 @@ def _release_add_job(job_id: str) -> None:
 
 @contextlib.contextmanager
 def _no_add_job_in_flight():
-    """Held by Refresh and Push for their whole run: 409 while an Add-Job is in
-    flight, and an Add-Job asked for meanwhile is refused in turn."""
+    """Held by Refresh and Push for their whole run, inside
+    _no_other_tracker_writer: 409 while an Add-Job is in flight, and an Add-Job
+    asked for meanwhile is refused in turn. The count it raises is also what a
+    local run and a work-order build ask about (_refuse_during_sync)."""
     global _tracker_syncs
     with _add_job_lock:
         if _add_job_running is not None:
@@ -2214,6 +2328,14 @@ def _no_add_job_in_flight():
     finally:
         with _add_job_lock:
             _tracker_syncs -= 1
+
+
+def _refuse_during_sync() -> None:
+    """409 while a Refresh or a Push is in flight: the count they raise under
+    _add_job_lock before asking about the other writers, read under it."""
+    with _add_job_lock:
+        if _tracker_syncs:
+            raise HTTPException(status_code=409, detail=_BOARD_SYNCING)
 
 
 def _set_add_job_task(job_id: str, task: dict) -> None:
@@ -2392,69 +2514,14 @@ class _AddJobPlan(NamedTuple):
     owner: bool
 
 
-# A fragment that can carry a job id. Fragment-routed career sites keep it
-# there — BrassRing's `…/Home?partnerid=…#jobDetails=1474445_5313`, Bullhorn's
-# `https://jobs.<agency>.com/#/jobs/12345` — so dropping every fragment read
-# two of their jobs as one, and refused the second as already on the board
-# with no way past it. A fragment with none of these is an in-page anchor
-# (`#app`, `#top`) and is dropped; one with a digit is kept even when it is a
-# numbered anchor (`#section-2`). The asymmetry is the point: keeping one
-# fragment too many costs a second evaluation, dropping one too many hides a job.
-# A text-fragment directive (`#:~:text=…`, which Chrome and Google add to a link
-# copied from a highlight) is never part of a site's routing, so it is cut off
-# before the fragment is judged (_TEXT_DIRECTIVE).
-_POSTING_FRAGMENT_RE = re.compile(r"[/=\d]")
-_TEXT_DIRECTIVE = ":~:"
-
-
-def _indeed_key(url: str) -> str | None:
-    """The Indeed job key in `url`: its `jk`, else the `vjk` a search page uses
-    for the job it has open, read under indeed_job_key's own host and charset
-    rules."""
-    jk = indeed_job_key(url)
-    if jk:
-        return jk
-    try:
-        p = urllib.parse.urlsplit(url)
-    except ValueError:
-        return None
-    vjk = urllib.parse.parse_qs(p.query).get("vjk")
-    if not vjk:
-        return None
-    return indeed_job_key(urllib.parse.urlunsplit(
-        (p.scheme, p.netloc, p.path, urllib.parse.urlencode({"jk": vjk[0]}), "")))
-
-
-def _posting_key(url: str) -> str:
-    """One key per posting however its link is spelled: a LinkedIn job by its id
-    (the guest URL is built from nothing else; screen.linkedin_guest_jd_url
-    says which links name one), an Indeed one by its job key, anything else by the URL
-    without case in its host, a trailing slash, a text-fragment directive or a
-    fragment with no `/`, `=` or digit in it (_POSTING_FRAGMENT_RE says why)."""
-    url = (url or "").strip()
-    guest = linkedin_guest_jd_url(url)
-    if guest:
-        return guest
-    jk = _indeed_key(url)
-    if jk:
-        return f"indeed:{jk}"
-    try:
-        p = urllib.parse.urlsplit(url)
-    except ValueError:
-        return url
-    fragment = p.fragment.split(_TEXT_DIRECTIVE, 1)[0]
-    fragment = fragment if _POSTING_FRAGMENT_RE.search(fragment) else ""
-    return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(),
-                                    p.path.rstrip("/"), p.query, fragment))
-
-
 def _row_with_posting(url: str) -> dict | None:
     """The tracker row whose posting is `url`, if any. Its newest evaluation's
-    URL (data.extract_url), the one every other reader of a row takes."""
-    key = _posting_key(url)
+    URL (data.extract_url), the one every other reader of a row takes, each
+    read as a posting (screen.posting_key) however its link is spelled."""
+    key = posting_key(url)
     for row in data.load_jobs(_career_ops())["rows"]:
         posted = data.extract_url(row.get("notes", ""))
-        if posted and _posting_key(posted) == key:
+        if posted and posting_key(posted) == key:
             return row
     return None
 
@@ -2481,6 +2548,16 @@ def _add_job_preflight(req: AddJobRequest, request: Request) -> _AddJobPlan:
     if blocker:
         raise HTTPException(status_code=_GAP_STATUS.get(blocker.code, 503),
                             detail=blocker.message)
+    # Before anything about the paste, which the answer does not depend on: an
+    # owner told to paste the full text first was then told the job was there.
+    if owner:
+        row = _row_with_posting(url)
+        if row:
+            which = ", ".join(filter(None, [
+                f"#{row.get('report_num') or row.get('num')}",
+                " — ".join(filter(None, [row.get("company"), row.get("role")]))]))
+            raise HTTPException(status_code=409,
+                                detail=f"That job is already on your board ({which}).")
     # Capped where screen caps a fetched one, so a paste and a fetch reach the
     # prompt at the same size.
     jd_text = req.jd_text.strip()[:_MAX_DESCRIPTION_CHARS]
@@ -2495,14 +2572,6 @@ def _add_job_preflight(req: AddJobRequest, request: Request) -> _AddJobPlan:
             raise HTTPException(status_code=400, detail=_PASTE_IS_A_LINK)
         if len(jd_text) < _MIN_CONTENT_CHARS:
             raise HTTPException(status_code=400, detail=_PASTE_TOO_SHORT)
-    if owner:
-        row = _row_with_posting(url)
-        if row:
-            which = ", ".join(filter(None, [
-                f"#{row.get('report_num') or row.get('num')}",
-                " — ".join(filter(None, [row.get("company"), row.get("role")]))]))
-            raise HTTPException(status_code=409,
-                                detail=f"That job is already on your board ({which}).")
     return _AddJobPlan(url, req.company.strip(), req.role.strip(), jd_text,
                        _detect_provider(), owner)
 
@@ -2782,7 +2851,8 @@ def _run_handoff_build(job_id: str, board: str, limit: int | None, tailor: bool)
 def handoff_build(req: HandoffBuildRequest) -> JSONResponse:
     """Build the work-order in the background (tailoring can take minutes).
     Single-flight: one build at a time, and never while a local pipeline run
-    is rewriting the tracker under us (run_local refuses the reverse too)."""
+    is rewriting the tracker under us (run_local refuses the reverse too), nor
+    beside a Refresh or a Push (which refuse the reverse too)."""
     global _handoff_task
     # `board` is an unconstrained str on the wire; reject an unknown one before it
     # reaches handoff.run() (where a narrowed build would write a stray empty
@@ -2790,10 +2860,12 @@ def handoff_build(req: HandoffBuildRequest) -> JSONResponse:
     if req.board != "both" and req.board not in handoff.KNOWN_BOARDS:
         raise HTTPException(status_code=400, detail=f"Unknown board '{req.board}'.")
     _refuse_during_local_run()
+    _refuse_during_sync()
     with _handoff_lock:
         if _handoff_task and _handoff_task.get("status") == "running":
             raise HTTPException(status_code=409,
                                 detail="A work-order build is already in progress.")
+        previous = _handoff_task
         # Clear the previous build's log BEFORE publishing this task (and while
         # holding the lock the status poll also takes) so a poll for this build
         # can't return the prior build's tail in the window before the worker
@@ -2803,6 +2875,17 @@ def handoff_build(req: HandoffBuildRequest) -> JSONResponse:
         _HANDOFF_LOG.write_text("", encoding="utf-8")
         job_id = str(uuid.uuid4())
         _handoff_task = {"id": job_id, "status": "running"}
+    # Asked again now that the build is published, which is what a Refresh or
+    # a Push asks about once it has counted itself (_no_other_tracker_writer):
+    # set, then check, from both sides, so a sync that began since the check
+    # above cannot run beside this build. The two locks are never nested.
+    try:
+        _refuse_during_sync()
+    except HTTPException:
+        with _handoff_lock:
+            if _handoff_task and _handoff_task.get("id") == job_id:
+                _handoff_task = previous
+        raise
     threading.Thread(target=_run_handoff_build,
                      args=(job_id, req.board, req.limit, req.tailor),
                      daemon=True).start()
