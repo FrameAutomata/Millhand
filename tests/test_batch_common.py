@@ -2352,6 +2352,15 @@ class TestTrackerReqId:
         assert tracker_req_id("required: 3 years; a great job overall") == ""
         assert tracker_req_id("https://www.linkedin.com/jobs/view/4123456789/") == ""
 
+    def test_a_named_id_parameter_between_label_and_id_is_skipped(self):
+        """career-ops reads past one id-parameter name after the label (the
+        Greenhouse `gh_jid` a link's id came from); without the skip the name
+        ended the match and the row had no req id. Only named parameters: an
+        ordinary snake_case word must not make a date an id."""
+        assert tracker_req_id("job id gh_jid 1234567") == "1234567"
+        assert tracker_req_id("posting: req_id 88-221") == "88-221"
+        assert tracker_req_id("job posted_at 2026-10-01") == ""
+
 
 class TestInjectReqIdIntoNotes:
     def test_leads_the_cell(self):

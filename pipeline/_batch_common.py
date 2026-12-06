@@ -1521,7 +1521,8 @@ def notes_urls(notes: str) -> set[str]:
     return {u.rstrip(_URL_TRAILING) for u in _NOTES_URL_RE.findall(notes or "")}
 
 
-# merge-tracker's REQ_NUMBER_RE, verbatim: the req id it reads out of a tracker
+# career-ops' REQ_NUMBER_RE, verbatim (tracker-parse.mjs at the pin; it lived
+# in merge-tracker.mjs before): the req id merge-tracker reads out of a tracker
 # row's Notes, and treats — when two rows both carry one and they differ — as
 # proof that they are two openings. The UI's override placement and the pull's
 # status carry ask the same question of the same cells, so they read it the
@@ -1529,9 +1530,10 @@ def notes_urls(notes: str) -> set[str]:
 # that our own `req <id>` is there. re.ASCII for JS's ASCII `\b`; JS's `\s` is
 # the wider one, so a non-ASCII space between a label and its id is the one
 # spelling the two read differently. `tests/test_merge_tracker_contract.py`
-# holds the two patterns together.
+# holds the two patterns together, wherever the checkout defines it.
 TRACKER_REQ_RE = re.compile(
     r"\b(?:job\s*id|posting\s*id|requisition|req|jr|job|posting|ref(?:erence)?|r_)"
+    r"(?:[\s:#-]+(?:gh_jid|(?:job|req|requisition|posting)_id)(?=[\s:#-]))?"
     r"[\s:#_-]*([a-z][a-z0-9-]*\d[a-z0-9-]*|\d[a-z0-9-]*)\b", re.I | re.A)
 
 

@@ -422,8 +422,13 @@ def test_the_req_id_reader_is_the_checkouts():
     keeps two same-titled rows apart by; the UI places a status and the pull
     carries one by the same reading, so a drifted port would mark the req
     merge-tracker kept separate."""
-    m = re.search(r"^const REQ_NUMBER_RE = /(.+)/(\w*);$", _SOURCE, re.M)
-    assert m, "merge-tracker.mjs no longer defines REQ_NUMBER_RE as a regex literal"
+    # Wherever the checkout keeps it: merge-tracker.mjs once, tracker-parse.mjs
+    # (which merge-tracker imports it from) at the pin.
+    defs = [(f.name, m) for f in sorted(career_ops_dir().glob("*.mjs"))
+            for m in [re.search(r"^(?:export\s+)?const REQ_NUMBER_RE = /(.+)/(\w*);$",
+                                f.read_text(encoding="utf-8"), re.M)] if m]
+    assert len(defs) == 1, f"expected one REQ_NUMBER_RE regex literal, found {[n for n, _ in defs]}"
+    _, m = defs[0]
     assert (m.group(1), "i" in m.group(2)) == (TRACKER_REQ_RE.pattern, True)
 
 
