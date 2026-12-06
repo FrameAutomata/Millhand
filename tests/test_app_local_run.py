@@ -352,3 +352,151 @@ class TestPushVsOtherTrackerWriters:
         for route in ("/api/refresh", "/api/push-status"):
             r = client.post(route, json={})
             assert r.status_code == 409 and "work-order build" in r.json()["detail"], route
+
+
+@pytest.fixture
+def held_refresh(client, monkeypatch):
+    """A Refresh held open in the middle of its pull, as the hourly one is for
+    as long as `gh run download` takes: `enter()` starts it and returns once
+    it is inside the core; the fixture lets it finish at teardown."""
+    import threading
+    from pipeline import state_sync
+    from pipeline.app import server
+    inside, release, out = threading.Event(), threading.Event(), {}
+
+    def slow_refresh(career_ops):
+        with state_sync.one_sync_at_a_time():
+            inside.set()
+            assert release.wait(10), "the test never let the Refresh finish"
+            return {"run_id": 1}
+    monkeypatch.setattr(state_sync, "refresh", slow_refresh)
+    thread = threading.Thread(
+        target=lambda: out.setdefault("r", TestClient(server.app).post("/api/refresh")))
+
+    class Held:
+        @staticmethod
+        def enter():
+            thread.start()
+            assert inside.wait(5)
+    yield Held
+    release.set()
+    if thread.is_alive() or out:
+        thread.join(10)
+        assert out["r"].status_code == 200, out["r"].text
+
+
+class TestASyncInFlight:
+    """While one Refresh or Push runs, every other writer of the tracker is
+    refused — and told the writer actually in flight. The hourly Refresh holds
+    the board for a whole download, and a person's Push in that window was told
+    a liveness re-check was running, on a board that cannot start one."""
+
+    def test_push_and_refresh_are_told_a_sync_is_running(self, client, held_refresh):
+        from pipeline import state_sync
+        from pipeline.app import data, server
+        data.record_status_override("1", "Applied")
+        held_refresh.enter()
+        for route in ("/api/push-status", "/api/refresh"):
+            r = client.post(route, json={})
+            assert r.status_code == 409, route
+            assert r.json()["detail"] == state_sync.SYNC_BUSY, route
+        assert not server._recheck_state.get("running")
+        assert data.load_status_overrides() == {"1": "Applied"}
+
+    def test_the_recheck_status_does_not_wait_for_it(self, client, held_refresh):
+        """The page asks on every load, hosted boards included; asked under
+        the lock a sync holds, it waited out the whole pull."""
+        import threading
+        held_refresh.enter()
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault(
+            "r", client.get("/api/recheck-liveness/status")))
+        t.start()
+        t.join(5)
+        assert not t.is_alive(), "the status poll waited for the sync"
+        assert out["r"].status_code == 200 and out["r"].json()["running"] is False
+
+    def test_a_local_run_is_refused(self, client, fake_popen, held_refresh):
+        held_refresh.enter()
+        r = client.post("/api/run-local", json={})
+        assert r.status_code == 409
+        assert r.json()["detail"] == ("The board is syncing with the cloud right now — "
+                                      "try again in a minute.")
+        assert fake_popen == []
+
+    def test_a_work_order_build_is_refused(self, client, monkeypatch, held_refresh):
+        from pipeline.app import server
+        ran = []
+        monkeypatch.setattr(server.handoff, "run", lambda **kw: ran.append(kw) or 0)
+        held_refresh.enter()
+        r = client.post("/api/handoff/build", json={})
+        assert r.status_code == 409
+        assert r.json()["detail"] == ("The board is syncing with the cloud right now — "
+                                      "try again in a minute.")
+        assert ran == [] and server._handoff_task is None
+
+    def test_a_sync_that_begins_while_a_build_starts_is_seen(self, client, monkeypatch):
+        """Set, then check, from both sides: the build asks about a sync again
+        once it has published itself, so a sync that slipped in after its first
+        check — whose own check of the build came before the publish — cannot
+        run beside it."""
+        from pipeline.app import server
+        ran, held = [], []
+        monkeypatch.setattr(server.handoff, "run", lambda **kw: ran.append(kw) or 0)
+        real = server._refuse_during_sync
+
+        def first_check_then_a_sync_begins():
+            real()
+            if not held:
+                sync = server._no_other_tracker_writer("refreshing")
+                sync.__enter__()
+                held.append(sync)
+        monkeypatch.setattr(server, "_refuse_during_sync", first_check_then_a_sync_begins)
+        try:
+            r = client.post("/api/handoff/build", json={})
+        finally:
+            held[0].__exit__(None, None, None)
+        assert r.status_code == 409, r.text
+        assert ran == [] and server._handoff_task is None
+
+    def test_a_sync_that_begins_while_a_local_run_starts_is_seen(self, client, fake_popen,
+                                                                 monkeypatch):
+        """run_local asks about a sync under the lock it starts the run under,
+        after its other checks; a sync that began between them used to be
+        missed, and the run started beside it."""
+        from pipeline.app import server
+        held = []
+        real = server._handoff_running
+
+        def handoff_check_then_a_sync_begins():
+            if not held:
+                held.append(None)
+                sync = server._no_other_tracker_writer("pushing")
+                sync.__enter__()
+                held[0] = sync
+            return real()
+        monkeypatch.setattr(server, "_handoff_running", handoff_check_then_a_sync_begins)
+        try:
+            r = client.post("/api/run-local", json={})
+        finally:
+            if held and held[0] is not None:
+                held[0].__exit__(None, None, None)
+        assert r.status_code == 409, r.text
+        assert fake_popen == []
+
+    def test_a_sync_asks_about_a_local_run_after_counting_itself(self, client, fake_popen,
+                                                                 monkeypatch):
+        """The other side: a run started after the sync took its lock but
+        before it counted itself is seen by the sync's own check."""
+        from pipeline.app import server
+        started = []
+        real = server._recheck_running
+
+        def recheck_check_then_a_run_starts():
+            if not started:
+                started.append(server.local_run.start({}))
+            return real()
+        monkeypatch.setattr(server, "_recheck_running", recheck_check_then_a_run_starts)
+        r = client.post("/api/refresh", json={})
+        assert r.status_code == 409 and "local pipeline run" in r.json()["detail"], r.text
+        assert len(fake_popen) == 1

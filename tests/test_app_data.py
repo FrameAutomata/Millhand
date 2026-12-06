@@ -1047,11 +1047,26 @@ class TestPlanPush:
         assert plan["payload"] == {} and plan["local"] == [("2", "2", _ident("Applied", "Beta", "Analyst"))]
 
     def test_one_number_holding_two_reqs_is_not_one_row(self):
+        """Nor is R-200 the cloud's at all: no cloud row is that req, so its
+        change is saved here — on the row the next merge keeps beside R-100
+        (reconcile_trackers), by the same test."""
         cloud = _apps((1, "Mercy", "Rep", "Evaluated", "req R-100 — https://x/1"))
         local = _apps((1, "Mercy", "Rep", "Evaluated", "req R-200 — https://x/2"))
         value = _ident("Applied", "Mercy", "Rep", url="https://x/2", req="R-200")
         plan = data.plan_push(local, cloud, {"1": value})
-        assert plan["payload"] == {} and plan["unresolved"] == ["1"]
+        assert plan["payload"] == {} and plan["local"] == [("1", "1", value)]
+        merged, _ = data.reconcile_trackers(cloud, local, set())
+        assert [r["req_id"] for r in data.parse_applications_text(merged)] == ["R-100", "R-200"]
+
+    def test_a_req_the_cloud_has_under_another_number_is_still_kept(self):
+        """Req ids that agree are one role: the cloud has it at #1, so the
+        change is kept for the pull that drops this row and places it there."""
+        cloud = _apps((1, "Mercy", "Rep", "Evaluated", "req R-200 — https://x/2"))
+        local = _apps((1, "Acme", "Eng", "Evaluated"),
+                      (2, "Mercy", "Rep", "Evaluated", "req R-200 — https://x/2"))
+        value = _ident("Applied", "Mercy", "Rep", url="https://x/2", req="R-200")
+        plan = data.plan_push(local, cloud, {"2": value})
+        assert plan["local"] == [] and plan["unresolved"] == ["2"]
 
     def test_a_discard_on_a_row_the_board_shows_is_kept_like_any_status(self):
         """Dropping a Discard is for one whose row is gone; a person's own
@@ -1152,6 +1167,39 @@ class TestTwoReqsOneTitle:
         same = data.parse_applications_text(_apps((3, "Mercy", "Rep", "Evaluated", "req R-200")))
         assert len(data.person_status_carryovers(local, same)) == 1
 
+    def test_req_ids_pair_two_same_titled_reqs_req_by_req(self):
+        """Told apart by their req ids, two reqs on each side are two pairs —
+        not, as by title alone, a title nothing can be carried for."""
+        local = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-100"),
+                                                   (3, "Mercy", "Rep", "Applied", "req R-200")))
+        cloud = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-100"),
+                                                   (3, "Mercy", "Rep", "Evaluated", "req R-200")))
+        ((row, value),) = data.person_status_carryovers(local, cloud)
+        assert row["num"] == "3" and value == _ident("Applied", "Mercy", "Rep", req="R-200")
+        # ...and a status the last pull's cloud held for the OTHER req is not this one's.
+        previous = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Applied", "req R-100")))
+        assert len(data.person_status_carryovers(local, cloud, previous_rows=previous)) == 1
+        previous = data.parse_applications_text(_apps((3, "Mercy", "Rep", "Applied", "req R-200")))
+        assert data.person_status_carryovers(local, cloud, previous_rows=previous) == []
+
+    def test_a_row_without_a_req_id_pairs_with_neither(self):
+        local = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Applied")))
+        cloud = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-100"),
+                                                   (3, "Mercy", "Rep", "Evaluated", "req R-200")))
+        assert data.person_status_carryovers(local, cloud) == []
+
+    def test_the_merge_keeps_the_other_req(self):
+        """merge-tracker's own rule: req ids that disagree are two openings. On
+        title alone the merge dropped the local req — with whatever status a
+        Push had saved on it."""
+        cloud = _apps((1, "Mercy", "Rep", "Evaluated", "req R-100"))
+        local = _apps((1, "Mercy", "Rep", "Applied", "req R-200"),
+                      (2, "Mercy", "Rep", "Interview", "req R-100"),
+                      (3, "Mercy", "Rep", "Offer"))
+        rows = data.parse_applications_text(data.reconcile_trackers(cloud, local, set())[0])
+        assert [(r["num"], r["req_id"], r["status"]) for r in rows] == [
+            ("1", "R-100", "Evaluated"), ("2", "R-200", "Applied")]
+
     def test_a_pushed_entry_on_another_req_is_off_its_row(self):
         local = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-200")))
         cloud = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-100")))
@@ -1185,6 +1233,34 @@ class TestLocalSaveReceipts:
                  "8": _ident("Applied", "Gone", "Role")}               # row gone
         assert data.settle_local_saves(saved, rows) == [
             ("5", rows[0], _ident("Applied", "Acme", "Eng"))]
+
+    def test_a_receipt_whose_mark_is_gone_goes_back(self):
+        """A by-hand Skip lift keeps the status, so the mark is what says it
+        is there."""
+        lift = "Set Evaluated 2026-12-06 (by hand)"
+        rows = data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated", f"x — Decision: Skip — {lift}"),
+            (2, "Beta", "Analyst", "Evaluated", "x — Decision: Skip")))
+        saved = {"1": _ident("Evaluated", "Acme", "Eng", note=lift),
+                 "2": _ident("Evaluated", "Beta", "Analyst", note=lift)}
+        assert data.settle_local_saves(saved, rows) == [
+            ("2", rows[1], _ident("Evaluated", "Beta", "Analyst", note=lift))]
+
+    def test_a_carry_is_skipped_only_for_a_change_on_its_own_row(self):
+        """Not for one on a same-titled req: the pull settles every receipt it
+        judged, queued or not, so a skip there is the receipt lost."""
+        rows = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "https://x/a"),
+                                                  (3, "Mercy", "Rep", "Evaluated", "https://x/b")))
+        on_b = _ident("Interview", "Mercy", "Rep", url="https://x/b")
+        on_a = _ident("Applied", "Mercy", "Rep", url="https://x/a")
+        overrides = {"3": on_b}
+        locate = data.row_locator(rows)
+        assert data.queue_carried(overrides, [("2", rows[0], on_a)], locate) == [on_a]
+        assert overrides == {"3": on_b, "2": on_a}
+        newer = _ident("Offer", "Mercy", "Rep", url="https://x/a")
+        overrides = {"3": newer}                                       # a slot from before a renumber
+        assert data.queue_carried(overrides, [("2", rows[0], on_a)], locate) == []
+        assert overrides == {"3": newer}
 
 
 class TestRenderReportHtml:

@@ -758,21 +758,21 @@ class TestLocalOnlyRows:
         return both
 
     def test_a_second_req_only_this_board_has_never_reaches_the_clouds_first(self, board):
-        """An Add-Job brought R-200 (#3) beside the cloud's R-100. Push keeps a
-        change to it; the next pull keeps only the cloud's row for the title,
-        and the change used to fall back onto R-100 by title — and be sent to
-        the cloud as an Applied on a req the person never touched."""
+        """An Add-Job brought R-200 (#3) beside the cloud's R-100. Its change
+        used to fall back onto R-100 by title at the next pull — and be sent
+        to the cloud as an Applied on a req the person never touched. The req
+        ids say it is another opening, so it is this board's alone: saved here,
+        and kept, cells and all, beside the cloud's R-100 by every pull."""
         both = self._cloud_has_r100(board)
         (board.career_ops / "data" / "applications.md").write_text(_tracker(
             *both, (3, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
         board.drag_num("3", "Applied")
         result = state_sync.push_pending(board.career_ops)              # offline
-        assert (result["pushed"], result["unresolved"]) == (0, 1)
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (0, 1, 0)
         board.cloud(*both)
         state_sync.refresh(board.career_ops)
-        assert board.by_url() == {R100: ("2", "Evaluated")}
-        result = state_sync.push_pending(board.career_ops)
-        assert (result["pushed"], result["unresolved"]) == (0, 1) and board.dispatches == []
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+        assert data.load_status_overrides() == {} and board.dispatches == []
 
     def test_and_not_in_one_push_whose_own_pull_drops_it(self, board):
         both = self._cloud_has_r100(board)
@@ -782,19 +782,58 @@ class TestLocalOnlyRows:
         board.cloud(*both)
         assert state_sync.push_pending(board.career_ops)["pushed"] == 0
         assert board.dispatches == []
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
 
     def test_a_status_saved_on_one_req_is_not_carried_onto_another(self, board):
         """Applied was saved on R-200, a req only this board had; the daily then
         picked up R-100 — the same title, another req. Carried by title, the
-        Applied landed on R-100 and Push sent it."""
+        Applied landed on R-100 and Push sent it; refused but merged by title,
+        R-200's row was dropped and the Applied with it, with nothing pending
+        and no word said. R-200 is another opening, and its row stays."""
         (board.career_ops / "data" / "applications.md").write_text(_tracker(
             ACME, (2, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
         board.drag_num("2", "Applied")
         assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
         board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"))
         assert state_sync.refresh(board.career_ops)["kept_statuses"] == 0
-        assert board.by_url() == {R100: ("2", "Evaluated")}
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
         assert data.load_status_overrides() == {}
+
+    def test_and_a_pending_one_stays_on_its_req_through_a_drag_on_the_other(self, board):
+        """Not yet pushed: the change was placed on no row once its row was
+        dropped, and the next drag on the cloud's req discarded it as
+        stranded."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"))
+        state_sync.refresh(board.career_ops)
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+        board.drag_num("2", "SKIP")                                     # R-100
+        assert board.by_url() == {R100: ("2", "SKIP"), R200: ("3", "Applied")}
+        result = state_sync.push_pending(board.career_ops)
+        assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (1, 1, 0)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"2": "SKIP"}
+
+    def test_and_carried_when_the_cloud_picks_that_req_up_too(self, board):
+        """Kept beside the cloud's other req, the row's status must still be
+        carried the day the cloud gets this req as well — paired by req id,
+        not refused for sharing a title — or that pull drops the row and the
+        status with it."""
+        (board.career_ops / "data" / "applications.md").write_text(_tracker(
+            ACME, (2, *MERCY, "Evaluated", f"req R-200 — {R200}")), encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"))
+        state_sync.refresh(board.career_ops)
+        board.cloud(ACME, (2, *MERCY, "Evaluated", f"req R-100 — {R100}"),
+                    (3, *MERCY, "Evaluated", f"req R-200 — {R200}"))
+        assert state_sync.refresh(board.career_ops)["kept_statuses"] == 1
+        assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
+        state_sync.push_pending(board.career_ops)
+        ((_, fields),) = board.dispatches
+        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
 
     def test_a_blank_company_row_takes_a_drag_and_a_legacy_entry(self, board):
         """A row whose Company cell is blank (a pre-#6062 headerless merge, a
@@ -833,6 +872,76 @@ class TestLocalOnlyRows:
         assert data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE) == {}
         assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
         assert board.shown()["Beta"] == ("2", "Applied")
+
+    def test_a_local_save_comes_back_beside_a_change_pending_on_its_twin(self, board):
+        """Two reqs only this board has; Applied saved on R-100, then erased by
+        a writer that read the tracker first, while R-200 has a change of its
+        own pending. Judged by title, that change counted as R-100's, the
+        receipt was skipped and then settled all the same, and R-100's Applied
+        was gone."""
+        apps = board.career_ops / "data" / "applications.md"
+        board.twins()
+        before = apps.read_text(encoding="utf-8")
+        board.drag_num("2", "Applied")                                 # R-100
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        apps.write_text(before, encoding="utf-8")
+        board.drag_num("3", "Interview")                               # R-200
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        assert board.by_url() == {R100: ("2", "Applied"), R200: ("3", "Interview")}
+        assert data.load_status_overrides(state_sync.SAVED_OVERRIDES_FILE) == {}
+
+    def test_and_without_req_ids_too(self, board):
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(ACME, (2, *MERCY, "Evaluated", R100),
+                                 (3, *MERCY, "Evaluated", R200)), encoding="utf-8")
+        before = apps.read_text(encoding="utf-8")
+        board.drag_num("2", "Applied")
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        apps.write_text(before, encoding="utf-8")
+        board.drag_num("3", "Interview")
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        assert board.by_url() == {R100: ("2", "Applied"), R200: ("3", "Interview")}
+
+    def test_a_pushed_entry_comes_back_beside_a_change_pending_on_its_twin(self, board):
+        """The same rule for a pushed-overlay entry taken back: a change
+        pending on the other req is not this one's."""
+        twins = (ACME, (2, *MERCY, "Evaluated", R100), (3, *MERCY, "Evaluated", R200))
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(*twins), encoding="utf-8")
+        data.save_status_overrides({"2": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
+        board.drag_num("3", "Interview")
+        board.cloud(ACME, (2, "Gamma", "New", "Evaluated"))
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        assert board.by_url() == {R100: ("3", "Applied"), R200: ("4", "Interview")}
+        assert data.load_status_overrides(state_sync.PUSHED_OVERRIDES_FILE) == {}
+
+    def test_an_erased_skip_lift_comes_back(self, board):
+        """A by-hand lift of an evaluator Skip (#183) keeps the row's status,
+        Evaluated, and is nothing but its Notes mark. Erased by a writer that
+        read the tracker first, it passed the receipt check on status alone,
+        and the Skip tag came back with nothing pending."""
+        apps = board.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(ACME, (2, "Beta", "Analyst", "Evaluated",
+                                        "https://x/beta — Decision: Skip")), encoding="utf-8")
+        before = apps.read_text(encoding="utf-8")
+        rows = board.rows()
+        row = next(r for r in rows if r["company"] == "Beta")
+        assert row["skip_decided"]
+        data.record_row_status(rows, row, "Evaluated",
+                               note=data.by_hand_note_for(row["notes"], "Evaluated"))
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert not next(r for r in board.rows() if r["company"] == "Beta")["skip_decided"]
+        apps.write_text(before, encoding="utf-8")
+        board.cloud(ACME)
+        assert state_sync.refresh(board.career_ops)["requeued"] == 1
+        rows = board.rows()
+        data.apply_pending_overlay(rows, data.load_status_overrides())
+        assert not next(r for r in rows if r["company"] == "Beta")["skip_decided"]
+        assert state_sync.push_pending(board.career_ops)["saved_locally"] == 1
+        assert state_sync.refresh(board.career_ops)["requeued"] == 0     # and it stays
+        assert not next(r for r in board.rows() if r["company"] == "Beta")["skip_decided"]
 
     def test_a_local_save_the_pull_sees_is_confirmed(self, board):
         board.drag("Beta", "Applied")

@@ -2179,6 +2179,71 @@ class TestRemoteOwnerEnv:
             importlib.reload(server)
 
 
+class TestLocalOnlyReads:
+    """A read is open to whoever has the password, except the few whose answer
+    exists for a control only the person at the machine is shown. Hiding the
+    control hid nothing a URL could not fetch: a viewer on a hosted board read
+    the hand-off prompt (with this server's paths), the wizard's prefill (the
+    candidate's name, email and location), and ran `gh` on the server's
+    credentials through the wizard's and the template check's probes."""
+
+    @staticmethod
+    def _no_gh(server, monkeypatch):
+        """Nothing real runs if a read gets through: each stand-in fails as an
+        unreachable gh would."""
+        def offline(*a, **k):
+            raise server.gh.GhError("offline")
+        for name in ("current_repo", "repo_visibility", "list_secret_names", "list_variables"):
+            monkeypatch.setattr(server.gh, name, offline)
+        monkeypatch.setattr(server.self_update, "update_available", offline)
+
+    @staticmethod
+    def _urls(server):
+        return [re.sub(r"\{[^}]*\}", "1", path) for path in sorted(server._LOCAL_ONLY_READS)]
+
+    def test_a_lan_viewer_is_refused_each(self, lan, monkeypatch):
+        self._no_gh(lan.module, monkeypatch)
+        c = lan.peer(LAN_PEER)
+        for url in self._urls(lan.module):
+            r = c.get(url)
+            assert r.status_code == 403, f"{url} -> {r.status_code}"
+            assert "loopback-only" in r.json()["detail"], url
+
+    @pytest.mark.parametrize("login", [OWNER_LOGIN, None], ids=["the-owner", "a-viewer"])
+    def test_on_a_hosted_board_everyone_is_refused_each(self, owner, monkeypatch, login):
+        self._no_gh(owner.module, monkeypatch)
+        c = owner.client(login=login)
+        for url in self._urls(owner.module):
+            r = c.get(url)
+            assert r.status_code == 403, f"{url} -> {r.status_code}"
+            assert r.json()["detail"] == "That isn't available on the hosted board.", url
+
+    def test_the_admin_and_a_local_page_still_get_them(self, lan, monkeypatch):
+        server = lan.module
+        self._no_gh(server, monkeypatch)
+        monkeypatch.setenv(server.UI_TRUST_LOOPBACK_PEER_ENV, "1")
+        admin = lan.peer(LOOPBACK_PEER)
+        for url in self._urls(server):
+            assert admin.get(url).status_code not in (401, 403), url
+        monkeypatch.setenv(server.UI_LAN_ENV, "")                       # no LAN mode at all
+        local = TestClient(server.app)
+        for url in self._urls(server):
+            assert local.get(url).status_code not in (401, 403), url
+
+    def test_the_board_itself_stays_open(self, owner):
+        c = owner.client(login=None)
+        for url in ("/", "/api/jobs", "/api/reports/001", "/api/capabilities",
+                    "/api/recheck-liveness/status", "/api/run-local/status", "/api/health"):
+            assert c.get(url).status_code == 200, url
+
+    def test_the_set_names_registered_read_routes(self, client):
+        from starlette.routing import Route
+        from pipeline.app import server
+        reads = {r.path for r in server.app.routes
+                 if isinstance(r, Route) and "GET" in (r.methods or ())}
+        assert server._LOCAL_ONLY_READS <= reads
+
+
 class TestCapabilitiesMode:
     """/api/capabilities' `mode` tells the page which controls this caller
     cannot use. `hide` is derived from the gate's own predicate, so the page
@@ -2242,13 +2307,15 @@ class TestGateTables:
 
     def test_owner_routes_are_posts(self):
         """Ids ride in the body; polling and downloads are GETs, which the gate
-        never peer-gates, so nothing but a POST belongs in the owner's set."""
+        peer-gates only to keep a few reads for the machine (_LOCAL_ONLY_READS),
+        so nothing but a POST belongs in the owner's set."""
         from pipeline.app import server
         assert {m for m, _ in server._OWNER_MUTABLE} == {"POST"}
 
     def test_no_route_takes_a_read_method_and_a_mutating_one(self, client):
-        """The gate never peer-gates GET or HEAD, which is sound only while
-        neither reaches a handler that changes state."""
+        """The gate lets GET and HEAD through to everything but a few reads
+        (_LOCAL_ONLY_READS), which is sound only while neither reaches a
+        handler that changes state."""
         from starlette.routing import Route
         from pipeline.app import server
         for r in server.app.routes:
@@ -3064,6 +3131,21 @@ class TestAddJobOwner:
         assert r.status_code == 400
         assert r.json()["detail"] == detail
         assert hosted.calls == [] and hosted.server._add_job_tasks == {}
+
+    @pytest.mark.parametrize("paste", ["", "Analyst role at Globex, hybrid.",
+                                       "https://www.linkedin.com/jobs/view/4419521927"],
+                             ids=["no-paste-and-no-links", "a-few-words", "the-link"])
+    def test_a_job_on_the_board_is_said_so_before_anything_about_the_paste(
+            self, hosted, monkeypatch, paste):
+        """The answer does not depend on the paste: told to paste the full
+        text first, the owner did, and was then told the job was there."""
+        from pipeline.app import features
+        monkeypatch.setattr(features, "_importable", lambda module: module != "requests")
+        _put_on_board(hosted.co, "https://www.linkedin.com/jobs/view/4419521927/")
+        r = hosted.start(hosted.c, url="https://www.linkedin.com/jobs/view/4419521927",
+                         jd_text=paste)
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "That job is already on your board (#001, Acme — Eng)."
 
     def test_without_requests_a_link_alone_is_refused(self, hosted, monkeypatch):
         from pipeline.app import features

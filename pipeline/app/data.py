@@ -294,6 +294,23 @@ def _same_row(a: dict, b: dict) -> bool:
     return not (req_a and req_b and req_a != req_b)
 
 
+def _by_identity(rows: list[dict]) -> dict[str, list[dict]]:
+    by: dict[str, list[dict]] = {}
+    for row in rows:
+        by.setdefault(_row_identity(row), []).append(row)
+    return by
+
+
+def _in_tracker(row: dict, by_identity: dict[str, list[dict]]) -> bool:
+    """Whether the tracker `by_identity` indexes (`_by_identity`) has `row`'s
+    role — some row of its company::role that `_same_row` calls the same one.
+    The one test of "the cloud has this role" for the merge (which keeps a
+    local row only where the answer is no) and for Push (which saves such a
+    row's change on this board), so a row Push saves locally is one the next
+    merge keeps, cells and all, and never one it drops."""
+    return any(_same_row(row, other) for other in by_identity.get(_row_identity(row), ()))
+
+
 def row_locator(rows: list[dict]):
     """The one rule for which tracker row an override targets, as a lookup over
     `rows` built once: `locate(key, value)` returns the row or None.
@@ -657,24 +674,24 @@ def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
     company::role, and no req id the two disagree on) — a pull keeps every
     cloud row verbatim under the cloud's own number — and it is dispatched
     under that number, which is all edit-tracker.yml applies a payload by
-    (#254). A row whose identity is in no cloud row is local-only: its number
-    is whatever the last Refresh renumbered it to, which in the cloud is
-    someone else's role or no row at all, so it is never dispatched, by
-    construction, and its status is written where it can live, the local
-    tracker, whose local-only rows every Refresh keeps with their cells — the
-    same test of "local-only" the merge applies (`reconcile_trackers`).
+    (#254). A row no cloud row is the same role as (`_in_tracker`) is
+    local-only: its number is whatever the last Refresh renumbered it to, which
+    in the cloud is someone else's role or no row at all, so it is never
+    dispatched, by construction, and its status is written where it can live,
+    the local tracker, whose local-only rows every Refresh keeps with their
+    cells — the same test of "local-only" the merge applies
+    (`reconcile_trackers`). That includes a second req for a title the cloud
+    has, told apart by req ids that disagree, as merge-tracker tells them
+    apart: the merge keeps such a row beside the cloud's.
 
-    A row whose identity the cloud has under another number (a role added here
-    that the cloud has since picked up, or a second req for the same title) is
-    kept, Discards included, and never dispatched: by title alone it could
-    mark the other req. That is all this guarantees. The next pull keeps only
-    the cloud's row for a company::role (`reconcile_trackers`), so the board's
-    row goes and the change is placed on the cloud's — the right row when it
-    is the cloud's copy of the role, and the wrong one when it is another req
-    that nothing tells apart. A req id on both rows that disagrees does: the
-    change is then placed nowhere (`row_locator`) and stays pending, unshown,
-    until the person sets a row with that company::role again, which replaces
-    it (`record_row_status`).
+    A row the cloud has the same role as under another number (a role added
+    here that the cloud has since picked up, or a same-titled req nothing
+    tells apart from the cloud's) is kept, Discards included, and never
+    dispatched: by title alone it could mark the other req. That is all this
+    guarantees. The next pull keeps only the cloud's row for that role
+    (`reconcile_trackers`), so the board's row goes and the change is placed
+    on the cloud's — the right row when it is the cloud's copy of the role,
+    and the wrong one when it is another req that nothing tells apart.
 
     An override naming no row: a bare one is dropped, since nothing can ever
     place it and it would otherwise sit waiting for some later row to take
@@ -685,7 +702,7 @@ def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
     at_local = row_locator(parse_applications_text(local_md))
     cloud_rows = parse_applications_text(cloud_md)
     cloud_at = {str(r.get("num", "")).strip(): r for r in cloud_rows}
-    cloud_ids = {_row_identity(r) for r in cloud_rows}
+    cloud_by = _by_identity(cloud_rows)
     plan: dict = {"payload": {}, "dispatched": [], "local": [], "unresolved": [], "dropped": []}
     for key, value in overrides.items():
         row = at_local(key, value)
@@ -695,7 +712,7 @@ def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
             status, note = override_status(value), override_note(value)
             plan["payload"][num] = {"status": status, "note": note} if note else status
             plan["dispatched"].append(key)
-        elif row is not None and _row_identity(row) not in cloud_ids:
+        elif row is not None and not _in_tracker(row, cloud_by):
             plan["local"].append((key, num, value))
         elif row is None and (override_identity(value) is None
                               or canonical_status(override_status(value)) == "Discarded"):
@@ -763,16 +780,22 @@ def settle_local_saves(saved: dict, rows: list[dict]) -> list[tuple[str, dict, o
     """Judge Push's local-save receipts against `rows`, the tracker as a pull
     is about to merge it, and return the ones to put back as pending changes,
     as [(key, row, value)] (`queue_carried`'s items): a receipt whose row no
-    longer carries its status was overwritten after Push saved it. Every
-    receipt is settled by the call — one whose row carries it is confirmed,
-    and one whose row is gone has nothing to go back on."""
+    longer carries its status, or the Notes mark saved with it, was
+    overwritten after Push saved it. The mark is asked about too, as the
+    pushed overlay asks (`note_landed`), because a by-hand lift of an
+    evaluator Skip (#183) is nothing but its mark — it keeps the status the
+    row already had — so a lift erased by such a writer passed on status alone
+    and the Skip came back with nothing pending. Every receipt is settled by
+    the call — one whose row carries it is confirmed, and one whose row is
+    gone has nothing to go back on."""
     locate = row_locator(rows)
     back = []
     for key, value in saved.items():
         row = locate(key, value)
-        status = override_status(value)
-        if row is not None and row.get("status_canonical") != canonical_status(status):
-            back.append((key, row, _row_value(status, row, override_note(value) or None)))
+        status, note = override_status(value), override_note(value)
+        if row is not None and (row.get("status_canonical") != canonical_status(status)
+                                or (note and not note_landed(row.get("notes"), note))):
+            back.append((key, row, _row_value(status, row, note or None)))
     return back
 
 
@@ -826,18 +849,27 @@ def pushed_off_their_row(pushed: dict, local_rows: list[dict],
     return off
 
 
-def queue_carried(overrides: dict, items) -> list:
-    """Queue a pull's carried changes — [(key, row, value)] — into the pending
-    map in place, skipping a row that already has a pending change (that one is
-    the newer word), and return the values queued. "Has" is judged by identity
-    alone, not the posting URL: a carried row is often the cloud's copy of the
-    role under another board's URL than the change recorded on this board's
-    copy, and a carry is only ever made for an identity one row holds."""
+def queue_carried(overrides: dict, items, locate) -> list:
+    """Queue a pull's carried changes — [(key, row, value)], each `row` one of
+    the rows the `row_locator` `locate` was built over — into the pending map
+    in place, skipping a row that already has a pending change (that one is the
+    newer word), and return the values queued.
+
+    "Has" is where the board would show the pending change: on that row, by
+    `locate`. Judged by company::role alone, a change pending on one of two
+    same-titled reqs counted as the other's, so a Push's receipt or a
+    taken-back pushed entry for the other was skipped — and then settled all
+    the same by the pull (`state_sync._carry_overrides`), which lost the status
+    the receipt existed to put back. A carry's row is the CLOUD's, so its
+    locator is the cloud tracker's; that places a change recorded on this
+    board's copy of the role on the cloud's copy whatever posting URL each
+    carries (`row_locator`'s last steps), which is the case the old rule was
+    written for."""
     queued = []
     for key, row, value in items:
-        if any(override_matches_row(v, row) for v in overrides.values()):
+        if any(locate(k, v) is row for k, v in overrides.items()):
             continue
-        _put_override(overrides, key, value)
+        _put_override(overrides, key, value, locate)
         queued.append(value)
     return queued
 
@@ -879,14 +911,19 @@ def person_status_carryovers(local_rows: list[dict], cloud_rows: list[dict],
     pending overrides (identity-anchored, under the cloud row's number) before
     the merge, so the board shows them and the next Push sends them. The value
     carries the by-hand mark the cloud row needs for the status to read as a
-    person's (`by_hand_note_for`). Only identities that name one row on each
-    side: with two same-titled reqs there is no telling which one was set. And
-    not when the two rows carry req ids that disagree: then the cloud has
-    picked up the OTHER req for that title (`_same_row`), which the person
-    never touched.
+    person's (`by_hand_note_for`). Only a local row and a cloud row that are
+    each other's one match (`_same_row`, `_one_counterpart`): with two
+    same-titled reqs nothing tells apart there is no telling which one was
+    set, and a cloud row whose req id disagrees with the local row's is the
+    OTHER req for that title, which the person never touched. Req ids that do
+    tell two same-titled reqs apart pair them req by req, so a status on a req
+    the cloud picks up after another one is carried like any other — the merge
+    keeps that req's row until the cloud has it (`reconcile_trackers`), and
+    without the carry the pull that brings it would drop the row and the
+    person's status with it.
 
     `previous_rows` is the cloud tracker the last pull brought. A local status
-    it already held for the identity is not this board's: the local row was
+    it already held for the role is not this board's: the local row was
     mirroring the cloud, and the cloud has moved it since — another board on
     the same copy, a hand-run Edit Tracker — so carrying it back would undo
     that writer's change and offer it to Push as this person's. The pipeline
@@ -896,33 +933,37 @@ def person_status_carryovers(local_rows: list[dict], cloud_rows: list[dict],
     cloud, where the cloud wins as it did before. None — no pull on record,
     the first after an upgrade — tells nothing apart, and every such row is
     carried."""
-    def unique(rows):
-        counts: dict[str, int] = {}
-        for r in rows:
-            counts[_row_identity(r)] = counts.get(_row_identity(r), 0) + 1
-        return {_row_identity(r): r for r in rows if counts[_row_identity(r)] == 1}
-
-    held_before: dict[str, set] | None = None
-    if previous_rows is not None:
-        held_before = {}
-        for r in previous_rows:
-            held_before.setdefault(_row_identity(r), set()).add(r.get("status_canonical", ""))
-    cloud = unique(cloud_rows)
+    previous = _by_identity(previous_rows) if previous_rows is not None else None
+    cloud = _by_identity(cloud_rows)
     carry = []
-    for identity, local in unique(local_rows).items():
-        shared = cloud.get(identity)
-        if shared is None:
-            continue
-        status = local.get("status_canonical", "")
-        if (not _same_row(local, shared)
-                or status == shared.get("status_canonical")
-                or not set_by_pipeline(shared.get("status_canonical", ""), shared.get("notes", ""))
-                or not set_by_person(status, local.get("notes", ""))
-                or (held_before is not None and status in held_before.get(identity, ()))):
-            continue
-        note = by_hand_note_for(shared.get("notes", ""), status, today)
-        carry.append((shared, _row_value(status, shared, note or None)))
+    for identity, locals_ in _by_identity(local_rows).items():
+        for local in locals_:
+            shared = _one_counterpart(local, cloud.get(identity, ()), locals_)
+            if shared is None:
+                continue
+            status = local.get("status_canonical", "")
+            if (status == shared.get("status_canonical")
+                    or not set_by_pipeline(shared.get("status_canonical", ""),
+                                           shared.get("notes", ""))
+                    or not set_by_person(status, local.get("notes", ""))
+                    or (previous is not None and any(
+                        _same_row(p, shared) and p.get("status_canonical") == status
+                        for p in previous.get(identity, ())))):
+                continue
+            note = by_hand_note_for(shared.get("notes", ""), status, today)
+            carry.append((shared, _row_value(status, shared, note or None)))
     return carry
+
+
+def _one_counterpart(row: dict, others, siblings) -> dict | None:
+    """The one row of `others` (the other tracker's rows with `row`'s
+    company::role) that `_same_row` calls the same role as `row`, provided no
+    other of `siblings` (`row`'s own tracker's rows with it, `row` included)
+    is the same role as that one too; else None."""
+    match = [other for other in others if _same_row(row, other)]
+    if len(match) != 1 or sum(_same_row(s, match[0]) for s in siblings) != 1:
+        return None
+    return match[0]
 
 
 def apply_cloud_overrides(applications_md_text: str, overrides: dict) -> tuple[str, int]:
@@ -1270,10 +1311,11 @@ def _report_ints(values) -> set[int]:
     """Report numbers as a set of ints, dropping anything non-numeric.
 
     Numbers, not strings, because the pipeline mints them zero-padded
-    (`f"{n:03d}"` in assign_job_numbers) while a renumber here emits `str(n)`.
-    A string membership test therefore reads "43" as unclaimed against a cloud
-    that holds "043" — so the very number this function's callers assign would
-    be invisible to the next merge's collision check."""
+    (`f"{n:03d}"` in assign_job_numbers) while a renumber here used to emit
+    `str(n)`, and trackers still carry those, as well as hand edits and links
+    in other widths. A string membership test reads "43" as unclaimed against a
+    cloud that holds "043" — so the very number this function's callers assign
+    would be invisible to the next merge's collision check."""
     return {n for n in (_report_int(v) for v in values) if n is not None}
 
 
@@ -1290,7 +1332,8 @@ def reconcile_trackers(
 
     Cloud wins for any role present in both (it's the canonical pipeline output),
     so cloud rows — and their numbers and report links — are kept verbatim. Rows
-    only in local (offline `Run local` results) are preserved, renumbered to sit
+    only in local (offline `Run local` results, an Add-Job, a second req for a
+    title the cloud has whose req id disagrees) are preserved, renumbered to sit
     after the cloud max so row numbers stay unique. A local-only row whose report
     number collides with a cloud report is given a fresh number (max(used)+1) and
     its Report link rewritten; the (old filename, new filename) pair is returned
@@ -1307,8 +1350,15 @@ def reconcile_trackers(
     cloud_rows = parse_applications_text(cloud_md)
     local_rows = parse_applications_text(local_md)
 
-    cloud_ids = {_row_identity(r) for r in cloud_rows}
-    local_only = [r for r in local_rows if _row_identity(r) not in cloud_ids]
+    # A local row is the cloud's when a cloud row is the same role (`_in_tracker`):
+    # its company::role, and no req id the two disagree on. One whose req id
+    # disagrees with every cloud row of its title is another opening —
+    # merge-tracker keeps such rows apart on exactly that — so it is kept: on
+    # company::role alone, the cloud picking up one req deleted the row of the
+    # other, a person's status on it included, while every override reader
+    # already told the two apart.
+    cloud_by = _by_identity(cloud_rows)
+    local_only = [r for r in local_rows if not _in_tracker(r, cloud_by)]
     if not local_only:
         return cloud_md, []
 
@@ -1348,7 +1398,9 @@ def reconcile_trackers(
         old_rep = row.get("report_num", "")
         if _report_int(old_rep) in cloud_claimed and report_idx is not None:
             next_rep += 1
-            new_rep = str(next_rep)
+            # Zero-padded as every report number is minted (`f"{n:03d}"`), so
+            # a renumbered row does not read "#9" beside the board's "#004".
+            new_rep = f"{next_rep:03d}"
             cells[report_idx] = _renumber_report_cell(cells[report_idx], old_rep, new_rep)
             # Name the file, not the number. A number can match two files in a
             # local reports dir — the cloud report a past Refresh copied in, and

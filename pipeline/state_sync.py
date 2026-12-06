@@ -15,9 +15,9 @@ They live here, FastAPI-free on purpose (`tests/test_state_sync.py` imports
 this in a fresh interpreter with fastapi, pydantic and markdown blocked), so a
 caller outside the UI — a CLI verb, the git transport (#211) — runs the code
 the buttons run. The routes in pipeline/app/server.py are wrappers: they keep
-the UI's own guards (refuse during a local run, a re-check sweep or a
-work-order build) and turn a SyncError into an HTTPException with the same
-status and detail.
+the UI's own guards (refuse during another sync, a local run, a re-check
+sweep, a work-order build or an Add-Job) and turn a SyncError into an
+HTTPException with the same status and detail.
 """
 
 import contextlib
@@ -207,8 +207,14 @@ def _carry_overrides(local_md: str, cloud_md: str) -> dict:
          board on the same copy, a hand-run Edit Tracker), not this board's to
          undo.
       4. A Push's local-save receipt (SAVED_OVERRIDES_FILE) is settled: its row
-         carrying the status confirms it, and a row that lost it since gets it
-         back as pending (data.settle_local_saves).
+         carrying the status (and the Notes mark saved with it) confirms it,
+         and a row that lost it since gets it back as pending
+         (data.settle_local_saves).
+
+    "Already has a pending change" (2, 3 and 4 alike) means one the board
+    places on that row (data.queue_carried), never one on a same-titled req,
+    since every entry judged here is settled below whether it was queued or
+    not.
 
     Raises SyncError(500), leaving the tracker unmerged, when any of the three
     files cannot be saved: what this settles exists nowhere else once the
@@ -242,10 +248,15 @@ def _carry_overrides(local_md: str, cloud_md: str) -> dict:
             for key in data.stamp_bare_overrides(overrides, local_rows):
                 print(f"[sync] dropped a pending status for #{key}: no row has that number")
             # In this order, since a row that already has a pending change
-            # keeps it (queue_carried): what the person was shown first.
-            queued["taken back"] = data.queue_carried(overrides, taken_back)
-            queued["restored"] = data.queue_carried(overrides, restored)
-            queued["carried"] = data.queue_carried(overrides, carries)
+            # keeps it (queue_carried): what the person was shown first. The
+            # first two are on rows of the local tracker, the carries on the
+            # cloud's, and each is judged by where its own tracker's locator
+            # places what is pending.
+            on_local = data.row_locator(local_rows)
+            queued["taken back"] = data.queue_carried(overrides, taken_back, on_local)
+            queued["restored"] = data.queue_carried(overrides, restored, on_local)
+            queued["carried"] = data.queue_carried(overrides, carries,
+                                                   data.row_locator(cloud_rows))
     why = {"taken back": "a Push sent it under a number the cloud has given another role",
            "restored": "it was overwritten in the tracker after Push saved it on this board",
            "carried": "the cloud's copy of the role shows only the pipeline's status"}
@@ -350,9 +361,10 @@ def push_pending(career_ops: Path) -> dict:
 
     The pull rewrites applications.md and renames reports exactly as refresh()
     does, and the local saves write it too, so a caller owes it the same
-    guards as Refresh (the routes' `_no_other_tracker_writer`; an Add-Job's
-    merge is still unguarded, #234). It holds the sync lock, against a
-    Refresh."""
+    guards as Refresh (the routes' `_no_other_tracker_writer`, which refuses
+    during a local run, a re-check sweep, a work-order build or an Add-Job,
+    and keeps each of those from starting while it runs). It holds the sync
+    lock, against a Refresh."""
     if not data.load_status_overrides():
         raise SyncError(400, "No pending status changes to push.")
     with one_sync_at_a_time():
@@ -397,8 +409,9 @@ def _push(career_ops: Path) -> dict:
                              "Refresh once the daily pipeline has run, then Push again.")
 
     plan = data.plan_push(local_apps.read_text(encoding="utf-8"), cloud_md, overrides)
-    # Rows the cloud does not have: their status lives in the local tracker,
-    # whose local-only rows every Refresh keeps with their cells. Written first,
+    # Rows the cloud does not have (no cloud row is the same role, data._in_tracker):
+    # their status lives in the local tracker, whose local-only rows every
+    # Refresh keeps with their cells, by that same test. Written first,
     # and whatever the dispatch then does, since they never ride in it; and
     # never into the pushed overlay, which is keyed by cloud numbers. A row the
     # cloud HAS is not written here: for it the file is the last-synced cloud
