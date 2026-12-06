@@ -16,6 +16,7 @@ find_bash), and every path a stub is given is written with forward slashes.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -187,3 +188,19 @@ class TestLaunchersOptIntoLoopbackTrust:
         from pipeline.app import server
         sh = (REPO_ROOT / "run-ui.sh").read_text(encoding="utf-8")
         assert server.UI_TRUST_LOOPBACK_PEER_ENV in sh
+
+
+class TestNoLauncherNamesAnOwner:
+    """UI_REMOTE_OWNER says whose sign-in may change the board, and only a
+    deployment that signs each person in before the board can vouch for that.
+    `--lan` gives everyone on the network one shared password, which makes
+    nobody an owner; a launcher that set the name would hand the owner's
+    routes to every phone that knows it."""
+
+    def test_no_launcher_sets_it(self):
+        from pipeline.app import server
+        name = re.escape(server.UI_REMOTE_OWNER_ENV)
+        sets_it = re.compile(rf"\b{name}\s*=|\bexport\s+(?:-\w+\s+)*{name}\b")
+        for script in ("run-ui.sh", "run.sh", "setup.sh"):
+            text = (REPO_ROOT / script).read_text(encoding="utf-8")
+            assert not sets_it.search(text), f"{script} sets {server.UI_REMOTE_OWNER_ENV}"

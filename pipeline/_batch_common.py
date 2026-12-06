@@ -2505,6 +2505,46 @@ def _merge_lock(career_ops: Path):
             _merge_thread_lock.release()
 
 
+# Credentials kept out of the environment of the subprocesses that fetch,
+# install or run career-ops code (`node_env`: merge-tracker, and hosted
+# provision's git and npm): gh's own token names, the LAN UI's password, and
+# every name shaped like a key or a secret, provider keys included. The
+# digest's SMTP password and Discord webhook are named because they fit no
+# suffix, and each is as good as a password to whoever holds it. Not every node
+# subprocess of ours: the Setup wizard's setup-profile.mjs call
+# (`onboard.run_generation`) still inherits the whole environment.
+_NODE_ENV_DROP = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+    "UI_PASSWORD", "DIGEST_SMTP_PASS", "DIGEST_DISCORD_WEBHOOK",
+})
+_NODE_ENV_DROP_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+
+
+def node_env(env=None) -> dict[str, str]:
+    """A copy of `env` (the process environment when None) with credentials
+    removed, for the subprocesses that fetch, install or run career-ops code:
+    merge-tracker, and hosted provision's git and npm. career-ops ships no
+    lockfile, so `npm install` there resolves whatever its unpinned
+    dependencies have become, and whatever that is runs inside every merge,
+    started by a process that holds the provider keys and can reach a gh token.
+    merge-tracker.mjs needs none of them, so none of them are in its
+    ENVIRONMENT — which keeps them out of a dependency that logs or dumps it,
+    and not out of one that goes looking. node runs as this same user, in
+    career-ops/ inside the checkout, so the checkout's .env (where the Setup
+    wizard writes the provider keys), gh's token store under the HOME kept
+    below (~/.config/gh/hosts.yml with no keyring) and this process's own
+    starting environment in /proc/<pid>/environ (where a hosted board's token
+    and keys arrive) are as readable to it as to us. Only a separate user or a
+    sandbox around node closes those. Everything else stays: node needs PATH
+    and HOME, NODE_* configures it, and on Windows it will not start without
+    SystemRoot. Compared upper-cased, since Windows names are
+    case-insensitive."""
+    source = os.environ if env is None else env
+    return {name: value for name, value in source.items()
+            if name.upper() not in _NODE_ENV_DROP
+            and not name.upper().endswith(_NODE_ENV_DROP_SUFFIXES)}
+
+
 # The line orchestrate ends a run with when its tracker merge was not clean,
 # just before it exits 1. Here rather than in orchestrate because the UI's
 # Run-local (`app.local_run`) reads it back to tell that exit 1 from a crash,
@@ -2579,7 +2619,8 @@ def run_merge_tracker(career_ops: Path) -> bool:
         print("[batch] running merge-tracker.mjs...")
         try:
             r = subprocess.run(["node", "merge-tracker.mjs"], cwd=career_ops,
-                               capture_output=True, text=True, encoding="utf-8")
+                               capture_output=True, text=True, encoding="utf-8",
+                               env=node_env())
         except OSError as exc:
             # No `node` on PATH: a merge that did not run, like the missing
             # script above — not a traceback that ends the run before its

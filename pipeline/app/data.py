@@ -1149,14 +1149,85 @@ def load_jobs(career_ops: Path) -> dict:
 # `NNN-RESERVED.md`, `max_report_num` must COUNT it — is written down there.
 
 
+# What a link or image in a report may point at. An allowlist, not a list of
+# the dangerous ones (javascript:, data:, vbscript:, ...): the next scheme a
+# browser runs does not have to be known to be dropped. ASCII-only, as a
+# browser parses a scheme, so a non-ASCII letter reads as relative here exactly
+# as it does there.
+_REPORT_URL_SCHEMES = frozenset({"http", "https", "mailto"})
+_URL_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*):")
+
+
+def _report_url_is_safe(value: str) -> bool:
+    """Whether a rendered href/src may stay. Judged on what the BROWSER will
+    read, not on the attribute as Python-Markdown holds it: its serializer
+    leaves an entity in an attribute as it is, so `&#106;avascript:` and
+    `javascript&colon;` reach the page as entities and the browser decodes them
+    into `javascript:` — hence the unescape — and a URL parser drops tabs and
+    newlines anywhere and C0 controls and spaces at the start. A value still
+    holding STX/ETX after Python-Markdown's own unescape pass is a stash
+    placeholder its raw-HTML postprocessor would expand inside the attribute,
+    so it is no URL at all."""
+    import html as _html
+    from markdown import util as _md_util
+    value = value.replace(_md_util.AMP_SUBSTITUTE, "&")
+    if _md_util.STX in value or _md_util.ETX in value:
+        return False
+    value = re.sub(r"[\t\n\r]", "", _html.unescape(value))
+    value = value.lstrip("".join(chr(c) for c in range(0x21)))
+    m = _URL_SCHEME_RE.match(value)
+    return m is None or m.group(1).lower() in _REPORT_URL_SCHEMES
+
+
+def _report_markdown():
+    """A Markdown converter that renders a report's raw HTML as text and drops
+    a link or image URL `_report_url_is_safe` refuses. A report is written by a
+    model reading an untrusted job posting, and the page puts this HTML in with
+    innerHTML, so a `<script>`, an `<img onerror>` or a `javascript:` link
+    copied out of a posting would run in the board's origin, with every route
+    the page can call. Raises ImportError without the `markdown` package, and
+    LookupError when a release has renamed the raw-HTML processors this
+    removes — the caller then falls back to escaped text rather than render
+    HTML it can no longer vouch for. A fresh instance per call: a Markdown
+    instance holds state across a conversion, and the UI renders from a pool
+    of threads."""
+    import markdown as _md
+    from markdown.treeprocessors import Treeprocessor
+
+    class _DropUnsafeUrls(Treeprocessor):
+        def run(self, root):
+            for el in root.iter():
+                for attr in ("href", "src"):
+                    value = el.get(attr)
+                    if value is not None and not _report_url_is_safe(value):
+                        del el.attrib[attr]
+
+    md = _md.Markdown(extensions=["tables", "fenced_code"])
+    try:
+        # Python-Markdown's own documented way to stop passing raw HTML
+        # through: the block preprocessor and the inline pattern. Without them
+        # the serializer escapes the tags as it does any other text.
+        md.preprocessors.deregister("html_block")
+        md.inlinePatterns.deregister("html")
+    except ValueError as exc:
+        raise LookupError(f"markdown's raw-HTML processors were renamed: {exc}") from exc
+    # Below 'unescape' (priority 0), so a backslash-escaped character in a URL
+    # is judged as the character the page will receive.
+    md.treeprocessors.register(_DropUnsafeUrls(md), "drop_unsafe_urls", -10)
+    return md
+
+
 def render_report_html(report_path: Path) -> str:
-    """Render a report's markdown to HTML. Falls back to a <pre> block if the
-    `markdown` package isn't installed (keeps the UI usable without the
-    optional dependency, just unstyled)."""
+    """Render a report's markdown to HTML that is safe to insert as markup:
+    raw HTML in the report comes out as escaped text, and a link or image keeps
+    its URL only when it is http, https, mailto or relative (`_report_markdown`
+    says why). Falls back to an escaped <pre> block if the `markdown` package
+    isn't installed (keeps the UI usable without the optional dependency, just
+    unstyled), or if it can no longer be made to escape raw HTML."""
     text = report_path.read_text(encoding="utf-8")
     try:
-        import markdown as _md
-    except ImportError:
+        md = _report_markdown()
+    except (ImportError, LookupError):
         import html as _html
         return f"<pre>{_html.escape(text)}</pre>"
-    return _md.markdown(text, extensions=["tables", "fenced_code"])
+    return md.convert(text)

@@ -1,7 +1,8 @@
 "use strict";
 
-// Read-only triage view: load tracker rows from /api/jobs, render a
-// sortable/filterable table, click a row to view its rendered report.
+// The board: tracker rows from /api/jobs as a sortable table or a Kanban whose
+// moves write status, each role's rendered report, and the actions this server
+// allows (/api/capabilities says which; a hosted board hides the rest).
 
 let JOBS = [];
 let sortKey = "score_value";
@@ -453,6 +454,8 @@ runBtn.addEventListener("click", async () => {
 // maintainer's template. The check is best-effort (silent on error / offline).
 const updateBtn = document.getElementById("update-btn");
 async function checkTemplateUpdate() {
+  // Hidden by the server's mode: the check would spend its gh API calls for nothing.
+  if (updateBtn.classList.contains(MODE_OFF)) return;
   try {
     const r = await fetch("/api/template/status").then((x) => x.json());
     updateBtn.hidden = !r.available;
@@ -554,13 +557,22 @@ async function pollLocalRun() {
     // Every stage ran and what did merge is in the tracker, so show it; the
     // log names what did not.
     try { await loadJobs(); } catch (_) { /* the message below is the point */ }
-    showAction("Local pipeline run finished, but the tracker merge was not clean — "
-      + "see the log below the toolbar for what did not merge.", "error");
+    showAction("Local pipeline run finished, but the tracker merge was not clean"
+      + (localLogShown() ? " — see the log below the toolbar for what did not merge." : "."), "error");
     localRun.panel.hidden = false;
   } else {
-    showAction(`Local pipeline run failed (exit ${s.exit_code}) — see the log below the toolbar.`, "error");
+    showAction(`Local pipeline run failed (exit ${s.exit_code})`
+      + (localLogShown() ? " — see the log below the toolbar." : "."), "error");
     localRun.panel.hidden = false;
   }
+}
+
+// Whether the run's log can be shown. A hosted board puts the panel away with
+// Run local (applyMode's MODE_COMPANIONS), while an admin's run still reaches a
+// viewer's page through the resume-poll at boot, and a message pointing at a
+// log nobody there can open sends them looking for nothing.
+function localLogShown() {
+  return !localRun.panel.classList.contains(MODE_OFF);
 }
 
 localRun.start.addEventListener("click", async () => {
@@ -919,7 +931,11 @@ let currentSkill = null;  // last skill run; used by Run-in-terminal's relaunch.
 
 async function loadCaps() {
   try {
-    CAPS = await (await fetch("/api/capabilities")).json();
+    const resp = await fetch("/api/capabilities");
+    // An error's JSON body ({detail}) is not capabilities: adopted, it would
+    // blank every field the defaults below fill (cli, api, skills…).
+    if (!resp.ok) throw new Error(`capabilities: ${resp.status}`);
+    CAPS = await resp.json();
     // Merged, finite numbers only: a partial payload must not blank a line.
     for (const [k, v] of Object.entries(CAPS.score_lines || {})) {
       if (Number.isFinite(v)) SCORE_LINES[k] = v;
@@ -930,7 +946,41 @@ async function loadCaps() {
     }
     render();
   } catch { /* leave defaults; buttons explain the no-capability case */ }
+  applyMode();
   renderSkillActions();
+}
+
+// A hosted board (mode.kind "owner" or "lan") names the controls that cannot
+// work there by design, and they go rather than answer a click with a 403.
+// A class, not the `hidden` attribute: updatePushButton and the template-update
+// check set `.hidden` on their buttons whenever they run, so an attribute would
+// come back with the next pending count. Only this function adds the class and
+// nothing removes it (tests/test_app_static_mode.py). Local and admin views, a
+// server too old to send `mode` (a page reloaded after ⬆ Update, before the
+// restart) and a capabilities request that failed hide nothing: the page as it
+// was. That is deliberate rather than fail-closed: starting the controls hidden
+// would take a local user's working controls away whenever this answer is late
+// or missing, while a hosted caller's click is refused by the server's guard
+// either way.
+const MODE_OFF = "mode-off";
+// A panel opened by a hidden toggle goes with it: the resume-polling at boot
+// opens the run-local panel by itself when a run is in flight.
+const MODE_COMPANIONS = { "run-local-btn": ["local-run-panel"], "handoff-btn": ["handoff-panel"] };
+
+function applyMode() {
+  const mode = CAPS.mode || {};
+  if (!mode.kind || mode.kind === "local" || mode.kind === "admin") return;
+  for (const id of Array.isArray(mode.hide) ? mode.hide : []) {
+    for (const target of [id, ...(MODE_COMPANIONS[id] || [])]) {
+      const el = document.getElementById(target);
+      if (el) el.classList.add(MODE_OFF);
+    }
+  }
+}
+
+function hostedMode() {
+  const kind = (CAPS.mode || {}).kind;
+  return kind === "owner" || kind === "lan";
 }
 
 // One button per skill in the report header, plus the browser-agent hand-off
@@ -1121,9 +1171,11 @@ function renderPrereq(note) {
 }
 
 // Boot: populate capabilities + the board, and check for a template update.
-loadCaps();
+// The check waits for capabilities: a hosted board hides ⬆ Update by design,
+// and answered first, the check would show it until they landed.
+const capsLoaded = loadCaps();
 loadJobs();
-checkTemplateUpdate();
+capsLoaded.finally(checkTemplateUpdate);
 
 // ── Add Job modal ────────────────────────────────────────────────────────────
 
@@ -1131,16 +1183,109 @@ const addJobModal  = document.getElementById("add-job-modal");
 const addJobForm   = document.getElementById("add-job-form");
 const addJobStatus = document.getElementById("add-job-status");
 const addJobSubmit = document.getElementById("add-job-submit");
+const addJobJd     = document.getElementById("add-job-jd");
+const addJobJdNote = document.getElementById("add-job-jd-note");
+const addJobJdMark = document.getElementById("add-job-jd-required");
+const addJobJdLabel = document.getElementById("add-job-jd-label");
 const evalStatus   = document.getElementById("eval-status");
+// The optional wording is index.html's; read once so a paste-only open can be undone.
+const ADD_JOB_JD_OPTIONAL = addJobJdNote.textContent;
+const ADD_JOB_JD_PASTE_ONLY = "(this server can't open links, so paste the description here)";
+
+// Add-Job's readiness as the server reports it (features.add_job), or null from
+// a server too old to report it, which answers a submit with its own sentence.
+function addJobFeature() {
+  const f = CAPS.features && CAPS.features.add_job;
+  return f && typeof f === "object" ? f : null;
+}
+
+// Whether ⚙ Setup can close a gap: not when the gap is the server's own
+// (who: "admin"), and not where the page hides Setup — a link to a wizard that
+// cannot save there is a dead end for someone who cannot fix the server either.
+function setupCanFix(feature) {
+  if (feature && feature.who === "admin") return false;
+  const link = document.getElementById("setup-link");
+  return !(link && link.classList.contains(MODE_OFF));
+}
+
+function appendSetupLink() {
+  const link = document.createElement("a");
+  link.href = "/onboard";
+  link.textContent = " → ⚙ Setup";
+  link.style.marginLeft = "6px";
+  addJobStatus.appendChild(link);
+}
+
+// Whether Evaluate is disabled by the server's readiness (rather than by a
+// submit in flight), so a gap that closes while the form is open re-enables it.
+let addJobBlocked = false;
+
+// Applied on every open, and again whenever a fresh answer lands
+// (refreshAddJobFeature), so it is idempotent in both directions.
+// A feature the server cannot run keeps its toolbar button and explains itself
+// here, with Evaluate disabled: a disabled button gives a person no reason.
+// The description box shows only for a server that declares `features`, which
+// is the server that reads `jd_text`: an older one drops the key unread and
+// evaluates whatever the link gives, so offering the box there would invite a
+// paste nothing uses.
+function applyAddJobFeature() {
+  const f = addJobFeature();
+  addJobJdLabel.hidden = !f;
+  addJobJd.hidden = !f;
+  const pasteOnly = Boolean(f && f.paste_only);
+  addJobJd.required = pasteOnly;
+  addJobJdMark.hidden = !pasteOnly;
+  addJobJdNote.textContent = pasteOnly ? ADD_JOB_JD_PASTE_ONLY : ADD_JOB_JD_OPTIONAL;
+  if (!f || f.available !== false) {
+    if (addJobBlocked) {
+      addJobBlocked = false;
+      addJobStatus.hidden = true;
+      addJobStatus.className = "add-job-status";
+      addJobSubmit.disabled = false;
+    }
+    return;
+  }
+  addJobBlocked = true;
+  addJobSubmit.disabled = true;
+  const canFix = setupCanFix(f);
+  setAddJobStatus(f.message || (canFix
+    ? "Evaluating a job isn't set up yet — finish Setup first."
+    : "Evaluating a job isn't set up on this server yet. Ask whoever runs this server."), "warn");
+  if (canFix) appendSetupLink();
+}
+
+// Readiness is the server's answer now, not at page load: a key saved through
+// ⚙ Setup in this tab (then Back, which restores this page from the cache) or
+// added by whoever runs a hosted board while the page sat open must not leave
+// Evaluate disabled until a reload nobody is told to do. Only `features` is
+// taken — the rest of CAPS drives controls this modal does not own — and a
+// failed ask keeps the answer already shown.
+async function refreshAddJobFeature() {
+  try {
+    const resp = await fetch("/api/capabilities");
+    if (!resp.ok) return;
+    const fresh = await resp.json();
+    if (!fresh || !fresh.features || typeof fresh.features !== "object") return;
+    CAPS.features = fresh.features;
+  } catch { return; }
+  if (!addJobModal.hidden) applyAddJobFeature();
+}
 
 function openAddJobModal() {
   addJobForm.reset();
   addJobStatus.hidden = true;
   addJobStatus.className = "add-job-status";
   addJobSubmit.disabled = false;
+  addJobBlocked = false;
+  applyAddJobFeature();
   addJobModal.hidden = false;
   document.getElementById("add-job-url").focus();
+  refreshAddJobFeature();
 }
+
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted && !addJobModal.hidden) refreshAddJobFeature();
+});
 
 function closeAddJobModal() {
   addJobModal.hidden = true;
@@ -1166,24 +1311,70 @@ function showEvalStatus(text, kind) {
   evalStatus.hidden = false;
 }
 
+// How long the page watches one evaluation. Ten minutes would be the server's
+// own per-job LLM budget alone (LLM_JOB_BUDGET, 600 s by default), before the
+// page fetch and a merge that may wait 150 s for another merge's lock, so the
+// watch runs past all three: an evaluation that will finish is not abandoned,
+// and one that never will ends in a sentence rather than a dot pulsing forever.
+const ADD_JOB_POLL_MS = 3000;
+const ADD_JOB_WATCH_MS = 15 * 60 * 1000;
+
+// A chain of timeouts rather than an interval, so a slow answer cannot overlap
+// the next request and a terminal answer is acted on exactly once.
 function pollAddJobStatus(jobId) {
-  const iv = setInterval(async () => {
+  const deadline = Date.now() + ADD_JOB_WATCH_MS;
+  const tick = async () => {
+    let resp = null;
+    let body = {};
     try {
-      const resp = await fetch(`/api/jobs/add-status/${jobId}`);
-      const body = await resp.json().catch(() => ({}));
-      if (body.status === "done") {
-        clearInterval(iv);
-        const r = body.result;
-        const scoreText = r.score != null ? ` · score ${Number(r.score).toFixed(1)}/5` : "";
-        const coRole = [r.company, r.role].filter(Boolean).join(" — ");
-        showEvalStatus(`Added #${r.report_num}${coRole ? " — " + coRole : ""}${scoreText}`, "ok");
-        await loadJobs();
-      } else if (body.status === "error") {
-        clearInterval(iv);
-        showEvalStatus(body.error || "Evaluation failed", "error");
-      }
+      resp = await fetch(`/api/jobs/add-status/${encodeURIComponent(jobId)}`);
+      body = await resp.json().catch(() => ({}));
     } catch (_) { /* network blip — keep polling */ }
-  }, 3000);
+    // An unknown id stays unknown (the server restarted, or forgot the task),
+    // so retrying it would show "evaluating" for good.
+    if (resp && resp.status === 404) {
+      showEvalStatus("Lost track of this evaluation — the server may have restarted. "
+        + "Reload the page to see whether it was added.", "warn");
+      return;
+    }
+    if (resp && resp.ok && body.status === "done") {
+      await finishAddJob(body.result || {});
+      return;
+    }
+    if (resp && resp.ok && body.status === "error") {
+      showEvalStatus(body.error || "Evaluation failed", "error");
+      return;
+    }
+    if (Date.now() >= deadline) {
+      showEvalStatus("This evaluation is taking far longer than it should, so the page stopped "
+        + "watching it. Reload the page in a few minutes to see whether it was added.", "warn");
+      return;
+    }
+    setTimeout(tick, ADD_JOB_POLL_MS);
+  };
+  setTimeout(tick, ADD_JOB_POLL_MS);
+}
+
+// `merged === false` is a report written whose row did not reach the tracker
+// cleanly, so it is not shown as a success. An older server sends no `merged`
+// and keeps the success line it always had; `jd_note` says what the evaluation
+// read when it was not the posting itself.
+async function finishAddJob(r) {
+  const score = Number(r.score);
+  const scoreText = r.score != null && Number.isFinite(score) ? ` · score ${score.toFixed(1)}/5` : "";
+  const coRole = [r.company, r.role].filter(Boolean).join(" — ");
+  const what = `${r.report_num ? "#" + r.report_num : "the job"}${coRole ? " — " + coRole : ""}${scoreText}`;
+  const jdNote = r.jd_note ? ` ${r.jd_note}` : "";
+  if (r.merged === false) {
+    const why = r.merge_note || ("The report was written, but adding the role to the board "
+      + "didn't finish." + (hostedMode() ? " Ask whoever runs this server."
+                                         : " The terminal running the UI says why."));
+    showEvalStatus(`Evaluated ${what}. ${why}${jdNote}`, "warn");
+  } else {
+    showEvalStatus(`Added ${what}${jdNote ? "." + jdNote : ""}`, "ok");
+  }
+  // Whatever did merge is on disk either way; a failed reload keeps the line above.
+  await loadJobs().catch(() => {});
 }
 
 document.getElementById("add-job-btn").addEventListener("click", openAddJobModal);
@@ -1192,12 +1383,38 @@ document.getElementById("add-job-cancel").addEventListener("click", closeAddJobM
 addJobModal.addEventListener("click", (e) => { if (e.target === addJobModal) closeAddJobModal(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !addJobModal.hidden) closeAddJobModal(); });
 
+// The server's own sentence when it sent one. A proxy's refusal is HTML, and
+// the one a pasted description invites is 413, so that one is said plainly.
+// Hosted, the reader has no terminal to look in, so a status code alone would
+// leave them nothing to do; the local wording is the one it always was.
+function addJobRefusal(resp, body) {
+  if (typeof body.detail === "string" && body.detail) return body.detail;
+  if (resp.status === 413) return "That description is too long to send — paste just the job's own text.";
+  if (hostedMode()) {
+    return `The board couldn't take this just now (error ${resp.status}) — try again in a minute, `
+      + "and if it keeps happening, ask whoever runs this server.";
+  }
+  return `Request failed (${resp.status})`;
+}
+
 addJobForm.addEventListener("submit", async (e) => {
   e.preventDefault();
+  const feature = addJobFeature();
+  // Evaluate is disabled while the server says this can't run; Enter in a
+  // field must not get round it.
+  if (feature && feature.available === false) return;
   const url     = document.getElementById("add-job-url").value.trim();
   const company = document.getElementById("add-job-company").value.trim();
   const role    = document.getElementById("add-job-role").value.trim();
+  const jd_text = addJobJd.value.trim();
+  const pasteOnly = addJobJd.required;
   if (!url) return;
+  // The browser enforces `required` too, but not on whitespace alone.
+  if (pasteOnly && !jd_text) {
+    setAddJobStatus("Paste the job description first — this server can't open links.", "error");
+    addJobJd.focus();
+    return;
+  }
 
   addJobSubmit.disabled = true;
 
@@ -1206,26 +1423,31 @@ addJobForm.addEventListener("submit", async (e) => {
     resp = await fetch("/api/jobs/add-async", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url, company, role }),
+      body: JSON.stringify({ url, company, role, jd_text }),
     });
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      setAddJobStatus(body.detail || `Request failed (${resp.status})`, "error");
-      if (resp.status === 503) {
-        const link = document.createElement("a");
-        link.href = "/onboard";
-        link.textContent = " → ⚙ Setup";
-        link.style.marginLeft = "6px";
-        addJobStatus.appendChild(link);
-      }
+      setAddJobStatus(addJobRefusal(resp, body), "error");
+      if (resp.status === 503 && setupCanFix(feature)) appendSetupLink();
       addJobSubmit.disabled = false;
       return;
     }
     closeAddJobModal();
-    showEvalStatus("Evaluating job — fetching description and running LLM… (20–60 s)", "pending");
+    // On what was sent, not on whether the server can open links: a server
+    // given a description evaluates it and fetches nothing, whichever it is.
+    showEvalStatus(jd_text
+      ? "Evaluating job from the description you pasted… (20–60 s)"
+      : "Evaluating job — fetching description and running LLM… (20–60 s)", "pending");
     pollAddJobStatus(body.job_id);
   } catch (err) {
-    setAddJobStatus(String(err.message || err), "error");
+    // fetch itself failed. Behind the sign-in proxy that is most often an
+    // expired session, whose redirect to GitHub a fetch cannot follow.
+    setAddJobStatus(hostedMode()
+      ? "Couldn't reach the board — check your connection, or reload the page to sign in again, then try again."
+      : String(err.message || err), "error");
     addJobSubmit.disabled = false;
   }
 });
+
+// Capabilities can land after a quick first open; an open modal catches up.
+capsLoaded.then(() => { if (!addJobModal.hidden) applyAddJobFeature(); }, () => {});

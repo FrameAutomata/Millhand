@@ -771,6 +771,72 @@ class TestWriteJobResult:
         assert _data_cells(tracker / "42.tsv")[5:7] == ["N/A", _PROMPT_PDF_CELL]
 
 
+class TestNodeEnv:
+    """What a node subprocess of ours inherits: everything but credentials."""
+
+    @pytest.mark.parametrize("name", [
+        "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "UI_PASSWORD", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+        "SOME_SERVICE_TOKEN", "OAUTH2_PROXY_CLIENT_SECRET", "DB_PASSWORD",
+        "DIGEST_SMTP_PASS", "DIGEST_DISCORD_WEBHOOK",
+        # Windows names are case-insensitive, so the rule is too.
+        "gh_token", "Gemini_Api_Key",
+    ])
+    def test_drops_credentials(self, name):
+        assert name not in _batch_common.node_env({name: "secret", "PATH": "/bin"})
+
+    @pytest.mark.parametrize("name", [
+        "PATH", "HOME", "NODE_OPTIONS", "NODE_PATH", "SystemRoot", "TEMP", "LANG",
+        "CAREER_OPS_PATH", "OLLAMA_BASE_URL", "BATCH_PROVIDER",
+        # A credential word that is not the suffix is not a credential name.
+        "TOKENIZERS_PARALLELISM", "PASSWORD_HINT_FILE",
+    ])
+    def test_keeps_the_rest(self, name):
+        assert _batch_common.node_env({name: "v"}) == {name: "v"}
+
+    def test_defaults_to_a_copy_of_the_process_environment(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_x")
+        monkeypatch.setenv("MILLHAND_PLAIN_VALUE", "kept")
+        env = _batch_common.node_env()
+        assert "GITHUB_TOKEN" not in env and env["MILLHAND_PLAIN_VALUE"] == "kept"
+        env["MILLHAND_PLAIN_VALUE"] = "changed"
+        assert os.environ["MILLHAND_PLAIN_VALUE"] == "kept"
+
+    # What the scrub cannot reach. node runs as the same user, in career-ops/
+    # inside the checkout, so a dependency that goes looking still reads the
+    # checkout's .env, gh's token store under the HOME kept above, and its
+    # parent's starting environment. An account that leaves those out reads as
+    # containment of career-ops' unpinned dependencies, which only a separate
+    # user or a sandbox gives — the first account of this said "none of them
+    # reach it", and CLAUDE.md "node runs without credentials".
+    _STILL_READABLE = (".env", "hosts.yml", "/proc/<pid>/environ")
+    _OVERCLAIMS = ("none of them reach it", "node runs without credentials",
+                   # The token a hosted board carries in M1 cannot; it widens later.
+                   "write the repository's secrets")
+
+    @staticmethod
+    def _account(where: str) -> str:
+        if where == "docstring":
+            text = _batch_common.node_env.__doc__
+        else:
+            claude = (Path(__file__).resolve().parent.parent / "CLAUDE.md").read_text(
+                encoding="utf-8")
+            [text] = [line for line in claude.splitlines() if "node_env()" in line]
+        return " ".join(text.split())
+
+    @pytest.mark.parametrize("where", ["docstring", "CLAUDE.md"])
+    def test_every_account_names_what_stays_readable(self, where):
+        text = self._account(where)
+        missing = [route for route in self._STILL_READABLE if route not in text]
+        assert not missing, f"node_env's {where} no longer names {missing}"
+
+    @pytest.mark.parametrize("where", ["docstring", "CLAUDE.md"])
+    def test_no_account_promises_more_than_the_environment(self, where):
+        text = self._account(where).lower()
+        found = [claim for claim in self._OVERCLAIMS if claim in text]
+        assert not found, f"node_env's {where} claims {found}"
+
+
 class TestRunMergeTracker:
     def test_returns_false_when_script_missing(self, tmp_path, capsys):
         # Not clean — and said, since --evaluate-batch now fails the run on it
@@ -797,6 +863,26 @@ class TestRunMergeTracker:
         mock_run = mocker.patch("pipeline._batch_common.subprocess.run")
         mock_run.return_value = mocker.MagicMock(returncode=0)
         assert run_merge_tracker(career_ops) is True
+
+    def test_node_is_handed_no_credentials(self, tmp_path, mocker, monkeypatch):
+        """career-ops' npm dependencies are unpinned and run inside the merge,
+        so the gh token and the provider keys this process holds stay here."""
+        career_ops = tmp_path / "career-ops"
+        career_ops.mkdir()
+        (career_ops / "merge-tracker.mjs").write_text(_CURRENT_MERGE_TRACKER, encoding="utf-8")
+        monkeypatch.setenv("GH_TOKEN", "gho_secret")
+        monkeypatch.setenv("GEMINI_API_KEY", "gem-secret")
+        monkeypatch.setenv("UI_PASSWORD", "hunter2")
+        monkeypatch.setenv("NODE_OPTIONS", "--max-old-space-size=512")
+        mock_run = mocker.patch("pipeline._batch_common.subprocess.run")
+        mock_run.return_value = mocker.MagicMock(returncode=0)
+        run_merge_tracker(career_ops)
+        (cmd, *_), kwargs = mock_run.call_args
+        assert cmd == ["node", "merge-tracker.mjs"]
+        env = kwargs["env"]
+        assert not {"GH_TOKEN", "GEMINI_API_KEY", "UI_PASSWORD"} & set(env)
+        assert env["NODE_OPTIONS"] == "--max-old-space-size=512"
+        assert env["PATH"] == os.environ["PATH"]
 
     def test_refusal_reasons_are_read_off_stderr(self, tmp_path, mocker, capsys):
         """merge-tracker refuses a row with console.warn — stderr. Reading only
@@ -4721,8 +4807,6 @@ class TestNoUnredactedProfileReads:
     ALLOWED = {
         'text = _read(local / "config" / "profile.yml")':
             "_candidate_slug regexes out a name for a filename",
-        'if not read_text(co / "cv.md") and not read_text(co / "config" / "profile.yml"):':
-            "existence check for the onboarding gate",
         '"profile": _load_yaml_or_empty(co / "config" / "profile.yml"),':
             "render_profile_md's own sources; it no longer writes the EEO fields",
         "if master := read_profile_master(base / HANDOFF_PROFILE):":
@@ -5403,6 +5487,76 @@ class TestScrubEveryCheckout:
         path = write_profile_yml(_batch_common.REPO_CAREER_OPS)
         assert _batch_common.scrub_profile_yml_files(None) == 1
         assert path.read_text(encoding="utf-8") == PROFILE_KEPT
+
+
+class TestPackAccountOfProfileMd:
+    """What README and CLAUDE.md say `hosted pack` does with a PROFILE.md that
+    still holds self-ID answers, held to what it does. render_profile_md seeded
+    them into Standing answers from #90 until #175, and nothing removes them
+    from that file on disk, since it is redacted on every prompt read instead
+    (`redact_profile_master`, the repo's own reading of self-ID in it). pack
+    scrubs profile.yml and filters the wizard's sidecar but copies PROFILE.md
+    byte for byte, and the first account of that said in both places that the
+    answers never travel. If pack starts redacting it, the caveat goes from
+    both accounts and this test says so."""
+
+    OLD_SEED = ("# Jane Doe\n\n## Standing answers\n\n"
+                "- **Work authorization:** US citizen\n"
+                "- **Gender:** Female\n"
+                "- **Race / ethnicity:** Asian\n"
+                "- **Veteran status:** Not a veteran\n"
+                "- **Disability status:** No\n")
+    # What the accounts must not say while PROFILE.md travels as it is.
+    _OVERCLAIMS = ("search.local.yml or self-id answers",
+                   "the self-identification answers never travel")
+    _CAVEAT = "travels as it is"
+
+    @staticmethod
+    def _account(where: str) -> str:
+        root = Path(__file__).resolve().parent.parent
+        lines = (root / where).read_text(encoding="utf-8").splitlines()
+        if where == "CLAUDE.md":
+            [text] = [line for line in lines if line.startswith("| `pipeline/hosted.py`")]
+        else:
+            # From the pack command to the next heading: the code block and the
+            # paragraph under it.
+            start = next(i for i, line in enumerate(lines) if "pipeline.hosted pack >" in line)
+            end = next(i for i in range(start, len(lines)) if lines[i].startswith("#"))
+            text = "\n".join(lines[start:end])
+        return " ".join(text.split())
+
+    @pytest.fixture
+    def travels(self, tmp_path, monkeypatch):
+        """Whether pack carries the old seed's answers off the laptop."""
+        import io
+        import tarfile
+        from pipeline import hosted
+        monkeypatch.delenv("HANDOFF_OUT_DIR", raising=False)
+        monkeypatch.delenv("CAREER_OPS_PATH", raising=False)
+        assert _batch_common.redact_profile_master(self.OLD_SEED) != self.OLD_SEED
+        for rel, text in {"career-ops/cv.md": "# Jane Doe\n",
+                          hosted.PROFILE_YML_SEED: "candidate:\n  full_name: Jane Doe\n",
+                          "output/handoff/PROFILE.md": self.OLD_SEED}.items():
+            path = tmp_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        sink = io.BytesIO()
+        assert hosted.pack(tmp_path, stdout=sink) == 0
+        with tarfile.open(fileobj=io.BytesIO(sink.getvalue()), mode="r:gz") as tar:
+            packed = tar.extractfile("output/handoff/PROFILE.md").read().decode("utf-8")
+        return _batch_common.redact_profile_master(packed) != packed
+
+    @pytest.mark.parametrize("where", ["README.md", "CLAUDE.md"])
+    def test_the_account_matches_what_pack_does(self, travels, where):
+        text = self._account(where)
+        if travels:
+            found = [claim for claim in self._OVERCLAIMS if claim in text.lower()]
+            assert not found, f"{where} claims {found}, but pack copies PROFILE.md as it is"
+            assert "PROFILE.md" in text and self._CAVEAT in text, (
+                f"{where} no longer says PROFILE.md {self._CAVEAT}, which pack does")
+        else:
+            assert self._CAVEAT not in text, (
+                f"pack now removes the answers from PROFILE.md: drop the caveat from {where}")
 
 
 class TestGeographyRuleInThePrompt:

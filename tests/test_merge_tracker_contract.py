@@ -181,12 +181,13 @@ def _stage(tmp_path, tracker_text, additions, batch_state=""):
     return career_ops, additions_dir, state
 
 
-def _merge_env(career_ops, state):
-    """The parent environment PLUS merge-tracker's overrides naming a `_stage`d
-    tree, never a hand-built dict: node needs SystemRoot/COMSPEC/TEMP to start
-    at all on Windows, which is this repo's primary platform, and a stripped env
-    would turn a local-only test into a hard failure rather than the skip above."""
-    return {**os.environ,
+def _merge_env(career_ops, state, base=None):
+    """The parent environment (or `base`, the one the code under test chose)
+    PLUS merge-tracker's overrides naming a `_stage`d tree, never a hand-built
+    dict: node needs SystemRoot/COMSPEC/TEMP to start at all on Windows, which
+    is this repo's primary platform, and a stripped env would turn a local-only
+    test into a hard failure rather than the skip above."""
+    return {**(os.environ if base is None else base),
             "CAREER_OPS_TRACKER": str(career_ops / "data" / "applications.md"),
             "CAREER_OPS_ADDITIONS": str(career_ops / "batch" / "tracker-additions"),
             "CAREER_OPS_BATCH_STATE": str(state)}
@@ -214,9 +215,12 @@ def _run_merge_tracker_for_real(career_ops, state):
     (its result, what it printed)."""
     real_run = subprocess.run
 
-    def run(cmd, *args, cwd=None, **kw):
+    # `env` is taken out of what run_merge_tracker passes and laid UNDER the
+    # overrides, so the real script runs in the credential-free environment
+    # production gives it (`node_env`) rather than the test process's own.
+    def run(cmd, *args, cwd=None, env=None, **kw):
         return real_run(cmd, *args, cwd=str(career_ops_dir()), timeout=120,
-                        env=_merge_env(career_ops, state), **kw)
+                        env=_merge_env(career_ops, state, env), **kw)
 
     printed = io.StringIO()
     with pytest.MonkeyPatch.context() as mp, contextlib.redirect_stdout(printed):

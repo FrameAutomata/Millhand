@@ -26,8 +26,11 @@
       # reason is the whole point: the UI imports NONE of the scraping stack.
       # No jobspy, so no numpy==1.26.3, so no python312 pin and no wheel-loader
       # LD_LIBRARY_PATH problem — every dependency it does have is in nixpkgs.
-      # (`tests/test_app_data.py` and the digest's import guard are what keep
-      # that true; a heavy import added to the UI path breaks them first.)
+      # No test holds that claim: the suite's venv carries the whole pipeline,
+      # so a scraping import added to the UI path stays green there and breaks
+      # only here, at startup. What holds it today is the UI deferring its
+      # heavy imports into the routes that use them; tests/test_ui_package_deps.py
+      # holds only that this list matches requirements-ui.txt.
       #
       # It deliberately does NOT wrap run-ui.sh: that script pip-installs into
       # a .venv and is for a developer on a laptop. A service wants an argv it
@@ -54,15 +57,37 @@
       #   UI_ALLOWED_HOSTS  the vhost name the browser will send as Host/Origin;
       #                     unset, the server works out this machine's own
       #                     names, which will not include it
+      #   UI_REMOTE_OWNER   optional: the board owner's GitHub login. A request
+      #                     whose X-Millhand-Login header (the proxy's to set,
+      #                     after sign-in) names it may use the owner routes
+      #                     beyond the LAN three — evaluating a job by link,
+      #                     first. The server refuses to start with it unless
+      #                     UI_LAN is set, or beside UI_TRUST_LOOPBACK_PEER;
+      #                     .env cannot set it.
       #   CAREER_OPS_PATH   optional; defaults to ./career-ops under the cwd
       #
       # Behind a reverse proxy on the SAME host, pass
-      # `--forwarded-allow-ips 127.0.0.1` (uvicorn's default, stated explicitly
-      # because it is load-bearing): the proxy is the TCP peer, so without
-      # X-Forwarded-For being honoured every request looks like loopback and
-      # `server.py`'s loopback-only routes open to anyone who can reach the
-      # proxy. The proxy must send that header — nginx's
-      # `recommendedProxySettings = true` does.
+      # `--forwarded-allow-ips 127.0.0.1` (uvicorn's default, stated
+      # explicitly) and have the proxy send X-Forwarded-For — nginx's
+      # `recommendedProxySettings = true` does — so the server sees each real
+      # client rather than the proxy. Without it every request looks like
+      # loopback, which is why UI_TRUST_LOOPBACK_PEER stays unset above: with
+      # it set, that would open `server.py`'s loopback-only routes to anyone
+      # who can reach the proxy.
+      #
+      # `board` is the same server with what its AI features need on the
+      # machine — evaluating a job by link, a tailored résumé and cover letter,
+      # reading an uploaded résumé — plus `millhand-hosted` to provision and
+      # check a checkout. A homelab takes it as a flake input and runs each
+      # person's board from it, so the list lives here, guarded, rather than in
+      # a copy on the host that drifts from this one. It sits BESIDE `ui`
+      # rather than replacing it: its closure is ~3.3 GB to the ui's ~0.45 GB,
+      # LibreOffice most of it, which a triage-only deployment has no use for.
+      # Same argv and environment variables as above, plus the provider key
+      # the AI features spend (GEMINI_API_KEY, …), from the service or the
+      # checkout's .env.
+      #
+      #   nix run .#board -- --host 127.0.0.1 --port 8801
       packages = forAllSystems (
         pkgs:
         let
@@ -72,7 +97,7 @@
           # pyyaml) was a second statement of `uvicorn[standard]` that froze
           # today's answer and made each look like an independent decision.
           # tests/test_ui_package_deps.py holds this list to that file.
-          py = pkgs.python3.withPackages (
+          uiPythonDeps =
             ps:
             (with ps; [
               fastapi
@@ -80,8 +105,8 @@
               markdown
               python-multipart
             ])
-            ++ ps.uvicorn.optional-dependencies.standard
-          );
+            ++ ps.uvicorn.optional-dependencies.standard;
+          py = pkgs.python3.withPackages uiPythonDeps;
           ui =
             pkgs.writeShellApplication {
               name = "millhand-ui";
@@ -99,9 +124,92 @@
                 exec python -m uvicorn pipeline.app.server:app "$@"
               '';
             };
+
+          # One name per line of requirements-board.txt, ADDED to the ui list
+          # rather than restating it, so a UI dependency reaches the board
+          # with no second edit. Still no scraping stack (a board never
+          # scrapes), which is why pkgs.python3 serves here as it does for
+          # `ui`. pyyaml and python-dotenv also arrive with uvicorn's extra;
+          # they are listed because the board's own code imports them, and an
+          # extra is uvicorn's to change. tests/test_board_package_deps.py
+          # holds this list to that file. urllib3 arrives with requests too; it
+          # is named because pipeline/net_guard.py imports it itself
+          # (requirements-board.txt pins a floor for pip; here it is the pinned
+          # nixpkgs' version, 2.6.3 when this was written).
+          boardPythonDeps =
+            ps: with ps; [
+              requests
+              urllib3
+              pyyaml
+              python-dotenv
+              anthropic
+              google-genai
+              openai
+              python-docx
+              pdfplumber
+              odfpy
+            ];
+          boardPy = pkgs.python3.withPackages (ps: uiPythonDeps ps ++ boardPythonDeps ps);
+
+          # nixpkgs' LibreOffice carries no fonts at run time (its font set is
+          # in its BUILD environment only) and a server has none, while
+          # resume_render asks for Arial and the one-page fit measures the PDF
+          # LibreOffice makes: a substitute with other metrics moves every line
+          # break, and with them the page count. Liberation Sans is metric-
+          # compatible with Arial; Carlito and Caladea are the same for Calibri
+          # and Cambria, the python-docx template's theme fonts, which the base
+          # PDF of a Markdown résumé uses (resume_markdown names no font).
+          #
+          # The alias itself is fontconfig's stock 30-metric-aliases.conf, and
+          # makeFontsConf does not carry it: it drops every <include> of the
+          # stock fonts.conf and adds only `includes`, by default the host's
+          # /etc/fonts/conf.d — which a headless host may not have, and which
+          # would make the fit depend on the host. So include fontconfig's own
+          # conf.d instead.
+          fontsConf = pkgs.makeFontsConf {
+            fontDirectories = [
+              pkgs.liberation_ttf
+              pkgs.carlito
+              pkgs.caladea
+            ];
+            includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
+          };
+
+          # Both programs get the same PATH and environment, so the npm that
+          # `millhand-hosted provision` runs in career-ops (which is why this
+          # must be a nodejs that ships npm) belongs to the node the server
+          # then runs career-ops' merge-tracker.mjs on, after every
+          # evaluation. nodejs_24 is the dev shell's choice, which is where
+          # that npm side is tested. gh and git as for `ui`; soffice renders
+          # the résumé PDF. FONTCONFIG_FILE only when unset, so a host's own
+          # font setup — a real Arial, say — wins.
+          boardProgram =
+            name: argv:
+            pkgs.writeShellApplication {
+              inherit name;
+              runtimeInputs = [
+                boardPy
+                pkgs.gh
+                pkgs.git
+                pkgs.nodejs_24
+                pkgs.libreoffice
+              ];
+              text = ''
+                export FONTCONFIG_FILE="''${FONTCONFIG_FILE:-${fontsConf}}"
+                exec python -m ${argv} "$@"
+              '';
+            };
+          board = pkgs.symlinkJoin {
+            name = "millhand-board";
+            paths = [
+              (boardProgram "millhand-board" "uvicorn pipeline.app.server:app")
+              (boardProgram "millhand-hosted" "pipeline.hosted")
+            ];
+            meta.mainProgram = "millhand-board";
+          };
         in
         {
-          inherit ui;
+          inherit ui board;
           default = ui;
         }
       );
@@ -112,9 +220,10 @@
           # still pins numpy==1.26.3, which publishes no cp313 wheel. Same
           # constraint setup.sh calls out.
           #
-          # Not python312.withPackages: yake and google-genai have no nixpkgs
-          # attribute, so the dependency set cannot be expressed in Nix without
-          # packaging them by hand. requirements.txt stays the source of truth,
+          # Not python312.withPackages: yake has no nixpkgs attribute, so the
+          # dependency set cannot be expressed in Nix without packaging it by
+          # hand. (google-genai, once missing too, is there now; the board
+          # package above uses it.) requirements.txt stays the source of truth,
           # and setup.sh / run.sh / run-ui.sh work verbatim inside this shell.
           packages = with pkgs; [
             python312

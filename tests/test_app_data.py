@@ -719,6 +719,108 @@ class TestRenderReportHtml:
         assert "<h1>" in html.lower()
 
 
+class TestReportHtmlIsInert:
+    """A report is written by a model reading an untrusted posting, and the
+    page inserts the rendered HTML with innerHTML: markup or a script URL
+    copied out of a posting must reach the page as text, or as no URL."""
+
+    NORMAL = (
+        "# Acme — Platform Engineer\n\n"
+        "**Score:** 4.2/5\n\n"
+        "## Requirements Map\n\n"
+        "| Requirement | Evidence |\n"
+        "|---|---|\n"
+        "| Python | 6 years |\n\n"
+        "```yaml\n"
+        "final_decision: Apply\n"
+        "```\n\n"
+        "Posting: [Acme careers](https://acme.example/jobs/1?a=1&b=2) · "
+        "[report](reports/001-acme.md) · <https://acme.example/x> · "
+        "[mail](mailto:jobs@acme.example) · [top](#acme)\n"
+    )
+
+    def _render(self, tmp_path, text):
+        f = tmp_path / "r.md"
+        f.write_text(text, encoding="utf-8")
+        return data.render_report_html(f)
+
+    @pytest.fixture(autouse=True)
+    def _needs_markdown(self):
+        pytest.importorskip("markdown")
+
+    @pytest.mark.parametrize("raw, shown", [
+        ("<script>alert(1)</script>", "&lt;script&gt;alert(1)&lt;/script&gt;"),
+        ("<img src=x onerror=alert(1)>", "&lt;img src=x onerror=alert(1)&gt;"),
+        ("Some <b>bold</b> words.", "Some &lt;b&gt;bold&lt;/b&gt; words."),
+        ("| a |\n|---|\n| <iframe src=x></iframe> |", "&lt;iframe src=x&gt;&lt;/iframe&gt;"),
+    ])
+    def test_raw_html_comes_out_as_text(self, tmp_path, raw, shown):
+        html = self._render(tmp_path, f"# R\n\n{raw}\n")
+        assert shown in html
+        assert not re.search(r"<(script|img|b|iframe)\b", html)
+
+    @pytest.mark.parametrize("link", [
+        "[x](javascript:alert(1))",
+        "[x](JavaScript:alert(1))",
+        "[x]( javascript:alert(1))",
+        # An entity in an attribute reaches the page as one, and the browser
+        # decodes it: these are `javascript:` by the time anything follows them.
+        "[x](&#106;avascript:alert(1))",
+        "[x](javascript&colon;alert(1))",
+        "[x](java&#9;script:alert(1))",
+        "[x](vbscript:msgbox(1))",
+        "[x][r]\n\n[r]: javascript:alert(1)",
+    ])
+    def test_a_script_link_keeps_its_text_and_loses_its_url(self, tmp_path, link):
+        html = self._render(tmp_path, f"# R\n\n{link}\n")
+        assert "<a>x</a>" in html
+        assert "href" not in html
+
+    @pytest.mark.parametrize("image", [
+        "![d](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)",
+        "![d](javascript:alert(1))",
+    ])
+    def test_an_unsafe_image_loses_its_url(self, tmp_path, image):
+        html = self._render(tmp_path, f"# R\n\n{image}\n")
+        assert '<img alt="d"' in html
+        assert "src=" not in html
+
+    def test_a_normal_report_renders_as_before(self, tmp_path):
+        """Byte for byte what plain Python-Markdown with the same extensions
+        made of it before the HTML was made inert: headings, a table, a fenced
+        block, and every link that is http(s), mailto, relative or an anchor."""
+        import markdown
+        before = markdown.markdown(self.NORMAL, extensions=["tables", "fenced_code"])
+        html = self._render(tmp_path, self.NORMAL)
+        assert html == before
+        for href in ('href="https://acme.example/jobs/1?a=1&amp;b=2"',
+                     'href="reports/001-acme.md"', 'href="https://acme.example/x"',
+                     'href="mailto:jobs@acme.example"', 'href="#acme"'):
+            assert href in html
+        assert "<table>" in html and "<pre><code" in html and "<h2>" in html
+
+    def test_an_autolinked_address_keeps_its_mailto(self, tmp_path):
+        # Python-Markdown writes an autolinked address as entities, through a
+        # placeholder for "&" — still mailto: once the browser decodes it.
+        html = self._render(tmp_path, "# R\n\n<jobs@acme.example>\n")
+        assert 'href="&#109;&#97;&#105;&#108;&#116;&#111;&#58;' in html
+
+    def test_renamed_raw_html_processors_fall_back_to_escaped_text(self, tmp_path, monkeypatch):
+        """A release that renamed what this removes must not render the report
+        with its raw HTML live: it falls back to the escaped <pre> block."""
+        import markdown.util
+        real = markdown.util.Registry.deregister
+
+        def deregister(self, name, strict=True):
+            if name == "html_block":
+                raise ValueError(f'No item named "{name}" exists.')
+            return real(self, name, strict)
+
+        monkeypatch.setattr(markdown.util.Registry, "deregister", deregister)
+        html = self._render(tmp_path, "# R\n\n<script>alert(1)</script>\n")
+        assert html == "<pre># R\n\n&lt;script&gt;alert(1)&lt;/script&gt;\n</pre>"
+
+
 class TestEasyApplyTag:
     """parse_applications tags each row easy_apply=True iff its Notes URL is in
     the sibling easy-apply-urls.txt — gates the Indeed SmartApply apply button."""

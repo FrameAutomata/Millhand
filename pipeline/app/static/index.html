@@ -32,6 +32,7 @@
       <button id="update-btn" title="A newer version of the app is available from the template — merge it in and push" hidden>⬆ Update available</button>
     </div>
     <div id="action-msg" class="action-msg" hidden></div>
+    <div id="eval-status" class="eval-status" hidden></div>
     <div id="handoff-panel" class="local-run-panel" hidden>
       <div class="local-run-options">
         <label>Limit / site <input id="handoff-limit" type="number" min="1" placeholder="all" style="width:5em" /></label>
@@ -86,7 +87,6 @@
 
   <main>
     <section id="table-pane">
-      <div id="eval-status" class="eval-status" hidden></div>
       <table id="jobs">
         <thead>
           <tr>
@@ -133,6 +133,8 @@
         <input id="add-job-company" type="text" placeholder="Acme Corp" />
         <label for="add-job-role">Role <span class="field-optional">(optional — LLM extracts from JD if blank)</span></label>
         <input id="add-job-role" type="text" placeholder="Senior Software Engineer" />
+        <label id="add-job-jd-label" for="add-job-jd" hidden>Job description <span id="add-job-jd-required" class="field-required" hidden>*</span> <span id="add-job-jd-note" class="field-optional">(optional — paste it here if the link can't be read)</span></label>
+        <textarea id="add-job-jd" rows="5" hidden placeholder="Paste the job posting's description…"></textarea>
         <div id="add-job-status" class="add-job-status" hidden></div>
         <div class="modal-actions">
           <button type="button" id="add-job-cancel">Cancel</button>

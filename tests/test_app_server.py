@@ -4,12 +4,17 @@ Skips entirely if FastAPI isn't installed (it's an optional UI dependency in
 requirements-ui.txt, not part of the core pipeline deps)."""
 
 import importlib
+import re
 import shutil
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
 
 from pipeline import agent_cli, state_sync
+# Taken before any test stands one in: the Add-Job owner tests replace
+# net_guard.check_url, and one of them wants the real check back.
+from pipeline.net_guard import check_url as REAL_CHECK_URL
 from tests.test_agent_cli import _which
 
 pytest.importorskip("fastapi")
@@ -1701,6 +1706,567 @@ class TestProxiedLoopbackIsNotLocalAdmin:
             assert path in detail
 
 
+# ── Owner mode ──────────────────────────────────────────────────────────────
+
+OWNER_LOGIN = "octo-cat"
+_MUTATING = ("POST", "PUT", "PATCH", "DELETE")
+
+
+def _past_the_gate(c, path, headers=None):
+    """POST a body FastAPI refuses (422) before any route code runs, so a test
+    asking only "did the gate let this through" depends on nothing inside the
+    route — Add-Job's internals are another change's to move."""
+    return c.post(path, content=b"{",
+                  headers={"content-type": "application/json", **(headers or {})})
+
+
+def _mutating_routes(app):
+    """Every (method, path) the app registers for a method the gate judges."""
+    from starlette.routing import Route
+    return sorted((m, r.path) for r in app.routes if isinstance(r, Route)
+                  for m in (r.methods or ()) if m in _MUTATING)
+
+
+def _asgi_request(headers, peer=LAN_PEER, method="POST", path="/api/jobs/add-async"):
+    """A bare Starlette request, for what TestClient cannot send: httpx
+    upper-cases every method and folds nothing, so a lowercase method or two
+    headers of one name need the scope built by hand."""
+    from starlette.requests import Request
+    return Request({
+        "type": "http", "method": method, "path": path, "root_path": "",
+        "query_string": b"", "client": peer,
+        "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers],
+    })
+
+
+@pytest.fixture
+def owner(lan, monkeypatch):
+    """Owner mode over the `lan` fixture. A request arrives the way nginx sends
+    it — the board's password plus X-Millhand-Login — from a LAN address, which
+    is what the peer becomes once uvicorn honours nginx's X-Forwarded-For. No
+    provider is configured and _detect_provider says so, so a request that does
+    get past the gate starts nothing."""
+    server = lan.module
+    monkeypatch.setenv(server.UI_REMOTE_OWNER_ENV, OWNER_LOGIN)
+    monkeypatch.setattr(server, "_detect_provider", lambda *a, **k: None, raising=False)
+
+    class _Owner:
+        module = server
+        auth = dict(lan.auth)
+        header = server.OWNER_LOGIN_HEADER
+
+        def client(self, login=OWNER_LOGIN, peer=LAN_PEER, **kw):
+            headers = dict(self.auth)
+            if login is not None:
+                headers[self.header] = login
+            return TestClient(server.app, client=peer, headers=headers, **kw)
+
+    return _Owner()
+
+
+class TestRemoteOwner:
+    """UI_REMOTE_OWNER: a deployment that signs each person in before the board
+    (nginx + oauth2-proxy) swaps in the board's password and sets
+    X-Millhand-Login itself. The owner's login then reaches exactly the
+    requests in _OWNER_MUTABLE on top of the LAN three; every other way of
+    asking reaches the LAN three and no more. Default-deny is the property
+    under test: a route is the owner's only once it is listed on purpose."""
+
+    def test_the_owner_gets_past_the_gate_to_add_job(self, owner):
+        r = _past_the_gate(owner.client(), "/api/jobs/add-async")
+        assert r.status_code != 403, r.text
+        assert "loopback-only" not in r.text
+
+    def test_the_owner_keeps_the_lan_routes(self, owner):
+        r = owner.client().post("/api/status", json={"num": "1", "status": "Applied"})
+        assert r.status_code == 200, r.text
+
+    def test_every_other_mutating_route_is_refused_to_the_owner(self, owner):
+        server, c = owner.module, owner.client()
+        checked = 0
+        for method, path in _mutating_routes(server.app):
+            if path in server._LAN_MUTABLE or (method, path) in server._OWNER_MUTABLE:
+                continue
+            # A path parameter gets a value, so a route added with one is still
+            # covered rather than skipped.
+            r = c.request(method, re.sub(r"\{[^}]*\}", "1", path), json={})
+            assert r.status_code == 403, f"{method} {path} -> {r.status_code}"
+            # One sentence for a signed-in person: nothing about loopback or
+            # the port, neither of which is true on an owner board.
+            assert r.json()["detail"] == "That isn't available on the hosted board.", path
+            checked += 1
+        assert checked > 15, "the matrix stopped covering anything"
+
+    def test_the_admin_routes_stay_refused(self, owner):
+        """The line _OWNER_MUTABLE draws in this change, stated route by route
+        so widening it is a deliberate act — several of these are meant to
+        open later, each in its own change."""
+        registered = set(_mutating_routes(owner.module.app))
+        c = owner.client()
+        for method, path in [
+            ("POST", "/api/reset"), ("POST", "/api/template/update"),
+            ("POST", "/api/skills/launch"), ("POST", "/api/skills/run"),
+            ("POST", "/api/onboard"), ("POST", "/api/onboard/parse-resume"),
+            ("POST", "/api/onboard/extract-text"), ("POST", "/api/onboard/local-config"),
+            ("POST", "/api/onboard/pick-folder"), ("POST", "/api/agent-cli/register"),
+            ("POST", "/api/run-local"), ("POST", "/api/run-local/cancel"),
+            ("POST", "/api/local-search"), ("DELETE", "/api/local-search"),
+            ("POST", "/api/handoff/build"), ("POST", "/api/jobs/add"),
+            ("POST", "/api/run"), ("POST", "/api/recheck-liveness"),
+        ]:
+            assert (method, path) in registered, f"{method} {path} is not a route — vacuous"
+            assert c.request(method, path, json={}).status_code == 403, f"{method} {path}"
+
+    @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE", "OPTIONS"])
+    def test_only_the_listed_method_is_the_owners(self, owner, method):
+        assert owner.client().request(method, "/api/jobs/add-async").status_code == 403
+
+    @pytest.mark.parametrize("method", ["post", "Post"])
+    def test_a_method_in_another_case_is_not_the_owners(self, owner, method):
+        """The router compares a method as sent, so the gate does too: an
+        upper-casing gate would judge a request the router then dispatches as
+        something else."""
+        server = owner.module
+        req = _asgi_request([*owner.auth.items(), (owner.header, OWNER_LOGIN)])
+        assert server._caller_may(req, "POST", "/api/jobs/add-async")     # the control
+        assert not server._caller_may(req, method, "/api/jobs/add-async")
+
+    @pytest.mark.parametrize("login", [None, "", "   ", "someone-else", "octo-cat-2",
+                                       "octo", "octo-cat, octo-cat"])
+    def test_any_other_login_is_refused(self, owner, login):
+        r = _past_the_gate(owner.client(login=login), "/api/jobs/add-async")
+        assert r.status_code == 403
+        assert r.json()["detail"] == ("Only this board's owner can do that, and this "
+                                      "sign-in isn't theirs. If it should be, ask whoever "
+                                      "runs this server.")
+
+    def test_two_login_headers_are_refused(self, owner):
+        """The proxy sets its own over the client's, so two means something
+        between them did not, and neither can be trusted to be the proxy's."""
+        server = owner.module
+        both = _asgi_request([*owner.auth.items(), (owner.header, OWNER_LOGIN),
+                              (owner.header, OWNER_LOGIN)])
+        assert not server._is_remote_owner(both)
+
+    @pytest.mark.parametrize("login", ["OCTO-CAT", "Octo-Cat", "  octo-cat  "])
+    def test_case_and_surrounding_space_do_not_matter(self, owner, login):
+        """GitHub logins are case-insensitive, and the registry may hold one in
+        another case than the proxy sends."""
+        assert _past_the_gate(owner.client(login=login), "/api/jobs/add-async").status_code != 403
+
+    def test_the_configured_login_matches_in_any_case(self, owner, monkeypatch):
+        monkeypatch.setenv(owner.module.UI_REMOTE_OWNER_ENV, "Octo-Cat")
+        assert _past_the_gate(owner.client(), "/api/jobs/add-async").status_code != 403
+
+    def test_the_password_still_comes_first(self, owner):
+        c = TestClient(owner.module.app, client=LAN_PEER,
+                       headers={**_basic("not-the-password"), owner.header: OWNER_LOGIN})
+        assert _past_the_gate(c, "/api/jobs/add-async").status_code == 401
+
+    def test_without_owner_mode_the_header_grants_nothing(self, lan):
+        c = TestClient(lan.module.app, client=LAN_PEER,
+                       headers={**lan.auth, lan.module.OWNER_LOGIN_HEADER: OWNER_LOGIN})
+        r = _past_the_gate(c, "/api/jobs/add-async")
+        assert r.status_code == 403
+        detail = r.json()["detail"]
+        # Nothing about a hosted board on a board that is not one.
+        assert "loopback-only" in detail and "hosted" not in detail and "owner" not in detail
+
+    def test_a_proxied_loopback_peer_is_the_owner_and_not_the_admin(self, owner):
+        """Without --forwarded-allow-ips nginx stays the TCP peer. The owner's
+        login still counts, and loopback trust — refused at startup beside the
+        owner — grants nothing."""
+        c = owner.client(peer=LOOPBACK_PEER)
+        fwd = {"x-forwarded-for": "100.64.1.5"}
+        assert _past_the_gate(c, "/api/jobs/add-async", headers=fwd).status_code != 403
+        assert c.post("/api/reset", json={}, headers=fwd).status_code == 403
+        assert c.post("/api/reset", json={}).status_code == 403
+
+    @pytest.mark.parametrize("path", [
+        "/api/reset/", "/API/RESET", "//api/reset", "/api/reset%2F",
+        "/api/jobs/add-async/", "/api/jobs//add-async", "/API/jobs/add-async",
+        "/api/jobs/add-async/../../reset", "/api/jobs/add-async;/../../reset",
+        "/api/jobs/add-async%2F..%2F..%2Freset",
+    ])
+    def test_another_spelling_is_refused(self, owner, path):
+        """Every spelling but the exact one is refused. That is never a way in:
+        the gate compares the path the router dispatches on, so a spelling the
+        gate refuses is not one the router would have run as the owner route."""
+        assert _past_the_gate(owner.client(), path).status_code == 403, path
+
+    def test_a_spelling_the_router_decodes_to_the_owner_route_is_that_route(self, owner):
+        """The other half of the same rule: the gate sees the decoded path the
+        router matches, so the two cannot disagree in either direction."""
+        assert _past_the_gate(owner.client(), "/api/jobs/add%2Dasync").status_code != 403
+
+    def test_the_gate_judges_the_route_path_under_a_root_path(self, owner):
+        """Behind a proxy that mounts the board under a prefix (uvicorn
+        --root-path), scope["path"] keeps the prefix and the router strips it.
+        The gate judges the stripped path, the route that will actually run."""
+        c = owner.client(root_path="/board")
+        assert _past_the_gate(c, "/board/api/jobs/add-async").status_code != 403
+        assert c.post("/board/api/reset", json={}).status_code == 403
+        assert c.post("/api/reset", json={}).status_code == 403
+
+
+class TestRemoteOwnerStartupRefusal:
+    """Each refusal is a deployment mistake that would otherwise run with
+    rights nobody meant to grant, or refuse the owner every request with no
+    hint why. Refusing at import puts the reason in the unit's journal."""
+
+    @staticmethod
+    def _env(server, case):
+        lan = {server.UI_LAN_ENV: "1", server.UI_PASSWORD_ENV: "x",
+               server.UI_ALLOWED_HOSTS_ENV: "testserver"}
+        return {
+            "no-lan": {server.UI_REMOTE_OWNER_ENV: OWNER_LOGIN},
+            "with-loopback-trust": {**lan, server.UI_TRUST_LOOPBACK_PEER_ENV: "1",
+                                    server.UI_REMOTE_OWNER_ENV: OWNER_LOGIN},
+            "not-a-login": {**lan, server.UI_REMOTE_OWNER_ENV: "octo_cat"},
+            "valid": {**lan, server.UI_REMOTE_OWNER_ENV: OWNER_LOGIN},
+        }[case]
+
+    @staticmethod
+    def _reload_clean(server, monkeypatch, env):
+        # Empty rather than deleted, for load_dotenv's sake (see
+        # TestLanStartupRefusal), and reloaded so the module is whole for
+        # whatever runs next.
+        for name in env:
+            monkeypatch.setenv(name, "")
+        importlib.reload(server)
+
+    @pytest.mark.parametrize("case, needle", [
+        ("no-lan", "UI_LAN"),
+        ("with-loopback-trust", "UI_TRUST_LOOPBACK_PEER"),
+        ("not-a-login", "not a GitHub login"),
+    ])
+    def test_import_refuses(self, monkeypatch, case, needle):
+        from pipeline.app import server
+        env = self._env(server, case)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        try:
+            with pytest.raises(SystemExit) as e:
+                importlib.reload(server)
+            assert needle in str(e.value)
+        finally:
+            self._reload_clean(server, monkeypatch, env)
+
+    def test_a_valid_owner_starts_and_says_what_it_opens(self, monkeypatch, capsys):
+        from pipeline.app import server
+        env = self._env(server, "valid")
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        try:
+            importlib.reload(server)
+            out = capsys.readouterr().out
+            assert OWNER_LOGIN in out and "POST /api/jobs/add-async" in out
+        finally:
+            self._reload_clean(server, monkeypatch, env)
+
+    @pytest.mark.parametrize("login", ["a", "A1", "octo-cat", "x-y-z", "a" * 39,
+                                       "  octo-cat  "])
+    def test_a_github_login_is_accepted(self, login):
+        from pipeline.app import server
+        env = {server.UI_LAN_ENV: "1", server.UI_PASSWORD_ENV: "x",
+               server.UI_REMOTE_OWNER_ENV: login}
+        assert server._remote_owner_refusal(env) is None
+
+    @pytest.mark.parametrize("login", ["-octo", "octo-", "-", "octo_cat", "octo cat",
+                                       "octo.cat", "octo@cat", "a" * 40, "ö"])
+    def test_anything_else_is_refused(self, login):
+        from pipeline.app import server
+        env = {server.UI_LAN_ENV: "1", server.UI_PASSWORD_ENV: "x",
+               server.UI_REMOTE_OWNER_ENV: login}
+        assert "not a GitHub login" in (server._remote_owner_refusal(env) or "")
+
+    def test_an_empty_owner_is_no_owner(self):
+        """What conftest sets, and what an unset unit means: off, not refused."""
+        from pipeline.app import server
+        assert server._remote_owner_refusal({server.UI_REMOTE_OWNER_ENV: "  "}) is None
+
+
+class TestRemoteOwnerEnv:
+    """UI_REMOTE_OWNER belongs to the deployment that signs people in, never to
+    .env, which is the person's own file and which the Setup wizard writes."""
+
+    def test_the_conftest_fallback_matches_the_constants(self):
+        """The same pin TestLanEnvExampleMirror makes for the LAN names."""
+        from tests import conftest
+        from pipeline.app import server
+        assert conftest.DEPLOYMENT_ENV_FALLBACK == tuple(server.DEPLOYMENT_ENV_VARS)
+
+    def test_deployment_names_are_not_a_persons(self):
+        """LAN_ENV_VARS is what .env.example documents for a person to set."""
+        from pipeline.app import server
+        assert server.UI_REMOTE_OWNER_ENV in server.DEPLOYMENT_ENV_VARS
+        assert server.UI_TRUST_LOOPBACK_PEER_ENV in server.DEPLOYMENT_ENV_VARS
+        assert not set(server.DEPLOYMENT_ENV_VARS) & set(server.LAN_ENV_VARS)
+        assert server.UI_REMOTE_OWNER_ENV in server._NOT_FROM_DOTENV
+
+    def test_a_name_only_dotenv_can_have_set_is_removed(self):
+        from pipeline.app import server
+        env = {server.UI_REMOTE_OWNER_ENV: OWNER_LOGIN, "OTHER": "kept"}
+        assert server._undo_dotenv(frozenset(), env) == [server.UI_REMOTE_OWNER_ENV]
+        assert env == {"OTHER": "kept"}
+
+    def test_a_name_the_environment_already_had_is_kept(self):
+        from pipeline.app import server
+        env = {server.UI_REMOTE_OWNER_ENV: OWNER_LOGIN}
+        assert server._undo_dotenv(frozenset({server.UI_REMOTE_OWNER_ENV}), env) == []
+        assert env == {server.UI_REMOTE_OWNER_ENV: OWNER_LOGIN}
+
+    def test_nothing_added_is_nothing_removed(self):
+        from pipeline.app import server
+        env = {}
+        assert server._undo_dotenv(frozenset(), env) == [] and env == {}
+
+    def test_a_dotenv_owner_never_reaches_the_process(self, monkeypatch, capsys):
+        """The import-time wiring, without touching the developer's real .env:
+        a stand-in load_dotenv plays a .env that names an owner."""
+        import os
+        import dotenv
+        from pipeline.app import server
+        real = dotenv.load_dotenv
+
+        def dotenv_naming_an_owner(*args, **kwargs):
+            os.environ[server.UI_REMOTE_OWNER_ENV] = OWNER_LOGIN
+            return True
+
+        monkeypatch.delenv(server.UI_REMOTE_OWNER_ENV, raising=False)
+        monkeypatch.setattr(dotenv, "load_dotenv", dotenv_naming_an_owner)
+        try:
+            importlib.reload(server)      # without the undo: SystemExit (no UI_LAN)
+            assert server.UI_REMOTE_OWNER_ENV not in os.environ
+            assert f"Ignored {server.UI_REMOTE_OWNER_ENV} from .env" in capsys.readouterr().out
+        finally:
+            monkeypatch.setattr(dotenv, "load_dotenv", real)
+            monkeypatch.setenv(server.UI_REMOTE_OWNER_ENV, "")
+            importlib.reload(server)
+
+
+class TestCapabilitiesMode:
+    """/api/capabilities' `mode` tells the page which controls this caller
+    cannot use. `hide` is derived from the gate's own predicate, so the page
+    cannot offer what the gate refuses: a local page and the admin hide
+    nothing, a LAN viewer keeps Push and Refresh, and the owner adds Add-Job."""
+
+    @staticmethod
+    def _mode(c):
+        r = c.get("/api/capabilities")
+        assert r.status_code == 200, r.text
+        return r.json()["mode"]
+
+    def test_a_local_page_hides_nothing(self, client):
+        assert self._mode(client) == {"kind": "local", "hide": []}
+
+    def test_the_admin_hides_nothing(self, lan, monkeypatch):
+        monkeypatch.setenv(lan.module.UI_TRUST_LOOPBACK_PEER_ENV, "1")
+        assert self._mode(lan.peer(LOOPBACK_PEER)) == {"kind": "admin", "hide": []}
+
+    def test_a_lan_viewer_keeps_push_and_refresh(self, lan):
+        mode = self._mode(lan.peer(LAN_PEER))
+        assert mode["kind"] == "lan"
+        assert set(mode["hide"]) == set(lan.module._CONTROL_ROUTES) - {"push-btn", "refresh-btn"}
+
+    def test_the_owner_also_keeps_add_job(self, owner):
+        mode = self._mode(owner.client())
+        assert mode["kind"] == "owner"
+        assert set(mode["hide"]) == (set(owner.module._CONTROL_ROUTES)
+                                     - {"add-job-btn", "push-btn", "refresh-btn"})
+
+    def test_another_sign_in_on_an_owner_board_is_a_viewer(self, owner):
+        mode = self._mode(owner.client(login="someone-else"))
+        assert mode["kind"] == "lan" and "add-job-btn" in mode["hide"]
+
+    def test_every_hidden_control_is_one_the_gate_refuses(self, lan, owner):
+        server = owner.module
+        for c in (lan.peer(LAN_PEER), owner.client()):
+            for cid in self._mode(c)["hide"]:
+                method, path = server._CONTROL_ROUTES[cid]
+                assert c.request(method, path, json={}).status_code == 403, cid
+
+
+class TestGateTables:
+    """The tables the gate and the page read must name real things: a typo is
+    a control nobody can hide, or an owner route that silently stays shut.
+    That every control is an element on the page is
+    tests/test_app_static_mode.py's to hold."""
+
+    @staticmethod
+    def _registered(server):
+        from starlette.routing import Route
+        return {(m, r.path) for r in server.app.routes if isinstance(r, Route)
+                for m in (r.methods or ())}
+
+    def test_every_listed_request_is_a_registered_fixed_path_route(self, client):
+        from pipeline.app import server
+        registered = self._registered(server)
+        for method, path in [*server._CONTROL_ROUTES.values(), *server._OWNER_MUTABLE]:
+            assert "{" not in path, f"{method} {path}: the gate compares exact paths"
+            assert (method, path) in registered, f"{method} {path} is not a route"
+
+    def test_owner_routes_are_posts(self):
+        """Ids ride in the body; polling and downloads are GETs, which the gate
+        never peer-gates, so nothing but a POST belongs in the owner's set."""
+        from pipeline.app import server
+        assert {m for m, _ in server._OWNER_MUTABLE} == {"POST"}
+
+    def test_no_route_takes_a_read_method_and_a_mutating_one(self, client):
+        """The gate never peer-gates GET or HEAD, which is sound only while
+        neither reaches a handler that changes state."""
+        from starlette.routing import Route
+        from pipeline.app import server
+        for r in server.app.routes:
+            if isinstance(r, Route):
+                methods = set(r.methods or ())
+                assert not (methods & server._SAFE_METHODS and methods - server._SAFE_METHODS), r.path
+
+
+class _InlineScriptFinder(HTMLParser):
+    """Collects what the Content-Security-Policy would block: a <script>
+    without src, an on*= handler, a javascript: URL."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "script" and not attrs.get("src"):
+            self.found.append(f"<script> at line {self.getpos()[0]} has no src")
+        for name, value in attrs.items():
+            if name.startswith("on"):
+                self.found.append(f"{name}= on <{tag}> at line {self.getpos()[0]}")
+            if (value or "").strip().lower().startswith("javascript:"):
+                self.found.append(f"javascript: URL on <{tag}> at line {self.getpos()[0]}")
+
+
+class TestSecurityHeaders:
+    """Reports are model-written from untrusted postings and inserted with
+    innerHTML, so the page runs no script that is not a file of its own. Every
+    response carries the policy — the gate's own refusals included, which is
+    why the middleware is defined after the guard."""
+
+    @staticmethod
+    def _assert_headers(r):
+        from pipeline.app import server
+        for name, value in server._SECURITY_HEADERS.items():
+            assert r.headers.get(name) == value, (r.status_code, name)
+
+    def test_the_policy_allows_no_inline_script(self):
+        from pipeline.app import server
+        policy = dict(d.strip().split(" ", 1)
+                      for d in server._SECURITY_HEADERS["Content-Security-Policy"].split(";"))
+        assert policy["script-src"] == "'self'"
+        assert policy["object-src"] == "'none'"
+        assert policy["frame-ancestors"] == "'none'"
+        assert server._SECURITY_HEADERS["X-Content-Type-Options"] == "nosniff"
+
+    def test_a_normal_response(self, client):
+        r = client.get("/api/health")
+        assert r.status_code == 200
+        self._assert_headers(r)
+
+    def test_the_page_itself(self, client):
+        r = client.get("/")
+        assert r.status_code == 200 and "<html" in r.text.lower()
+        self._assert_headers(r)
+
+    def test_a_404(self, client):
+        r = client.get("/api/reports/999")
+        assert r.status_code == 404
+        self._assert_headers(r)
+
+    def test_the_localhost_guards_403(self, client):
+        r = client.post("/api/status", json={"num": "1", "status": "Applied"},
+                        headers={"Origin": "http://evil.example"})
+        assert r.status_code == 403
+        self._assert_headers(r)
+
+    def test_the_lan_guards_401(self, lan):
+        r = TestClient(lan.module.app, client=LAN_PEER).get("/api/jobs")
+        assert r.status_code == 401
+        self._assert_headers(r)
+
+    def test_the_lan_guards_403(self, lan):
+        r = lan.peer(LAN_PEER).post("/api/reset", json={})
+        assert r.status_code == 403
+        self._assert_headers(r)
+
+    def test_a_500_from_a_route_that_raises(self, client, monkeypatch):
+        """Starlette sends an uncaught exception's 500 from outside every app
+        middleware, so the header middleware never sees it."""
+        from pipeline.app import data, server
+
+        def explode(*a, **k):
+            raise RuntimeError("tracker exploded")
+        monkeypatch.setattr(data, "load_jobs", explode)
+        r = TestClient(server.app, raise_server_exceptions=False).get("/api/jobs")
+        assert r.status_code == 500
+        assert r.text == "Internal Server Error"     # nothing of the exception's own
+        self._assert_headers(r)
+
+    def test_the_pages_own_files_keep_the_type_nosniff_needs(self, client, monkeypatch):
+        """A registry that maps .js to text/plain (some Windows machines do)
+        would have the browser refuse app.js under nosniff; the server pins
+        the two types its page loads, whatever the platform's table says."""
+        import mimetypes
+        from pipeline.app import server
+        mimetypes.add_type("text/plain", ".js")       # what such a registry says
+        mimetypes.add_type("text/plain", ".css")
+        try:
+            importlib.reload(server)
+            c = TestClient(server.app)
+            assert c.get("/app.js").headers["content-type"].startswith("text/javascript")
+            assert c.get("/styles.css").headers["content-type"].startswith("text/css")
+        finally:
+            importlib.reload(server)
+
+    def test_the_pages_carry_no_inline_script(self):
+        from pipeline.app import server
+        pages = sorted(server.STATIC_DIR.glob("*.html"))
+        assert pages, "no pages scanned"
+        for page in pages:
+            finder = _InlineScriptFinder()
+            finder.feed(page.read_text(encoding="utf-8"))
+            assert not finder.found, f"{page.name}: {finder.found}"
+
+    def test_the_scripts_build_no_inline_script(self):
+        """The HTML app.js and onboard.js build from strings: no <script>, no
+        on*= attribute inside a tag, no javascript: URL. A text check, since
+        there is no JS harness; event handlers belong in addEventListener."""
+        from pipeline.app import server
+        scripts = sorted(server.STATIC_DIR.glob("*.js"))
+        assert scripts, "no scripts scanned"
+        handler_in_a_tag = re.compile(r"<[a-zA-Z][\w-]*\b[^<>]*?\son[a-z]+\s*=")
+        for script in scripts:
+            text = script.read_text(encoding="utf-8")
+            assert "<script" not in text.lower(), script.name
+            assert "javascript:" not in text.lower(), script.name
+            m = handler_in_a_tag.search(text)
+            assert not m, f"{script.name}: {m.group(0)!r}"
+
+
+def _ready_to_evaluate(server, monkeypatch, *, hosted=False):
+    """Make features.report say Add-Job can run: a provider key whose SDK is
+    there, and a CV on disk; hosted, also node, merge-tracker.mjs and
+    career-ops' node_modules. Nothing real is called — the provider caller,
+    the fetch and the merge are each test's own stand-ins."""
+    from pipeline import batch_evaluate
+    from pipeline.app import features
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda provider: None)
+    co = server._career_ops_local()
+    (co / "cv.md").write_text("# Pat Doe\n\nAnalyst.", encoding="utf-8")
+    if hosted:
+        (co / "merge-tracker.mjs").write_text("// stand-in", encoding="utf-8")
+        (co / "node_modules").mkdir(exist_ok=True)
+        monkeypatch.setattr(features.shutil, "which",
+                            lambda name, *a, **k: "/usr/bin/node" if name == "node" else None)
+    return co
+
+
 class TestAddJobIncompleteEvaluation:
     """#204: an answer that is not a whole evaluation is a failure on both
     Add-Job routes, and writes nothing. It used to come back as
@@ -1714,9 +2280,12 @@ class TestAddJobIncompleteEvaluation:
     @pytest.fixture
     def evaluating(self, client, monkeypatch):
         from pipeline.app import server
+        # The pre-flight now reads readiness from features before anything is
+        # spent, so the provider key and the CV have to be really there.
+        _ready_to_evaluate(server, monkeypatch)
         monkeypatch.setattr(server, "_detect_provider", lambda: "anthropic")
-        monkeypatch.setattr(server, "_fetch_jd", lambda url, timeout=20: "JD text")
-        monkeypatch.setattr(server, "_load_eval_system_prompt", lambda: "SYSTEM")
+        monkeypatch.setattr(server, "_fetch_jd", lambda url, **kw: "JD text")
+        monkeypatch.setattr(server, "_load_eval_system_prompt", lambda **kw: "SYSTEM")
         monkeypatch.setattr(server, "_build_caller", lambda provider, model: None)
         monkeypatch.setattr(server, "_call_with_retry", lambda caller, system, user: self.TAGLESS)
         merges = []
@@ -1744,6 +2313,776 @@ class TestAddJobIncompleteEvaluation:
         assert written() == (["001-acme.md"], [])
         assert merges == []
 
+
+ADD_JOB_ANSWER = ("<evaluation><report># Globex — Dev\n\nA fair match.</report>"
+                  "<tracker_tsv>2\t2026-12-05\tGlobex\tDev\tEvaluated\t4.0/5\t\t"
+                  "[002](reports/002-globex-2026-12-05.md)\t</tracker_tsv>"
+                  '<summary>{"score": 4.0, "company": "Globex", "role": "Dev"}</summary>'
+                  "</evaluation>")
+# A page with an apply control and a description long enough to be one.
+READABLE_PAGE = ("<html><body><div id=\"jobDescriptionText\">"
+                 + "Analyse claims data and report on trends. " * 20
+                 + "</div><button>Apply now</button></body></html>")
+# One LinkedIn job, linked as a job-alert email links it and as a search page's
+# address bar carries it, and the guest endpoint both are read through.
+LINKEDIN_ALERT_LINK = ("https://www.linkedin.com/comm/jobs/view/4419521927/"
+                       "?trackingId=abc%3D%3D&refId=xyz&midToken=AQ")
+LINKEDIN_SEARCH_LINK = ("https://www.linkedin.com/jobs/search/?currentJobId=4419521927"
+                        "&keywords=registered%20nurse&location=Dallas")
+LINKEDIN_GUEST_URL = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/4419521927"
+# A company's job board, which is where an error redirect from a closed posting
+# lands: well past the floor, and none of it the posting's description.
+LISTING_PAGE = ("<html><body><h1>Careers at Acme</h1>"
+                + "".join(f"<a href=\"/jobs/{i}\">Role number {i} — Dallas, TX</a> "
+                          for i in range(30))
+                + "</body></html>")
+# A paste long enough to be a description (a hosted owner's floor is the fetch's).
+PASTED_JD = "Pasted: coordinate patient intake and registration for the clinic. " * 6
+# ADD_JOB_ANSWER's row as merge-tracker would land it.
+ADD_JOB_ROW = ("| 2 | 2026-12-05 | Globex | Dev | 4.0/5 | Evaluated | ❌ "
+               "| [002](reports/002-globex-2026-12-05.md) | |\n")
+
+
+def _put_on_board(co, url):
+    """Give the client fixture's one row (#001, Acme — Eng) `url` as its
+    posting, in Notes, where data.extract_url reads it."""
+    apps = co / "data" / "applications.md"
+    apps.write_text(apps.read_text(encoding="utf-8").replace(
+        "| APPLY |", f"| APPLY — {url} |"), encoding="utf-8")
+
+
+def _wait_for_add_job(c, job_id, timeout=10.0):
+    """Poll a background Add-Job to its end, as the page does."""
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r = c.get(f"/api/jobs/add-status/{job_id}")
+        assert r.status_code == 200, r.text
+        if r.json()["status"] != "pending":
+            return r.json()
+        time.sleep(0.01)
+    raise AssertionError(f"Add-Job {job_id} never finished")
+
+
+@pytest.fixture
+def adding(client, monkeypatch):
+    """A local copy ready to evaluate, with the posting fetch, the provider
+    call and the merge stood in. `h.fetch` is what the fetch returns (or an
+    exception it raises), `h.answer` what the model answers (or raises),
+    `h.merged` what the merge reports; every fetch and call is recorded.
+    A test waits for every evaluation it starts (`h.run`): a worker that
+    outlived the test would meet the real fetch and provider."""
+    import threading
+    from types import SimpleNamespace
+    from pipeline.app import server
+    co = _ready_to_evaluate(server, monkeypatch)
+    h = SimpleNamespace(server=server, co=co, client=client, fetches=[], calls=[],
+                        fetch=("active", "apply control visible", READABLE_PAGE),
+                        answer=ADD_JOB_ANSWER, merged=True, gate=None)
+
+    def fetch(url, timeout=8, *, public_only=False):
+        h.fetches.append((url, public_only))
+        if isinstance(h.fetch, BaseException):
+            raise h.fetch
+        return h.fetch
+
+    def call(caller, system, user):
+        h.calls.append(user)
+        if h.gate is not None:
+            assert h.gate.wait(10), "the test never opened the gate"
+        if isinstance(h.answer, BaseException):
+            raise h.answer
+        return h.answer
+
+    monkeypatch.setattr(server, "fetch_and_classify", fetch)
+    monkeypatch.setattr(server, "_build_caller", lambda provider, model: None)
+    monkeypatch.setattr(server, "_call_with_retry", call)
+    monkeypatch.setattr(server, "run_merge_tracker", lambda co: h.merged)
+    monkeypatch.setattr(server.gh, "latest_successful_run", lambda *a, **k: None)
+    h.Event = threading.Event
+
+    def start(c=None, **body):
+        r = (c or client).post("/api/jobs/add-async",
+                               json={"url": "https://jobs.example.com/7", **body})
+        return r
+
+    def run(c=None, **body):
+        r = start(c, **body)
+        assert r.status_code == 200, r.text
+        return _wait_for_add_job(c or client, r.json()["job_id"])
+
+    h.start, h.run = start, run
+    return h
+
+
+class TestAddJobOneAtATime:
+    """Tracker and report numbers are minted with no lock, and a Refresh or a
+    Push replaces the tracker between an evaluation's mint and its merge, so
+    one evaluation runs at a time and none runs beside a sync: each refuses the
+    other with a sentence rather than queueing."""
+
+    def test_a_second_evaluation_while_one_is_in_flight_is_refused(self, adding):
+        adding.gate = adding.Event()
+        first = adding.start()
+        assert first.status_code == 200, first.text
+        try:
+            second = adding.start(url="https://jobs.example.com/8")
+            assert second.status_code == 409
+            assert second.json()["detail"] == ("Another job is still being evaluated — "
+                                               "wait for it to finish.")
+        finally:
+            adding.gate.set()
+        assert _wait_for_add_job(adding.client, first.json()["job_id"])["status"] == "done"
+        assert adding.run(url="https://jobs.example.com/8")["status"] == "done"
+
+    def test_refresh_and_push_are_refused_while_one_is_in_flight(self, adding):
+        adding.gate = adding.Event()
+        first = adding.start()
+        try:
+            for path in ("/api/refresh", "/api/push-status"):
+                r = adding.client.post(path)
+                assert r.status_code == 409, path
+                assert r.json()["detail"] == ("A job is still being evaluated — wait for it "
+                                              "to finish, then try again."), path
+        finally:
+            adding.gate.set()
+        _wait_for_add_job(adding.client, first.json()["job_id"])
+        # Free again: no cloud run to pull (404), nothing pending to push (400).
+        assert adding.client.post("/api/refresh").status_code == 404
+        assert adding.client.post("/api/push-status").status_code == 400
+
+    def test_a_crashed_evaluation_frees_the_board(self, adding, monkeypatch):
+        def explode(provider, model):
+            raise RuntimeError("caller would not build")
+        monkeypatch.setattr(adding.server, "_build_caller", explode)
+        done = adding.run()
+        assert done == {"status": "error", "error": "caller would not build"}
+        assert adding.client.post("/api/refresh").status_code == 404
+        assert adding.run()["status"] == "error"        # accepted, so the slot was free
+
+    def test_an_evaluation_asked_for_during_a_sync_is_refused(self, adding):
+        with adding.server._no_add_job_in_flight():
+            r = adding.start()
+        assert r.status_code == 409
+        assert r.json()["detail"] == ("The board is syncing with the cloud right now — "
+                                      "try again in a minute.")
+        assert adding.calls == [] and adding.server._add_job_tasks == {}
+
+    def test_the_sync_route_takes_the_same_slot(self, adding):
+        adding.server._claim_add_job("someone-else")
+        try:
+            r = adding.client.post("/api/jobs/add", json={"url": "https://jobs.example.com/7"})
+            assert r.status_code == 409
+        finally:
+            adding.server._release_add_job("someone-else")
+        assert adding.calls == []
+
+    def test_a_local_run_is_refused_while_one_is_in_flight(self, adding, monkeypatch):
+        """Both mint report and tracker numbers from disk, and the evaluation
+        in flight has minted its own before its report exists to be counted."""
+        started = []
+        monkeypatch.setattr(adding.server.local_run, "start",
+                            lambda opts: started.append(opts) or {"running": True})
+        adding.server._claim_add_job("someone-else")
+        try:
+            r = adding.client.post("/api/run-local", json={})
+            assert r.status_code == 409
+            assert r.json()["detail"] == ("A job is still being evaluated — wait for it "
+                                          "to finish, then try again.")
+        finally:
+            adding.server._release_add_job("someone-else")
+        assert started == []
+        assert adding.client.post("/api/run-local", json={}).status_code == 200
+        assert len(started) == 1
+
+    def test_a_local_run_started_after_the_preflight_is_seen_by_the_claim(self, adding,
+                                                                          monkeypatch):
+        """The pre-flight asks about a local run before its readiness and
+        duplicate checks, so a run started in that window was missed and both
+        minted numbers from disk; the claim asks again under the slot's lock."""
+        asked = []
+
+        def is_running():
+            asked.append(1)
+            return len(asked) > 1          # not running at the pre-flight, then running
+        monkeypatch.setattr(adding.server.local_run, "is_running", is_running)
+        r = adding.start()
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"].startswith("A local pipeline run is in progress.")
+        assert adding.server._add_job_running is None
+        assert adding.server._add_job_tasks == {} and adding.fetches == []
+
+    def test_an_add_job_claimed_while_a_local_run_starts_is_refused(self, adding,
+                                                                    monkeypatch):
+        """run_local checks the slot and starts the run under the slot's lock,
+        so a claim arriving mid-start waits for it and then sees the run."""
+        import threading
+        from fastapi import HTTPException
+        server = adding.server
+        running, racers, outcome = [], [], {}
+        monkeypatch.setattr(server.local_run, "is_running", lambda: bool(running))
+
+        def claim():
+            try:
+                server._claim_add_job("racer")
+                outcome["claim"] = "claimed"
+            except HTTPException as exc:
+                outcome["claim"] = exc.status_code
+
+        def start(opts):
+            racer = threading.Thread(target=claim)
+            racers.append(racer)
+            racer.start()
+            racer.join(0.3)                # the claim lands while the run is starting
+            running.append(opts)
+            return {"running": True}
+        monkeypatch.setattr(server.local_run, "start", start)
+        try:
+            assert adding.client.post("/api/run-local", json={}).status_code == 200
+            racers[0].join(5)
+        finally:
+            server._release_add_job("racer")
+        assert outcome == {"claim": 409}
+
+
+@pytest.fixture
+def dripping():
+    """A local page that never finishes: it answers at once, then sends one
+    byte every 0.2 s for as long as the test runs, which keeps every read
+    inside requests' per-read timeout. Stopped at teardown, which also ends
+    the fetch thread a deadline abandoned."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    stop = threading.Event()
+
+    class Drip(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            while not stop.is_set():
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                stop.wait(0.2)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}/jobs/7"
+    finally:
+        stop.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+class TestAddJobFetchDeadline:
+    """requests' timeout bounds each read, not the fetch, so a page that sends
+    a byte every few seconds kept the evaluation — and with it the board's one
+    slot, which Refresh and Push wait on — for as long as the far end liked.
+    The fetch now has a deadline of its own."""
+
+    def test_a_page_that_never_finishes_frees_the_board(self, adding, dripping,
+                                                        monkeypatch):
+        import time
+        pytest.importorskip("requests")
+        from pipeline import screen
+        server = adding.server
+        monkeypatch.setattr(server, "fetch_and_classify", screen.fetch_and_classify)
+        monkeypatch.setattr(server, "_JD_FETCH_DEADLINE", 0.5)
+        began = time.monotonic()
+        done = adding.run(url=dripping)
+        assert time.monotonic() - began < 8, "the deadline did not end the fetch"
+        assert done["status"] == "done", done        # locally, evaluated with a note
+        assert "the page took more than 0.5 s to load" in done["result"]["jd_note"]
+        # The page is still dripping, and the board is free.
+        assert adding.client.post("/api/refresh").status_code == 404
+        assert server._add_job_running is None
+
+    def test_a_fetch_inside_the_deadline_is_answered_as_before(self, adding):
+        assert adding.server._fetch_jd("https://jobs.example.com/7", deadline=5) \
+            .startswith("Analyse claims data")
+
+    def test_a_fetch_that_raises_inside_the_deadline_still_says_why(self, adding):
+        adding.fetch = ImportError("No module named 'requests'")
+        with pytest.raises(adding.server._JdUnreadable) as caught:
+            adding.server._fetch_jd("https://jobs.example.com/7", deadline=5)
+        assert caught.value.why == "the requests package isn't installed"
+
+
+class TestAddJobLocal:
+    """A local copy keeps the behaviour it always had: it evaluates whatever
+    the fetch returned and reports a failed merge afterwards. What changed is
+    that each of those is now SAID, and that the pre-flight refuses before the
+    worker starts rather than from inside it."""
+
+    def test_a_readable_page_is_evaluated(self, adding):
+        done = adding.run(company="Globex", role="Dev")
+        assert done["status"] == "done"
+        result = done["result"]
+        assert result["merged"] is True and result["score"] == 4.0
+        assert "merge_note" not in result and "jd_note" not in result
+        assert adding.fetches == [("https://jobs.example.com/7", False)]
+        assert "Analyse claims data" in adding.calls[0]
+
+    def test_a_pasted_description_skips_the_fetch(self, adding):
+        done = adding.run(jd_text="  Pasted: coordinate patient intake.  ")
+        assert done["status"] == "done"
+        assert adding.fetches == []
+        assert "Pasted: coordinate patient intake." in adding.calls[0]
+        assert "jd_note" not in done["result"]
+
+    def test_a_pasted_description_is_capped_where_a_fetched_one_is(self, adding):
+        from pipeline.screen import _MAX_DESCRIPTION_CHARS
+        adding.run(jd_text="x" * (_MAX_DESCRIPTION_CHARS + 500))
+        assert "x" * _MAX_DESCRIPTION_CHARS in adding.calls[0]
+        assert "x" * (_MAX_DESCRIPTION_CHARS + 1) not in adding.calls[0]
+
+    @pytest.mark.parametrize("fetch, why", [
+        (("uncertain", "request error: timed out", ""), "request error: timed out"),
+        (("throttled", "HTTP 429 (rate-limited / sign-in wall)", "<html></html>"), "HTTP 429"),
+        (("expired", "HTTP 404", "<body>gone</body>"), "HTTP 404"),
+        (("active", "apply control visible", "<body>Apply now</body>"), "almost no text"),
+        (ImportError("No module named 'requests'"), "requests package isn't installed"),
+    ], ids=["empty", "throttled", "expired", "too-short", "no-requests"])
+    def test_an_unreadable_page_is_still_evaluated_with_a_note(self, adding, fetch, why):
+        adding.fetch = fetch
+        done = adding.run()
+        assert done["status"] == "done", done
+        assert len(adding.calls) == 1
+        note = done["result"]["jd_note"]
+        assert note.startswith("Couldn't read the job description (") and why in note
+
+    def test_a_closed_posting_read_in_full_says_it_is_closed(self, adding):
+        """A closed LinkedIn posting keeps its whole JD under the banner, so
+        the description WAS read: telling the person it was not, and to pay
+        for the same evaluation again, is wrong twice."""
+        adding.fetch = ("expired", "body: no longer accepting applications", READABLE_PAGE)
+        done = adding.run()
+        assert done["status"] == "done", done
+        assert done["result"]["jd_note"] == ("This posting looks closed (the page says "
+                                             "it's no longer open) — check it's still open "
+                                             "before you apply.")
+        assert "Analyse claims data" in adding.calls[0]
+
+    def test_a_closed_page_with_no_description_never_quotes_the_pattern(self, adding):
+        adding.fetch = ("expired", "body: job(?:(?!job).)*?no longer open",
+                        "<body>gone</body>")
+        note = adding.run()["result"]["jd_note"]
+        assert note.startswith("Couldn't read the job description (the posting looks "
+                               "closed: the page says it's no longer open)"), note
+        assert "body:" not in note and "(?" not in note
+
+    @pytest.mark.parametrize("reason, said", [
+        ("error redirect: https://boards.greenhouse.io/acme?error=true",
+         "the site sends that link to an error page"),
+        ("HTTP 404", "HTTP 404"),
+        (r"listing page: \d+ jobs found", "the link now opens a list of jobs instead"),
+    ], ids=["error-redirect", "http-404", "listing-page"])
+    def test_a_closure_read_off_another_page_says_the_description_was_not_read(
+            self, adding, reason, said):
+        """Only a closure banner sits on the posting's own page. An error
+        redirect lands on the company's job board, a 404 on its error page,
+        and their text — long enough to pass the floor — is never the
+        description, so the score is still one that may be off."""
+        from pipeline.screen import extract_description
+        adding.fetch = ("expired", reason, LISTING_PAGE)
+        assert len(extract_description(LISTING_PAGE)) >= adding.server._MIN_CONTENT_CHARS
+        note = adding.run()["result"]["jd_note"]
+        assert note == (f"Couldn't read the job description (the posting looks closed: "
+                        f"{said}), so the score may be off — paste the description and "
+                        "evaluate again for a better one.")
+
+    def test_an_unclean_merge_says_where_the_role_waits(self, adding):
+        adding.merged = False
+        result = adding.run()["result"]
+        assert result["merged"] is False
+        assert "career-ops/batch/tracker-additions" in result["merge_note"]
+        assert "next merge" in result["merge_note"]
+
+    def test_an_unclean_merge_that_landed_the_role_says_so(self, adding, monkeypatch):
+        """run_merge_tracker's False also covers a merge that landed this role
+        while something older in the queue was refused (#240)."""
+        apps = adding.co / "data" / "applications.md"
+
+        def merge(co):
+            apps.write_text(apps.read_text(encoding="utf-8") + ADD_JOB_ROW, encoding="utf-8")
+            return False
+        monkeypatch.setattr(adding.server, "run_merge_tracker", merge)
+        result = adding.run()["result"]
+        assert result["merged"] is False
+        assert result["merge_note"] == ("It was added, but another addition in "
+                                        "career-ops/batch/tracker-additions could not be "
+                                        "merged — the terminal running the UI says why.")
+
+    def test_the_sync_route_answers_with_merged(self, adding):
+        r = adding.client.post("/api/jobs/add", json={"url": "https://jobs.example.com/7"})
+        assert r.status_code == 200, r.text
+        assert r.json()["ok"] is True and r.json()["merged"] is True
+        assert r.json()["provider"] == "anthropic"
+
+    def test_a_provider_failure_keeps_its_own_text(self, adding):
+        adding.answer = RuntimeError("Error code: 529 overloaded")
+        assert adding.run() == {"status": "error", "error": "Error code: 529 overloaded"}
+        r = adding.client.post("/api/jobs/add", json={"url": "https://jobs.example.com/7"})
+        assert r.status_code == 502
+        assert r.json()["detail"] == "LLM evaluation failed: Error code: 529 overloaded"
+
+    def test_a_missing_profile_is_refused_before_anything_starts(self, adding):
+        (adding.co / "cv.md").unlink()
+        r = adding.start()
+        assert r.status_code == 409
+        assert r.json()["detail"] == ("cv.md and profile.yml not found in career-ops. "
+                                      "Complete the Setup wizard first.")
+        assert adding.server._add_job_tasks == {} and adding.fetches == []
+
+    def test_no_provider_is_refused_with_todays_text(self, adding, monkeypatch):
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+        r = adding.start()
+        assert r.status_code == 503
+        assert r.json()["detail"].startswith("No LLM provider configured. Use ⚙ Setup")
+
+    def test_a_provider_with_no_sdk_is_refused(self, adding, monkeypatch):
+        from pipeline import batch_evaluate
+        monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda p: "anthropic")
+        r = adding.start()
+        assert r.status_code == 503
+        assert "anthropic" in r.json()["detail"] and adding.server._add_job_tasks == {}
+
+    def test_a_merge_that_cannot_run_does_not_refuse_locally(self, adding, monkeypatch):
+        """The client fixture's career-ops has no merge-tracker.mjs and no
+        node_modules: locally that has always been a report afterwards."""
+        from pipeline.app import features
+        monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)
+        assert adding.run()["status"] == "done"
+
+
+class TestAddJobTaskRegistry:
+    def test_finished_tasks_are_bounded(self, client):
+        from pipeline.app import server
+        for i in range(server._ADD_JOB_TASKS_KEPT + 5):
+            server._set_add_job_task(f"t{i}", {"status": "done", "result": {}})
+        assert len(server._add_job_tasks) == server._ADD_JOB_TASKS_KEPT
+        assert client.get("/api/jobs/add-status/t0").status_code == 404
+        last = server._ADD_JOB_TASKS_KEPT + 4
+        assert client.get(f"/api/jobs/add-status/t{last}").status_code == 200
+
+    def test_a_pending_task_is_never_evicted(self, client):
+        from pipeline.app import server
+        server._set_add_job_task("running", {"status": "pending"})
+        for i in range(server._ADD_JOB_TASKS_KEPT + 5):
+            server._set_add_job_task(f"t{i}", {"status": "error", "error": "x"})
+        assert client.get("/api/jobs/add-status/running").json() == {"status": "pending"}
+
+    def test_an_unknown_id_is_404(self, client):
+        assert client.get("/api/jobs/add-status/never-was").status_code == 404
+
+
+class TestAddJobOwner:
+    """A remote owner's Add-Job: the hosted board's own checks, and a sentence
+    for everything the person can see. Nothing is evaluated blind, and nothing
+    is spent on an evaluation that could never reach the board."""
+
+    @pytest.fixture
+    def hosted(self, owner, adding, monkeypatch):
+        server = owner.module
+        _ready_to_evaluate(server, monkeypatch, hosted=True)
+        # The owner fixture says no provider is configured; this board has one.
+        monkeypatch.setattr(server, "_detect_provider", lambda *a, **k: "anthropic")
+        checked = []
+        monkeypatch.setattr(server.net_guard, "check_url", checked.append)
+        adding.checked = checked
+        adding.c = owner.client()
+        return adding
+
+    def test_a_readable_page_is_fetched_through_the_guard(self, hosted):
+        done = hosted.run(hosted.c)
+        assert done["status"] == "done", done
+        assert hosted.checked == ["https://jobs.example.com/7"]
+        assert hosted.fetches == [("https://jobs.example.com/7", True)]
+
+    def test_a_private_address_is_refused_in_the_request(self, hosted, monkeypatch):
+        from pipeline import net_guard
+        # The real check: a literal address resolves without a DNS lookup.
+        monkeypatch.setattr(net_guard, "check_url", REAL_CHECK_URL)
+        r = hosted.start(hosted.c, url="http://192.168.1.5/jobs/1")
+        assert r.status_code == 400
+        assert r.json()["detail"] == net_guard.R_INTERNAL
+        assert hosted.fetches == [] and hosted.calls == []
+
+    @pytest.mark.parametrize("missing", ["node", "checkout", "deps"])
+    def test_a_merge_that_cannot_run_is_refused_before_any_spend(self, hosted, monkeypatch,
+                                                                 missing):
+        from pipeline.app import features
+        if missing == "node":
+            monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)
+        elif missing == "checkout":
+            (hosted.co / "merge-tracker.mjs").unlink()
+        else:
+            (hosted.co / "node_modules").rmdir()
+        r = hosted.start(hosted.c)
+        assert r.status_code == 503
+        detail = r.json()["detail"]
+        assert detail.startswith("This server can't add jobs to your board yet (")
+        assert detail.endswith("Ask whoever runs this server.")
+        assert hosted.fetches == [] and hosted.calls == []
+
+    def test_a_missing_profile_asks_for_the_admin(self, hosted):
+        (hosted.co / "cv.md").unlink()
+        r = hosted.start(hosted.c)
+        assert r.status_code == 409
+        assert r.json()["detail"] == ("Your profile isn't on this server yet. Ask whoever "
+                                      "runs this server to set it up.")
+
+    def test_a_job_already_on_the_board_is_refused(self, hosted):
+        _put_on_board(hosted.co, "https://www.linkedin.com/jobs/view/4419521927/")
+        r = hosted.start(hosted.c, url="https://www.linkedin.com/jobs/view/"
+                                       "data-analyst-at-acme-4419521927?trk=public")
+        assert r.status_code == 409
+        assert r.json()["detail"] == "That job is already on your board (#001, Acme — Eng)."
+        assert hosted.fetches == []
+        other = hosted.run(hosted.c, url="https://www.linkedin.com/jobs/view/4419521928")
+        assert other["status"] == "done", other
+
+    @pytest.mark.parametrize("on_board, asked", [
+        ("https://www.indeed.com/viewjob?jk=abc123def4567890",
+         "https://www.indeed.com/rc/clk?jk=abc123def4567890&from=vj"),
+        ("https://careers.example.com/jobs/42", "https://CAREERS.Example.com/jobs/42/#apply"),
+        ("https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313",
+         "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313"),
+        ("https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313",
+         "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313:~:text=Registered%20Nurse"),
+        ("https://careers.example.com/jobs/42",
+         "https://careers.example.com/jobs/42#:~:text=Registered%20Nurse"),
+        ("https://www.linkedin.com/jobs/view/4419521927/", LINKEDIN_ALERT_LINK),
+        ("https://www.linkedin.com/jobs/view/4419521927/", LINKEDIN_SEARCH_LINK),
+        ("https://www.linkedin.com/jobs/view/4419521927/",
+         "https://www.linkedin.com/jobs/collections/recommended/?currentJobId=4419521927"),
+        (LINKEDIN_ALERT_LINK, "https://www.linkedin.com/jobs/view/4419521927"),
+        ("https://www.indeed.com/viewjob?jk=abc123def4567890",
+         "https://www.indeed.com/jobs?q=nurse&l=Dallas%2C+TX&vjk=abc123def4567890"),
+    ], ids=["indeed-tracking-link", "host-case-slash-anchor", "same-fragment-route",
+            "fragment-route-highlighted", "highlighted", "linkedin-alert-email",
+            "linkedin-search-page", "linkedin-collection", "added-from-an-alert-email",
+            "indeed-search-page"])
+    def test_the_same_posting_spelled_another_way_is_refused(self, hosted, on_board, asked):
+        _put_on_board(hosted.co, on_board)
+        r = hosted.start(hosted.c, url=asked)
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == "That job is already on your board (#001, Acme — Eng)."
+        assert hosted.calls == []
+
+    @pytest.mark.parametrize("on_board, asked", [
+        ("https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1474445_5313",
+         "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25679&siteid=5313"
+         "#jobDetails=1499999_5313"),
+        ("https://jobs.acmestaffing.com/#/jobs/12345", "https://jobs.acmestaffing.com/#/jobs/67890"),
+    ], ids=["brassring", "bullhorn"])
+    def test_two_jobs_a_fragment_routed_site_tells_apart_are_not_one(self, hosted,
+                                                                     on_board, asked):
+        """Those sites keep the job id only in the fragment, so a key that
+        dropped it refused every later job there, with no spelling to get past."""
+        _put_on_board(hosted.co, on_board)
+        done = hosted.run(hosted.c, url=asked, jd_text=PASTED_JD)
+        assert done["status"] == "done", done
+
+    @pytest.mark.parametrize("asked", [
+        LINKEDIN_ALERT_LINK, LINKEDIN_SEARCH_LINK,
+    ], ids=["alert-email", "search-page"])
+    def test_a_linkedin_job_however_linked_is_read_through_the_guest_endpoint(self, hosted,
+                                                                               asked):
+        """Fetched as pasted, both read LinkedIn's sign-in page, which is long
+        enough to pass the floor, so the job was scored on a login wall."""
+        done = hosted.run(hosted.c, url=asked)
+        assert done["status"] == "done", done
+        assert hosted.fetches == [(LINKEDIN_GUEST_URL, True)]
+
+    def test_a_pasted_description_skips_the_fetch(self, hosted):
+        done = hosted.run(hosted.c, jd_text=PASTED_JD)
+        assert done["status"] == "done" and hosted.fetches == []
+        assert hosted.checked == ["https://jobs.example.com/7"]   # still the row's link
+
+    @pytest.mark.parametrize("paste, detail", [
+        ("https://www.linkedin.com/jobs/view/4419521927",
+         "That's a link, not the job description — paste the posting's full text."),
+        ("https://www.linkedin.com/jobs/view/4419521927/?" + "&".join(
+            f"trk{i}=public_jobs_topcard_title" for i in range(20)),
+         "That's a link, not the job description — paste the posting's full text."),
+        ("Analyst role at Globex, hybrid.",
+         "That's too short to be the job description — paste the posting's full text."),
+    ], ids=["the-link", "a-link-past-the-floor", "a-few-words"])
+    def test_a_paste_that_cannot_be_a_description_is_refused(self, hosted, paste, detail):
+        """The fetch's floor, held to a paste: an owner is never evaluated blind,
+        and the likeliest wrong paste is the link again."""
+        r = hosted.start(hosted.c, jd_text=paste)
+        assert r.status_code == 400
+        assert r.json()["detail"] == detail
+        assert hosted.calls == [] and hosted.server._add_job_tasks == {}
+
+    def test_without_requests_a_link_alone_is_refused(self, hosted, monkeypatch):
+        from pipeline.app import features
+        monkeypatch.setattr(features, "_importable", lambda module: module != "requests")
+        r = hosted.start(hosted.c)
+        assert r.status_code == 400
+        assert r.json()["detail"] == features.NO_LINKS
+        assert hosted.run(hosted.c, jd_text=PASTED_JD)["status"] == "done"
+
+    def test_a_page_too_slow_to_read_is_never_evaluated(self, hosted, monkeypatch):
+        import threading
+        release = threading.Event()
+
+        def stuck(url, timeout=8, *, public_only=False):
+            hosted.fetches.append((url, public_only))
+            release.wait(30)
+            return hosted.fetch
+        monkeypatch.setattr(hosted.server, "fetch_and_classify", stuck)
+        monkeypatch.setattr(hosted.server, "_JD_FETCH_DEADLINE", 0.2)
+        try:
+            assert hosted.run(hosted.c) == {"status": "error",
+                                            "error": hosted.server._JD_TOO_SLOW}
+            assert hosted.calls == []
+            # Freed while the fetch is still stuck: the next one is accepted.
+            assert hosted.server._add_job_running is None
+        finally:
+            release.set()
+
+    @pytest.mark.parametrize("fetch, error", [
+        (("uncertain", "request error: timed out", ""),
+         "Couldn't read that page. Paste the job description and try again."),
+        (("active", "apply control visible", "<body>Apply now</body>"),
+         "Couldn't read that page. Paste the job description and try again."),
+        (("throttled", "HTTP 429 (rate-limited / sign-in wall)", "<html></html>"),
+         "The job site wouldn't let the server read that page. Paste the job description "
+         "into the box and try again."),
+        (("expired", "HTTP 404", "<body>gone</body>"), "This posting looks closed (HTTP 404)."),
+        (("expired", "body: this job has expired", READABLE_PAGE),
+         "This posting looks closed (the page says it's no longer open)."),
+        ("blocked", "That link points to an address inside this network, so the server "
+                    "won't open it."),
+        (ImportError("No module named 'requests'"),
+         "This server can't open links yet — paste the job description instead."),
+    ], ids=["empty", "too-short", "throttled", "expired-404", "expired-body", "blocked",
+            "no-requests"])
+    def test_an_unreadable_page_is_never_evaluated(self, hosted, fetch, error):
+        from pipeline import net_guard
+        hosted.fetch = net_guard.BlockedURL(net_guard.R_INTERNAL) if fetch == "blocked" else fetch
+        assert hosted.run(hosted.c) == {"status": "error", "error": error}
+        assert hosted.calls == []
+        assert hosted.fetches and all(public for _, public in hosted.fetches)
+
+    def test_a_provider_failure_is_a_sentence(self, hosted, capsys):
+        hosted.answer = RuntimeError("Error code: 401 invalid x-api-key")
+        done = hosted.run(hosted.c)
+        assert done["status"] == "error"
+        assert "401" not in done["error"] and "ask whoever runs this server" in done["error"]
+        assert "invalid x-api-key" in capsys.readouterr().out    # the admin's log has it
+
+    def test_an_incomplete_evaluation_is_a_sentence(self, hosted, capsys):
+        hosted.answer = TestAddJobIncompleteEvaluation.TAGLESS
+        done = hosted.run(hosted.c)
+        assert done == {"status": "error", "error": hosted.server._OWNER_EVAL_FAILED}
+        assert "the model reported a failed evaluation" in capsys.readouterr().out
+
+    def test_a_crash_is_a_sentence(self, hosted, monkeypatch, capsys):
+        def explode(provider, model):
+            raise RuntimeError("caller would not build")
+        monkeypatch.setattr(hosted.server, "_build_caller", explode)
+        done = hosted.run(hosted.c)
+        assert done == {"status": "error", "error": hosted.server._OWNER_CRASHED}
+        assert "caller would not build" in capsys.readouterr().out
+
+    def test_an_unclean_merge_asks_for_the_admin(self, hosted):
+        hosted.merged = False
+        result = hosted.run(hosted.c)["result"]
+        assert result["merged"] is False
+        assert result["merge_note"] == ("It was evaluated but isn't on your board yet. Ask "
+                                        "whoever runs this server to check it.")
+
+    def test_an_unclean_merge_that_landed_the_role_says_so(self, hosted, monkeypatch):
+        apps = hosted.co / "data" / "applications.md"
+
+        def merge(co):
+            apps.write_text(apps.read_text(encoding="utf-8") + ADD_JOB_ROW, encoding="utf-8")
+            return False
+        monkeypatch.setattr(hosted.server, "run_merge_tracker", merge)
+        result = hosted.run(hosted.c)["result"]
+        assert result["merged"] is False
+        assert result["merge_note"] == ("It's on your board, but the server's tracker needs "
+                                        "a look. Ask whoever runs this server to check it.")
+
+
+@pytest.mark.parametrize("url", [
+    "https://jobs.example.com/search/?currentJobId=4419521927",
+    "https://linkedin.com.example.net/jobs/search/?currentJobId=4419521927",
+    "https://www.linkedin.com/jobs/search/?currentJobId=4419521927x",
+    "https://notlinkedin.com/comm/jobs/view/4419521927",
+    "https://jobs.example.com/search?vjk=abc123def4567890",
+    "https://www.indeed.com/jobs?q=nurse&vjk=abc%27%20OR%201",
+], ids=["currentjobid-elsewhere", "lookalike-host", "not-a-number", "comm-elsewhere",
+        "vjk-elsewhere", "vjk-not-a-key"])
+def test_a_job_id_counts_only_on_its_own_site(url):
+    """The two LinkedIn spellings and Indeed's `vjk` are read under the same
+    host and charset rules as the links screen.py already reads, so another
+    site's parameter never makes two postings one."""
+    from pipeline.app import server
+    from pipeline.screen import linkedin_guest_jd_url
+    key = server._posting_key(url)
+    assert "jobs-guest" not in key and not key.startswith("indeed:"), key
+    assert linkedin_guest_jd_url(url) is None
+
+
+def test_closed_reasons_are_said_for_a_person():
+    """_closed_because reads classify_liveness's reason prefixes; each one it
+    knows must still be one screen.py produces, or it quietly stops applying."""
+    from pipeline.app import server
+    from pipeline.screen import classify_liveness
+    padding = " filler" * 80
+    for args in [(200, "https://x.example/jobs?error=true", padding),
+                 (200, "https://x.example/jobs/1", "this job has expired" + padding),
+                 (200, "https://x.example/jobs", "12 jobs found" + padding)]:
+        result, reason = classify_liveness(*args)
+        assert result == "expired", (args, reason)
+        assert server._closed_because(reason) != reason, reason
+
+
+class TestCapabilitiesFeatures:
+    """/api/capabilities carries features.report, judged for the caller: a
+    local page gets the local view, a remote owner the hosted one."""
+
+    def test_a_local_page_gets_the_local_view(self, client):
+        add_job = client.get("/api/capabilities").json()["features"]["add_job"]
+        assert set(add_job) == {"available", "missing", "who", "message", "paste_only"}
+        assert add_job["available"] is False and add_job["who"] == "you"
+        assert add_job["message"].startswith("No LLM provider configured")
+
+    def test_a_local_page_ready_to_evaluate(self, client, monkeypatch):
+        from pipeline.app import server
+        _ready_to_evaluate(server, monkeypatch)
+        add_job = client.get("/api/capabilities").json()["features"]["add_job"]
+        assert add_job["available"] is True and add_job["message"] == ""
+
+    def test_the_owner_gets_the_hosted_view(self, owner, monkeypatch):
+        _ready_to_evaluate(owner.module, monkeypatch)    # not hosted-ready: no merge
+        add_job = owner.client().get("/api/capabilities").json()["features"]["add_job"]
+        assert add_job["available"] is False and add_job["who"] == "admin"
+        assert add_job["message"].endswith("Ask whoever runs this server.")
+
+    def test_the_owner_on_a_ready_board(self, owner, monkeypatch):
+        _ready_to_evaluate(owner.module, monkeypatch, hosted=True)
+        add_job = owner.client().get("/api/capabilities").json()["features"]["add_job"]
+        assert add_job["available"] is True, add_job
 
 class TestCliSkillsScrubTheProfile:
     """Both routes that hand out a CLI-skill command scrub profile.yml first

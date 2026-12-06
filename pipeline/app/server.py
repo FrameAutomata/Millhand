@@ -17,7 +17,9 @@ import datetime
 import functools
 import ipaddress
 import json
+import mimetypes
 import os
+import re
 import secrets
 import socket
 import threading
@@ -25,14 +27,23 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
+from typing import NamedTuple
+
+# The names .env must never set (see load_dotenv below), and which of them the
+# real environment already carried. Taken before any pipeline import, because a
+# module that loads .env at import time would otherwise put a .env value in
+# os.environ first and make it look like the deployment's own.
+UI_REMOTE_OWNER_ENV = "UI_REMOTE_OWNER"
+_NOT_FROM_DOTENV = (UI_REMOTE_OWNER_ENV,)
+_PRESENT_BEFORE_DOTENV = frozenset(n for n in _NOT_FROM_DOTENV if n in os.environ)
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from pipeline.app import data, gh, local_run, onboard, reset, self_update, skills
+from pipeline.app import data, features, gh, local_run, onboard, reset, self_update, skills
 from pipeline import agent_cli
 from pipeline import article_digest
 from pipeline import gemini_limits
@@ -58,7 +69,15 @@ from pipeline.batch_evaluate import (
     _detect_provider,
     PROVIDER_DEFAULTS,
 )
-from pipeline.screen import extract_description, fetch_and_classify, linkedin_guest_jd_url
+from pipeline import net_guard
+from pipeline.screen import (
+    _MAX_DESCRIPTION_CHARS,
+    _MIN_CONTENT_CHARS,
+    extract_description,
+    fetch_and_classify,
+    indeed_job_key,
+    linkedin_guest_jd_url,
+)
 from pipeline.search_config import LOCAL_SEARCH_CONFIG, SHARED_SEARCH_CONFIG
 from pipeline.sites import (
     SUPPORTED_SITES,
@@ -82,12 +101,29 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 # the server. Pipeline scripts call load_dotenv themselves; the server didn't,
 # which meant .env values were silently ignored unless set in the shell.
 # override=False so a shell-level export always wins over .env.
+#
+# Except for a name .env must never set. UI_REMOTE_OWNER says whose sign-in
+# may change this board (see the LAN section below), so it belongs to the
+# deployment that does the signing-in, never to .env: that is the person's own
+# file, and the Setup wizard writes to it.
+def _undo_dotenv(present_before, env=None) -> list[str]:
+    """Remove each name in _NOT_FROM_DOTENV that is in `env` now and was not in
+    `present_before`, i.e. that only .env can have put there; returns the names
+    removed. A name the real environment already carried is kept: load_dotenv
+    never overrides one, so its value cannot have come from .env."""
+    env = os.environ if env is None else env
+    dropped = [n for n in _NOT_FROM_DOTENV if n in env and n not in present_before]
+    for name in dropped:
+        del env[name]
+    return dropped
+
+
 from dotenv import load_dotenv
 load_dotenv(ROOT / ".env", override=False)
+for _name in _undo_dotenv(_PRESENT_BEFORE_DOTENV):
+    print(f"[ui] Ignored {_name} from .env: it says whose sign-in may change this "
+          "board, so only the deployment's own environment may set it.")
 
-# Background add-job tasks: job_id → {status, result?, error?}
-_add_job_tasks: dict[str, dict] = {}
-_add_job_lock = threading.Lock()
 
 class StatusChange(BaseModel):
     num: str
@@ -153,7 +189,7 @@ def _is_loopback_origin(origin: str) -> bool:
         return False
 
 
-# ── LAN mode ─────────────────────────────────────────────────────────────────
+# ── LAN mode, and who may change what ────────────────────────────────────────
 # `run-ui.sh --lan` binds uvicorn to 0.0.0.0 and sets UI_LAN, so a phone on
 # the home network can reach the board. That reopens two doors the loopback
 # bind kept shut, and each gets its own rule:
@@ -169,43 +205,70 @@ def _is_loopback_origin(origin: str) -> bool:
 #    lookup at request time) is accepted, and the Host header must be in that
 #    set and agree with it. Without the Host half, a page at evil.example whose
 #    address the user typed into the browser would satisfy the Origin check.
-# Beyond that, a non-loopback peer may only change status, push it, and pull
-# the latest cloud tracker (_LAN_MUTABLE — the three routes that make the board
-# usable from something that is not this machine): reset, template update,
-# skill runs and launches, the folder picker, onboarding, local config and
-# search, cloud and local runs, re-check, Add-Job, the work-order build and the
-# MCP registration stay loopback-only BY DEFAULT rather than by enumeration, so
-# a new POST route is LAN-refused until someone adds it here on purpose
-# (tests/test_app_server.py pins _LAN_MUTABLE ⊆ the registered POSTs).
-# `/api/refresh` is in the set because without it the board is FROZEN for the
-# only people this mode exists for: it pulls the newest cloud artifact and
-# merges it into the local tracker, so a remote user who cannot call it sees
-# whatever the server last synced and never the roles today's run found. It
-# earns its place on what it can do rather than on convenience — it reads a
-# workflow artifact this repo produced and rewrites local state from it. It
-# spends nothing, starts nothing, and reaches nothing outside the tracker; the
-# routes that trigger a run, an evaluation or a wipe are all still refused.
+# Past those, a request that can change state is judged by WHO sent it — one
+# predicate, `_caller_may`, behind both the guard and the page's `mode.hide`:
+#  - a LAN VIEWER (the default) may change status, push it, and pull the latest
+#    cloud tracker (_LAN_MUTABLE). `/api/refresh` is there because without it
+#    the board is FROZEN for the only people this mode exists for, who would
+#    never see the roles today's run found; it reads an artifact this repo
+#    produced and rewrites the tracker from it, and spends, starts and reaches
+#    nothing else.
+#  - the LOCAL ADMIN, someone at THIS machine, may change anything. Opt-in
+#    (UI_TRUST_LOOPBACK_PEER; run-ui.sh --lan sets it), because the rule rests
+#    on a DIRECT connection: a reverse proxy on this machine makes every request
+#    look loopback, which would open the admin routes to anyone with the
+#    password (`_peer_is_local_admin`). A proxy should still forward the real
+#    address (nginx `recommendedProxySettings`, uvicorn `--forwarded-allow-ips
+#    127.0.0.1`) so the rules apply per real client.
+#  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE. Opt-in
+#    (UI_REMOTE_OWNER=<GitHub login>), for a deployment that signs each person
+#    in before the board: its nginx maps the login to a board, swaps in that
+#    board's UI_PASSWORD and sets X-Millhand-Login over anything the client
+#    sent, so the password plus the owner's login means the owner's own
+#    sign-in. Automation sends no login and keeps LAN rights; a login mapped to
+#    the wrong board is refused rather than handed the owner's rights. .env
+#    cannot set it, and it refuses to start beside loopback trust, since behind
+#    the proxy every peer is loopback and the pair would make anyone who can
+#    sign in the admin.
+# Everything else — reset, template update, skill runs and launches, the folder
+# picker, onboarding, local config and search, cloud and local runs, re-check,
+# the synchronous Add-Job, the work-order build, the MCP registration — is
+# refused BY DEFAULT rather than by enumeration, so a new route stays refused
+# until someone adds it to a set on purpose (tests/test_app_server.py pins both
+# to registered routes). _OWNER_MUTABLE is keyed by (method, path), since one
+# path can carry two methods, and holds exact paths: an owner route is a
+# fixed-path POST with its ids in the body, and polling and downloads are GETs,
+# which the peer rule never judges.
 # Basic auth over plain HTTP is for a trusted home network: stop the server
 # before joining another one. Outside UI_LAN the guard is byte-for-byte the
-# loopback-only one above. All three names are read from os.environ at request
+# loopback-only one above. Every name here is read from os.environ at request
 # time (so tests monkeypatch them) and isolated in tests/conftest.py.
-# The peer rule rests on a DIRECT connection: `request.client.host` is the TCP
-# peer, and uvicorn honours X-Forwarded-For only from 127.0.0.1. So a reverse
-# proxy on this same machine (the natural way to put HTTPS in front of a LAN
-# run) makes every request look loopback, which would open the loopback-only
-# routes to anyone with the password. That is why loopback trust is now OPT-IN
-# (`_trust_loopback_peer`): a proxied deployment simply does not set it, and is
-# safe whether or not its proxy forwards anything. A proxy SHOULD forward the
-# real address anyway (nginx: `recommendedProxySettings`, or
-# `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`) plus uvicorn's
-# `--forwarded-allow-ips 127.0.0.1`, so the LAN rules apply per real client.
 UI_LAN_ENV = "UI_LAN"
 UI_PASSWORD_ENV = "UI_PASSWORD"
 UI_ALLOWED_HOSTS_ENV = "UI_ALLOWED_HOSTS"
+# What a PERSON sets (in .env or the shell); .env.example documents each one.
 LAN_ENV_VARS = (UI_LAN_ENV, UI_PASSWORD_ENV, UI_ALLOWED_HOSTS_ENV)
+UI_TRUST_LOOPBACK_PEER_ENV = "UI_TRUST_LOOPBACK_PEER"
+# What a DEPLOYMENT sets — a launcher or a service unit, not a person — so
+# deliberately not in LAN_ENV_VARS, which .env.example is held to. Of the two,
+# only the owner is also refused from .env (_NOT_FROM_DOTENV).
+DEPLOYMENT_ENV_VARS = (UI_TRUST_LOOPBACK_PEER_ENV, UI_REMOTE_OWNER_ENV)
+# Set by the signing-in proxy, over whatever the client sent.
+OWNER_LOGIN_HEADER = "X-Millhand-Login"
 _LAN_MUTABLE = frozenset({"/api/status", "/api/push-status", "/api/refresh"})
+_OWNER_MUTABLE = frozenset({("POST", "/api/jobs/add-async")})
+# The methods the peer rule never judges: the router hands them only to read
+# routes and the static files (tests/test_app_server.py holds every route that
+# takes one to taking no other). Every other method is judged, OPTIONS and any
+# this file has never heard of included, so an unknown one is refused rather
+# than trusted; the case is compared as sent, exactly as the router compares it.
+_SAFE_METHODS = frozenset({"GET", "HEAD"})
 _AUTH_CHALLENGE = 'Basic realm="Millhand"'
 _TRUTHY = ("1", "true", "yes", "on")
+# The shape of a GitHub login: alphanumerics and hyphens, neither end a hyphen,
+# 39 characters at most. A value that is not one is a typo in the unit, and
+# starting anyway would refuse the owner every request with no hint why.
+_GITHUB_LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 
 
 def _lan_enabled(env=None) -> bool:
@@ -291,9 +354,6 @@ def _lan_origin_refusal(origin: str | None, host_header: str) -> str | None:
 _FORWARDED_HEADERS = ("x-forwarded-for", "x-real-ip", "forwarded")
 
 
-UI_TRUST_LOOPBACK_PEER_ENV = "UI_TRUST_LOOPBACK_PEER"
-
-
 def _trust_loopback_peer(env=None) -> bool:
     """Whether a loopback TCP peer may be believed to be the local admin.
 
@@ -371,6 +431,110 @@ def _basic_auth_ok(request) -> bool:
     return bool(expected) and secrets.compare_digest(password, expected)
 
 
+def _remote_owner(env=None) -> str:
+    """The configured owner's GitHub login, stripped; "" when owner mode is off."""
+    env = os.environ if env is None else env
+    return (env.get(UI_REMOTE_OWNER_ENV) or "").strip()
+
+
+def _remote_owner_refusal(env=None) -> str | None:
+    """Why this process must not start with the UI_REMOTE_OWNER it was given,
+    or None. Each case is a deployment mistake that would otherwise run with
+    rights nobody meant to grant, or refuse the owner with no hint why."""
+    env = os.environ if env is None else env
+    owner = _remote_owner(env)
+    if not owner:
+        return None
+    if not _lan_enabled(env):
+        return (f"{UI_REMOTE_OWNER_ENV} is set but {UI_LAN_ENV} is not. Owner mode "
+                "trusts a signed-in login, and only LAN mode checks the password a "
+                f"signing-in proxy sends: set {UI_LAN_ENV}=1 and {UI_PASSWORD_ENV}, "
+                f"or unset {UI_REMOTE_OWNER_ENV}.")
+    if _trust_loopback_peer(env):
+        return (f"{UI_REMOTE_OWNER_ENV} and {UI_TRUST_LOOPBACK_PEER_ENV} are both set. "
+                "Owner mode sits behind a proxy, where every peer is loopback, so "
+                "loopback trust would hand the admin routes to anyone who can sign "
+                f"in: unset {UI_TRUST_LOOPBACK_PEER_ENV}.")
+    if not _GITHUB_LOGIN_RE.fullmatch(owner):
+        return (f"{UI_REMOTE_OWNER_ENV}={owner!r} is not a GitHub login (letters, "
+                "digits and hyphens, not starting or ending with a hyphen, 39 "
+                "characters at most).")
+    return None
+
+
+def _is_remote_owner(request) -> bool:
+    """Whether this request came through the board owner's own sign-in: owner
+    mode is on, the password checks out, and exactly one X-Millhand-Login
+    header names the owner. Exactly one, because the proxy sets its own over
+    the client's, and two means something in between did not."""
+    owner = _remote_owner()
+    if not owner or not _lan_enabled() or not _basic_auth_ok(request):
+        return False
+    logins = request.headers.getlist(OWNER_LOGIN_HEADER)
+    if len(logins) != 1:
+        return False
+    login = logins[0].strip()
+    return bool(login) and login.lower() == owner.lower()
+
+
+def _caller_may(request, method: str, path: str) -> bool:
+    """Whether the peer rule lets THIS caller make a `method` request to the
+    route path `path`. The one predicate behind both the guard and
+    /api/capabilities' `mode.hide`, so the page cannot offer a control the
+    guard refuses, or hide one it allows. Outside UI_LAN there is no peer rule
+    (the localhost guard is about the browser's Origin, not the caller)."""
+    if not _lan_enabled() or method in _SAFE_METHODS:
+        return True
+    if path in _LAN_MUTABLE or _peer_is_local_admin(request):
+        return True
+    return (method, path) in _OWNER_MUTABLE and _is_remote_owner(request)
+
+
+def _caller_kind(request) -> str:
+    """local (no UI_LAN), admin, owner or lan — the kinds the LAN section
+    above describes, in the order a request is recognised as one."""
+    if not _lan_enabled():
+        return "local"
+    if _peer_is_local_admin(request):
+        return "admin"
+    if _is_remote_owner(request):
+        return "owner"
+    return "lan"
+
+
+def _peer_refusal(method: str, path: str) -> str:
+    """The 403 detail for a request the peer rule refused. Under owner mode it
+    is one plain sentence, because the reader is then a signed-in person, and
+    nothing about loopback or the port is true there: owner mode refuses to
+    start beside loopback trust, so no peer is the admin and the port refuses
+    exactly as the proxy does. Otherwise the reader is whoever started the
+    server, and the LAN half is built from _LAN_MUTABLE, so it cannot
+    contradict the set."""
+    if _remote_owner():
+        if (method, path) in _OWNER_MUTABLE:
+            return ("Only this board's owner can do that, and this sign-in isn't "
+                    "theirs. If it should be, ask whoever runs this server.")
+        return "That isn't available on the hosted board."
+    allowed = ", ".join(sorted(_LAN_MUTABLE))
+    return (f"{path} is loopback-only. From the LAN this UI allows: {allowed}. "
+            "(If you are on the server itself, use the port directly rather than "
+            "the proxy.)")
+
+
+try:
+    from starlette._utils import get_route_path as _starlette_route_path
+except ImportError:  # a Starlette from before it stripped root_path to route
+    _starlette_route_path = None
+
+
+def _route_path(scope) -> str:
+    """The path the router matches routes on. Not request.url.path, which is
+    rebuilt from the Host header, and not scope["path"] alone, which still
+    carries a configured root_path the router strips: the guard must judge the
+    route that will run, under every spelling that reaches it."""
+    return _starlette_route_path(scope) if _starlette_route_path else scope["path"]
+
+
 @app.middleware("http")
 async def _same_origin_guard(request, call_next):
     if not _lan_enabled():
@@ -390,19 +554,57 @@ async def _same_origin_guard(request, call_next):
             content={"detail": "This UI is on the LAN — sign in with UI_PASSWORD."},
             headers={"WWW-Authenticate": _AUTH_CHALLENGE},
         )
-    if request.method in _MUTATING_METHODS:
+    method, path = request.method, _route_path(request.scope)
+    if method not in _SAFE_METHODS:
         why = _lan_origin_refusal(request.headers.get("origin"), request.headers.get("host", ""))
         if why:
             return JSONResponse(status_code=403, content={"detail": why})
-        if request.url.path not in _LAN_MUTABLE and not _peer_is_local_admin(request):
-            allowed = ", ".join(sorted(_LAN_MUTABLE))
-            return JSONResponse(
-                status_code=403,
-                content={"detail": (f"{request.url.path} is loopback-only. From the LAN this "
-                                    f"UI allows: {allowed}. (If you are on the server itself, "
-                                    "use the port directly rather than the proxy.)")},
-            )
+        if not _caller_may(request, method, path):
+            return JSONResponse(status_code=403,
+                                content={"detail": _peer_refusal(method, path)})
     return await call_next(request)
+
+
+# Defined AFTER the guard on purpose: each @app.middleware wraps the ones
+# defined before it, so this one also stamps the guard's own 401s and 403s.
+# Reports are written by a model from untrusted postings and inserted with
+# innerHTML, and the page reaches routes that spend; with no inline script
+# allowed, an injected <img onerror=…> or <script> in a report runs nothing.
+# style-src keeps 'unsafe-inline' because onboard.html and app.js's templates
+# carry style attributes. tests/test_app_server.py::TestSecurityHeaders scans
+# static/ so the policy stays true of the page.
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+}
+# nosniff makes a browser refuse a script or stylesheet served under any other
+# type, and Python's mimetypes reads the Windows registry, where some machines
+# map .js to text/plain. The page's own two kinds of file are pinned so the
+# header cannot leave a blank page on exactly those machines.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+
+
+@app.middleware("http")
+async def _security_headers(request, call_next):
+    response = await call_next(request)
+    for name, value in _SECURITY_HEADERS.items():
+        response.headers[name] = value
+    return response
+
+
+# A route that raises never reaches the middleware above on its way out:
+# Starlette places every app middleware inside ServerErrorMiddleware, which
+# sends the 500 itself, from this handler. So the headers are set here too, or
+# the one response nothing planned for would be the one without them.
+@app.exception_handler(Exception)
+async def _server_error(request, exc):
+    return PlainTextResponse("Internal Server Error", status_code=500,
+                             headers=_SECURITY_HEADERS)
 
 
 if _lan_enabled():
@@ -412,9 +614,16 @@ if _lan_enabled():
             "UI on every interface, so it refuses to start without a password: set "
             f"{UI_PASSWORD_ENV} in .env (or export it) and start again."
         )
+if (_owner_refusal := _remote_owner_refusal()):
+    raise SystemExit(_owner_refusal)
+if _lan_enabled():
     print(f"[ui] LAN mode: Basic auth on every request; accepted hosts: "
           f"{', '.join(sorted(_allowed_hosts())) or '(none — set ' + UI_ALLOWED_HOSTS_ENV + ')'}"
           f" plus loopback; from the LAN only {', '.join(sorted(_LAN_MUTABLE))} may change state.")
+    if _remote_owner():
+        print(f"[ui] Owner mode: a request signed in as {_remote_owner()} "
+              f"({OWNER_LOGIN_HEADER}) may also make "
+              f"{', '.join(f'{m} {p}' for m, p in sorted(_OWNER_MUTABLE))}.")
 
 
 @app.get("/api/jobs")
@@ -505,8 +714,9 @@ def push_status() -> JSONResponse:
     workflow — `state_sync.push_pending`, which pulls the latest artifact into
     the local tracker first so the overrides resolve against current cloud
     numbers. Offline (no runs / gh error) → pushes against the last-synced
-    local tracker."""
-    return _sync(state_sync.push_pending)
+    local tracker. Refused while an Add-Job is in flight (_add_job_running)."""
+    with _no_add_job_in_flight():
+        return _sync(state_sync.push_pending)
 
 
 @app.get("/api/reports/{report_num}", response_class=HTMLResponse)
@@ -550,16 +760,20 @@ def refresh() -> JSONResponse:
     # browser — a hung tab says nothing, a 409 says come back. It matches
     # `_refuse_during_local_run`, which is the same hazard from the other
     # process. Held for the whole merge, not just the download.
-    if not _recheck_lock.acquire(blocking=False):
-        raise HTTPException(
-            status_code=409,
-            detail="A liveness re-check is in progress. Wait for it to finish — "
-                   "refreshing now would overwrite the marks it is writing.",
-        )
-    try:
-        return _sync(state_sync.refresh)
-    finally:
-        _recheck_lock.release()
+    #
+    # ...and an Add-Job between minting its numbers and merging its row, on
+    # the same terms (_add_job_running says why).
+    with _no_add_job_in_flight():
+        if not _recheck_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="A liveness re-check is in progress. Wait for it to finish — "
+                       "refreshing now would overwrite the marks it is writing.",
+            )
+        try:
+            return _sync(state_sync.refresh)
+        finally:
+            _recheck_lock.release()
 
 
 @app.post("/api/run")
@@ -649,12 +863,27 @@ def run_local(req: LocalRunRequest) -> JSONResponse:
         raise HTTPException(status_code=409,
                             detail="A work-order build is in progress. Wait for it to "
                                    "finish — the pipeline run would rewrite the tracker under it.")
-    try:
-        state = local_run.start({"passes": req.passes, "evaluate": req.evaluate})
-    except RuntimeError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-    except OSError as e:
-        raise HTTPException(status_code=500, detail=f"could not start the pipeline: {e}")
+    # And an Add-Job: both mint report and tracker numbers from disk, and the
+    # one in flight has minted its own before its report exists to be counted
+    # — the mirror of _add_job_preflight's _refuse_during_local_run. The check
+    # and the start share the slot's lock, and _claim_add_job asks about a
+    # local run under it too, so a run and an evaluation asked for together
+    # cannot both pass: each sees the other or is seen by it. Starting is a
+    # process spawn, so the lock is held for milliseconds — except when Run is
+    # pressed while a Cancel waits for the run it stopped to exit: start()
+    # waits on local_run's lock for that, up to local_run.cancel's 10 s, and
+    # Add-Job's status polls, Refresh and Push wait on this one meanwhile.
+    # Nothing takes the two locks the other way round, so it is a wait, not a
+    # deadlock, and a rare one.
+    with _add_job_lock:
+        if _add_job_running is not None:
+            raise HTTPException(status_code=409, detail=_SYNC_DURING_ADD_JOB)
+        try:
+            state = local_run.start({"passes": req.passes, "evaluate": req.evaluate})
+        except RuntimeError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except OSError as e:
+            raise HTTPException(status_code=500, detail=f"could not start the pipeline: {e}")
     # NB: status()'s own "ok" field means "run succeeded" (None while running) —
     # the request-level acknowledgement gets its own key.
     return JSONResponse({"started": True, **state})
@@ -910,18 +1139,62 @@ def _cli_skill_command(skill: str, company: str, title: str, report_file: Path |
     return skills.skill_command(skill, report_file, company, title, career_ops)
 
 
+# Each page control (an element id in static/index.html) and the request it
+# exists to make. /api/capabilities hides a control whose request THIS caller
+# cannot make, judged by the guard's own predicate (_caller_may), so the list of
+# what is hidden is derived from the gate and never kept by hand beside it.
+# skill-actions also holds the per-role hand-off prompt, whose text names paths
+# on this server's disk, so it goes with the skills for every non-local caller.
+_CONTROL_ROUTES = {
+    "add-job-btn": ("POST", "/api/jobs/add-async"),
+    "run-btn": ("POST", "/api/run"),
+    "run-local-btn": ("POST", "/api/run-local"),
+    "handoff-btn": ("POST", "/api/handoff/build"),
+    "recheck-btn": ("POST", "/api/recheck-liveness"),
+    "setup-link": ("POST", "/api/onboard"),
+    "update-btn": ("POST", "/api/template/update"),
+    "push-btn": ("POST", "/api/push-status"),
+    "refresh-btn": ("POST", "/api/refresh"),
+    "skill-actions": ("POST", "/api/skills/run"),
+}
+
+
+def _mode(request) -> dict:
+    """Who is asking (`_caller_kind`) and the controls they cannot use."""
+    return {"kind": _caller_kind(request),
+            "hide": [cid for cid, (method, path) in _CONTROL_ROUTES.items()
+                     if not _caller_may(request, method, path)]}
+
+
 @app.get("/api/capabilities")
-def capabilities() -> JSONResponse:
+def capabilities(request: Request) -> JSONResponse:
     """Report which skill execution paths are available (agent CLI / API key),
     the user's preferred default, and the skill catalog, so the UI can render
-    actions and route or prompt per skill."""
+    actions and route or prompt per skill; as `mode`, who is asking and which
+    page controls they cannot use; and, as `features`, what this server is
+    ready to do (pipeline/app/features.py)."""
     # The status vocabulary rides along: the SPA keeps its own STATES list for
     # first paint, and career-ops adding a 10th state must not require editing
     # it. Board columns and the report pane's picker use this when it arrives.
     # The score lines ride along for the same reason: the pill colours follow the
     # evaluator's bands (#208), so moving a band must not need a JS edit.
-    return JSONResponse({**skills.capabilities(), "states": data.canonical_states(),
-                         "score_lines": {"apply": APPLY_MIN_SCORE, "skip": SKIP_BELOW}})
+    mode = _mode(request)
+    return JSONResponse({
+        **skills.capabilities(),
+        "states": data.canonical_states(),
+        "score_lines": {"apply": APPLY_MIN_SCORE, "skip": SKIP_BELOW},
+        # What this caller may reach BY DESIGN. Computed per request, since the
+        # same process answers the owner, a LAN viewer and the admin. Readiness
+        # (a prerequisite missing on this server) is a different question with a
+        # different remedy, so it gets its own key, "features", beside this
+        # one, never folded into `hide`.
+        "mode": mode,
+        # What this server can do right now, per feature, and who can fix what
+        # it cannot — the same answer Add-Job's pre-flight refuses with. A
+        # remote owner gets the hosted view: every gap is the admin's, and the
+        # merge must be able to run.
+        "features": features.report(_career_ops_local(), hosted=mode["kind"] == "owner"),
+    })
 
 
 @app.post("/api/skills/run")
@@ -963,10 +1236,16 @@ def run_skill(req: SkillRequest) -> JSONResponse:
             )
         provider = skills.detect_provider()
         if provider is None:
+            # detect_provider also says None for a key whose SDK is missing,
+            # and telling that person to set a key they have sends them the
+            # wrong way: features words the SDK case, as Add-Job's refusal does.
+            sdk = [g for g in features.provider_gaps(hosted=False)
+                   if g.code == features.PROVIDER_SDK]
             raise HTTPException(
                 status_code=400,
-                detail="No LLM API key configured. Set one (e.g. GEMINI_API_KEY) "
-                       "or use the CLI path.",
+                detail=(f"{sdk[0].message.rstrip('.')}, or use the CLI path." if sdk else
+                        "No LLM API key configured. Set one (e.g. GEMINI_API_KEY) "
+                        "or use the CLI path."),
             )
         # The report (resolved above) is the JD signal.
         role_context = report_file.read_text(encoding="utf-8") if report_file else \
@@ -1342,6 +1621,9 @@ class LocalConfigRequest(BaseModel):
     handoff_submit_policy: str | None = None
 
 
+_ENV_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def _validate_provider(name: str, label: str) -> str:
     """Lowercase + validate a provider name against the known set (400 on a typo);
     returns the normalized name, empty when unset. Shared by the eval and tailoring
@@ -1360,6 +1642,22 @@ def save_local_config(req: LocalConfigRequest) -> JSONResponse:
     """Write BATCH_PROVIDER, BATCH_MODEL, BATCH_CLI (and optionally the
     provider API key) to the local .env and update os.environ immediately."""
     from dotenv import set_key, unset_key
+
+    # Before any validation, so no message ever repeats the value. set_key with
+    # quote_mode="never" writes a value verbatim, so an embedded line break adds
+    # a line of the sender's choosing to .env, which load_dotenv honours on the
+    # next start (NODE_OPTIONS=--require=…, say). Every string field is checked,
+    # not a list of the ones _set writes today, so a field added later cannot be
+    # forgotten here; the value checked is the stripped one _set receives, so a
+    # trailing newline from a paste is still fine.
+    for field, value in req.model_dump().items():
+        if isinstance(value, str) and _ENV_CONTROL_CHAR_RE.search(value.strip()):
+            raise HTTPException(
+                status_code=400,
+                detail=(f"{field} contains a line break or another control character, "
+                        "which .env cannot hold safely, so nothing was saved. Paste "
+                        "it again as one line."),
+            )
 
     provider = _validate_provider(req.batch_provider, "provider")
     cli = req.batch_cli.strip()
@@ -1818,36 +2116,261 @@ async def onboard_submit(
                          "warnings": warnings})
 
 
-def _fetch_jd(url: str, timeout: int = 20) -> str:
-    """Fetch and extract the job description text from a URL.
+# ── Add-Job: evaluate one job by its link ────────────────────────────────────
+# Two routes over one core: the background one the page uses, and the
+# synchronous one local callers and tests use. Both run the same pre-flight,
+# which refuses everything it can before anything is spent, then the same
+# evaluation (`_evaluate_added_job`); they differ only in how they answer.
 
-    Uses the LinkedIn guest endpoint for LinkedIn jobs (bypasses the login
-    wall). Returns empty string on any fetch failure so the LLM can still
-    evaluate with the URL and metadata alone."""
-    fetch_url = linkedin_guest_jd_url(url) or url
+# One evaluation at a time, in every mode, and never beside a Refresh or a
+# Push. The tracker and report numbers are minted from what is on disk with no
+# lock (max_tracker_num / max_report_num), so two evaluations in flight read
+# the same maximum and write each other's report and row; and a Refresh or a
+# Push replaces the tracker wholesale, so one landing between an evaluation's
+# mint and its merge renumbers the rows those numbers were counted from. Each
+# side REFUSES the other rather than queueing, as Refresh refuses during a
+# re-check: the caller is a browser, where a request held open for minutes
+# says nothing and a 409 with a sentence says come back.
+_add_job_running: str | None = None   # the id of the evaluation holding the slot
+_tracker_syncs = 0                    # Refresh and Push requests in progress
+_ADD_JOB_BUSY = "Another job is still being evaluated — wait for it to finish."
+_ADD_JOB_DURING_SYNC = "The board is syncing with the cloud right now — try again in a minute."
+_SYNC_DURING_ADD_JOB = "A job is still being evaluated — wait for it to finish, then try again."
+
+# The tasks the page polls: job_id → {status, result?, error?}. Bounded,
+# because nothing else ever removes one: the page stops polling a task once it
+# finishes, so every finished task would otherwise stay in memory for as long
+# as the server runs, which on a hosted board is months. A pending task is
+# never evicted (the slot above allows one), and an evicted id answers 404,
+# which the page reads as "lost track of it" rather than polling for good.
+_ADD_JOB_TASKS_KEPT = 20
+_add_job_tasks: dict[str, dict] = {}
+_add_job_lock = threading.Lock()   # guards the slot, the sync count and the tasks
+
+# Which status a readiness gap answers with: the candidate's own setup is
+# incomplete (409, as the profile check always answered), while every other gap
+# is the server not able to do this (503, as a missing provider always was).
+_GAP_STATUS = {features.CANDIDATE_PROFILE: 409}
+
+# A posting the server could not read. A hosted owner is told one of these and
+# nothing is evaluated: a blind evaluation still costs a call, and its score,
+# read off the link alone, looks like a real one. Locally the evaluation goes
+# ahead as it always has, with a note saying what it read.
+_JD_UNREADABLE = "Couldn't read that page. Paste the job description and try again."
+_JD_THROTTLED = ("The job site wouldn't let the server read that page. Paste the job "
+                 "description into the box and try again.")
+# A hosted owner's paste that cannot be a description (_add_job_preflight).
+_PASTE_TOO_SHORT = ("That's too short to be the job description — paste the posting's "
+                    "full text.")
+_PASTE_IS_A_LINK = ("That's a link, not the job description — paste the posting's "
+                    "full text.")
+_BARE_LINK_RE = re.compile(r"(?:https?://|www\.)\S*", re.IGNORECASE)
+
+# What a hosted owner is told when the evaluation itself fails. Its own text
+# (an SDK error, a stack's last line) is for whoever runs the server, so it goes
+# to the server's log instead; a local user sees it, as before.
+_OWNER_EVAL_FAILED = ("The AI couldn't finish evaluating this job, so nothing was added — "
+                      "try again in a few minutes, and if it keeps happening, ask whoever "
+                      "runs this server.")
+_OWNER_CRASHED = ("Something went wrong while evaluating this job — try again, and if it "
+                  "keeps happening, ask whoever runs this server.")
+
+
+def _claim_add_job(job_id: str) -> None:
+    """Take the one evaluation slot for `job_id`, or 409. A local run is asked
+    about again here, under the lock run_local starts one under: the
+    pre-flight's own check comes before the readiness and duplicate checks, so
+    a run started in between would otherwise mint numbers beside this one."""
+    global _add_job_running
+    with _add_job_lock:
+        if _add_job_running is not None:
+            raise HTTPException(status_code=409, detail=_ADD_JOB_BUSY)
+        if _tracker_syncs:
+            raise HTTPException(status_code=409, detail=_ADD_JOB_DURING_SYNC)
+        _refuse_during_local_run()
+        _add_job_running = job_id
+
+
+def _release_add_job(job_id: str) -> None:
+    """Free the slot if `job_id` holds it, so a worker run without a claim (a
+    test calling it directly) cannot free another evaluation's."""
+    global _add_job_running
+    with _add_job_lock:
+        if _add_job_running == job_id:
+            _add_job_running = None
+
+
+@contextlib.contextmanager
+def _no_add_job_in_flight():
+    """Held by Refresh and Push for their whole run: 409 while an Add-Job is in
+    flight, and an Add-Job asked for meanwhile is refused in turn."""
+    global _tracker_syncs
+    with _add_job_lock:
+        if _add_job_running is not None:
+            raise HTTPException(status_code=409, detail=_SYNC_DURING_ADD_JOB)
+        _tracker_syncs += 1
     try:
-        _, _, html_body = fetch_and_classify(fetch_url, timeout=timeout)
-        return extract_description(html_body)
-    except Exception:
-        return ""
+        yield
+    finally:
+        with _add_job_lock:
+            _tracker_syncs -= 1
 
 
-def _load_eval_system_prompt() -> str:
+def _set_add_job_task(job_id: str, task: dict) -> None:
+    with _add_job_lock:
+        # Re-inserted, so the dict's order is the order tasks last changed.
+        _add_job_tasks.pop(job_id, None)
+        _add_job_tasks[job_id] = task
+        finished = [k for k, v in _add_job_tasks.items() if v.get("status") != "pending"]
+        for k in finished[:-_ADD_JOB_TASKS_KEPT]:
+            del _add_job_tasks[k]
+
+
+class _JdUnreadable(Exception):
+    """The posting could not be read well enough to evaluate. `sentence` is what
+    a hosted owner is told; `why` is the short reason a local note quotes;
+    `text` is whatever description did come back, which a local evaluation
+    uses; `status` is the HTTP status a refusal carries; `closed` is why the
+    posting looks closed, said for a person, when the page that said so was
+    the posting itself (a closure banner, which a closed LinkedIn posting
+    shows above its whole description) — then `text` may be the description.
+    A closure read off some other page (a 404, an error redirect, a list of
+    jobs) leaves it empty, since that page's text is not the posting's."""
+
+    def __init__(self, sentence: str, why: str, text: str = "", status: int = 502,
+                 closed: str = ""):
+        super().__init__(sentence)
+        self.sentence, self.why, self.text, self.status = sentence, why, text, status
+        self.closed = closed
+
+
+def _closed_because(reason: str) -> str:
+    """classify_liveness's reason for "expired", said for a person: its body and
+    listing-page reasons quote the pattern that matched. An unknown shape is
+    passed through, so a reason screen.py adds later still says something."""
+    if reason.startswith("body:"):
+        return "the page says it's no longer open"
+    if reason.startswith("listing page:"):
+        return "the link now opens a list of jobs instead"
+    if reason.startswith("error redirect:"):
+        return "the site sends that link to an error page"
+    return reason
+
+
+# How long reading a posting may take in all, which requests' own `timeout` is
+# not: that bounds each connect and each read, so a page that sends a byte
+# every few seconds, or a link to a large file, keeps the fetch going for as
+# long as the far end likes — while the evaluation holds the slot above, so
+# every Add-Job, Refresh and Push is refused until a restart. Well above what a
+# real posting takes, which is a few seconds. Read at call time, so a test can
+# shorten it.
+_JD_FETCH_DEADLINE = 45.0
+_JD_TOO_SLOW = ("That page took too long to load. Paste the job description and try "
+                "again.")
+
+
+def _fetch_by_deadline(fetch_url: str, *, timeout: int, public_only: bool,
+                       deadline: float):
+    """fetch_and_classify's answer for `fetch_url`, or None when it has not come
+    back within `deadline` seconds. Its exceptions are raised here, as a direct
+    call would raise them.
+
+    The fetch runs in a thread of its own, and one that misses the deadline is
+    abandoned rather than stopped: nothing outside fetch_and_classify can reach
+    its socket. It ends when the far end stops sending or a read times out, and
+    its answer is dropped; a daemon thread, so it never holds the process
+    open. An owner's fetch (`public_only`) bounds itself as well — screen's
+    `_PUBLIC_FETCH_SECONDS` for the whole chain, then an abort, and a body cap
+    — so on a hosted board an abandoned thread ends at most that long after it
+    began, plus whatever connect attempt is under way then, which an abort
+    cannot reach (each lasts up to `timeout`, one per address the name
+    resolves to), plus classifying the page it read, which no deadline can
+    stop and which the cap bounds because screen's patterns are linear in the
+    page. That bound is screen's and not this deadline: when it is the
+    longer of the two, the thread outlives the slot it was holding, reading
+    into a capped buffer nobody will look at. The unguarded local fetch has no
+    such bound, and reads until the far end stops."""
+    answer: dict = {}
+    finished = threading.Event()
+
+    def fetch():
+        try:
+            answer["value"] = fetch_and_classify(fetch_url, timeout=timeout,
+                                                 public_only=public_only)
+        except BaseException as exc:  # handed to the caller, which sorts them
+            answer["error"] = exc
+        finally:
+            finished.set()
+
+    threading.Thread(target=fetch, name="add-job-fetch", daemon=True).start()
+    if not finished.wait(deadline):
+        return None
+    if "error" in answer:
+        raise answer["error"]
+    return answer["value"]
+
+
+def _fetch_jd(url: str, *, public_only: bool = False, timeout: int = 20,
+              deadline: float | None = None) -> str:
+    """The job description behind `url`, or _JdUnreadable saying why there is
+    none worth evaluating.
+
+    LinkedIn jobs are read through the guest endpoint, which has no login wall
+    (screen.linkedin_guest_jd_url says which links name one: a job-alert
+    email's and a search page's too). `public_only` is a hosted
+    owner's request: the fetch goes through net_guard, redirects included, so a
+    link cannot be a way to read the household's own services. This used to
+    swallow every failure into "", a missing `requests` included, and the
+    evaluation then scored the job from its link alone with nothing anywhere
+    saying so. `deadline` bounds the whole fetch (_JD_FETCH_DEADLINE by
+    default)."""
+    fetch_url = linkedin_guest_jd_url(url) or url
+    deadline = _JD_FETCH_DEADLINE if deadline is None else deadline
+    try:
+        fetched = _fetch_by_deadline(fetch_url, timeout=timeout, public_only=public_only,
+                                     deadline=deadline)
+    except net_guard.BlockedURL as exc:
+        raise _JdUnreadable(exc.reason, exc.reason, status=400) from None
+    except ImportError:
+        raise _JdUnreadable(features.NO_LINKS, "the requests package isn't installed") from None
+    except Exception as exc:
+        raise _JdUnreadable(_JD_UNREADABLE, f"{type(exc).__name__}: {exc}") from None
+    if fetched is None:
+        raise _JdUnreadable(_JD_TOO_SLOW, f"the page took more than {deadline:g} s to load",
+                            status=504)
+    result, reason, body = fetched
+    text = extract_description(body)
+    if result == "expired":
+        closed = _closed_because(reason)
+        # Only a closure banner is read off the posting's own page; a 404, an
+        # error redirect and a listing page are some other page, whatever its
+        # length, so their text is never the description (_JdUnreadable.closed).
+        on_posting = reason.startswith("body:")
+        raise _JdUnreadable(f"This posting looks closed ({closed}).",
+                            f"the posting looks closed: {closed}", text,
+                            closed=closed if on_posting else "")
+    if result == "throttled":
+        raise _JdUnreadable(_JD_THROTTLED, f"the site wouldn't serve it: {reason}", text)
+    # screen's own floor for a page worth judging: a real description is longer,
+    # and what is shorter is a sign-in shell, an error page or nothing at all.
+    if len(text) < _MIN_CONTENT_CHARS:
+        raise _JdUnreadable(_JD_UNREADABLE, "the page had almost no text" if body else reason,
+                            text)
+    return text
+
+
+def _load_eval_system_prompt(*, hosted: bool = False) -> str:
     """Load the evaluation system prompt from the local career-ops install.
 
     Delegates to the shared eval_system_prompt builder so the UI add-job eval
     resolves the candidate profile identically to `--evaluate-batch` — the living
     PROFILE.md when present, else the seed files (see add_job's parity contract).
-    The 409 guard keeps the pre-Setup error message."""
+    The 409 guard is features' profile check, worded as features words it: the
+    pre-Setup message locally, the ask-the-admin one for a hosted owner."""
     co = _career_ops_local()
-    if not read_text(co / "cv.md") and not read_text(co / "config" / "profile.yml"):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "cv.md and profile.yml not found in career-ops. "
-                "Complete the Setup wizard first."
-            ),
-        )
+    gap = features.profile_gap(co, hosted=hosted)
+    if gap:
+        raise HTTPException(status_code=409, detail=gap.message)
     return eval_system_prompt(co)
 
 
@@ -1855,173 +2378,318 @@ class AddJobRequest(BaseModel):
     url: str
     company: str = ""
     role: str = ""
+    # A description the person pasted. When given, nothing is fetched; the URL
+    # is still required, since it is the row's posting link.
+    jd_text: str = ""
 
 
-@app.post("/api/jobs/add")
-def add_job(req: AddJobRequest) -> JSONResponse:
-    """Fetch, evaluate, and add a manually-entered job to the tracker.
+class _AddJobPlan(NamedTuple):
+    url: str
+    company: str
+    role: str
+    jd_text: str
+    provider: str
+    owner: bool
 
-    Reuses the same LLM evaluation prompt and result-writing pipeline as the
-    batch evaluator so the output is indistinguishable from a pipeline-sourced
-    role. The request is synchronous — evaluation takes 20-60 s depending on
-    the provider."""
-    if not req.url.strip():
+
+# A fragment that can carry a job id. Fragment-routed career sites keep it
+# there — BrassRing's `…/Home?partnerid=…#jobDetails=1474445_5313`, Bullhorn's
+# `https://jobs.<agency>.com/#/jobs/12345` — so dropping every fragment read
+# two of their jobs as one, and refused the second as already on the board
+# with no way past it. A fragment with none of these is an in-page anchor
+# (`#app`, `#top`) and is dropped; one with a digit is kept even when it is a
+# numbered anchor (`#section-2`). The asymmetry is the point: keeping one
+# fragment too many costs a second evaluation, dropping one too many hides a job.
+# A text-fragment directive (`#:~:text=…`, which Chrome and Google add to a link
+# copied from a highlight) is never part of a site's routing, so it is cut off
+# before the fragment is judged (_TEXT_DIRECTIVE).
+_POSTING_FRAGMENT_RE = re.compile(r"[/=\d]")
+_TEXT_DIRECTIVE = ":~:"
+
+
+def _indeed_key(url: str) -> str | None:
+    """The Indeed job key in `url`: its `jk`, else the `vjk` a search page uses
+    for the job it has open, read under indeed_job_key's own host and charset
+    rules."""
+    jk = indeed_job_key(url)
+    if jk:
+        return jk
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    vjk = urllib.parse.parse_qs(p.query).get("vjk")
+    if not vjk:
+        return None
+    return indeed_job_key(urllib.parse.urlunsplit(
+        (p.scheme, p.netloc, p.path, urllib.parse.urlencode({"jk": vjk[0]}), "")))
+
+
+def _posting_key(url: str) -> str:
+    """One key per posting however its link is spelled: a LinkedIn job by its id
+    (the guest URL is built from nothing else; screen.linkedin_guest_jd_url
+    says which links name one), an Indeed one by its job key, anything else by the URL
+    without case in its host, a trailing slash, a text-fragment directive or a
+    fragment with no `/`, `=` or digit in it (_POSTING_FRAGMENT_RE says why)."""
+    url = (url or "").strip()
+    guest = linkedin_guest_jd_url(url)
+    if guest:
+        return guest
+    jk = _indeed_key(url)
+    if jk:
+        return f"indeed:{jk}"
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    fragment = p.fragment.split(_TEXT_DIRECTIVE, 1)[0]
+    fragment = fragment if _POSTING_FRAGMENT_RE.search(fragment) else ""
+    return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(),
+                                    p.path.rstrip("/"), p.query, fragment))
+
+
+def _row_with_posting(url: str) -> dict | None:
+    """The tracker row whose posting is `url`, if any. Its newest evaluation's
+    URL (data.extract_url), the one every other reader of a row takes."""
+    key = _posting_key(url)
+    for row in data.load_jobs(_career_ops())["rows"]:
+        posted = data.extract_url(row.get("notes", ""))
+        if posted and _posting_key(posted) == key:
+            return row
+    return None
+
+
+def _add_job_preflight(req: AddJobRequest, request: Request) -> _AddJobPlan:
+    """Everything that can refuse an Add-Job before it costs anything, answered
+    in the request so the page shows it in the form; the evaluation's arguments
+    when nothing does. Readiness is features' answer, which the page's own
+    button reads, so the two cannot disagree. Only a remote owner gets the
+    hosted checks: a local user's evaluation has always gone ahead with a merge
+    that could not run, and been told so afterwards."""
+    url = req.url.strip()
+    if not url:
         raise HTTPException(status_code=400, detail="url is required")
+    owner = _caller_kind(request) == "owner"
+    if owner:
+        try:
+            net_guard.check_url(url)
+        except net_guard.BlockedURL as exc:
+            raise HTTPException(status_code=400, detail=exc.reason) from None
     _refuse_during_local_run()
+    gaps = features.add_job_gaps(_career_ops_local(), hosted=owner)
+    blocker = features.first_blocker(gaps)
+    if blocker:
+        raise HTTPException(status_code=_GAP_STATUS.get(blocker.code, 503),
+                            detail=blocker.message)
+    # Capped where screen caps a fetched one, so a paste and a fetch reach the
+    # prompt at the same size.
+    jd_text = req.jd_text.strip()[:_MAX_DESCRIPTION_CHARS]
+    if owner and not jd_text and any(g.code == features.REQUESTS for g in gaps):
+        raise HTTPException(status_code=400, detail=features.NO_LINKS)
+    # The fetch's own floor, held to a paste too: an owner is never evaluated
+    # blind, and the likeliest wrong paste is the link again, which scored
+    # from nothing looks like a real score. A link is refused at any length,
+    # since a tracking-laden one can outrun the floor.
+    if owner and jd_text:
+        if _BARE_LINK_RE.fullmatch(jd_text):
+            raise HTTPException(status_code=400, detail=_PASTE_IS_A_LINK)
+        if len(jd_text) < _MIN_CONTENT_CHARS:
+            raise HTTPException(status_code=400, detail=_PASTE_TOO_SHORT)
+    if owner:
+        row = _row_with_posting(url)
+        if row:
+            which = ", ".join(filter(None, [
+                f"#{row.get('report_num') or row.get('num')}",
+                " — ".join(filter(None, [row.get("company"), row.get("role")]))]))
+            raise HTTPException(status_code=409,
+                                detail=f"That job is already on your board ({which}).")
+    return _AddJobPlan(url, req.company.strip(), req.role.strip(), jd_text,
+                       _detect_provider(), owner)
 
-    provider = _detect_provider()
-    if not provider:
-        raise HTTPException(
-            status_code=503,
-            detail="No LLM provider configured. Use ⚙ Setup → Local evaluation to pick one, or add an API key to .env.",
-        )
 
-    # Fetch job description.
-    jd_text = _fetch_jd(req.url.strip())
+class _LlmCallFailed(Exception):
+    """The provider call raised; its text is the call's own, which the
+    synchronous route quotes as it always has."""
 
-    # Load evaluation system prompt from local career-ops profile.
-    system = _load_eval_system_prompt()
 
-    # Assign the next available tracker and report numbers.
+def _merge_note(apps_md: Path, report_num: str, owner: bool) -> str:
+    """What to say when the merge was not clean. run_merge_tracker's False
+    covers two cases a person needs told apart: this role is still queued, or
+    it landed and something else in the queue was refused (a kept refusal makes
+    every merge unclean until someone deals with it)."""
+    try:
+        landed = any(r.get("report_num") == report_num
+                     for r in data.parse_applications(apps_md))
+    except Exception:  # a tracker that will not parse is not one the role is in
+        landed = False
+    if owner:
+        if landed:
+            return ("It's on your board, but the server's tracker needs a look. Ask whoever "
+                    "runs this server to check it.")
+        return ("It was evaluated but isn't on your board yet. Ask whoever runs this server "
+                "to check it.")
+    if landed:
+        return ("It was added, but another addition in career-ops/batch/tracker-additions "
+                "could not be merged — the terminal running the UI says why.")
+    return ("It's queued in career-ops/batch/tracker-additions, and the next merge or "
+            "pipeline run adds it to the board — the terminal running the UI says why it "
+            "didn't merge now.")
+
+
+def _evaluate_added_job(plan: _AddJobPlan) -> dict:
+    """Read the posting unless one was pasted, evaluate it, write the report and
+    tracker row, merge; returns the result the page shows. An HTTPException is a
+    sentence for the person; _LlmCallFailed and IncompleteResponse are the
+    evaluation failing, with nothing written; anything else is a bug.
+
+    Reuses the batch evaluator's prompt and result writer, so a role added here
+    is indistinguishable from a pipeline-sourced one."""
+    jd_text, jd_note = plan.jd_text, ""
+    if not jd_text:
+        try:
+            jd_text = _fetch_jd(plan.url, public_only=plan.owner)
+        except _JdUnreadable as exc:
+            if plan.owner:
+                raise HTTPException(status_code=exc.status, detail=exc.sentence) from None
+            jd_text = exc.text
+            if exc.closed and len(jd_text) >= _MIN_CONTENT_CHARS:
+                # A banner on the posting's own page, with the description
+                # read in full under it (a closed LinkedIn posting keeps its
+                # JD), so pasting it again buys nothing; what the person needs
+                # to know is the closure. Any other closure's text is another
+                # page's, and gets the note below whatever its length.
+                jd_note = (f"This posting looks closed ({exc.closed}) — check it's still "
+                           "open before you apply.")
+            else:
+                jd_note = (f"Couldn't read the job description ({exc.why}), so the score "
+                           "may be off — paste the description and evaluate again for a "
+                           "better one.")
+    system = _load_eval_system_prompt(hosted=plan.owner)
+
     co = _career_ops_local()
     apps_md = co / "data" / "applications.md"
     reports_dir = co / "reports"
     tracker_dir = co / "batch" / "tracker-additions"
-
     # The batch state too: an --evaluate-batch run assigns every pending job's
     # numbers before writing any report, so files and tracker alone undercount.
     state = load_state(co / BATCH_API_STATE)
     tracker_num = max_tracker_num(apps_md, state) + 1
-    report_num  = max_report_num(reports_dir, state, apps_md) + 1
-    report_num_str = str(report_num).zfill(3)
+    report_num = str(max_report_num(reports_dir, state, apps_md) + 1).zfill(3)
     today = datetime.date.today().isoformat()
-    job_id = f"manual-{tracker_num}"
-
     job_meta = {
-        "id":          job_id,
-        "url":         req.url.strip(),
-        "company":     req.company.strip(),
-        "role":        req.role.strip(),
-        "report_num":  report_num_str,
+        "id":          f"manual-{tracker_num}",
+        "url":         plan.url,
+        "company":     plan.company,
+        "role":        plan.role,
+        "report_num":  report_num,
         "tracker_num": tracker_num,
         "jd_text":     jd_text,
     }
 
-    # Evaluate via LLM.
-    model = os.environ.get("BATCH_MODEL") or PROVIDER_DEFAULTS[provider]
-    caller = _build_caller(provider, model)
-    user = build_user_message(job_meta, today)
+    model = os.environ.get("BATCH_MODEL") or PROVIDER_DEFAULTS[plan.provider]
+    caller = _build_caller(plan.provider, model)
     try:
-        response_text = _call_with_retry(caller, system, user)
+        response_text = _call_with_retry(caller, system, build_user_message(job_meta, today))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"LLM evaluation failed: {exc}")
+        raise _LlmCallFailed(str(exc)) from exc
 
-    # Write report .md and tracker-additions .tsv.
     reports_dir.mkdir(parents=True, exist_ok=True)
     tracker_dir.mkdir(parents=True, exist_ok=True)
+    result = write_job_result(response_text, job_meta, reports_dir, tracker_dir, today)
+    # True only when the whole queue merged cleanly, so an older kept refusal
+    # makes it False too (#240). Not fatal: an unmerged addition stays queued
+    # in tracker-additions for the next merge, and list_jobs reads the local
+    # tracker directly, so a row that did merge shows on the next loadJobs().
+    merged = run_merge_tracker(co)
+    summary = result["summary"]
+    out = {
+        "report_num":  summary.get("report_num", report_num),
+        "tracker_num": tracker_num,
+        "company":     summary.get("company", plan.company),
+        "role":        summary.get("role", plan.role),
+        "score":       summary.get("score"),
+        "merged":      merged,
+    }
+    if not merged:
+        out["merge_note"] = _merge_note(apps_md, report_num, plan.owner)
+    if jd_note:
+        out["jd_note"] = jd_note
+    return out
+
+
+@app.post("/api/jobs/add")
+def add_job(req: AddJobRequest, request: Request) -> JSONResponse:
+    """Fetch, evaluate, and add a manually-entered job to the tracker, in the
+    request — evaluation takes 20-60 s depending on the provider. Local callers
+    only: a remote owner's page uses the background route below."""
+    plan = _add_job_preflight(req, request)
+    job_id = f"sync-{uuid.uuid4()}"
+    _claim_add_job(job_id)
     try:
-        result = write_job_result(response_text, job_meta, reports_dir, tracker_dir, today)
+        result = _evaluate_added_job(plan)
+    except _LlmCallFailed as exc:
+        raise HTTPException(status_code=502, detail=f"LLM evaluation failed: {exc}") from exc
     except IncompleteResponse as exc:
         # Nothing was written (#204).
-        raise HTTPException(status_code=502, detail=f"LLM evaluation was incomplete: {exc}")
-
-    # Merge into applications.md. Failure is non-fatal — the tracker-additions
-    # file is written and the next pipeline run will pick it up.
-    # `merged` is True only when the whole queue merged cleanly, so an older
-    # kept refusal makes it False too (the async path ignores it entirely: #240).
-    merged = run_merge_tracker(co)
-
-    return JSONResponse({
-        "ok":          True,
-        "report_num":  result["summary"].get("report_num", report_num_str),
-        "tracker_num": tracker_num,
-        "company":     result["summary"].get("company", req.company),
-        "role":        result["summary"].get("role", req.role),
-        "score":       result["summary"].get("score"),
-        "provider":    provider,
-        "merged":      merged,
-    })
+        raise HTTPException(status_code=502,
+                            detail=f"LLM evaluation was incomplete: {exc}") from exc
+    finally:
+        _release_add_job(job_id)
+    return JSONResponse({"ok": True, **result, "provider": plan.provider})
 
 
-def _run_add_job(job_id: str, url: str, company: str, role: str) -> None:
+def _add_job_error(exc: Exception, owner: bool) -> str:
+    """The task error the page shows for `exc`. Our own refusals are already
+    sentences. Anything else is a developer's text: a local user sees it as
+    before, and a hosted owner gets a sentence while the text goes to the
+    server's log, where the person who can act on it will look."""
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
+    if not owner:
+        return str(exc)
+    print(f"[ui] Add-Job failed: {type(exc).__name__}: {exc}")
+    if isinstance(exc, (_LlmCallFailed, IncompleteResponse)):
+        return _OWNER_EVAL_FAILED
+    return _OWNER_CRASHED
+
+
+def _run_add_job(job_id: str, url: str, company: str, role: str, *, jd_text: str = "",
+                 provider: str | None = None, owner: bool = False) -> None:
+    """The background evaluation. The slot is freed whatever happens, since a
+    crashed evaluation that kept it would refuse every Add-Job, Refresh and
+    Push until a restart; and freed before the result is published, so a page
+    that sees this one finish can start the next at once."""
+    plan = _AddJobPlan(url, company, role, jd_text, provider or _detect_provider(), owner)
     try:
-        jd_text = _fetch_jd(url)
-        system = _load_eval_system_prompt()
-
-        co = _career_ops_local()
-        apps_md = co / "data" / "applications.md"
-        reports_dir = co / "reports"
-        tracker_dir = co / "batch" / "tracker-additions"
-
-        state = load_state(co / BATCH_API_STATE)   # see add_job
-        tracker_num = max_tracker_num(apps_md, state) + 1
-        report_num  = max_report_num(reports_dir, state, apps_md) + 1
-        report_num_str = str(report_num).zfill(3)
-        today = datetime.date.today().isoformat()
-
-        job_meta = {
-            "id":          f"manual-{tracker_num}",
-            "url":         url,
-            "company":     company,
-            "role":        role,
-            "report_num":  report_num_str,
-            "tracker_num": tracker_num,
-            "jd_text":     jd_text,
-        }
-
-        provider = _detect_provider()
-        model = os.environ.get("BATCH_MODEL") or PROVIDER_DEFAULTS[provider]
-        caller = _build_caller(provider, model)
-        user = build_user_message(job_meta, today)
-        response_text = _call_with_retry(caller, system, user)
-
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        tracker_dir.mkdir(parents=True, exist_ok=True)
-        result = write_job_result(response_text, job_meta, reports_dir, tracker_dir, today)
-        run_merge_tracker(co)
-        # list_jobs reads the local career-ops directly (offline-first), so the
-        # newly written tracker row + report are visible on the next loadJobs().
-
-        with _add_job_lock:
-            _add_job_tasks[job_id] = {
-                "status":      "done",
-                "result": {
-                    "report_num":  result["summary"].get("report_num", report_num_str),
-                    "tracker_num": tracker_num,
-                    "company":     result["summary"].get("company", company),
-                    "role":        result["summary"].get("role", role),
-                    "score":       result["summary"].get("score"),
-                },
-            }
+        task = {"status": "done", "result": _evaluate_added_job(plan)}
     except Exception as exc:
-        with _add_job_lock:
-            _add_job_tasks[job_id] = {"status": "error", "error": str(exc)}
+        task = {"status": "error", "error": _add_job_error(exc, owner)}
+    finally:
+        _release_add_job(job_id)
+    _set_add_job_task(job_id, task)
 
 
 @app.post("/api/jobs/add-async")
-def add_job_async(req: AddJobRequest) -> JSONResponse:
-    """Start a background add-job evaluation and return immediately."""
-    if not req.url.strip():
-        raise HTTPException(status_code=400, detail="url is required")
-    _refuse_during_local_run()
-
-    provider = _detect_provider()
-    if not provider:
-        raise HTTPException(
-            status_code=503,
-            detail="No LLM provider configured. Use ⚙ Setup → Local evaluation to pick one, or add an API key to .env.",
-        )
-
+def add_job_async(req: AddJobRequest, request: Request) -> JSONResponse:
+    """Start a background add-job evaluation and return its id at once; the
+    page polls /api/jobs/add-status/{job_id}."""
+    plan = _add_job_preflight(req, request)
     job_id = str(uuid.uuid4())
-    with _add_job_lock:
-        _add_job_tasks[job_id] = {"status": "pending"}
-
-    t = threading.Thread(
-        target=_run_add_job,
-        args=(job_id, req.url.strip(), req.company.strip(), req.role.strip()),
-        daemon=True,
-    )
-    t.start()
+    _claim_add_job(job_id)
+    _set_add_job_task(job_id, {"status": "pending"})
+    try:
+        threading.Thread(
+            target=_run_add_job,
+            args=(job_id, plan.url, plan.company, plan.role),
+            kwargs={"jd_text": plan.jd_text, "provider": plan.provider, "owner": plan.owner},
+            daemon=True,
+        ).start()
+    except BaseException:
+        # No worker to free the slot, so free it here.
+        _release_add_job(job_id)
+        with _add_job_lock:
+            _add_job_tasks.pop(job_id, None)
+        raise
     return JSONResponse({"job_id": job_id})
 
 
