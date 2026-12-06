@@ -26,6 +26,8 @@ from pipeline.batch_evaluate import (
     EvalRun,
     PROVIDER_BASE_URLS,
     PROVIDER_DEFAULTS,
+    PROVIDER_SDK_MODULE,
+    provider_sdk_missing,
     resolve_caller,
     run,
 )
@@ -204,6 +206,64 @@ class TestCheckProvider:
         err = _check_provider("groq")
         assert err is not None
         assert "GROQ_API_KEY" in err
+
+
+class TestProviderSdkModule:
+    """A key with no SDK behind it is not a working API path: the builders
+    import their SDK lazily, so before this the UI offered the path and the
+    first evaluation died on an ImportError."""
+
+    def test_names_every_provider(self):
+        # A provider added to PROVIDER_DEFAULTS without an entry here would
+        # read as ready (unknown → None) with nothing checked.
+        assert set(PROVIDER_SDK_MODULE) == set(PROVIDER_DEFAULTS)
+
+    @pytest.mark.parametrize("provider", sorted(PROVIDER_DEFAULTS))
+    def test_names_the_module_the_builder_imports(self, provider, monkeypatch):
+        """Blocking the named module stops that provider's caller being built,
+        so the table names what `_build_single_caller` actually imports rather
+        than a guess at it. Every key is set, so only the import can fail."""
+        import builtins
+        blocked = PROVIDER_SDK_MODULE[provider]
+        real_import = builtins.__import__
+
+        def guarded(name, globals=None, locals=None, fromlist=(), level=0):
+            wanted = {name, *(f"{name}.{f}" for f in fromlist or ())}
+            if any(w == blocked or w.startswith(blocked + ".") for w in wanted):
+                raise ImportError(f"blocked {blocked}")
+            return real_import(name, globals, locals, fromlist, level)
+
+        for key in _PROVIDER_KEYS.values():
+            monkeypatch.setenv(key, "k")
+        monkeypatch.setattr(builtins, "__import__", guarded)
+        with pytest.raises(ImportError, match=f"blocked {re.escape(blocked)}"):
+            eval_mod._build_single_caller(provider, "some-model")
+
+    def test_none_when_the_module_is_found(self, monkeypatch):
+        monkeypatch.setattr(eval_mod.importlib.util, "find_spec", lambda name: object())
+        assert provider_sdk_missing("anthropic") is None
+
+    def test_the_module_when_find_spec_finds_nothing(self, monkeypatch):
+        monkeypatch.setattr(eval_mod.importlib.util, "find_spec", lambda name: None)
+        assert provider_sdk_missing("groq") == "openai"
+
+    @pytest.mark.parametrize("exc", [ModuleNotFoundError("x"), ImportError("x"), ValueError("x")])
+    def test_the_module_when_find_spec_raises(self, monkeypatch, exc):
+        def find_spec(name):
+            raise exc
+        monkeypatch.setattr(eval_mod.importlib.util, "find_spec", find_spec)
+        assert provider_sdk_missing("gemini") == "google.genai"
+
+    def test_a_dotted_name_whose_parent_is_missing(self, monkeypatch):
+        # The real find_spec raises here instead of returning None.
+        monkeypatch.setitem(PROVIDER_SDK_MODULE, "gemini", "no_such_pkg_for_millhand.genai")
+        assert provider_sdk_missing("gemini") == "no_such_pkg_for_millhand.genai"
+
+    def test_an_unknown_provider_is_left_to_build_caller(self, monkeypatch):
+        def find_spec(name):
+            raise AssertionError("nothing to look up for an unknown provider")
+        monkeypatch.setattr(eval_mod.importlib.util, "find_spec", find_spec)
+        assert provider_sdk_missing("nope") is None
 
 
 class TestRunDryRun:

@@ -247,3 +247,66 @@ class TestGeminiLimits:
         assert "rpm and rpd" in r.json()["detail"]
         from pipeline import gemini_limits
         assert gemini_limits.user_limits() == {}
+
+
+class TestControlCharactersAreRefused:
+    """set_key(..., quote_mode="never") writes a value verbatim, so a line break
+    inside one adds a line of the sender's choosing to .env — NODE_OPTIONS,
+    say — which load_dotenv honours on the next start. Any control character
+    is refused before anything is written, the field is named and the value is
+    never repeated back."""
+
+    # What a line break would smuggle in; never in a response or on disk.
+    INJECTED = "NODE_OPTIONS=--require=/tmp/x.js"
+    # A valid value beside each field where the route would otherwise refuse
+    # for another reason, so the control character is the only thing wrong.
+    COMPANIONS = {"api_key": {"batch_provider": "gemini"},
+                  "tailor_api_key": {"tailor_provider": "anthropic"}}
+    VALID = {"batch_provider": "gemini", "batch_model": "gemini-x", "batch_cli": "opencode",
+             "api_key": "sk-abc", "tailor_provider": "anthropic", "tailor_model": "claude-x",
+             "tailor_api_key": "sk-tailor", "handoff_out_dir": "agent-home",
+             "handoff_submit_policy": "stop-before-submit"}
+
+    @staticmethod
+    def _string_fields(server):
+        """Every field a request can carry a string in — derived from the
+        model, so a field added later is covered without editing this list."""
+        import typing
+        return sorted(name for name, info in server.LocalConfigRequest.model_fields.items()
+                      if info.annotation is str or str in typing.get_args(info.annotation))
+
+    def test_every_field_that_reaches_env_is_a_string_field(self, env):
+        """The ones _set writes today, so the derived list cannot quietly miss one."""
+        client, root, server = env
+        assert set(self.VALID) <= set(self._string_fields(server))
+
+    @pytest.mark.parametrize("char", ["\n", "\r", "\r\n", "\x00", "\t", "\x1b", "\x7f"])
+    def test_a_control_character_in_any_field_is_refused(self, env, char):
+        client, root, server = env
+        for field in self._string_fields(server):
+            value = f"{self.VALID.get(field, 'x')}{char}{self.INJECTED}"
+            r = _post(client, **{**self.COMPANIONS.get(field, {}), field: value})
+            assert r.status_code == 400, (field, repr(char), r.text)
+            detail = r.json()["detail"]
+            assert field in detail
+            assert "NODE_OPTIONS" not in detail and "require" not in detail
+            assert not (root / ".env").exists(), f"{field}: something was written"
+            assert os.environ.get("NODE_OPTIONS") != "--require=/tmp/x.js"
+
+    def test_one_bad_field_saves_nothing_from_the_others(self, env):
+        client, root, server = env
+        r = _post(client, batch_provider="gemini", batch_model="gemini-x",
+                  api_key=f"sk-abc\n{self.INJECTED}")
+        assert r.status_code == 400
+        assert not (root / ".env").exists()
+        assert os.environ.get("BATCH_MODEL") != "gemini-x"
+
+    def test_a_trailing_newline_from_a_paste_is_fine(self, env):
+        """The value _set writes is the stripped one, so a key copied with its
+        line ending is still one line on disk."""
+        client, root, server = env
+        r = _post(client, batch_provider="gemini", api_key="sk-abc\r\n")
+        assert r.status_code == 200, r.text
+        text = (root / ".env").read_text(encoding="utf-8")
+        assert "GEMINI_API_KEY=sk-abc\n" in text
+        assert dotenv_values(root / ".env")["GEMINI_API_KEY"] == "sk-abc"

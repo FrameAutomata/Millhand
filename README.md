@@ -297,7 +297,7 @@ installed:
 
 ## Local triage UI
 
-A local web app for reading and triaging evaluation results, instead of scrolling raw markdown reports. Runs entirely on your machine (FastAPI on localhost) — nothing leaves your computer.
+A local web app for reading and triaging evaluation results, instead of scrolling raw markdown reports. Runs on your machine (FastAPI on localhost), and what leaves it is what you ask for: the cloud buttons below talk to your GitHub copy, and evaluating a job (**+ Add job**) or running a skill through the API sends the job and your profile to your AI provider.
 
 ```bash
 ./run-ui.sh                          # serve on :8000, read ./career-ops
@@ -354,6 +354,66 @@ UI_PASSWORD='a long passphrase' ./run-ui.sh --lan     # Windows: the same, in Gi
 - `UI_ALLOWED_HOSTS` is the comma-separated list of names/addresses a browser may
   use in the URL bar. Left unset the server works them out at startup and prints
   what it accepted; set it when that guess is wrong.
+
+#### Hosting the board for other people
+
+A household can run the UI on a home server for people with no terminal: one
+server process (a "board") per person, each from its own checkout, behind a
+reverse proxy that signs each person in (oauth2-proxy with GitHub, say) and
+sends that person's board its password. That is not `run-ui.sh --lan`, which
+trusts a connection from the machine itself as you sitting at it, while behind a
+proxy on the same machine every connection comes from it. Give each board's
+service:
+
+- `UI_LAN=1`, `UI_PASSWORD` (the proxy puts it in the `Authorization` header in
+  place of whatever the browser sent) and `UI_ALLOWED_HOSTS` (the site's name).
+- uvicorn's `--forwarded-allow-ips 127.0.0.1`, with the proxy forwarding the
+  real client address as above.
+- **Never `UI_TRUST_LOOPBACK_PEER`**, the switch `--lan` sets for that local
+  trust: behind the proxy it would make anyone who can sign in the admin.
+
+That alone is the LAN view: move cards, Push, Refresh. **Owner mode** lets the
+board's owner do more from the page:
+
+- The service sets `UI_REMOTE_OWNER` to the owner's GitHub login. Never in
+  `.env`: the server ignores this name there.
+- The proxy sets `X-Millhand-Login` to the signed-in login, replacing any value
+  the browser sent. A request with the password and exactly one such header
+  naming the owner is the owner's. Any other request keeps the LAN view: one
+  with no header (a scheduled refresh, say), or with another login, which is
+  refused the owner's routes rather than handed them.
+- The server refuses to start with `UI_REMOTE_OWNER` unless `UI_LAN` is set,
+  alongside `UI_TRUST_LOOPBACK_PEER`, or when it isn't a GitHub login.
+
+In this version owner mode unlocks one thing: **+ Add job**, evaluating a job by
+its link. The server opens a link only at a public address on port 80 or 443,
+and re-checks every redirect, so a link can't be used to read the household's
+own services. When it can't read the page it says so and evaluates nothing, and
+the person can paste the job description into the form instead (on a server
+without the `requests` package the form asks for it up front). Before anything
+is spent it checks the AI provider's key and software, the person's profile on
+the board, that career-ops can merge the result, and that the job isn't already
+on the board. One evaluation runs at a time, and Refresh and Push are refused
+until it finishes. Each refusal or failure is explained in a plain sentence, and
+the ones only the server's admin can fix say "Ask whoever runs this server".
+Everything else stays refused, and the page hides its buttons.
+
+`packages.<system>.board` in [flake.nix](flake.nix) is that board: the UI plus
+[`requirements-board.txt`](requirements-board.txt) (the provider SDKs,
+`requests`, the résumé readers and writer), `gh`, `git`, Node.js, LibreOffice
+and fonts metric-compatible with Arial and Calibri, plus `millhand-hosted`,
+which is `python -m pipeline.hosted`, run from inside a board's checkout. Its
+`pack` and `seed` are how a person's setup reaches their board, since a board's
+checkout has none of it and the GitHub secrets can't be read back.
+`packages.<system>.ui` stays the lighter, triage-only package.
+
+```bash
+nix run .#board -- --host 127.0.0.1 --port 8801 --forwarded-allow-ips 127.0.0.1   # the server: uvicorn's own flags
+python -m pipeline.hosted provision   # career-ops at the career-ops.ref pin, plus the npm packages; repeats only what changed
+python -m pipeline.hosted check       # which AI features this board can offer, and why not (--json, --strict)
+python -m pipeline.hosted pack > seed.tgz   # on your laptop: the setup files, never .env or search.local.yml
+python -m pipeline.hosted seed < seed.tgz   # on the board: writes only those files; --replace to overwrite
+```
 
 ### Running career-ops skills from the UI
 

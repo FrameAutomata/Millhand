@@ -37,6 +37,7 @@ Requirements (install only the provider you need):
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import random
@@ -706,6 +707,43 @@ _PROVIDER_KEYS: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
 }
+
+
+# The module each provider's caller imports (`_build_single_caller`): the
+# OpenAI-compatible family, ollama included, all go through the `openai` SDK.
+# The imports are lazy, inside the builders, so a key with no SDK behind it
+# used to read as a working API path everywhere that asked only about the key
+# — /api/capabilities among them — and failed with an ImportError at the first
+# evaluation. A hosted board's runtime ships without them unless its package
+# adds them. `TestProviderSdkModule` holds the keys to PROVIDER_DEFAULTS.
+PROVIDER_SDK_MODULE: dict[str, str] = {
+    "anthropic": "anthropic",
+    "gemini": "google.genai",
+    "openai": "openai",
+    "groq": "openai",
+    "deepinfra": "openai",
+    "openrouter": "openai",
+    "deepseek": "openai",
+    "ollama": "openai",
+}
+
+
+def provider_sdk_missing(provider: str) -> str | None:
+    """The module `provider`'s caller needs when it cannot be imported, else
+    None. Asked of `find_spec`, so the SDK itself is not imported to answer
+    (only a dotted name's parent package, `google`). None for a provider this
+    does not know: `_build_caller` refuses that with an error naming the
+    choices, which says more than a module name would. A dotted name whose
+    parent is missing raises rather than returning None (`google` absent for
+    `google.genai`), and that is the same answer."""
+    module = PROVIDER_SDK_MODULE.get(provider)
+    if module is None:
+        return None
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):     # ModuleNotFoundError is an ImportError
+        found = False
+    return None if found else module
 
 
 def _detect_provider() -> str | None:

@@ -17,6 +17,12 @@
    attribute in JS wouldn't actually hide them. */
 [hidden] { display: none !important; }
 
+/* What a hosted board hides by design (app.js applyMode). A class rather than
+   [hidden]: the page's own code sets `hidden` on some of these controls each
+   time it re-renders them (the Push count, the template-update check), and
+   that must not bring back a control the server said cannot work here. */
+.mode-off { display: none !important; }
+
 body {
   margin: 0;
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -363,6 +369,11 @@ tbody tr.selected { background: #233047; }
   border-radius: 8px;
   padding: 24px;
   width: min(480px, 92vw);
+  /* The description box makes the form taller than a phone held sideways, or
+     one with the keyboard up; the box scrolls rather than run off screen. */
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -387,7 +398,8 @@ tbody tr.selected { background: #233047; }
 #add-job-form { display: flex; flex-direction: column; gap: 8px; }
 #add-job-form label { font-size: 13px; color: var(--muted); }
 #add-job-form input[type="url"],
-#add-job-form input[type="text"] {
+#add-job-form input[type="text"],
+#add-job-form textarea {
   width: 100%;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -396,7 +408,15 @@ tbody tr.selected { background: #233047; }
   padding: 7px 10px;
   font-size: 13px;
 }
-#add-job-form input:focus { outline: none; border-color: var(--accent); }
+#add-job-form textarea { font-family: inherit; line-height: 1.45; resize: vertical; min-height: 6em; }
+#add-job-form input:focus,
+#add-job-form textarea:focus { outline: none; border-color: var(--accent); }
+/* iOS Safari zooms into a focused field set under 16px and does not zoom back,
+   leaving the modal half off screen on the phones the board is used from. */
+@media (max-width: 600px) {
+  #add-job-form input,
+  #add-job-form textarea { font-size: 16px; }
+}
 
 .field-required { color: var(--bad); }
 .field-optional  { color: var(--muted); font-weight: 400; font-size: 11px; }
@@ -425,6 +445,7 @@ tbody tr.selected { background: #233047; }
 }
 .add-job-status.ok    { border-color: var(--good); color: var(--good); }
 .add-job-status.error { border-color: var(--bad);  color: var(--bad);  }
+.add-job-status.warn  { border-color: var(--warn); color: var(--warn); }
 
 .eval-status {
   position: sticky;
@@ -441,6 +462,7 @@ tbody tr.selected { background: #233047; }
 }
 .eval-status.ok    { color: var(--good); background: rgba(63,185,80,0.08); border-bottom-color: rgba(63,185,80,0.3); }
 .eval-status.error { color: var(--bad);  background: rgba(248,81,73,0.08); border-bottom-color: rgba(248,81,73,0.3); }
+.eval-status.warn  { color: var(--warn); background: rgba(210,153,34,0.08); border-bottom-color: rgba(210,153,34,0.3); }
 .eval-status-dot {
   width: 8px; height: 8px; border-radius: 50%;
   background: var(--accent);

@@ -25,9 +25,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from pipeline.stdio import line_buffer_stdout
+
+# A stdlib leaf at import time, so the UI's import of this module stays light.
+from pipeline import net_guard
 
 # remote_signal rather than pipeline.filter, which owns the same guard's first
 # pass: filter pulls yake and pandas, which this stage never needs.
@@ -362,13 +365,26 @@ def classify_liveness(status: int, final_url: str, body: str) -> tuple[str, str]
 _MAX_REDIRECTS = 5
 
 
-def fetch_and_classify(url: str, timeout: int = 8) -> tuple[str, str, str]:
+def fetch_and_classify(url: str, timeout: int = 8, *,
+                       public_only: bool = False) -> tuple[str, str, str]:
     """Fetch the page and return (liveness_result, reason, html_body).
 
     The body is returned so the caller can also mine it for the job
-    description without paying for a second HTTP request."""
+    description without paying for a second HTTP request.
+
+    `public_only` is for a URL a person hands a server that shares its network
+    with services they must not read (hosted owner mode's Add-Job): the fetch
+    goes through `net_guard.guarded_session` and every redirect is followed by
+    hand, so `net_guard.check_url` sees each Location before it is requested.
+    A refusal raises `net_guard.BlockedURL` rather than folding into
+    "uncertain", because the caller owes the person its sentence, and an
+    "uncertain" would read as a posting we could not judge and send the
+    evaluation on blind. Without it the fetch is exactly what it always was:
+    the screen stage and the local UI may read any address, loopback included."""
     import requests  # transitive dep via python-jobspy
 
+    if public_only:
+        return _fetch_public(url, timeout)
     try:
         session = requests.Session()
         session.max_redirects = _MAX_REDIRECTS
@@ -382,6 +398,58 @@ def fetch_and_classify(url: str, timeout: int = 8) -> tuple[str, str, str]:
         return result, reason, resp.text
     except Exception as exc:
         return "uncertain", f"request error: {exc}", ""
+
+
+def _fetch_public(url: str, timeout: int) -> tuple[str, str, str]:
+    import requests
+
+    session = net_guard.guarded_session()
+    try:
+        current = url
+        # One request per hop, and as many hops as the unguarded path's
+        # max_redirects allows, so both give up on the same chain with the
+        # same "Exceeded N redirects." reason.
+        for _ in range(_MAX_REDIRECTS + 1):
+            net_guard.check_url(current)
+            resp = session.get(
+                current, headers={"User-Agent": _UA}, timeout=timeout,
+                allow_redirects=False,
+            )
+            location = session.get_redirect_target(resp)
+            if location is None:
+                result, reason = classify_liveness(
+                    resp.status_code, str(resp.url), resp.text)
+                return result, reason, resp.text
+            current = urljoin(str(resp.url), location)
+        raise requests.TooManyRedirects(f"Exceeded {_MAX_REDIRECTS} redirects.")
+    except net_guard.BlockedURL:
+        raise
+    except Exception as exc:
+        blocked = _blocked_cause(exc)
+        if blocked is not None:
+            raise blocked from None
+        return "uncertain", f"request error: {exc}", ""
+    finally:
+        session.close()
+
+
+def _blocked_cause(exc: BaseException):
+    """The BlockedURL somewhere behind `exc`, if any. urllib3 and requests let
+    it through unwrapped today; a release that starts wrapping connect errors
+    must not turn the guard's refusal into an "uncertain" the person never
+    hears the reason for."""
+    seen = set()
+    stack = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, net_guard.BlockedURL):
+            return cur
+        linked = (cur.__cause__, cur.__context__, getattr(cur, "reason", None), *cur.args)
+        stack.extend(x for x in linked if isinstance(x, BaseException))
+    return None
 
 
 def check_liveness(url: str, timeout: int = 8) -> tuple[str, str]:

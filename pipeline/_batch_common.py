@@ -2505,6 +2505,34 @@ def _merge_lock(career_ops: Path):
             _merge_thread_lock.release()
 
 
+# Credentials a node subprocess of ours is never handed (`node_env`): gh's own
+# token names, the LAN UI's password, and every name shaped like a key or a
+# secret, provider keys included. The digest's SMTP password and Discord
+# webhook are named because they fit no suffix, and each is as good as a
+# password to whoever holds it.
+_NODE_ENV_DROP = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+    "UI_PASSWORD", "DIGEST_SMTP_PASS", "DIGEST_DISCORD_WEBHOOK",
+})
+_NODE_ENV_DROP_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+
+
+def node_env(env=None) -> dict[str, str]:
+    """A copy of `env` (the process environment when None) with credentials
+    removed, for the node subprocesses we start. career-ops ships no lockfile,
+    so `npm install` there resolves whatever its unpinned dependencies have
+    become, and whatever that is runs inside every merge — while the process
+    starting it holds a gh token (on a hosted board, one that can write the
+    repository's secrets) and the provider keys. merge-tracker.mjs needs none
+    of them, so none of them reach it. Everything else stays: node needs PATH
+    and HOME, NODE_* configures it, and on Windows it will not start without
+    SystemRoot. Compared upper-cased, since Windows names are case-insensitive."""
+    source = os.environ if env is None else env
+    return {name: value for name, value in source.items()
+            if name.upper() not in _NODE_ENV_DROP
+            and not name.upper().endswith(_NODE_ENV_DROP_SUFFIXES)}
+
+
 # The line orchestrate ends a run with when its tracker merge was not clean,
 # just before it exits 1. Here rather than in orchestrate because the UI's
 # Run-local (`app.local_run`) reads it back to tell that exit 1 from a crash,
@@ -2579,7 +2607,8 @@ def run_merge_tracker(career_ops: Path) -> bool:
         print("[batch] running merge-tracker.mjs...")
         try:
             r = subprocess.run(["node", "merge-tracker.mjs"], cwd=career_ops,
-                               capture_output=True, text=True, encoding="utf-8")
+                               capture_output=True, text=True, encoding="utf-8",
+                               env=node_env())
         except OSError as exc:
             # No `node` on PATH: a merge that did not run, like the missing
             # script above — not a traceback that ends the run before its

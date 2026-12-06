@@ -771,6 +771,38 @@ class TestWriteJobResult:
         assert _data_cells(tracker / "42.tsv")[5:7] == ["N/A", _PROMPT_PDF_CELL]
 
 
+class TestNodeEnv:
+    """What a node subprocess of ours inherits: everything but credentials."""
+
+    @pytest.mark.parametrize("name", [
+        "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "UI_PASSWORD", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+        "SOME_SERVICE_TOKEN", "OAUTH2_PROXY_CLIENT_SECRET", "DB_PASSWORD",
+        "DIGEST_SMTP_PASS", "DIGEST_DISCORD_WEBHOOK",
+        # Windows names are case-insensitive, so the rule is too.
+        "gh_token", "Gemini_Api_Key",
+    ])
+    def test_drops_credentials(self, name):
+        assert name not in _batch_common.node_env({name: "secret", "PATH": "/bin"})
+
+    @pytest.mark.parametrize("name", [
+        "PATH", "HOME", "NODE_OPTIONS", "NODE_PATH", "SystemRoot", "TEMP", "LANG",
+        "CAREER_OPS_PATH", "OLLAMA_BASE_URL", "BATCH_PROVIDER",
+        # A credential word that is not the suffix is not a credential name.
+        "TOKENIZERS_PARALLELISM", "PASSWORD_HINT_FILE",
+    ])
+    def test_keeps_the_rest(self, name):
+        assert _batch_common.node_env({name: "v"}) == {name: "v"}
+
+    def test_defaults_to_a_copy_of_the_process_environment(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_x")
+        monkeypatch.setenv("MILLHAND_PLAIN_VALUE", "kept")
+        env = _batch_common.node_env()
+        assert "GITHUB_TOKEN" not in env and env["MILLHAND_PLAIN_VALUE"] == "kept"
+        env["MILLHAND_PLAIN_VALUE"] = "changed"
+        assert os.environ["MILLHAND_PLAIN_VALUE"] == "kept"
+
+
 class TestRunMergeTracker:
     def test_returns_false_when_script_missing(self, tmp_path, capsys):
         # Not clean — and said, since --evaluate-batch now fails the run on it
@@ -797,6 +829,26 @@ class TestRunMergeTracker:
         mock_run = mocker.patch("pipeline._batch_common.subprocess.run")
         mock_run.return_value = mocker.MagicMock(returncode=0)
         assert run_merge_tracker(career_ops) is True
+
+    def test_node_is_handed_no_credentials(self, tmp_path, mocker, monkeypatch):
+        """career-ops' npm dependencies are unpinned and run inside the merge,
+        so the gh token and the provider keys this process holds stay here."""
+        career_ops = tmp_path / "career-ops"
+        career_ops.mkdir()
+        (career_ops / "merge-tracker.mjs").write_text(_CURRENT_MERGE_TRACKER, encoding="utf-8")
+        monkeypatch.setenv("GH_TOKEN", "gho_secret")
+        monkeypatch.setenv("GEMINI_API_KEY", "gem-secret")
+        monkeypatch.setenv("UI_PASSWORD", "hunter2")
+        monkeypatch.setenv("NODE_OPTIONS", "--max-old-space-size=512")
+        mock_run = mocker.patch("pipeline._batch_common.subprocess.run")
+        mock_run.return_value = mocker.MagicMock(returncode=0)
+        run_merge_tracker(career_ops)
+        (cmd, *_), kwargs = mock_run.call_args
+        assert cmd == ["node", "merge-tracker.mjs"]
+        env = kwargs["env"]
+        assert not {"GH_TOKEN", "GEMINI_API_KEY", "UI_PASSWORD"} & set(env)
+        assert env["NODE_OPTIONS"] == "--max-old-space-size=512"
+        assert env["PATH"] == os.environ["PATH"]
 
     def test_refusal_reasons_are_read_off_stderr(self, tmp_path, mocker, capsys):
         """merge-tracker refuses a row with console.warn — stderr. Reading only
@@ -4721,8 +4773,6 @@ class TestNoUnredactedProfileReads:
     ALLOWED = {
         'text = _read(local / "config" / "profile.yml")':
             "_candidate_slug regexes out a name for a filename",
-        'if not read_text(co / "cv.md") and not read_text(co / "config" / "profile.yml"):':
-            "existence check for the onboarding gate",
         '"profile": _load_yaml_or_empty(co / "config" / "profile.yml"),':
             "render_profile_md's own sources; it no longer writes the EEO fields",
         "if master := read_profile_master(base / HANDOFF_PROFILE):":

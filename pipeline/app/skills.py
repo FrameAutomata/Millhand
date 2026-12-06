@@ -55,7 +55,8 @@ def cli_available() -> bool:
 
 
 def detect_provider() -> str | None:
-    """The provider the API path would use, or None if no usable key is set.
+    """The provider the API path would use, or None if no usable key is set
+    or its SDK is not installed.
 
     Reuses batch_evaluate's detection + validation so the UI and
     ``--evaluate-batch`` always agree on which provider is active."""
@@ -63,7 +64,12 @@ def detect_provider() -> str | None:
     if not provider:
         return None
     # BATCH_PROVIDER may name a provider whose key isn't actually present.
-    return None if be._check_provider(provider) else provider
+    if be._check_provider(provider):
+        return None
+    # A key with no SDK behind it is not a usable API path: the page would
+    # offer it and the first call would die on an ImportError. A hosted board
+    # runs on whatever its package installs, which may be no SDK at all.
+    return None if be.provider_sdk_missing(provider) else provider
 
 
 def default_path() -> str:

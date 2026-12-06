@@ -114,6 +114,41 @@ def test_capabilities_provider_with_missing_key_not_available(client, monkeypatc
     assert caps["api"]["available"] is False
 
 
+class TestDetectProviderNeedsTheSdk:
+    """A key alone is not an API path: the SDK is imported lazily, inside the
+    caller builders, so a board with a key and no SDK used to be offered the
+    path and fail on an ImportError at the first evaluation."""
+
+    def test_a_key_with_its_sdk_is_the_provider(self, monkeypatch):
+        from pipeline.app import skills
+        monkeypatch.setenv("GEMINI_API_KEY", "k")
+        monkeypatch.setattr(skills.be, "provider_sdk_missing", lambda provider: None)
+        assert skills.detect_provider() == "gemini"
+
+    def test_a_key_without_its_sdk_is_no_provider(self, monkeypatch):
+        from pipeline.app import skills
+        monkeypatch.setenv("GEMINI_API_KEY", "k")
+        asked = []
+        monkeypatch.setattr(skills.be, "provider_sdk_missing",
+                            lambda provider: asked.append(provider) or "google.genai")
+        assert skills.detect_provider() is None
+        assert asked == ["gemini"]
+
+    def test_find_spec_finding_nothing_is_no_provider(self, monkeypatch):
+        # Through the real provider_sdk_missing, so the two halves are joined.
+        import importlib.util
+        from pipeline.app import skills
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+        assert skills.detect_provider() is None
+
+    def test_capabilities_report_the_api_unavailable(self, client, mocker, monkeypatch):
+        from pipeline.app import skills
+        monkeypatch.setenv("GEMINI_API_KEY", "k")
+        mocker.patch.object(skills.be, "provider_sdk_missing", return_value="google.genai")
+        assert client.get("/api/capabilities").json()["api"]["available"] is False
+
+
 def test_capabilities_serves_the_score_lines(client):
     """The board's score pill reads the evaluator's lines from the server (#208)."""
     from pipeline._batch_common import APPLY_MIN_SCORE, SKIP_BELOW

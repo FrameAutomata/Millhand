@@ -366,6 +366,101 @@ def test_the_gate_clones_the_branch_from_the_ref_file():
         f"{GATE} does not clone \"$CAREER_OPS_URL\":\n  {line}")
 
 
+class TestHostedBoardFetchesThePin:
+    """A fourth site: `python -m pipeline.hosted provision`, which lays
+    career-ops at the pin over each household board's career-ops/ before the
+    board starts. It is Python, not a workflow, so it is read as Python — its
+    argv literals, and its own ref reader run on the real file — but held to the
+    daily's rules: the URL and the commit come out of career-ops.ref, the fetch
+    is the daily's shallow, tagless fetch of the pin, and what it checks out is
+    what it fetched. A board that drifted would run a merge-tracker nobody put
+    through the contract tests, against a person's tracker, unwatched."""
+
+    HOSTED = "pipeline/hosted.py"
+
+    @staticmethod
+    def _hosted():
+        from pipeline import hosted
+        return hosted
+
+    def _argvs(self, verb: str) -> list[list[str | None]]:
+        """Every list or tuple literal in hosted.py holding the string `verb`:
+        a str per literal element, None for anything computed."""
+        import ast
+        argvs = []
+        for node in ast.walk(ast.parse(_read(self.HOSTED))):
+            if isinstance(node, (ast.List, ast.Tuple)):
+                elts = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                        else None for e in node.elts]
+                if verb in elts:
+                    argvs.append(elts)
+        return argvs
+
+    def test_reads_the_ref_file_as_this_module_does(self):
+        hosted = self._hosted()
+        ref = _ref()
+        assert hosted.REF_FILE == REF_FILE
+        assert hosted.read_ref(ROOT / REF_FILE) == _parse_ref(_read(REF_FILE))
+        assert hosted.pinned_source(ROOT) == (ref["CAREER_OPS_URL"], ref["CAREER_OPS_COMMIT"])
+
+    def test_refuses_an_empty_pin(self, tmp_path):
+        """The daily's `${CAREER_OPS_COMMIT:?}`, for the same reason: `git
+        fetch <url> ""` fetches the default branch and exits 0."""
+        hosted = self._hosted()
+        ref = _ref()
+        for url, commit in ((ref["CAREER_OPS_URL"], ""), ("", ref["CAREER_OPS_COMMIT"])):
+            (tmp_path / REF_FILE).write_text(
+                f"CAREER_OPS_URL={url}\nCAREER_OPS_COMMIT={commit}\n", encoding="utf-8")
+            with pytest.raises(hosted.HostedError):
+                hosted.pinned_source(tmp_path)
+
+    def test_fetches_the_pin_shallow_and_tagless(self):
+        argvs = self._argvs("fetch")
+        assert len(argvs) == 1, f"{self.HOSTED}: expected one git fetch, found {argvs}"
+        argv = argvs[0]
+        assert any(a == "--depth" and b == "1" for a, b in zip(argv, argv[1:])), argv
+        assert "--no-tags" in argv, argv
+        # The URL and the commit are computed, never spelled out.
+        assert argv[-2:] == [None, None], argv
+
+    def test_the_fetch_takes_both_values_from_the_ref_file(self, tmp_path, monkeypatch):
+        """What the two computed arguments are, by running the fetch with git
+        replaced: the URL and the commit career-ops.ref names, in that order."""
+        import subprocess
+        hosted = self._hosted()
+        calls = []
+
+        def run(argv, cwd, timeout):
+            calls.append(argv)
+            # A fresh repository: HEAD names nothing, so the pin is fetched.
+            code = 128 if "rev-parse" in argv else 0
+            return subprocess.CompletedProcess(argv, code, "", "")
+        monkeypatch.setattr(hosted, "_run", run)
+        hosted._checkout_pin("git", tmp_path / "career-ops", *hosted.pinned_source(ROOT))
+        fetch = [argv for argv in calls if "fetch" in argv]
+        ref = _ref()
+        assert len(fetch) == 1 and fetch[0][-2:] == [ref["CAREER_OPS_URL"],
+                                                    ref["CAREER_OPS_COMMIT"]], calls
+        assert calls[-1][1:] == ["checkout", "-q", "FETCH_HEAD"], calls
+
+    def test_checks_out_what_it_fetched_and_never_forces(self):
+        """FETCH_HEAD, as the daily. And never `--force`: the board's
+        career-ops/ already holds the person's tracker and reports, so a
+        checkout git refuses must stay refused."""
+        argvs = self._argvs("checkout")
+        assert len(argvs) == 1, argvs
+        assert "FETCH_HEAD" in argvs[0], argvs[0]
+        assert not {"--force", "-f"} & set(argvs[0]), argvs[0]
+
+    def test_names_no_source_of_its_own(self):
+        text = _read(self.HOSTED)
+        assert not _OWNER_RE.findall(text), (
+            f"{self.HOSTED} names a career-ops URL; it must read CAREER_OPS_URL "
+            f"out of {REF_FILE}")
+        assert not _ANY_SHA_RE.findall(text), (
+            f"{self.HOSTED} carries a literal commit; the pin lives in {REF_FILE}")
+
+
 @pytest.mark.parametrize("name", SOURCE_FILES)
 def test_every_career_ops_url_names_the_one_owner(name):
     """Held by owner rather than by exact URL, so a link to an upstream PR or a

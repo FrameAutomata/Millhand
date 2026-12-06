@@ -1596,3 +1596,40 @@ class TestRemoteConsistencyGuard:
 
         assert run(cfg) == 0
         assert set(self._rows(filtered)) == {"https://far.com"}
+
+
+class TestPublicOnlyIsOptIn:
+    """`public_only` exists for hosted owner mode's Add-Job. Every other caller
+    — the screen stage, the liveness re-check, cover letters, the local UI —
+    passes (url, timeout) and must fetch exactly as before, without the guard
+    that would refuse a local test server or a corporate intranet posting."""
+
+    def test_the_default_never_consults_the_guard(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import requests
+
+        from pipeline import net_guard
+
+        def boom(*args, **kwargs):
+            raise AssertionError("the default fetch must not consult net_guard")
+
+        monkeypatch.setattr(net_guard, "check_url", boom)
+        monkeypatch.setattr(net_guard, "guarded_session", boom)
+        page = "<html><body>" + "x" * 400 + "<button>Apply now</button></body></html>"
+        seen = {}
+
+        def fake_get(self, url, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(url=url, status_code=200, text=page)
+
+        monkeypatch.setattr(requests.Session, "get", fake_get)
+        got = screen_mod.fetch_and_classify("http://127.0.0.1/job", timeout=8)
+        assert got == ("active", "apply control visible", page)
+        assert seen["allow_redirects"] is True
+
+    def test_public_only_is_keyword_only(self):
+        # Positional, a stray third argument from an old caller would switch
+        # the guard on (or off) by accident.
+        with pytest.raises(TypeError):
+            screen_mod.fetch_and_classify("http://127.0.0.1/job", 8, True)

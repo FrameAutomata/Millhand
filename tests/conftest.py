@@ -593,6 +593,7 @@ def _isolate_handoff_env(monkeypatch):
 # the module's own constants by tests/test_app_server.py.
 LAN_ENV_FALLBACK = ("UI_LAN", "UI_PASSWORD", "UI_ALLOWED_HOSTS")
 LAN_ENV_NAME_FALLBACK = "UI_LAN"
+DEPLOYMENT_ENV_FALLBACK = ("UI_TRUST_LOOPBACK_PEER", "UI_REMOTE_OWNER")
 
 
 @pytest.fixture(autouse=True)
@@ -618,13 +619,23 @@ def _isolate_ui_env(monkeypatch):
     developer with UI_LAN=1 and no password would raise, which would then error
     every test in the suite from this fixture. The fallback cannot drift
     silently: tests/test_app_server.py::TestLanEnvExampleMirror pins it against
-    the module's own constants (that file has server.py imported for real)."""
+    the module's own constants (that file has server.py imported for real).
+
+    The deployment names (loopback trust, the remote owner) are set to "" for
+    the same reason UI_LAN is: a developer whose .env carries
+    UI_TRUST_LOOPBACK_PEER=1 would otherwise have it re-added by every reload
+    and see the admin's rights in every LAN test. Empty is "off" to both, and
+    an empty owner is not a configured one, so no reload hits the owner-mode
+    startup refusals either. Their fallback is pinned the same way, by
+    tests/test_app_server.py::TestRemoteOwnerEnv."""
     srv = sys.modules.get("pipeline.app.server")
     LAN_ENV_VARS = getattr(srv, "LAN_ENV_VARS", LAN_ENV_FALLBACK)
     UI_LAN_ENV = getattr(srv, "UI_LAN_ENV", LAN_ENV_NAME_FALLBACK)
     for var in LAN_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv(UI_LAN_ENV, "")
+    for var in getattr(srv, "DEPLOYMENT_ENV_VARS", DEPLOYMENT_ENV_FALLBACK):
+        monkeypatch.setenv(var, "")
 
 
 @pytest.fixture(autouse=True)

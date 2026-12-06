@@ -1,0 +1,660 @@
+"""What a hosted board needs done to its own checkout: `python -m pipeline.hosted
+<command>`.
+
+A household runs the web UI on a home server, one process per person (a
+"board"), each from a checkout of its own. The homelab's systemd units run these
+commands from inside that checkout under the board's own DynamicUser identity,
+because root never runs code from a person's checkout: whatever this does, it
+does with exactly the rights the board already has. Python rather than another
+shell wrapper, because the wrappers are slated for deletion (#211) and logic in
+them would go with them.
+
+  provision  career-ops at the career-ops.ref pin, laid over the career-ops/ a
+             Refresh already filled, and the two npm installs the AI features
+             need. The board unit runs it before every start, and the nightly
+             update restarts a board whose checkout moved, so a pin bump or a
+             lockfile change re-provisions on its own; a start with nothing
+             changed costs one `git rev-parse`.
+  check      which AI features this board can offer, and for each one it
+             cannot, why and who can fix it (pipeline/app/features.py).
+  pack       a candidate's setup files from a laptop clone, as a gzip tar on
+             stdout. A board's checkout has none of them, and the GitHub
+             secrets the cloud gets them from cannot be read back.
+  seed       that tar, read from stdin into the board's checkout.
+
+Standard library only, plus pipeline modules that are themselves standard
+library only: provision and check are what put a missing dependency right or
+name it, so neither may need one to start.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import zlib
+from pathlib import Path, PurePosixPath
+
+from pipeline._batch_common import atomic_write_text, node_env
+from pipeline.stdio import line_buffer_stdout
+
+ROOT = Path(__file__).resolve().parent.parent
+
+REF_FILE = "career-ops.ref"
+# What provision last installed. A record, not the decision: HEAD and whether
+# each node_modules exists are read every time, so a stamp that survived a wiped
+# node_modules, or a checkout moved by hand, cannot talk provision out of work.
+STATE_FILE = Path(".ui-cache") / "provisioned.json"
+
+# The shape tests/test_career_ops_source.py reads career-ops.ref with. The daily
+# SOURCES that file, so a value with a space, a quote or a `$` in it means
+# something other than what is written, and a line that is not an assignment is
+# a command. Here it is read, never evaluated.
+_REF_ASSIGN_RE = re.compile(r"^([A-Z][A-Z0-9_]*)=(\S*)$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+_GIT_TIMEOUT = 300
+_NPM_TIMEOUT = 900
+
+# What leaves a laptop to seed a board, as repo-relative paths: the files a
+# candidate's setup writes and the AI features read. One allowlist for both
+# ends, since pack reads nothing else and seed writes nothing else, so `.env`
+# (provider keys and laptop paths) and config/search.local.yml (local-only by
+# design) can never travel: nothing names them. tests/test_hosted.py holds the
+# list to onboard.SECRET_FILES (whatever the cloud gets, a board gets too) and
+# each name to the module that owns it.
+SEED_FILES = (
+    "career-ops/cv.md",
+    "career-ops/config/profile.yml",
+    "career-ops/modes/_profile.md",
+    "career-ops/article-digest.md",
+    "career-ops/config/tailoring.md",
+    "config/search.yml",
+    "output/handoff/PROFILE.md",
+    "output/handoff/.profile-seed.sha256",
+    ".ui-cache/onboarding.json",
+)
+SEED_DIRS = ("resumes",)
+# Inside SEED_DIRS but never packed or seeded: the PDF rendered from a Markdown
+# résumé, which every handoff build and wizard Save regenerates from the source
+# beside it, and offers to a form only while its recorded source hash matches.
+SEED_EXCLUDED_DIRS = ("resumes/rendered",)
+# The handoff folder's place in the archive. A board uses the default folder,
+# while a laptop may keep it anywhere (HANDOFF_OUT_DIR), so pack reads the two
+# files from wherever that is and names them as if it were the default.
+HANDOFF_SEED_DIR = "output/handoff"
+# The sources of onboard.REQUIRED_SECRETS: what every configured copy has. An
+# archive holding none of them is no setup at all.
+REQUIRED_SOURCES = (
+    "config/search.yml",
+    "resumes/resume.txt",
+    "career-ops/cv.md",
+    "career-ops/config/profile.yml",
+)
+
+
+class HostedError(Exception):
+    """A refusal, worded for whoever runs the server."""
+
+
+# ── Where things are ─────────────────────────────────────────────────────────
+
+def _setting(root: Path, name: str) -> str:
+    """`name` as the board's own processes see it: the process environment,
+    else the checkout's `.env`. The server loads `.env` at import without
+    overriding, so a CAREER_OPS_PATH or HANDOFF_OUT_DIR written there is the one
+    the UI acts on, and a provision or a pack that ignored it would work on a
+    different folder. python-dotenv is optional, as it is to agent_cli."""
+    if name in os.environ:
+        return os.environ[name]
+    try:
+        from dotenv import dotenv_values
+    except ImportError:
+        return ""
+    return dotenv_values(root / ".env").get(name) or ""
+
+
+def career_ops_dir(root: Path) -> Path:
+    """CAREER_OPS_PATH resolved as server._career_ops_local resolves it:
+    absolute as given, relative under the checkout, default career-ops."""
+    p = Path(_setting(root, "CAREER_OPS_PATH") or "career-ops")
+    return p if p.is_absolute() else (root / p).resolve()
+
+
+def handoff_dir(root: Path) -> Path:
+    """handoff.default_out_dir's answer, read without importing handoff, which
+    imports yaml. A relative value is taken under the checkout, where every
+    entry point runs from."""
+    raw = _setting(root, "HANDOFF_OUT_DIR").strip()
+    if not raw:
+        return root / HANDOFF_SEED_DIR
+    p = Path(raw)
+    return p if p.is_absolute() else root / p
+
+
+# ── provision ────────────────────────────────────────────────────────────────
+
+def read_ref(path: Path) -> dict[str, str]:
+    """career-ops.ref's KEY=value lines, comments and blank lines skipped. Any
+    other line refuses the whole file rather than being skipped: a line the
+    daily would run as a command is not one to guess past."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HostedError(f"Could not read {path} ({exc.strerror or exc}); it says "
+                          "which career-ops to install.") from None
+    out: dict[str, str] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = _REF_ASSIGN_RE.match(line)
+        if not m:
+            raise HostedError(f"{path.name} line {n} is not a plain KEY=value line, "
+                              f"so nothing was installed: {line.strip()!r}")
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def pinned_source(root: Path) -> tuple[str, str]:
+    """(URL, commit) from career-ops.ref, refused unless both have the shape a
+    bare fetch needs. https only: the unit carries no credentials, so an ssh
+    remote fetches nothing, and plain http would let anyone on the path choose
+    the code every merge runs. A full commit only: `git fetch <url> ""` fetches
+    the default branch and exits 0, which is the one outcome the pin exists to
+    prevent, and GitHub will not serve an abbreviated commit at all."""
+    ref = read_ref(root / REF_FILE)
+    url = ref.get("CAREER_OPS_URL", "")
+    commit = ref.get("CAREER_OPS_COMMIT", "")
+    if not url.startswith("https://"):
+        raise HostedError(f"{REF_FILE} gives CAREER_OPS_URL={url!r}, which is not an "
+                          "https:// URL, so career-ops was not installed.")
+    if not _SHA_RE.match(commit):
+        raise HostedError(f"{REF_FILE} gives CAREER_OPS_COMMIT={commit!r}, which is not "
+                          "a full 40-character commit, so career-ops was not installed.")
+    return url, commit.lower()
+
+
+def _child_env() -> dict[str, str]:
+    env = node_env()
+    # Never wait on a credential prompt: career-ops and the npm registry are
+    # public, the unit carries no token, and a prompt nobody can answer would
+    # hang the board's start instead of failing it.
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _shown(argv: list[str]) -> str:
+    return " ".join([Path(argv[0]).name, *argv[1:]])
+
+
+def _run(argv: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(argv, cwd=cwd, env=_child_env(), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise HostedError(f"`{_shown(argv)}` did not finish within "
+                          f"{timeout // 60} minutes.") from None
+    except OSError as exc:
+        raise HostedError(f"Could not run `{_shown(argv)}` ({exc.strerror or exc}).") from None
+
+
+def _output(r: subprocess.CompletedProcess, lines: int | None = None) -> str:
+    text = (r.stderr or "").strip() or (r.stdout or "").strip() or f"exit {r.returncode}"
+    return "\n".join(text.splitlines()[-lines:]) if lines else text
+
+
+def _tools() -> dict[str, str]:
+    found = {name: shutil.which(name) for name in ("git", "npm", "node")}
+    missing = [name for name, path in found.items() if not path]
+    if missing:
+        raise HostedError("provision needs git, npm and node on PATH, and "
+                          f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} "
+                          "not there.")
+    return found
+
+
+def _checkout_pin(git: str, career_ops: Path, url: str, commit: str) -> bool:
+    """Put career-ops at `commit`, laid over whatever the folder already holds;
+    True when it moved. Upstream tracks only `.gitkeep` in data/, reports/ and
+    batch/tracker-additions/ and gitignores the user data there, so a checkout
+    lands beside a Refresh's files rather than on them. Never forced: if git
+    refuses, an untracked file would be overwritten, and a refusal is loud where
+    a clobber is a quiet data loss."""
+    career_ops.mkdir(parents=True, exist_ok=True)
+    # career-ops/ sits inside the board's own Millhand checkout, gitignored, so
+    # without a .git of its own every git command below would find and act on
+    # the Millhand repository instead.
+    if not (career_ops / ".git").exists():
+        r = _run([git, "init", "-q"], career_ops, _GIT_TIMEOUT)
+        if r.returncode != 0:
+            raise HostedError(f"git init in {career_ops} failed:\n{_output(r)}")
+    head = _run([git, "rev-parse", "HEAD"], career_ops, _GIT_TIMEOUT)
+    if head.returncode == 0 and head.stdout.strip().lower() == commit:
+        return False
+    # The daily's own mechanism (daily-pipeline.yml, "Fetch career-ops at the
+    # pinned commit"), held to career-ops.ref by tests/test_career_ops_source.py.
+    r = _run([git, "fetch", "-q", "--depth", "1", "--no-tags", url, commit],
+             career_ops, _GIT_TIMEOUT)
+    if r.returncode != 0:
+        raise HostedError(f"Could not fetch career-ops {commit[:7]} from {url}:\n{_output(r)}")
+    r = _run([git, "checkout", "-q", "FETCH_HEAD"], career_ops, _GIT_TIMEOUT)
+    if r.returncode != 0:
+        raise HostedError(
+            f"career-ops was left as it was: git would not check out {commit[:7]} over "
+            f"what is in {career_ops}, and provision never forces it. Git said:\n"
+            f"{_output(r)}\nMove the files it names aside, then provision again.")
+    return True
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _npm(npm: str, label: str, args: list[str], cwd: Path, source: Path,
+         key: str, state: dict) -> None:
+    """Run npm in `cwd` unless its node_modules exists and `source` (what the
+    install is computed from) is what the last install recorded."""
+    try:
+        digest = _sha256(source)
+    except OSError:
+        raise HostedError(f"{source} is missing, so `{label}` cannot run.") from None
+    if (cwd / "node_modules").is_dir() and state.get(key) == digest:
+        print(f"{label}: unchanged")
+        return
+    print(label)
+    r = _run([npm, *args], cwd, _NPM_TIMEOUT)
+    if r.returncode != 0:
+        raise HostedError(f"`{label}` failed:\n{_output(r, 30)}")
+    state[key] = digest
+
+
+def _load_state(path: Path) -> dict:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _save_state(path: Path, state: dict) -> None:
+    # A stamp that cannot be written costs the next start a repeat of the npm
+    # steps, not a board that will not start.
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    except OSError as exc:
+        print(f"Could not record what was installed in {path} ({exc.strerror or exc}); "
+              "the next provision will repeat the npm steps.", file=sys.stderr)
+
+
+def provision(root: Path) -> int:
+    try:
+        url, commit = pinned_source(root)
+        tools = _tools()
+        career_ops = career_ops_dir(root)
+        state_path = root / STATE_FILE
+        state = _load_state(state_path)
+        saved = dict(state)
+
+        def record() -> None:
+            nonlocal saved
+            if state != saved:
+                _save_state(state_path, state)
+                saved = dict(state)
+
+        moved = _checkout_pin(tools["git"], career_ops, url, commit)
+        print(f"career-ops -> {commit[:7]}" if moved else f"career-ops already at {commit[:7]}")
+        state["commit"] = commit
+        record()
+        # `ci` at the root: its package-lock.json is tracked, `npm install` may
+        # rewrite it, and the nightly updater refuses a checkout whose tracked
+        # files changed. career-ops ships no lockfile, so there it is `install`.
+        # --ignore-scripts on both: career-ops' postinstall downloads a browser
+        # nothing on a board launches, and no dependency here needs a script.
+        _npm(tools["npm"], "npm ci (root)", ["ci", "--ignore-scripts"], root,
+             root / "package-lock.json", "root_lock_sha256", state)
+        record()
+        _npm(tools["npm"], "npm install (career-ops)", ["install", "--ignore-scripts"],
+             career_ops, career_ops / "package.json", "career_ops_package_sha256", state)
+        record()
+    except HostedError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+# ── check ────────────────────────────────────────────────────────────────────
+
+def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
+    # The server loads .env at import, provider keys included, so the readiness
+    # the admin is shown has to be read against the same environment.
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        pass
+    else:
+        load_dotenv(root / ".env", override=False)
+    # import_module rather than `from pipeline.app import features`: the latter
+    # prefers an attribute already set on the package to sys.modules.
+    try:
+        features = importlib.import_module("pipeline.app.features")
+    except ImportError as exc:
+        print(f"Could not check this board: pipeline/app/features.py would not load ({exc}).",
+              file=sys.stderr)
+        return 1
+    report = features.report(career_ops_dir(root), hosted=True)
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        for name, feature in report.items():
+            if feature.get("available"):
+                print(f"{name}: ready")
+            else:
+                why = (feature.get("message")
+                       or "missing: " + ", ".join(feature.get("missing") or ["unknown"]))
+                print(f"{name}: not ready — {why}")
+    if strict and not all(feature.get("available") for feature in report.values()):
+        return 1
+    return 0
+
+
+# ── pack and seed ────────────────────────────────────────────────────────────
+
+def _parts(rel: str) -> tuple[str, ...]:
+    return PurePosixPath(rel).parts
+
+
+def _under(parts: tuple[str, ...], top: str) -> bool:
+    top_parts = _parts(top)
+    return len(parts) > len(top_parts) and parts[:len(top_parts)] == top_parts
+
+
+def _excluded(parts: tuple[str, ...]) -> bool:
+    return any(parts == _parts(d) or _under(parts, d) for d in SEED_EXCLUDED_DIRS)
+
+
+def seed_allows_file(rel: str) -> bool:
+    """Whether a seed may carry a file at repo-relative `rel`."""
+    parts = _parts(rel)
+    if _excluded(parts):
+        return False
+    return "/".join(parts) in SEED_FILES or any(_under(parts, d) for d in SEED_DIRS)
+
+
+def _seed_allows_dir(parts: tuple[str, ...]) -> bool:
+    if _excluded(parts):
+        return False
+    if not parts or any(parts == _parts(d) or _under(parts, d) for d in SEED_DIRS):
+        return True
+    # An ancestor of something allowed: what an ordinary tar lists first.
+    top = "/".join(parts)
+    return any(_under(_parts(entry), top) for entry in SEED_FILES + SEED_DIRS)
+
+
+def _printable(name: str) -> str:
+    # A member name is the archive's to choose, and the admin reads it in a
+    # terminal.
+    return name if name.isprintable() else repr(name)
+
+
+def _pack_sources(root: Path) -> tuple[list[tuple[str, Path]], list[str]]:
+    """(member name, file to read) for everything a seed carries, and what was
+    passed over for not being a regular file. A file is packed as what it holds,
+    so a symlinked file travels as its contents; a symlinked folder inside
+    resumes/ is not descended, since it could lead anywhere."""
+    found: list[tuple[str, Path]] = []
+    skipped: list[str] = []
+    handoff = handoff_dir(root)
+    for rel in SEED_FILES:
+        if rel.startswith(HANDOFF_SEED_DIR + "/"):
+            src = handoff / rel[len(HANDOFF_SEED_DIR) + 1:]
+        else:
+            src = root / rel
+        if src.is_file():
+            found.append((rel, src))
+        elif src.exists() or src.is_symlink():
+            skipped.append(rel)
+    for top in SEED_DIRS:
+        base = root / top
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            here = Path(dirpath)
+            rel_dir = here.relative_to(root).as_posix()
+            keep = []
+            for name in sorted(dirnames):
+                rel = f"{rel_dir}/{name}"
+                if _excluded(_parts(rel)):
+                    continue
+                if (here / name).is_symlink():
+                    skipped.append(rel + "/")
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+            for name in sorted(filenames):
+                rel = f"{rel_dir}/{name}"
+                if (here / name).is_file():
+                    found.append((rel, here / name))
+                else:
+                    skipped.append(rel)
+    return sorted(found), skipped
+
+
+def _archive(files: list[tuple[str, Path]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel, src in files:
+            data = src.read_bytes()
+            # Built by hand rather than gettarinfo: a regular file at 0600 with
+            # no owner, whatever the laptop's file was, so neither a link nor
+            # the laptop's user name reaches the archive.
+            info = tarfile.TarInfo(rel)
+            info.size = len(data)
+            info.mode = 0o600
+            info.mtime = int(src.stat().st_mtime)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    # The archive holds the CV, so it is owner-only from its first byte, and a
+    # pack that fails part-way leaves no half archive behind.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def pack(root: Path, out: Path | None = None, stdout=None) -> int:
+    if out is None and stdout is None and sys.stdout.isatty():
+        print("pack writes a binary archive, so not to the terminal: redirect it "
+              "(> seed.tgz) or name a file with --out.", file=sys.stderr)
+        return 1
+    try:
+        files, skipped = _pack_sources(root)
+        present = {rel for rel, _ in files}
+        if not present & set(REQUIRED_SOURCES):
+            print(f"Nothing to pack: none of {', '.join(REQUIRED_SOURCES)} exists under "
+                  f"{root}. Run setup on this machine first (the Setup wizard, or "
+                  "node setup-profile.mjs).", file=sys.stderr)
+            return 1
+        data = _archive(files)
+        if out is not None:
+            _write_private(out, data)
+        else:
+            sink = stdout if stdout is not None else sys.stdout.buffer
+            sink.write(data)
+            sink.flush()
+    except OSError as exc:
+        print(f"Could not pack: {exc}", file=sys.stderr)
+        return 1
+    print(f"Packed {len(files)} files:", file=sys.stderr)
+    for rel, _ in files:
+        print(f"  {rel}", file=sys.stderr)
+    missing = [rel for rel in REQUIRED_SOURCES if rel not in present]
+    if missing:
+        print(f"Not on this machine, so not packed: {', '.join(missing)}", file=sys.stderr)
+    if skipped:
+        print(f"Skipped, not regular files: {', '.join(skipped)}", file=sys.stderr)
+    return 0
+
+
+def _member_problem(member: tarfile.TarInfo, root: Path) -> tuple[str | None, str]:
+    """(why the member may not be written, or None; its repo-relative name)."""
+    name = member.name
+    if not (member.isreg() or member.isdir()):
+        return "a link or special file; a seed holds only regular files", name
+    path = PurePosixPath(name)
+    if name.startswith("/") or path.is_absolute():
+        return "an absolute path", name
+    if ".." in path.parts:
+        return 'a path with a ".." in it', name
+    rel = "/".join(path.parts)
+    if member.isreg() and not seed_allows_file(rel):
+        return "not one of the setup files a seed writes", rel
+    if member.isdir() and not _seed_allows_dir(path.parts):
+        return "not a folder a seed writes into", rel
+    if rel:
+        # tarfile's own rules on top of ours. It also resolves what is already
+        # on disk, so a folder here that is a link out of the checkout refuses
+        # the archive now, before anything is written, not half-way through.
+        try:
+            tarfile.data_filter(member.replace(name=rel, deep=False), str(root))
+        except tarfile.FilterError as exc:
+            return str(exc), rel
+    return None, rel
+
+
+def _make_dirs(root: Path, target: Path) -> None:
+    missing = []
+    p = target
+    while p != root and not os.path.lexists(p):
+        missing.append(p)
+        p = p.parent
+    for d in reversed(missing):
+        os.mkdir(d, 0o700)
+
+
+def seed(root: Path, *, replace: bool = False, stdin=None) -> int:
+    raw = (stdin if stdin is not None else sys.stdin.buffer).read()
+    unreadable = (tarfile.TarError, EOFError, OSError, zlib.error)
+    not_an_archive = ("Nothing was written: what came in is not a seed archive (make one "
+                      "with `python -m pipeline.hosted pack > seed.tgz` on the laptop).")
+    try:
+        tar = tarfile.open(fileobj=io.BytesIO(raw), mode="r:*")
+    except unreadable:
+        print(not_an_archive, file=sys.stderr)
+        return 1
+    with tar:
+        try:
+            members = tar.getmembers()
+        except unreadable:
+            print(not_an_archive, file=sys.stderr)
+            return 1
+        files: list[tuple[str, tarfile.TarInfo]] = []
+        dirs: list[str] = []
+        problems: list[str] = []
+        seen: set[str] = set()
+        # Every member is judged before anything is written: a seed lands whole
+        # or not at all.
+        for member in members:
+            problem, rel = _member_problem(member, root)
+            if problem is None and member.isreg():
+                if rel in seen:
+                    problem = "in the archive twice"
+                seen.add(rel)
+            if problem:
+                problems.append(f"  {_printable(member.name)}: {problem}")
+            elif member.isreg():
+                files.append((rel, member))
+            elif rel:
+                dirs.append(rel)
+        if problems:
+            print("Nothing was written: this archive holds things a seed never writes.\n"
+                  + "\n".join(problems), file=sys.stderr)
+            return 1
+        if not files:
+            print("Nothing was written: the archive holds no files.", file=sys.stderr)
+            return 1
+        existing = [rel for rel, _ in files if os.path.lexists(root / rel)]
+        if existing and not replace:
+            print("Nothing was written: these are already on this board, and a seed "
+                  "never overwrites a board's own files unless told to:\n"
+                  + "\n".join(f"  {rel}" for rel in existing)
+                  + "\nRun seed again with --replace to overwrite them.", file=sys.stderr)
+            return 1
+        written: list[str] = []
+        try:
+            for rel in dirs:
+                _make_dirs(root, root / rel)
+            for rel, member in files:
+                _make_dirs(root, (root / rel).parent)
+                tar.extract(member.replace(name=rel, mode=0o600, deep=False),
+                            path=root, filter="data")
+                written.append(rel)
+        except (OSError, tarfile.TarError) as exc:
+            print(f"Seeding stopped part-way ({exc}). Written before it stopped: "
+                  f"{', '.join(written) or 'nothing'}.", file=sys.stderr)
+            return 1
+    print(f"Wrote {len(written)} files:")
+    for rel in written:
+        print(f"  {rel}")
+    return 0
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m pipeline.hosted",
+        description="What a hosted board needs done to its own checkout.")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def command(name: str, text: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=text, description=text)
+        p.add_argument("--root", type=Path, default=ROOT,
+                       help="the checkout to act on (default: this one)")
+        return p
+
+    command("provision", "install career-ops at the career-ops.ref pin and the npm "
+                         "dependencies, where anything changed")
+    c = command("check", "say which AI features this board can offer")
+    c.add_argument("--json", action="store_true", help="print the readiness as JSON")
+    c.add_argument("--strict", action="store_true",
+                   help="exit 1 when any feature is not ready")
+    p = command("pack", "write this clone's setup files as a gzip tar, to stdout")
+    p.add_argument("--out", type=Path, help="write the archive here instead")
+    s = command("seed", "read a pack archive from stdin into this checkout")
+    s.add_argument("--replace", action="store_true",
+                   help="overwrite files the board already has")
+    args = ap.parse_args(argv)
+
+    root = args.root.resolve()
+    if not root.is_dir():
+        print(f"There is no checkout at {root}.", file=sys.stderr)
+        return 1
+    if args.command == "provision":
+        return provision(root)
+    if args.command == "check":
+        return check(root, as_json=args.json, strict=args.strict)
+    if args.command == "pack":
+        return pack(root, out=args.out)
+    return seed(root, replace=args.replace)
+
+
+if __name__ == "__main__":
+    line_buffer_stdout()
+    sys.exit(main())
