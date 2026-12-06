@@ -7,6 +7,7 @@ point of the module."""
 import ast
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,13 @@ def offline(monkeypatch):
     return sent
 
 
+def daily_only(run):
+    """gh.latest_successful_run finding `run` for the daily and nothing for
+    Export Reports: a copy that has never exported, which is most of them. The
+    tests below link reports they never write, so a Refresh's backfill asks."""
+    return lambda workflows, *a, **k: run if workflows == state_sync.PIPELINE_WORKFLOWS else None
+
+
 @pytest.fixture
 def pulled():
     """A cloud tracker an earlier pull left (state_sync.CLOUD_TRACKER_FILE), the
@@ -78,8 +86,18 @@ class TestPathIsolation:
     def test_both_paths_point_into_this_tests_tmp(self, tmp_path):
         for path in (state_sync.UI_CACHE, state_sync.PUSHED_OVERRIDES_FILE,
                      state_sync.CLOUD_TRACKER_FILE, state_sync.SYNC_LOCK_FILE,
-                     state_sync.SAVED_OVERRIDES_FILE):
+                     state_sync.SAVED_OVERRIDES_FILE, state_sync.REPORT_EXPORT_CACHE,
+                     state_sync.REPORT_EXPORT_FILE):
             assert path.is_relative_to(tmp_path)
+
+    def test_every_ui_cache_path_the_module_holds_is_isolated(self, tmp_path):
+        """The list above is a list someone has to extend. The next path this
+        module adds under .ui-cache — the export's scratch dir is wiped like
+        UI_CACHE — fails here until conftest redirects it."""
+        held = {name: value for name, value in vars(state_sync).items()
+                if isinstance(value, Path) and name.isupper() and name != "ROOT"}
+        assert {"UI_CACHE", "REPORT_EXPORT_CACHE", "REPORT_EXPORT_FILE"} <= set(held)
+        assert [name for name, path in held.items() if not path.is_relative_to(tmp_path)] == []
 
     def test_the_server_binds_no_copy_of_them(self):
         """A copy bound in server.py is one a test could redirect while the
@@ -95,7 +113,8 @@ class TestPathIsolation:
                 bound |= {a.asname or a.name for a in node.names}
         assert "state_sync" in bound, "the scan stopped seeing the server's imports"
         assert not bound & {"UI_CACHE", "PUSHED_OVERRIDES_FILE", "CLOUD_TRACKER_FILE",
-                            "SYNC_LOCK_FILE", "SAVED_OVERRIDES_FILE"}
+                            "SYNC_LOCK_FILE", "SAVED_OVERRIDES_FILE", "REPORT_EXPORT_CACHE",
+                            "REPORT_EXPORT_FILE"}
 
 
 # ── Push ─────────────────────────────────────────────────────────────────────
@@ -241,7 +260,7 @@ class TestRefresh:
             TRACKER.replace("| 1 | 2026-05-27 | Acme |", "| 9 | 2026-05-27 | Refreshed Co |"),
             encoding="utf-8")
         monkeypatch.setattr(state_sync.gh, "latest_successful_run",
-                            lambda *a, **k: {"databaseId": 7, "createdAt": "t", "displayTitle": "Daily"})
+                            daily_only({"databaseId": 7, "createdAt": "t", "displayTitle": "Daily"}))
         monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
         result = state_sync.refresh(career_ops)
         assert (result["run_id"], result["created_at"], result["title"]) == (7, "t", "Daily")
@@ -305,7 +324,7 @@ class TestLocalOnlyRows:
                 (art / "data").mkdir(parents=True)
                 (art / "data" / "applications.md").write_text(_tracker(*rows), encoding="utf-8")
                 monkeypatch.setattr(state_sync.gh, "latest_successful_run",
-                                    lambda *a, **k: {"databaseId": 1})
+                                    daily_only({"databaseId": 1}))
                 monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
 
             @staticmethod
@@ -639,7 +658,7 @@ class TestLocalOnlyRows:
         before = state_sync.CLOUD_TRACKER_FILE.read_text(encoding="utf-8")
         art = tmp_path / "dl-reports-only" / "pipeline-output-1"
         (art / "reports").mkdir(parents=True)
-        monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: {"databaseId": 1})
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", daily_only({"databaseId": 1}))
         monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
         state_sync.refresh(board.career_ops)
         assert state_sync.CLOUD_TRACKER_FILE.read_text(encoding="utf-8") == before
@@ -1099,7 +1118,7 @@ class TestLocalOnlyRows:
         data.save_status_overrides({"1": "Applied"}, state_sync.PUSHED_OVERRIDES_FILE)
         art = tmp_path / "dl-no-tracker" / "pipeline-output-1"
         (art / "reports").mkdir(parents=True)
-        monkeypatch.setattr(state_sync.gh, "latest_successful_run", lambda *a, **k: {"databaseId": 1})
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", daily_only({"databaseId": 1}))
         monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
         state_sync.refresh(board.career_ops)
         assert state_sync.load_pushed_overrides() == {"1": "Applied"}
@@ -1194,3 +1213,432 @@ class TestOneSyncAtATime:
         assert not state_sync.SYNC_LOCK_FILE.exists()
         assert state_sync._sync_lock.acquire(blocking=False)
         state_sync._sync_lock.release()
+
+
+# ── Report backfill from Export Reports ──────────────────────────────────────
+
+def _days_ago(days: float) -> str:
+    """A run's createdAt as gh prints it, `days` before now."""
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+GAMMA = (2, "Gamma", "New", "Evaluated")
+DELTA = (3, "Delta", "Ops", "Evaluated")
+
+
+class TestReportBackfill:
+    """The daily artifact carries only the reports its own run minted (#129),
+    so an install that started pulling mid-history has every row and few of
+    the reports behind them. Refresh fills those in from the newest Export
+    Reports run, and only those."""
+
+    @pytest.fixture
+    def copy_(self, tmp_path, monkeypatch):
+        """A board whose tracker and the cloud's are Acme, Gamma and Delta,
+        linking reports/001-x.md … 003-x.md, of which it has only Acme's. The
+        copy has one Export Reports run, #55, a day old; `export(name, text)`
+        puts a file in its artifact. `calls` records what was asked of gh."""
+        co = tmp_path / "career-ops"
+        (co / "data").mkdir(parents=True)
+        (co / "reports").mkdir()
+        tracker = _tracker(ACME, GAMMA, DELTA)
+        (co / "data" / "applications.md").write_text(tracker, encoding="utf-8")
+        (co / "reports" / "001-x.md").write_text("Acme, as this board has it", encoding="utf-8")
+        daily = tmp_path / "dl-daily" / "pipeline-output-1"
+        (daily / "data").mkdir(parents=True)
+        (daily / "data" / "applications.md").write_text(tracker, encoding="utf-8")
+        held = tmp_path / "export-artifact"          # what the export artifact holds
+        (held / "reports").mkdir(parents=True)
+        (held / "data").mkdir()
+        (held / "data" / "applications.md").write_text("# the export's own tracker\n",
+                                                       encoding="utf-8")
+        calls = {"runs": [], "downloads": []}
+        state = {"export_run": {"databaseId": 55, "createdAt": _days_ago(1)}, "fail": ""}
+
+        def runs(workflows, *a, **k):
+            calls["runs"].append(list(workflows))
+            if workflows == state_sync.PIPELINE_WORKFLOWS:
+                return {"databaseId": 1, "createdAt": _days_ago(0), "displayTitle": "Daily"}
+            assert workflows == [state_sync.EXPORT_WORKFLOW]
+            return state["export_run"]
+
+        def download(run_id, dest, name_pattern="pipeline-output-*"):
+            calls["downloads"].append(name_pattern)
+            if name_pattern == "pipeline-output-*":
+                return daily
+            assert name_pattern == state_sync.EXPORT_ARTIFACT_PATTERN
+            assert dest == state_sync.REPORT_EXPORT_CACHE
+            if state["fail"]:
+                raise state_sync.gh.GhError(state["fail"])
+            # As gh does: nested a directory down, under the artifact's name.
+            got = dest / f"reports-export-{run_id}"
+            shutil.copytree(held, got, symlinks=True)
+            return got
+
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", runs)
+        monkeypatch.setattr(state_sync.gh, "download_artifact", download)
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow",
+                            lambda *a: pytest.fail("the backfill dispatched a workflow"))
+
+        class Copy:
+            career_ops = co
+            reports = co / "reports"
+            artifact = held
+            daily_artifact = daily
+
+            @staticmethod
+            def trackers(text):
+                """This tracker, on the board and in the daily's artifact."""
+                for path in (co / "data" / "applications.md", daily / "data" / "applications.md"):
+                    path.write_text(text, encoding="utf-8")
+
+            @staticmethod
+            def export(name, text):
+                (held / "reports" / name).write_text(text, encoding="utf-8")
+
+            @staticmethod
+            def export_downloads():
+                return calls["downloads"].count(state_sync.EXPORT_ARTIFACT_PATTERN)
+
+        Copy.calls, Copy.state = calls, state
+        return Copy
+
+    def test_nothing_missing_asks_github_nothing_more(self, copy_):
+        """The hourly Refresh must cost what it did: one run list, one download."""
+        copy_.export("002-x.md", "Gamma")
+        (copy_.reports / "002-x.md").write_text("Gamma", encoding="utf-8")
+        # Found by its NUMBER, as the report pane finds it, under another name.
+        (copy_.reports / "003-delta-ops-2026-12-01.md").write_text("Delta", encoding="utf-8")
+        result = state_sync.refresh(copy_.career_ops)
+        assert copy_.calls["runs"] == [state_sync.PIPELINE_WORKFLOWS]
+        assert copy_.calls["downloads"] == ["pipeline-output-*"]
+        assert result["backfilled"] == 0 and "missing_reports" not in result
+        assert not state_sync.REPORT_EXPORT_FILE.exists()
+
+    def test_a_row_with_no_report_link_is_not_missing(self, copy_):
+        tracker = HEADER + ("| 1 | 2026-12-01 | Acme | Eng | 4.2/5 | Evaluated | ❌ "
+                            "| [001](reports/001-x.md) | APPLY |\n"
+                            "| 2 | 2026-12-01 | Gamma | New | N/A | SKIP | ❌ | — | dealbreaker |\n")
+        copy_.trackers(tracker)
+        state_sync.refresh(copy_.career_ops)
+        assert copy_.calls["runs"] == [state_sync.PIPELINE_WORKFLOWS]
+
+    def test_missing_with_no_export_run_downloads_nothing_and_counts(self, copy_):
+        copy_.state["export_run"] = None
+        result = state_sync.refresh(copy_.career_ops)
+        assert copy_.calls["runs"] == [state_sync.PIPELINE_WORKFLOWS, [state_sync.EXPORT_WORKFLOW]]
+        assert copy_.export_downloads() == 0
+        assert (result["backfilled"], result["missing_reports"]) == (0, 2)
+        assert "backfill_warning" not in result and not state_sync.REPORT_EXPORT_FILE.exists()
+
+    def test_a_new_export_fills_in_only_the_missing_linked_reports(self, copy_):
+        copy_.export("001-x.md", "Acme, as the export has it")
+        copy_.export("002-x.md", "Gamma's report")
+        copy_.export("003-x.md", "Delta's report")
+        copy_.export("099-unlinked.md", "a report no row links")
+        before = (copy_.reports / "001-x.md").read_bytes()
+        result = state_sync.refresh(copy_.career_ops)
+        assert (result["backfilled"], result.get("missing_reports")) == (2, None)
+        assert (copy_.reports / "002-x.md").read_bytes() == (
+            copy_.artifact / "reports" / "002-x.md").read_bytes()
+        assert (copy_.reports / "003-x.md").read_text(encoding="utf-8") == "Delta's report"
+        assert (copy_.reports / "001-x.md").read_bytes() == before        # never overwritten
+        assert not (copy_.reports / "099-unlinked.md").exists()           # no row links it
+        # The daily's tracker, just merged, is the one that stays.
+        assert (copy_.career_ops / "data" / "applications.md").read_text(encoding="utf-8") == (
+            _tracker(ACME, GAMMA, DELTA))
+        assert json.loads(state_sync.REPORT_EXPORT_FILE.read_text(encoding="utf-8")) == {
+            "run_id": 55}
+        assert not state_sync.REPORT_EXPORT_CACHE.exists()     # the second copy is gone
+
+    def test_the_same_export_is_not_downloaded_twice(self, copy_):
+        copy_.export("002-x.md", "Gamma's report")                       # no Delta in it
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
+        result = state_sync.refresh(copy_.career_ops)
+        assert copy_.export_downloads() == 1
+        assert (result["backfilled"], result["missing_reports"]) == (0, 1)
+        # A newer export is.
+        copy_.export("003-x.md", "Delta's report")
+        copy_.state["export_run"] = {"databaseId": 56, "createdAt": _days_ago(0)}
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
+        assert copy_.export_downloads() == 2
+
+    def test_an_expired_export_is_not_downloaded(self, copy_):
+        """Its artifact is gone: downloading it anyway would fail on every
+        hourly Refresh, for good."""
+        copy_.export("002-x.md", "Gamma's report")
+        copy_.state["export_run"] = {
+            "databaseId": 55, "createdAt": _days_ago(state_sync.EXPORT_RETENTION_DAYS + 1)}
+        result = state_sync.refresh(copy_.career_ops)
+        assert copy_.export_downloads() == 0
+        assert (result["backfilled"], result["missing_reports"]) == (0, 2)
+
+    def test_a_dead_link_finds_its_report_by_number(self, copy_):
+        """A slug the model invented (#162) names a file that never existed;
+        the board finds a report by its number, so the export's is the one."""
+        tracker = _tracker(ACME, GAMMA, DELTA).replace("reports/002-x.md",
+                                                       "reports/002-gamma-&-co.md")
+        copy_.trackers(tracker)
+        copy_.export("002-gamma-co-2026-12-01.md", "Gamma's report")
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
+        assert data.find_report_file(copy_.reports, "002").name == "002-gamma-co-2026-12-01.md"
+
+    @pytest.mark.parametrize("company, held", [
+        ("NewCo", "002-oldco-2026-12-04.md"),        # a start-over: the old 002, older
+        ("NewCo", "002-oldco-2026-12-08.md"),        # another company, the same day
+        ("NewCo", "002-newco-2026-11-02.md"),        # the company, another evaluation
+        ("Co", "002-oldco-2026-12-08.md"),           # a slug inside another's
+    ])
+    def test_a_dead_link_never_takes_another_roles_report(self, copy_, company, held):
+        """A start-over that clears the cloud restarts its numbering at 001,
+        and an Export Reports run from before it — still in its 7 days — holds
+        the old reports under the very numbers the new rows carry. The one file
+        with the row's number is someone else's evaluation; copied, it would be
+        the row's report for good (its number on disk, never replaced), and
+        feed its cover letter and tailored résumé too."""
+        copy_.trackers(HEADER + (
+            "| 1 | 2026-12-01 | Acme | Eng | 4.2/5 | Evaluated | ❌ | [001](reports/001-x.md) | A |\n"
+            f"| 2 | 2026-12-08 | {company} | Ops | 4.2/5 | Evaluated | ❌ "
+            f"| [002](reports/002-{company.lower()}-2026-12-08.md) | A |\n"))
+        copy_.export(held, "another role's evaluation")
+        result = state_sync.refresh(copy_.career_ops)
+        assert (result["backfilled"], result["missing_reports"]) == (0, 1)
+        assert data.find_report_file(copy_.reports, "002") is None
+        # Skipped, not failed: the export is applied, and not fetched again.
+        assert "backfill_warning" not in result
+        assert json.loads(state_sync.REPORT_EXPORT_FILE.read_text(encoding="utf-8")) == {
+            "run_id": 55}
+
+    def test_a_report_is_only_copied_under_its_rows_number(self, copy_):
+        """An older or hand-edited cloud row whose link names another number
+        than its `[N]`. reconcile_trackers keeps local-only rows off each cloud
+        row's `[N]` — 002 — not off whatever its link says, so Beta, this
+        board's own, keeps 005; the export's 005-gamma.md copied in would be the
+        report Beta's pane finds."""
+        cloud = HEADER + (
+            "| 1 | 2026-12-01 | Acme | Eng | 4.2/5 | Evaluated | ❌ | [001](reports/001-x.md) | A |\n"
+            "| 2 | 2026-12-01 | Gamma | New | 4.2/5 | Evaluated | ❌ | [002](reports/005-gamma.md) | A |\n")
+        beta = "| 3 | 2026-12-01 | Beta | Analyst | 4.2/5 | Evaluated | ❌ | [005](reports/005-beta.md) | A |\n"
+        (copy_.daily_artifact / "data" / "applications.md").write_text(cloud, encoding="utf-8")
+        (copy_.career_ops / "data" / "applications.md").write_text(cloud + beta, encoding="utf-8")
+        (copy_.reports / "005-beta.md").write_text("Beta's own report", encoding="utf-8")
+        copy_.export("005-gamma.md", "Gamma's report")
+        result = state_sync.refresh(copy_.career_ops)
+        merged = (copy_.career_ops / "data" / "applications.md").read_text(encoding="utf-8")
+        assert "[005](reports/005-beta.md)" in merged          # the case: Beta kept 005
+        assert (result["backfilled"], result["missing_reports"]) == (0, 1)
+        assert sorted(p.name for p in copy_.reports.iterdir()) == ["001-x.md", "005-beta.md"]
+        assert data.find_report_file(copy_.reports, "005").read_text(
+            encoding="utf-8") == "Beta's own report"
+
+    def test_odd_files_and_links_are_skipped(self, copy_):
+        """Nothing but a plain report file, directly in the export's reports/,
+        under a plain report name, for a plain `reports/<file>` link."""
+        rows = (
+            "| 1 | 2026-12-01 | Acme | Eng | 4.2/5 | Evaluated | ❌ | [001](reports/001-x.md) | A |\n"
+            "| 4 | 2026-12-01 | Nested | A | 4.2/5 | Evaluated | ❌ | [004](reports/sub/004-n.md) | A |\n"
+            "| 5 | 2026-12-01 | Script | B | 4.2/5 | Evaluated | ❌ | [005](reports/005-s.sh) | A |\n"
+            "| 6 | 2026-12-01 | Folder | C | 4.2/5 | Evaluated | ❌ | [006](reports/006-d.md) | A |\n"
+            "| 7 | 2026-12-01 | Lock | D | 4.2/5 | Evaluated | ❌ | [007](reports/007-RESERVED.md) | A |\n"
+            "| 8 | 2026-12-01 | Up | E | 4.2/5 | Evaluated | ❌ | [008](reports/../data/008-u.md) | A |\n")
+        tracker = HEADER + rows
+        copy_.trackers(tracker)
+        (copy_.artifact / "reports" / "sub").mkdir()
+        copy_.export("sub/004-n.md", "nested")
+        copy_.export("005-s.sh", "#!/bin/sh")
+        (copy_.artifact / "reports" / "006-d.md").mkdir()
+        copy_.export("007-RESERVED.md", '{"pid": 1}')
+        (copy_.artifact / "data" / "008-u.md").write_text("beside the tracker", encoding="utf-8")
+        result = state_sync.refresh(copy_.career_ops)
+        assert result["backfilled"] == 0 and result["missing_reports"] == 5
+        assert sorted(p.name for p in copy_.reports.iterdir()) == ["001-x.md"]
+        assert sorted(p.name for p in (copy_.career_ops / "data").iterdir()) == [
+            "applications.md"]
+        # Skipped, not failed on: a copy attempted and failed (the folder, had
+        # it got past the checks) leaves the export unrecorded, and every
+        # Refresh would download the whole history again for its 7 days.
+        assert "backfill_warning" not in result
+        assert json.loads(state_sync.REPORT_EXPORT_FILE.read_text(encoding="utf-8")) == {
+            "run_id": 55}
+
+    def test_a_symlink_in_the_export_is_skipped(self, copy_, tmp_path):
+        outside = tmp_path / "outside.md"
+        outside.write_text("not a report", encoding="utf-8")
+        try:
+            (copy_.artifact / "reports" / "002-x.md").symlink_to(outside)
+        except OSError:
+            pytest.skip("this host cannot make a symlink")
+        copy_.export("003-x.md", "Delta's report")
+        result = state_sync.refresh(copy_.career_ops)
+        assert (result["backfilled"], result["missing_reports"]) == (1, 1)
+        assert not (copy_.reports / "002-x.md").exists()
+        assert not (copy_.reports / "002-x.md").is_symlink()
+
+    def test_a_reports_folder_that_is_a_link_is_skipped(self, copy_, tmp_path):
+        """Each file is checked; a folder that is a link would carry them all
+        somewhere else."""
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "002-x.md").write_text("from outside the export", encoding="utf-8")
+        shutil.rmtree(copy_.artifact / "reports")
+        try:
+            (copy_.artifact / "reports").symlink_to(elsewhere, target_is_directory=True)
+        except OSError:
+            pytest.skip("this host cannot make a symlink")
+        result = state_sync.refresh(copy_.career_ops)
+        assert (result["backfilled"], result["missing_reports"]) == (0, 2)
+        assert not (copy_.reports / "002-x.md").exists()
+
+    def test_a_local_only_rows_report_is_never_filled(self, copy_):
+        """Beta is this board's own (#4, an Add-Job) and its report was deleted
+        here. The cloud has minted 004 since the daily this Refresh merges, and
+        an export dispatched after that daily holds it: the cloud's report,
+        not Beta's, under the very name Beta links."""
+        local = _tracker(ACME, GAMMA, DELTA, (4, "Beta", "Analyst", "Evaluated"))
+        (copy_.career_ops / "data" / "applications.md").write_text(local, encoding="utf-8")
+        copy_.export("004-x.md", "another company's evaluation")
+        copy_.export("002-x.md", "Gamma's report")
+        result = state_sync.refresh(copy_.career_ops)
+        assert result["backfilled"] == 1 and (copy_.reports / "002-x.md").exists()
+        assert not (copy_.reports / "004-x.md").exists()
+        assert "Beta" in (copy_.career_ops / "data" / "applications.md").read_text(encoding="utf-8")
+
+    def test_a_failed_export_download_leaves_the_refresh_successful(self, copy_):
+        copy_.export("002-x.md", "Gamma's report")
+        copy_.state["fail"] = "no artifact matches any of the names or patterns provided"
+        apps = copy_.career_ops / "data" / "applications.md"
+        apps.write_text(_tracker(ACME), encoding="utf-8")                # behind the cloud
+        result = state_sync.refresh(copy_.career_ops)
+        assert result["run_id"] == 1 and "Gamma" in apps.read_text(encoding="utf-8")   # merged
+        assert result["backfilled"] == 0 and result["missing_reports"] == 2
+        assert "no artifact matches" in result["backfill_warning"]
+        assert "warning" not in result                  # the page's red line stays the merge's
+        assert not state_sync.REPORT_EXPORT_FILE.exists()             # so it is tried again
+        copy_.state["fail"] = ""
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
+
+    def test_any_other_failure_is_one_line_too(self, copy_, monkeypatch, capsys):
+        def broken(*a, **k):
+            raise RuntimeError("something unforeseen")
+        monkeypatch.setattr(state_sync, "_apply_newest_export", broken)
+        result = state_sync.refresh(copy_.career_ops)
+        assert result["run_id"] == 1 and "something unforeseen" in result["backfill_warning"]
+        assert "something unforeseen" in capsys.readouterr().out
+
+    def test_a_copy_that_fails_is_tried_again(self, copy_, monkeypatch):
+        copy_.export("002-x.md", "Gamma's report")
+        copy_.export("003-x.md", "Delta's report")
+        copy = state_sync._copy_new
+
+        def full_disk(src, dest):
+            if src.name == "003-x.md":
+                raise OSError(28, "No space left on device")
+            return copy(src, dest)
+        monkeypatch.setattr(state_sync, "_copy_new", full_disk)
+        result = state_sync.refresh(copy_.career_ops)
+        assert (result["backfilled"], result["missing_reports"]) == (1, 1)
+        assert "No space left" in result["backfill_warning"]
+        assert not state_sync.REPORT_EXPORT_FILE.exists()
+        monkeypatch.setattr(state_sync, "_copy_new", copy)
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
+
+    def test_a_copy_cut_short_leaves_nothing_behind(self, copy_, monkeypatch):
+        """The real _copy_new, its copy cut off part-way. A short file left
+        behind would put the number on disk — so the row no longer counts as
+        missing — and the exclusive create would never replace it: the pane
+        would show the cut-off report for good."""
+        copy_.export("002-x.md", "Gamma's full report")
+        dest, real = copy_.reports / "002-x.md", shutil.copyfileobj
+
+        def cut(inp, out, *a, **k):
+            if Path(out.name) == dest:
+                out.write(inp.read(3))
+                raise OSError(28, "No space left on device")
+            return real(inp, out, *a, **k)
+        monkeypatch.setattr(shutil, "copyfileobj", cut)
+        result = state_sync.refresh(copy_.career_ops)
+        assert result["backfilled"] == 0 and "No space left" in result["backfill_warning"]
+        assert not dest.exists()
+        monkeypatch.setattr(shutil, "copyfileobj", real)
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
+        assert dest.read_text(encoding="utf-8") == "Gamma's full report"
+
+    def test_the_backfill_runs_under_the_sync_lock(self, copy_, monkeypatch):
+        """It writes reports/, which the start-over reset deletes under the
+        same lock."""
+        held, real = [], state_sync.backfill_reports
+
+        def spy(*a, **k):
+            held.append(state_sync._sync_lock.locked() and state_sync.SYNC_LOCK_FILE.exists())
+            return real(*a, **k)
+        monkeypatch.setattr(state_sync, "backfill_reports", spy)
+        copy_.export("002-x.md", "Gamma's report")
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
+        assert held == [True]
+
+    def test_an_artifact_with_no_tracker_backfills_the_last_pulled_ones(self, copy_):
+        """Its merge is skipped, so the cloud's rows are the ones the last pull
+        left (CLOUD_TRACKER_FILE)."""
+        state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(ACME, GAMMA, DELTA), encoding="utf-8")
+        (copy_.daily_artifact / "data" / "applications.md").unlink()
+        copy_.export("002-x.md", "Gamma's report")
+        copy_.export("003-x.md", "Delta's report")
+        assert state_sync.refresh(copy_.career_ops)["backfilled"] == 2
+
+    def test_push_never_backfills(self, copy_, monkeypatch):
+        """Push is for statuses: it pulls, and never waits on the history."""
+        copy_.export("002-x.md", "Gamma's report")
+        sent = []
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow", lambda *a: sent.append(a))
+        data.record_status_override("1", "Applied")
+        assert state_sync.push_pending(copy_.career_ops)["pushed"] == 1 and len(sent) == 1
+        assert copy_.calls["runs"] == [state_sync.PIPELINE_WORKFLOWS]
+        assert copy_.export_downloads() == 0 and not (copy_.reports / "002-x.md").exists()
+
+    def test_copy_new_never_replaces_anything(self, tmp_path):
+        src, dest = tmp_path / "src.md", tmp_path / "dest.md"
+        src.write_text("new", encoding="utf-8")
+        dest.write_text("old", encoding="utf-8")
+        assert state_sync._copy_new(src, dest) is False
+        assert dest.read_text(encoding="utf-8") == "old"
+
+
+class TestCloudLinksReport:
+    """The report pane's sentence for a report still in the cloud."""
+
+    def test_a_number_the_pulled_cloud_tracker_links(self):
+        state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(ACME, GAMMA), encoding="utf-8")
+        assert state_sync.cloud_links_report("002") and state_sync.cloud_links_report("2")
+        assert not state_sync.cloud_links_report("003")
+        assert not state_sync.cloud_links_report("x")
+
+    def test_no_pulled_tracker_keeps_the_local_ui_as_it_was(self):
+        assert not state_sync.cloud_links_report("001")
+
+
+class TestExportWorkflowMirror:
+    """The workflow name, artifact pattern and retention backfill_reports
+    restates, held to export-reports.yml."""
+
+    @pytest.fixture
+    def upload(self):
+        yaml = pytest.importorskip("yaml")
+        doc = yaml.safe_load((ROOT / ".github" / "workflows" / state_sync.EXPORT_WORKFLOW)
+                             .read_text(encoding="utf-8"))
+        steps = [s for job in doc["jobs"].values() for s in job.get("steps", [])
+                 if str(s.get("uses", "")).startswith("actions/upload-artifact")]
+        assert len(steps) == 1
+        return steps[0]["with"]
+
+    def test_the_pattern_matches_the_artifact_it_uploads(self, upload):
+        import fnmatch
+        name = str(upload["name"]).replace("${{ github.run_id }}", "123456")
+        assert "${{" not in name and fnmatch.fnmatch(name, state_sync.EXPORT_ARTIFACT_PATTERN)
+        # ...and not the daily's, which a pattern too wide would also download.
+        assert not fnmatch.fnmatch("pipeline-output-123456", state_sync.EXPORT_ARTIFACT_PATTERN)
+
+    def test_the_retention_is_the_uploads(self, upload):
+        assert int(upload["retention-days"]) == state_sync.EXPORT_RETENTION_DAYS

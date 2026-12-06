@@ -3318,6 +3318,20 @@ class TestReadReport:
         from pipeline.app import data
         assert data.find_report_file is find_report_file
 
+    def test_the_one_listing_answers_as_a_lookup_per_number_does(self, tmp_path):
+        """Refresh's report backfill asks about a whole tracker from one
+        listing (report_numbers_on_disk); a number it counts and the report
+        pane cannot open, or the reverse, is a report fetched for nothing or
+        one never fetched."""
+        co = _reports(tmp_path, **{"001-a.md": "x", "042-b-2026.md": "x", "0007-c.md": "x",
+                                   "271-RESERVED.md": "{}", "099.md": "x", "notes.md": "x",
+                                   "12-d.txt": "x"})
+        (co / "reports" / "300-dir.md").mkdir()
+        on_disk = _batch_common.report_numbers_on_disk(co / "reports")
+        assert on_disk == {n for n in range(400) if find_report_file(co / "reports", str(n))}
+        assert on_disk >= {1, 42, 7} and 271 not in on_disk
+        assert _batch_common.report_numbers_on_disk(tmp_path / "nowhere") == set()
+
 
 
 class TestRecoverRefusedAdditions:

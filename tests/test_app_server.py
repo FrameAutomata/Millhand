@@ -92,6 +92,32 @@ def test_get_report_renders(client):
 def test_get_report_404_for_unknown(client):
     r = client.get("/api/reports/999")
     assert r.status_code == 404
+    assert "not_here_yet" not in r.json()
+
+
+def test_a_report_still_in_the_cloud_says_so(client):
+    """On a board attached mid-history most rows link a report the cloud has
+    and the board does not yet: "not found" read as lost. One no pulled cloud
+    tracker links stays the plain 404 above, as on a local install."""
+    state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    state_sync.CLOUD_TRACKER_FILE.write_text(
+        "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+        "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
+        "| 7 | 2026-05-27 | Initech | QA | 4.0/5 | Evaluated | ❌ | [007](reports/007-i.md) | x |\n",
+        encoding="utf-8")
+    r = client.get("/api/reports/007")
+    assert r.status_code == 404
+    assert r.json() == {"detail": state_sync.REPORT_NOT_HERE_YET, "not_here_yet": True}
+    assert "not_here_yet" not in client.get("/api/reports/999").json()
+
+
+def test_the_report_pane_shows_the_not_here_yet_sentence():
+    js = (Path(__file__).resolve().parent.parent / "pipeline" / "app" / "static" / "app.js"
+          ).read_text(encoding="utf-8")
+    pane = js[js.index("async function openReport("):js.index("function extractUrl(")]
+    assert "reportMissing(resp)" in pane and "body.not_here_yet" in pane
+    assert "escapeHtml(await reportMissing(resp))" in pane     # the sentence is text, not markup
+    assert '"Report not found."' in pane                       # everything else, as before
 
 
 def test_index_served(client):
@@ -138,12 +164,20 @@ def test_refresh_downloads_and_repoints(client, tmp_path, mocker):
         "| 9 | 2026-05-27 | Refreshed Co | Eng | 4.9/5 | Evaluated | ❌ | [009](reports/009-x.md) | APPLY |\n",
         encoding="utf-8",
     )
-    mocker.patch.object(server.gh, "latest_successful_run",
-                        return_value={"databaseId": 7, "createdAt": "t", "displayTitle": "Daily"})
+    # The daily's run only: 009-x.md is linked and not here, so the Refresh's
+    # report backfill asks for an Export Reports run too, and a fake that
+    # answers every workflow would hand it the daily's artifact as the export.
+    mocker.patch.object(
+        server.gh, "latest_successful_run",
+        side_effect=lambda workflows, *a, **k: (
+            {"databaseId": 7, "createdAt": "t", "displayTitle": "Daily"}
+            if workflows == state_sync.PIPELINE_WORKFLOWS else None))
     mocker.patch.object(server.gh, "download_artifact", return_value=art)
     r = client.post("/api/refresh")
     assert r.status_code == 200
     assert r.json()["run_id"] == 7
+    assert (r.json()["backfilled"], r.json()["missing_reports"]) == (0, 1)
+    assert not state_sync.REPORT_EXPORT_FILE.exists()
     # Refresh merges the artifact INTO local; /api/jobs (always local) shows it.
     jobs = client.get("/api/jobs").json()
     assert any(row["company"] == "Refreshed Co" for row in jobs["rows"])
@@ -260,6 +294,10 @@ def test_the_board_sends_the_rows_identity_and_reports_local_saves():
     refresh = js[js.index('refreshBtn.addEventListener("click"'):]
     refresh = refresh[:refresh.index("runBtn.addEventListener(")]
     assert "r.kept_statuses" in refresh and "r.requeued" in refresh and "r.warning" in refresh
+    # Reports copied in from Export Reports are said; reports still missing and
+    # a failed export are not (nobody on a board can act on either).
+    assert "r.backfilled" in refresh and "from your " in refresh and "report export" in refresh
+    assert "r.missing_reports" not in refresh and "r.backfill_warning" not in refresh
 
 
 def test_set_status_rejects_unknown(client):
