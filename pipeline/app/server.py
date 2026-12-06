@@ -869,7 +869,12 @@ def run_local(req: LocalRunRequest) -> JSONResponse:
     # and the start share the slot's lock, and _claim_add_job asks about a
     # local run under it too, so a run and an evaluation asked for together
     # cannot both pass: each sees the other or is seen by it. Starting is a
-    # process spawn, so the lock is held for milliseconds.
+    # process spawn, so the lock is held for milliseconds — except when Run is
+    # pressed while a Cancel waits for the run it stopped to exit: start()
+    # waits on local_run's lock for that, up to local_run.cancel's 10 s, and
+    # Add-Job's status polls, Refresh and Push wait on this one meanwhile.
+    # Nothing takes the two locks the other way round, so it is a wait, not a
+    # deadlock, and a rare one.
     with _add_job_lock:
         if _add_job_running is not None:
             raise HTTPException(status_code=409, detail=_SYNC_DURING_ADD_JOB)
@@ -2279,7 +2284,9 @@ def _fetch_by_deadline(fetch_url: str, *, timeout: int, public_only: bool,
     — so on a hosted board an abandoned thread ends at most that long after it
     began, plus whatever connect attempt is under way then, which an abort
     cannot reach (each lasts up to `timeout`, one per address the name
-    resolves to). That bound is screen's and not this deadline: when it is the
+    resolves to), plus classifying the page it read, which no deadline can
+    stop and which the cap bounds because screen's patterns are linear in the
+    page. That bound is screen's and not this deadline: when it is the
     longer of the two, the thread outlives the slot it was holding, reading
     into a capped buffer nobody will look at. The unguarded local fetch has no
     such bound, and reads until the far end stops."""

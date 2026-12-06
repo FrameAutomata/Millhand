@@ -234,7 +234,7 @@ def _is_phone_query(prelude: str) -> bool:
 def test_the_phone_query_is_not_a_width_gate():
     assert _is_phone_query("@media (pointer: coarse), (max-width: 600px)")
     assert _is_phone_query("@media (pointer:coarse)")
-    # a landscape iPhone is 812-932 CSS px wide: a width gate misses it
+    # a landscape iPhone is 667-932 CSS px wide: a width gate misses it
     assert not _is_phone_query("@media (max-width: 600px)")
     assert not _is_phone_query("@media (pointer: coarse) and (max-width: 600px)")
     assert not _is_phone_query("@supports (pointer: coarse)")

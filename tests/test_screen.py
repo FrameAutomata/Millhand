@@ -1,6 +1,12 @@
 """Tests for pipeline/screen.py"""
 
 import csv
+import json
+import os
+import random
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -85,12 +91,18 @@ class TestLinkedInGuestUrl:
         "https://notlinkedin.com/comm/jobs/view/4419521927",
         "https://www.linkedin.com/jobs/search/?currentJobId=4419521927x",
         "https://www.linkedin.com/jobs/search/?currentJobId=%D9%A4%D9%A4",  # Arabic-Indic digits
+        "https://www.linkedin.com/comm/jobs/view/\u0661\u0662\u0663\u0664",
+        "https://www.linkedin.com/jobs/view/\u0661\u0662\u0663\u0664",
         "https://www.linkedin.com/comm/feed/",
         "https://[::1/jobs/search/?currentJobId=1",                         # not a URL at all
     ], ids=["other-site", "lookalike-host", "comm-elsewhere", "not-a-number",
-            "not-ascii-digits", "comm-not-a-job", "unparseable"])
+            "not-ascii-digits", "comm-not-ascii-digits", "view-not-ascii-digits",
+            "comm-not-a-job", "unparseable"])
     def test_the_other_spellings_count_only_on_linkedin(self, url):
+        # An id in another script's digits is no job either: the guest
+        # endpoint answers 404 for it, which would read as a closed posting.
         assert linkedin_guest_jd_url(url) is None
+        assert not screen_mod.is_liveness_verifiable(url)
 
 
 class TestIndeedJobKey:
@@ -480,6 +492,125 @@ class TestExtractDescription:
         html_body = f'<div class="show-more-less-html__markup">{long}</div>'
         result = extract_description(html_body)
         assert len(result) <= screen_mod._MAX_DESCRIPTION_CHARS
+
+
+    def test_an_unclosed_script_keeps_its_text_and_a_later_style_still_goes(self):
+        # Nothing closes the <script>, so it is not an element to drop: its
+        # tag is stripped and its text kept. The <style> after it is closed,
+        # and goes.
+        html_body = ('<div class="show-more-less-html__markup">'
+                     "<script>var tracking = 1; <style>.x{color:red}</style>"
+                     "Care coordinator role</div>")
+        assert extract_description(html_body) == "var tracking = 1; Care coordinator role"
+
+    def test_a_container_nothing_closes_falls_back_to_the_body(self):
+        html_body = ('<html><body><div class="show-more-less-html__markup">'
+                     "Care coordinator role</body></html>")
+        assert extract_description(html_body) == "Care coordinator role"
+
+    def test_a_container_that_cleans_to_nothing_tries_the_next_site(self):
+        html_body = ('<div class="show-more-less-html__markup"><br></div>'
+                     '<div id="jobDescriptionText">Care coordinator role</div>')
+        assert extract_description(html_body) == "Care coordinator role"
+
+
+# What the guarded fetch's cap allows, one shape per pattern that used to take
+# quadratic time on it — each a few KB gzipped, so well inside every bound the
+# fetch puts on the bytes.
+_LINEAR_PAGES = {
+    "job": "job ",                                    # job.*no longer open
+    "digits": "7",                                    # \d+\s+jobs?\s+found
+    "attention-required": "attention required ",      # attention required.*cloudflare
+    "body-tags": "<body>",                            # <body[^>]*>(.*?)</body>
+    "body-unclosed": "<body",
+    "script-tags": "<script>",                        # <(script|style)[^>]*>.*?</\1>
+    "lt": "<",                                        # <[^>]+>
+    "linkedin-unclosed": '<div class="show-more-less-html__markup">',   # (.*?)</div>
+    "linkedin-no-gt": '<div class="show-more-less-html__markup',
+    "indeed-unclosed": '<div id="jobDescriptionText">',
+    "div-unclosed": "<div",
+    "class-unclosed": '<div class="',
+}
+
+# Run in a child process: a pattern that takes quadratic time holds the GIL for
+# the whole search, so in-process the test could neither time it out nor be
+# interrupted — it would hold the suite for hours, which is the defect itself.
+_LINEAR_CHILD = r"""
+import json, sys, time
+from pipeline import screen
+unit = json.loads(sys.stdin.read())
+page = unit * (screen._MAX_PUBLIC_BODY_BYTES // len(unit))
+took = {}
+started = time.process_time()
+screen.classify_liveness(200, "https://jobs.example/j/1", page)
+took["classify_liveness"] = time.process_time() - started
+started = time.process_time()
+screen.extract_description(page)
+took["extract_description"] = time.process_time() - started
+print(json.dumps(took))
+"""
+
+
+class TestLinearInThePage:
+    """classify_liveness and extract_description read a page in time linear in
+    it. Python's `re` holds the GIL for the whole of one search, so a pattern
+    that took quadratic time froze the process — a hosted board's event loop,
+    Refresh and Push included — past every deadline the guarded fetch has, and
+    its 5 MB cap is what turned seconds into hours: 320 KB of "job " took 36 s
+    before the fix, and at the cap it was hours. A linear pass over the cap
+    takes under a second on a laptop; the bound leaves a slow runner room and
+    is still a thousandth of what a quadratic pass costs there."""
+
+    SECONDS = 5           # CPU time, per call
+    TIMEOUT = 120         # wall time for the child, which a regression hits
+
+    @pytest.mark.parametrize("unit", list(_LINEAR_PAGES.values()), ids=list(_LINEAR_PAGES))
+    def test_a_page_at_the_cap_is_read_in_linear_time(self, unit):
+        root = Path(__file__).resolve().parent.parent
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", _LINEAR_CHILD], input=json.dumps(unit),
+                capture_output=True, text=True, cwd=root, timeout=self.TIMEOUT,
+                env={**os.environ, "PYTHONPATH": str(root)})
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"reading {unit!r} repeated to the cap took over {self.TIMEOUT} s")
+        assert done.returncode == 0, done.stderr
+        took = json.loads(done.stdout)
+        slow = {name: round(seconds, 2) for name, seconds in took.items()
+                if seconds > self.SECONDS}
+        assert not slow, f"{unit!r} repeated to the cap: {slow}"
+
+
+class TestLinearPatternsMatchWhatTheyDid:
+    """The liveness patterns rewritten to run in linear time match exactly the
+    pages their upstream spellings (career-ops' liveness-core.mjs) matched:
+    each only stops a scan that could not lead anywhere new."""
+
+    UPSTREAM = {
+        r"job.*no longer open": screen_mod._HARD_EXPIRED,
+        r"\d+\s+jobs?\s+found": screen_mod._LISTING_PAGE,
+        r"attention required.*cloudflare": screen_mod._BOT_CHALLENGE,
+    }
+    TOKENS = ["job", "JOB", "jo", "b", " ", "\n", "x", "no longer open", "No Longer Open",
+              "no longer", " open", "7", "12", " jobs", " job", " found", "\t",
+              "attention required", "Attention Required", "!", " | ", "cloudflare",
+              "Cloudflare", "\u0661"]
+
+    @staticmethod
+    def _rewritten(upstream: str, patterns):
+        # Found by the words it ends on, so a reordered list still finds it.
+        (found,) = [p for p in patterns if p.pattern.endswith(upstream[-8:])]
+        assert found.pattern != upstream
+        return found
+
+    @pytest.mark.parametrize("upstream", list(UPSTREAM))
+    def test_the_same_pages_match(self, upstream):
+        old = re.compile(upstream, re.I)
+        new = self._rewritten(upstream, self.UPSTREAM[upstream])
+        rng = random.Random(upstream)
+        for _ in range(5000):
+            page = "".join(rng.choice(self.TOKENS) for _ in range(rng.randint(0, 24)))
+            assert bool(old.search(page)) == bool(new.search(page)), repr(page)
 
 
 class TestBackfillDescription:

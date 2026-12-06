@@ -2673,11 +2673,12 @@ class TestAddJobLocal:
         assert "Analyse claims data" in adding.calls[0]
 
     def test_a_closed_page_with_no_description_never_quotes_the_pattern(self, adding):
-        adding.fetch = ("expired", "body: job.*no longer open", "<body>gone</body>")
+        adding.fetch = ("expired", "body: job(?:(?!job).)*?no longer open",
+                        "<body>gone</body>")
         note = adding.run()["result"]["jd_note"]
         assert note.startswith("Couldn't read the job description (the posting looks "
                                "closed: the page says it's no longer open)"), note
-        assert "body:" not in note and ".*" not in note
+        assert "body:" not in note and "(?" not in note
 
     @pytest.mark.parametrize("reason, said", [
         ("error redirect: https://boards.greenhouse.io/acme?error=true",

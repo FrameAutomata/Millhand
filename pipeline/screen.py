@@ -49,9 +49,20 @@ _UA = (
 
 # ── Liveness patterns (port of career-ops/liveness-core.mjs) ─────────────────
 
+# Every pattern here, and every one extract_description runs, is run on a whole
+# fetched page — up to screen's 5 MB cap on the guarded fetch, and with no cap
+# on the unguarded one — and Python's `re` holds the GIL for the whole of one
+# search, so a pattern that takes quadratic time on some page freezes the
+# process for as long as it runs, past every deadline the fetch has. Each is
+# therefore written to run in time linear in the page: where the upstream
+# pattern lets a gap run to the end of the line from every start (`job.*no
+# longer open` on a page that says "job" a million times), the gap may not
+# cross the next start (`(?:(?!job).)*?`), which matches exactly the same
+# pages, since a match from an earlier "job" is also one from the last before
+# "no longer open". `TestLinearInThePage` holds them to it.
 _HARD_EXPIRED = [
     re.compile(r"job (is )?no longer available", re.I),
-    re.compile(r"job.*no longer open", re.I),
+    re.compile(r"job(?:(?!job).)*?no longer open", re.I),
     re.compile(r"position has been filled", re.I),
     re.compile(r"this job has expired", re.I),
     re.compile(r"job posting has expired", re.I),
@@ -68,7 +79,9 @@ _HARD_EXPIRED = [
 ]
 
 _LISTING_PAGE = [
-    re.compile(r"\d+\s+jobs?\s+found", re.I),
+    # Started only at the first digit of a run, which matches the same pages:
+    # from every digit, `\d+` would rescan the rest of a run of them.
+    re.compile(r"(?<!\d)\d+\s+jobs?\s+found", re.I),
     re.compile(r"search for jobs page is loaded", re.I),
 ]
 
@@ -105,7 +118,7 @@ _BOT_CHALLENGE = [
     re.compile(r"checking your browser before", re.I),
     re.compile(r"verify you are (a |not a )?human", re.I),
     re.compile(r"enable javascript and cookies to continue", re.I),
-    re.compile(r"attention required.*cloudflare", re.I),
+    re.compile(r"attention required(?:(?!attention required).)*?cloudflare", re.I),
     re.compile(r"\bray id:?\s*[0-9a-f]{8,}", re.I),
     re.compile(r"\bcf-ray\b", re.I),
     re.compile(r"please complete the security check", re.I),
@@ -182,36 +195,51 @@ _MIN_CONTENT_CHARS = 300
 _MAX_DESCRIPTION_CHARS = 8000
 
 # Site-specific JD containers, tried before falling back to body extraction.
-# Each pattern captures the inner HTML of the description block.
-_SITE_DESCRIPTION_PATTERNS = [
+# Each pattern finds the opening tag of the description block, and the block
+# runs to the first </div> after it (`_element_inner`). A tag pattern reads
+# that tag alone — `[^<>]`, and a lookahead nothing backtracks into — so the
+# page is read in linear time (see `_HARD_EXPIRED`): the `<div[^>]*…(.*?)</div>`
+# these replaced rescanned the rest of the page from every unclosed opening tag.
+# The one difference in what they find: a `<` inside a tag, which well-formed
+# HTML escapes, now ends the tag rather than being read as part of it — here,
+# in the script/style and body tags below, and in `_HTML_TAG_RE`.
+_SITE_DESCRIPTION_TAGS = [
     # LinkedIn guest job page — `show-more-less-html__markup` wraps the JD.
-    re.compile(
-        r'<div[^>]*class="[^"]*show-more-less-html__markup[^"]*"[^>]*>(.*?)</div>',
-        re.DOTALL | re.IGNORECASE,
-    ),
+    re.compile(r'<div(?=[^<>]*?class="[^"<>]*?show-more-less-html__markup)[^<>]*>', re.I),
     # Indeed full-page JD container.
-    re.compile(
-        r'<div[^>]*id="jobDescriptionText"[^>]*>(.*?)</div>',
-        re.DOTALL | re.IGNORECASE,
-    ),
+    re.compile(r'<div(?=[^<>]*?id="jobDescriptionText")[^<>]*>', re.I),
     # Glassdoor JD container.
-    re.compile(
-        r'<div[^>]*class="[^"]*jobDescriptionContent[^"]*"[^>]*>(.*?)</div>',
-        re.DOTALL | re.IGNORECASE,
-    ),
+    re.compile(r'<div(?=[^<>]*?class="[^"<>]*?jobDescriptionContent)[^<>]*>', re.I),
 ]
+_DIV_CLOSE_RE = re.compile(r"</div>", re.I)
+_BODY_OPEN_RE = re.compile(r"<body[^<>]*>", re.I)
+_BODY_CLOSE_RE = re.compile(r"</body>", re.I)
 
-_SCRIPT_STYLE_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.DOTALL | re.IGNORECASE)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+# The elements whose text is never the description, by the names still sought
+# (`_strip_script_style`). The two-name pattern says which it found by whether
+# group 1 took part, because under re.I `script` also matches `ſcrıpt`.
+_SCRIPT_STYLE_OPEN_RE = {
+    ("script", "style"): re.compile(r"<(?:(script)|style)[^<>]*>", re.I),
+    ("script",): re.compile(r"<script[^<>]*>", re.I),
+    ("style",): re.compile(r"<style[^<>]*>", re.I),
+}
+_SCRIPT_STYLE_CLOSE_RE = {
+    "script": re.compile(r"</script>", re.I),
+    "style": re.compile(r"</style>", re.I),
+}
+# A tag runs from a `<` to the next `>` with no `<` between: read as
+# `<[^>]+>`, a page of `<` and no `>` was scanned to its end from every one.
+_HTML_TAG_RE = re.compile(r"<[^<>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
-_BODY_RE = re.compile(r"<body[^>]*>(.*?)</body>", re.DOTALL | re.IGNORECASE)
 
 # Matches the numeric job ID in a LinkedIn /jobs/view/ URL. Handles both the
 # bare-ID form (/jobs/view/4419521927) and the slug form
 # (/jobs/view/software-engineer-at-acme-4419521927). The non-greedy prefix
-# lets any slug be consumed before the trailing ID is captured.
+# lets any slug be consumed before the trailing ID is captured. ASCII digits
+# only, as for currentJobId below: `\d` takes any script's, and the guest
+# endpoint answers 404 for such an id, which reads as a closed posting.
 _LINKEDIN_VIEW_RE = re.compile(
-    r"linkedin\.com/jobs/view/(?:[^?#/]*?)(\d+)(?:[/?#]|$)", re.IGNORECASE
+    r"linkedin\.com/jobs/view/(?:[^?#/]*?)([0-9]+)(?:[/?#]|$)", re.IGNORECASE
 )
 # Two more spellings of one job, read on a linkedin.com host only: the
 # /comm/jobs/view/<id> a job-alert email links to, and the currentJobId=<id> a
@@ -307,12 +335,55 @@ def is_liveness_verifiable(url: str | None) -> bool:
     return linkedin_guest_jd_url(url) is not None or indeed_job_key(url) is not None
 
 
+def _strip_script_style(s: str) -> str:
+    """`s` with each <script> and <style> element replaced by a space, from
+    its opening tag to the first closing tag of its name after it.
+
+    Read forward once. An opening tag nothing closes is left in place (its
+    tag is stripped later, its text kept, as before), and so is every later
+    one of that name, since nothing closes those either — where
+    `<(script|style)[^>]*>.*?</\\1>` searched to the end of the page again from
+    each of them."""
+    out = []
+    kept = at = 0
+    names = ("script", "style")
+    while names:
+        m = _SCRIPT_STYLE_OPEN_RE[names].search(s, at)
+        if m is None:
+            break
+        if len(names) == 1:
+            name = names[0]
+        else:
+            name = "script" if m.group(1) is not None else "style"
+        close = _SCRIPT_STYLE_CLOSE_RE[name].search(s, m.end())
+        if close is None:
+            names = tuple(n for n in names if n != name)
+            at = m.end()
+            continue
+        out += (s[kept:m.start()], " ")
+        kept = at = close.end()
+    out.append(s[kept:])
+    return "".join(out)
+
+
 def _clean_html(s: str) -> str:
     """Strip scripts/styles + all HTML tags, decode entities, collapse whitespace."""
-    s = _SCRIPT_STYLE_RE.sub(" ", s)
+    s = _strip_script_style(s)
     s = _HTML_TAG_RE.sub(" ", s)
     s = html.unescape(s)
     return _WHITESPACE_RE.sub(" ", s).strip()
+
+
+def _element_inner(page: str, open_re, close_re) -> str | None:
+    """What lies between the first tag `open_re` finds in `page` and the
+    first `close_re` after it — or None when there is no such tag, or nothing
+    after it closes it, in which case nothing closes a later one either, so
+    none is tried. Two searches, each reading forward once."""
+    m = open_re.search(page)
+    if m is None:
+        return None
+    close = close_re.search(page, m.end())
+    return None if close is None else page[m.end():close.start()]
 
 
 def extract_description(html_body: str) -> str:
@@ -323,16 +394,15 @@ def extract_description(html_body: str) -> str:
     `<body>` so unknown sites still produce *something* usable."""
     if not html_body:
         return ""
-    for pat in _SITE_DESCRIPTION_PATTERNS:
-        m = pat.search(html_body)
-        if m:
-            cleaned = _clean_html(m.group(1))
+    for open_tag in _SITE_DESCRIPTION_TAGS:
+        inner = _element_inner(html_body, open_tag, _DIV_CLOSE_RE)
+        if inner is not None:
+            cleaned = _clean_html(inner)
             if cleaned:
                 return cleaned[:_MAX_DESCRIPTION_CHARS]
-    body = _BODY_RE.search(html_body)
-    if body:
-        cleaned = _clean_html(body.group(1))
-        return cleaned[:_MAX_DESCRIPTION_CHARS]
+    body = _element_inner(html_body, _BODY_OPEN_RE, _BODY_CLOSE_RE)
+    if body is not None:
+        return _clean_html(body)[:_MAX_DESCRIPTION_CHARS]
     return _clean_html(html_body)[:_MAX_DESCRIPTION_CHARS]
 
 
@@ -441,8 +511,14 @@ def fetch_and_classify(url: str, timeout: int = 8, *,
 # wait that long: it gives the fetch its own, shorter deadline
 # (server._JD_FETCH_DEADLINE), then frees the board's evaluation slot, tells the
 # owner the page was too slow and abandons the thread — so this deadline does
-# not decide what the owner sees. It is what then ends that abandoned thread
-# and its connections, rather than leaving them for the far end to close.
+# not decide what the owner sees. It is what then ends that abandoned thread's
+# fetch and its connections, rather than leaving them for the far end to close.
+# No deadline can end the CPU work on the page — classifying it here, and
+# pulling the description out of it on Add-Job's own thread — so that work is
+# bounded by the cap below only because every pattern it runs takes time linear
+# in the page (see `_HARD_EXPIRED`): Python's `re` holds the GIL for the whole
+# of one search, and a pattern quadratic on some page froze the whole process,
+# the board's event loop included, for hours past every deadline here.
 #
 # The body is read in pieces up to a cap measured AFTER decompression, because a
 # few hundred bytes of nested gzip unpack to gigabytes. A job posting is far

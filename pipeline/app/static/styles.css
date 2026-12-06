@@ -420,7 +420,7 @@ tbody tr.selected { background: #233047; }
    specificity and the later position are what make this win
    (tests/test_app_static_mode.py). It is gated on the pointer, not on width
    alone: Safari zooms whatever the viewport, and an iPhone held in landscape
-   is 812-932 CSS px wide, so a `max-width: 600px` gate left the URL field at
+   is 667-932 CSS px wide, so a `max-width: 600px` gate left the URL field at
    13px there. The width query stays as the fallback for a browser that does
    not read `pointer`. */
 @media (pointer: coarse), (max-width: 600px) {
