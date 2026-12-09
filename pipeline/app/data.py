@@ -32,7 +32,7 @@ from pipeline._batch_common import (
     has_notes_url,
     headed_addition_row,
     read_addition,
-    normalize_company,
+    identity_key,
     notes_urls,
     read_url_set,
     release_process_lock,
@@ -257,10 +257,10 @@ def override_matches_row(value, row: dict) -> bool:
     if not identity:
         return False
     company, role = identity
-    if normalize_company(row.get("company", "")) != normalize_company(company):
+    if identity_key(row.get("company", "")) != identity_key(company):
         return False
-    want_role = normalize_company(role)
-    return not want_role or normalize_company(row.get("role", "")) == want_role
+    want_role = identity_key(role)
+    return not want_role or identity_key(row.get("role", "")) == want_role
 
 
 def override_url(value) -> str:
@@ -399,8 +399,8 @@ def row_locator(rows: list[dict]):
     req_of: dict[int, str] = {}
     for row in rows:
         by_num.setdefault(str(row.get("num", "")).strip(), row)
-        company = normalize_company(row.get("company", ""))
-        by_identity.setdefault((company, normalize_company(row.get("role", ""))), []).append(row)
+        company = identity_key(row.get("company", ""))
+        by_identity.setdefault((company, identity_key(row.get("role", ""))), []).append(row)
         by_company.setdefault(company, []).append(row)
         url_of[id(row)] = _row_url(row)
         posting_of[id(row)] = _posting(url_of[id(row)])
@@ -418,7 +418,7 @@ def row_locator(rows: list[dict]):
         identity = override_identity(value)
         if identity is None:
             return at_key
-        company, role = (normalize_company(part) for part in identity)
+        company, role = (identity_key(part) for part in identity)
         # A company-only anchor matches any role, as override_matches_row reads
         # it; a blank company is an identity like any other (company "" and a
         # role), which override_matches_row matches "" to "" — so it must not
@@ -501,7 +501,7 @@ def _same_identity(a, b) -> bool:
     """Whether two override values carry one identity (normalized)."""
     old, new = override_identity(a), override_identity(b)
     return (old is not None and new is not None
-            and [normalize_company(p) for p in old] == [normalize_company(p) for p in new])
+            and [identity_key(p) for p in old] == [identity_key(p) for p in new])
 
 
 def _put_override(overrides: dict, key: str, value, locate=None, *,
@@ -1349,10 +1349,11 @@ def parse_applications_text(text: str, *, easy_apply_urls: set[str] | None = Non
 
 
 def _row_identity(row: dict) -> str:
-    """Cross-tracker identity key — normalized company::role, the same key the
-    bridge and merge-tracker.mjs dedup on. Cloud and local trackers number rows
-    independently, so the number can't be the identity."""
-    return f"{normalize_company(row.get('company', ''))}::{normalize_company(row.get('role', ''))}"
+    """Cross-tracker identity key — the board's own normalized company::role
+    (identity_key), not bridge's (raw lowercased cells) or merge-tracker.mjs's
+    (its companiesMatch and role matcher). Cloud and local trackers number
+    rows independently, so the number can't be the identity."""
+    return f"{identity_key(row.get('company', ''))}::{identity_key(row.get('role', ''))}"
 
 
 def _report_ints(values) -> set[int]:

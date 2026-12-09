@@ -44,7 +44,8 @@ from urllib.parse import quote_plus
 from pipeline import agent_cli, kit_files
 from pipeline._batch_common import (
     _LIST_ITEM_RE, _MD_HEADING_RE, _company_slug, _indent, atomic_write_text,
-    candidate_profile_for_prompt, profile_yml_text_for_prompt,
+    candidate_profile_for_prompt, has_non_latin_letter, name_form,
+    profile_yml_text_for_prompt,
 )
 from pipeline import batch_evaluate as be
 from pipeline.tailoring_guidance import guidance_section, tailoring_guidance, written_guidance_path
@@ -544,17 +545,24 @@ def prep_path(local: Path, company: str, role: str, report_num: str,
               posting_url: str = "") -> Path | None:
     """Where this role's prep lives: career-ops' own name,
     `interview-prep/{company-slug}-{role-slug}.md`, with the slug every report
-    filename carries (ASCII `[a-z0-9-]`, which career-ops' viewer matches on).
-    When either slug is empty (a non-Latin name) career-ops has no name for it,
+    filename carries (ASCII `[a-z0-9-]`, which career-ops' viewer matches on)
+    taken of the name's `name_form`, so "Engineer Ⅱ" is "engineer-ii".
+    When the company or role holds a letter from outside the Latin alphabet
+    (`_batch_common.has_non_latin_letter`), or either slug is empty, that slug
+    is only the name's ASCII residue — "NTTデータ" and "NTTドコモ" are both
+    "ntt", a Japanese title its salary digits, so two roles shared one file —
     so the opening's kit key names it (`posting-{key}.md`, kit_files.kit_key),
-    which a re-evaluation does not change — a report number does, and the prep
-    named by it vanished from the board on the role's next evaluation; then
-    `report-{num}.md` for a row with no posting, and None with neither. Two
-    reqs with one title at one company share a file, as they do in career-ops.
+    which changes only when the row's posting does — a report number changes
+    with every evaluation, and the prep named by it vanished from the board on
+    the role's next evaluation. A prep written under the slug name before this
+    rule, for such a role, stays there and is not shown: that name is shared,
+    so nothing says it is this role's. Then `report-{num}.md` for a row with
+    no posting, and None with neither. Two reqs with one Latin title at one
+    company share a file, as they do in career-ops.
     Each slug is capped, so a long title cannot make a name the filesystem
     refuses."""
-    c, r = _company_slug(company)[:120].strip("-"), _company_slug(role)[:120].strip("-")
-    if c and r:
+    c, r = (_company_slug(name_form(part))[:120].strip("-") for part in (company, role))
+    if c and r and not (has_non_latin_letter(company) or has_non_latin_letter(role)):
         name = f"{c}-{r}.md"
     else:
         try:

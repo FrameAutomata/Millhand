@@ -1129,6 +1129,85 @@ class TestTrackerStatusSync:
             "| Acme | AI Engineer | 4.5/5 | Evaluated",
             f"| Acme | AI Engineer | 4.5/5 | {status}"))
 
+    def test_two_rows_of_one_role_take_the_outcome_by_posting(self, tmp_path):
+        """Two openings with one title at one company share a role_key; the
+        agent's outcome is for the posting it worked, which is not always the
+        row the tracker lists last."""
+        apps = self._apps(tmp_path, self.APPS.replace(
+            "| 8 | 2026-07-01 | Globex | Backend Engineer",
+            "| 8 | 2026-07-01 | Acme | AI Engineer"))
+        wb = self._wb("Acme", "AI Engineer", "applied")
+        wb.url = "https://www.linkedin.com/jobs/view/7"
+        assert handoff.sync_tracker_statuses([wb], apps) == 1
+        assert {r["num"]: r["status"] for r in app_data.parse_applications(apps)} == \
+            {"7": "Applied", "8": "Evaluated"}
+
+    def test_with_no_posting_to_go_by_the_one_row_still_open_takes_it(self, tmp_path, capsys):
+        """An outcome is only ever written onto an Evaluated row, so where the
+        posting does not decide, the one such row left does; with none left
+        there is nothing to say."""
+        text = self.APPS.replace(
+            "| 8 | 2026-07-01 | Globex | Backend Engineer | 4.2/5 | Evaluated",
+            "| 8 | 2026-07-01 | Acme | AI Engineer - Remote | 4.2/5 | Discarded")
+        apps = self._apps(tmp_path, text)
+        wb = self._wb("Acme", "AI Engineer", "applied")
+        assert handoff.sync_tracker_statuses([wb], apps) == 1
+        assert [r["status"] for r in app_data.parse_applications(apps)] == ["Applied", "Discarded"]
+        assert handoff.sync_tracker_statuses([wb], apps) == 0
+        assert "not marked" not in capsys.readouterr().out
+
+    def test_a_row_already_carrying_the_outcome_may_be_its_own(self, tmp_path, capsys):
+        """Two rows, nothing to tell them apart, one already Applied: that one
+        may be the outcome's, set by the person after being told, so a second
+        read of the same writeback marks nothing."""
+        text = self.APPS.replace(
+            "| 7 | 2026-07-01 | Acme | AI Engineer | 4.5/5 | Evaluated",
+            "| 7 | 2026-07-01 | Acme | AI Engineer | 4.5/5 | Applied").replace(
+            "| 8 | 2026-07-01 | Globex | Backend Engineer", "| 8 | 2026-07-01 | Acme | AI Engineer")
+        apps = self._apps(tmp_path, text)
+        assert handoff.sync_tracker_statuses([self._wb("Acme", "AI Engineer", "applied")], apps) == 0
+        assert [r["status"] for r in app_data.parse_applications(apps)] == ["Applied", "Evaluated"]
+        assert "not marked" not in capsys.readouterr().out
+
+    def test_rows_that_cannot_be_told_apart_are_named(self, tmp_path, capsys):
+        apps = self._apps(tmp_path, self.APPS.replace(
+            "| 8 | 2026-07-01 | Globex | Backend Engineer", "| 8 | 2026-07-01 | Acme | AI Engineer"))
+        assert handoff.sync_tracker_statuses([self._wb("Acme", "AI Engineer", "applied")], apps) == 0
+        printed = capsys.readouterr().out
+        assert "1 outcome(s) not marked" in printed
+        assert "Acme - AI Engineer (applied, no posting written back): rows 7, 8" in printed
+
+    def test_of_two_rows_of_one_posting_the_open_one_takes_it(self, tmp_path):
+        """One posting twice (the daily's row and an Add-Job's): the outcome
+        goes to the copy still Evaluated, whichever comes last."""
+        apps = self._apps(tmp_path, self.APPS.replace(
+            "| 8 | 2026-07-01 | Globex | Backend Engineer | 4.2/5 | Evaluated | X | "
+            "[008](reports/008.md) | https://www.indeed.com/viewjob?jk=8 |",
+            "| 8 | 2026-07-01 | Acme | AI Engineer | 4.2/5 | Discarded | X | "
+            "[008](reports/008.md) | https://www.linkedin.com/jobs/view/7 |"))
+        wb = self._wb("Acme", "AI Engineer", "applied")
+        wb.url = "https://www.linkedin.com/jobs/view/7"
+        assert handoff.sync_tracker_statuses([wb], apps) == 1
+        assert [r["status"] for r in app_data.parse_applications(apps)] == ["Applied", "Discarded"]
+
+    def test_a_posting_only_an_older_evaluation_named_still_finds_its_row(self, tmp_path):
+        """The writeback's posting can be one a row's Notes hold from before
+        its re-evaluation: that row, as the board's locator finds it."""
+        notes = ("https://www.linkedin.com/jobs/view/88 — Re-eval 2026-07-02 (4.0→4.2): "
+                 "https://www.linkedin.com/jobs/view/89")
+        assert app_data.extract_url(notes).endswith("/89")
+        apps = self._apps(tmp_path, self.APPS.replace(
+            "[007](reports/007.md) | https://www.linkedin.com/jobs/view/7 |",
+            f"[007](reports/007.md) | {notes} |").replace(
+            "| 8 | 2026-07-01 | Globex | Backend Engineer | 4.2/5 | Evaluated | X | "
+            "[008](reports/008.md) | https://www.indeed.com/viewjob?jk=8 |",
+            "| 8 | 2026-07-01 | Acme | AI Engineer | 4.2/5 | Evaluated | X | "
+            "[008](reports/008.md) | https://www.linkedin.com/jobs/view/7 |"))
+        wb = self._wb("Acme", "AI Engineer", "applied")
+        wb.url = "https://www.linkedin.com/jobs/view/88"
+        assert handoff.sync_tracker_statuses([wb], apps) == 1
+        assert [r["status"] for r in app_data.parse_applications(apps)] == ["Applied", "Evaluated"]
+
     def test_applied_marks_applied_and_queues_cloud_override(self, tmp_path):
         apps = self._apps(tmp_path)
         n = handoff.sync_tracker_statuses([self._wb("Acme", "AI Engineer", "applied")], apps)
@@ -1208,6 +1287,367 @@ class TestTrackerStatusSync:
     def test_missing_applications_md_is_noop(self, tmp_path):
         assert handoff.sync_tracker_statuses(
             [self._wb("Acme", "AI Engineer", "applied")], tmp_path / "nope.md") == 0
+
+
+class TestRolesWithNoLatinName:
+    """A company or role with no ASCII letter or digit used to key as "" in
+    role_key, so every fully non-Latin role was "::": the work-order emitted
+    the first and hid the rest, and an outcome for one was written onto
+    whichever such row came last in the tracker — which the board now places
+    and Push sends. Each half now keys in its own script (identity_key)."""
+
+    JP = ("株式会社テスト", "データアナリスト", "https://www.linkedin.com/jobs/view/101")
+    RU = ("Яндекс", "Аналитик", "https://www.linkedin.com/jobs/view/102")
+    APPS = (
+        "# Applications Tracker\n\n"
+        "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+        "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
+        "| 1 | 2026-12-01 | 株式会社テスト | データアナリスト | 4.6/5 | Evaluated | X | "
+        "[001](reports/001.md) | https://www.linkedin.com/jobs/view/101 |\n"
+        "| 2 | 2026-12-01 | Яндекс | Аналитик | 4.0/5 | Evaluated | X | "
+        "[002](reports/002.md) | https://www.linkedin.com/jobs/view/102 |\n"
+    )
+
+    def _queue(self):
+        return [handoff.QueueRole(num="1", score=4.6, company=self.JP[0], role=self.JP[1],
+                                  url=self.JP[2], status="Evaluated"),
+                handoff.QueueRole(num="2", score=4.0, company=self.RU[0], role=self.RU[1],
+                                  url=self.RU[2], status="Evaluated")]
+
+    def test_each_half_keys_in_its_own_script(self):
+        jp, ru = handoff.role_key(*self.JP[:2]), handoff.role_key(*self.RU[:2])
+        assert jp != ru and handoff._names_a_role(jp) and handoff._names_a_role(ru)
+        assert handoff.role_key("ЯНДЕКС", "АНАЛИТИК") == ru                   # case-folded
+        # Half non-Latin: the Latin half alone no longer stands for the role.
+        assert handoff.role_key("Google", "データアナリスト") != handoff.role_key("Google", "Аналитик")
+        assert handoff.role_key("株式会社テスト", "Data Analyst") != \
+            handoff.role_key("Яндекс", "Data Analyst")
+        # A Latin name keys exactly as before.
+        assert handoff.role_key("Ryan, LLC", "SWE - Remote") == "ryan::swe"
+        assert handoff.role_key("Яндекс LLC", "Аналитик") == ru               # suffix still peeled
+
+    def test_both_roles_are_offered_and_one_applied_hides_only_itself(self):
+        items = handoff.build_work_order(self._queue(), [])
+        assert [i.company for i in items] == [self.JP[0], self.RU[0]]
+        tracker = [_tracked(self.JP[0], self.JP[1], "applied", self.JP[2])]
+        assert [i.company for i in handoff.build_work_order(self._queue(), tracker)] == [self.RU[0]]
+
+    def test_a_writeback_moves_its_own_row_and_no_other(self, tmp_path):
+        apps = tmp_path / "applications.md"
+        apps.write_text(self.APPS, encoding="utf-8")
+        out = tmp_path / "handoff"
+        out.mkdir()
+        handoff.work_order_paths(out, "linkedin")[0].write_text(json.dumps(
+            {"company": self.JP[0], "role": self.JP[1], "url": self.JP[2], "status": "applied"},
+            ensure_ascii=False) + "\n", encoding="utf-8")
+        late = handoff.load_all_writeback(out)
+        assert handoff.sync_tracker_statuses(late, apps) == 1
+        status = {r["num"]: r["status"] for r in app_data.parse_applications(apps)}
+        assert status == {"1": "Applied", "2": "Evaluated"}
+        overrides = app_data.load_status_overrides()
+        assert [app_data.override_identity(v) for v in overrides.values()] == [self.JP[:2]]
+        plan = app_data.plan_push(self.APPS, self.APPS, overrides)
+        assert plan["payload"] == {"1": "Applied"} and not plan["unresolved"]
+
+    def test_a_name_with_non_latin_letters_keys_in_full(self):
+        """Not only a name with no ASCII at all: one holding any letter from
+        outside the Latin alphabet is keyed in full, since its ASCII residue
+        is shared by unrelated names — a group prefix, a language name in a
+        title, a salary range's digits."""
+        rk = handoff.role_key
+        assert rk("SK하이닉스", "Data Analyst") != rk("SK텔레콤", "Data Analyst")
+        assert rk("NTTデータ", "エンジニア") != rk("NTTドコモ", "エンジニア")
+        assert rk("Google", "Java开发工程师") != rk("Google", "Java架构师")
+        assert rk("株式会社テスト", "データアナリスト（年収600万円～900万円）") != \
+            rk("株式会社テスト", "インフラエンジニア（年収600万円～900万円）")
+        # Latin script keys as it always has, accents and all, and a fullwidth
+        # Latin name as the Latin it displays.
+        assert rk("Nestlé, Inc.", "Engineer - Remote") == "nestl::engineer"
+        assert rk("Hawaiʻi Pacific Health", "RN") == "hawaiipacifichealth::rn"
+        assert rk("ＮＴＴ", "SE") == rk("NTT", "SE") == "ntt::se"
+        assert rk("ＮＴＴデータ", "SE") == rk("NTTデータ", "SE")
+
+    def test_a_qualifier_conflicts_only_within_its_script(self):
+        """One posting's copies on two boards can carry its qualifier in two
+        languages; two offices are two qualifiers in one."""
+        def offered(applied_role, queued_role):
+            queue = [handoff.QueueRole(num="1", score=4.0, company="Sony", role=queued_role,
+                                       url="https://www.indeed.com/viewjob?jk=1", status="Evaluated")]
+            return bool(handoff.build_work_order(queue, [_tracked("Sony", applied_role, "applied")]))
+        assert not offered("Backend Engineer (Remote)", "Backend Engineer (リモート)")
+        assert not offered("Software Engineer (東京)", "Software Engineer (Tokyo)")
+        assert offered("Software Engineer (東京)", "Software Engineer (大阪)")
+        assert offered("Software Engineer (Tokyo)", "Software Engineer (Osaka)")
+        # A fullwidth bracket is a bracket: the qualifier is optional, the req id noise.
+        assert not offered("データアナリスト", "データアナリスト（リモート）")
+        assert handoff.role_key("テスト", "データアナリスト［R12345］") == \
+            handoff.role_key("テスト", "データアナリスト")
+
+    def test_a_compatibility_character_counts_as_what_it_shows(self):
+        rk = handoff.role_key
+        assert rk("Acme", "Software Engineer Ⅱ") != rk("Acme", "Software Engineer Ⅲ")
+        assert rk("Acme", "Software Engineer Ⅱ") == rk("Acme", "Software Engineer II")
+        assert rk("ＩＢＭ Japan", "SE") != rk("ＮＥＣ Japan", "SE")
+
+    def test_a_job_log_entry_hides_only_its_own_title(self):
+        """A JOB_LOG skip for "腾讯 — Java架构师" keyed as "::java", the key
+        of every Java title at every such employer, and parse_job_log dropped
+        it; now it is recorded for that title, and hides no other."""
+        queue = [handoff.QueueRole(num="1", score=4.8, company="腾讯", role="Java架构师",
+                                   url="https://www.linkedin.com/jobs/view/111", status="Evaluated"),
+                 handoff.QueueRole(num="2", score=4.0, company="腾讯", role="Java开发工程师",
+                                   url="https://www.linkedin.com/jobs/view/112", status="Evaluated")]
+        log = "### Skipped this run\n- **腾讯 — Java架构师** (LinkedIn): 外包.\n"
+        tracked = handoff.reconcile(log, [], known_companies={handoff.norm_company("腾讯")})
+        assert [t.key for t in tracked] == [handoff.role_key("腾讯", "Java架构师")]
+        assert [i.role for i in handoff.build_work_order(queue, tracked)] == ["Java开发工程师"]
+
+    def test_an_outcome_for_a_role_with_no_name_is_still_recorded(self, tmp_path):
+        """A company of "—" has no letter in any script, but the work-order
+        offers its role like any other, so what the agent did is recorded: not
+        read, the role came back on the next build and was applied to again.
+        Which tracker row it is, the posting decides (sync_tracker_statuses)."""
+        url = "https://www.linkedin.com/jobs/view/103"
+        queue = [handoff.QueueRole(num="3", score=4.2, company="—", role="Data Analyst",
+                                   url=url, status="Evaluated")]
+        assert [i.role for i in handoff.build_work_order(queue, [])] == ["Data Analyst"]
+        wo = handoff.work_order_paths(tmp_path, "linkedin")[0]
+        wo.write_text(json.dumps({"company": "—", "role": "Data Analyst", "url": url,
+                                  "status": "applied"}, ensure_ascii=False) + "\n",
+                      encoding="utf-8")
+        back = handoff.load_writeback(wo)
+        assert [t.key for t in back] == ["::dataanalyst"]
+        assert handoff.build_work_order(queue, back) == []
+
+    def test_an_outcome_goes_to_the_row_of_its_posting(self, tmp_path, capsys):
+        """Two rows one key cannot tell apart: the outcome lands on the row
+        whose posting the agent wrote back, never on the last such row, and
+        with no posting to go by it lands on neither and is named."""
+        apps = tmp_path / "applications.md"
+        text = (
+            "# Applications Tracker\n\n"
+            "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+            "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
+            "| 1 | 2026-12-01 | — | Data Analyst | 4.6/5 | Evaluated | X | "
+            "[001](reports/001.md) | https://www.linkedin.com/jobs/view/201 |\n"
+            "| 2 | 2026-12-01 | ? | Data Analyst | 4.0/5 | Evaluated | X | "
+            "[002](reports/002.md) | https://www.linkedin.com/jobs/view/202 |\n")
+        apps.write_text(text, encoding="utf-8")
+        first = handoff.TrackedRole(key=handoff.role_key("—", "Data Analyst"), company="—",
+                                    role="Data Analyst", status="applied",
+                                    url="https://www.linkedin.com/jobs/view/201?trk=x")
+        assert handoff.sync_tracker_statuses([first], apps) == 1
+        assert {r["num"]: r["status"] for r in app_data.parse_applications(apps)} == \
+            {"1": "Applied", "2": "Evaluated"}
+
+        apps.write_text(text, encoding="utf-8")
+        first.url = ""
+        assert handoff.sync_tracker_statuses([first], apps) == 0
+        assert {r["status"] for r in app_data.parse_applications(apps)} == {"Evaluated"}
+        assert "1 outcome(s) not marked" in capsys.readouterr().out
+
+    def test_a_ledger_entry_keyed_before_this_is_rekeyed_from_its_role(self, tmp_path):
+        """An entry the old key wrote as "::" hid every fully non-Latin role.
+        Re-keyed from the company and role it stored — the role the agent acted
+        on — it keeps that one handled and gives the others back."""
+        ledger = tmp_path / "role-status.jsonl"
+        ledger.write_text("\n".join(json.dumps(o, ensure_ascii=False) for o in (
+            {"key": "::", "company": self.JP[0], "role": self.JP[1], "status": "applied",
+             "source": "writeback"},
+            {"key": "acme::swe", "company": "Acme", "role": "SWE", "status": "skipped"},
+            {"key": "::", "company": "", "role": "", "status": "handoff"},
+        )) + "\n", encoding="utf-8")
+        loaded = handoff.load_tracker(ledger)
+        assert [t.key for t in loaded] == [handoff.role_key(*self.JP[:2]), "acme::swe", "::"]
+        assert [i.company for i in handoff.build_work_order(self._queue(), loaded)] == [self.RU[0]]
+        # A re-keyed entry folds into one already under its key.
+        merged = handoff.reconcile("", loaded, writeback=[
+            _tracked(self.JP[0], self.JP[1], "claimed")])
+        assert sum(t.key == handoff.role_key(*self.JP[:2]) for t in merged) == 1
+
+    def test_the_per_role_prompt_writes_the_names_as_they_are(self):
+        """The fallback line the agent appends is read back either way, but a
+        person copies it, and "\\u682a\\u5f0f…" names no role they can see."""
+        prompt = handoff.role_prompt(self.JP[0], self.JP[1], self.JP[2])
+        assert f'"company": "{self.JP[0]}", "role": "{self.JP[1]}"' in prompt
+
+    def test_a_name_holding_a_line_separator_reads_back(self, tmp_path):
+        """The writers put names in raw, and U+2028 is a line break only to
+        str.splitlines: a jsonl line is split at "\\n" alone."""
+        wo = handoff.work_order_paths(tmp_path, "linkedin")[0]
+        wo.write_text(json.dumps({"company": "Acme\u2028Labs", "role": "SWE", "url": "",
+                                  "status": "applied"}, ensure_ascii=False) + "\n",
+                      encoding="utf-8")
+        assert [t.company for t in handoff.load_writeback(wo)] == ["Acme\u2028Labs"]
+
+    def test_an_older_ledger_entry_is_rekeyed_once(self, tmp_path):
+        """"Google / Java开发工程师" was "google::java", the key of every Java
+        title there. Re-keyed from what it stored, it hides only its own role,
+        and write_tracker stamps the rule, so the next read moves nothing."""
+        ledger = tmp_path / "role-status.jsonl"
+        ledger.write_text("\n".join(json.dumps(o, ensure_ascii=False) for o in (
+            {"key": "google::java", "company": "Google", "role": "Java开发工程师",
+             "status": "applied", "source": "writeback"},
+            {"key": "acme::swe", "company": "Acme", "role": "SWE", "status": "skipped"},
+        )) + "\n", encoding="utf-8")
+        before = {}
+        loaded = handoff.load_tracker(ledger, before=before)
+        mine = handoff.role_key("Google", "Java开发工程师")
+        assert [t.key for t in loaded] == [mine, "acme::swe"]
+        assert set(before) == {"google::java", "acme::swe"}
+        # Stored names that no longer name a role keep the key they came with.
+        kept = tmp_path / "kept.jsonl"
+        kept.write_text(json.dumps({"key": "acme::analyst", "company": "Acme", "role": "—",
+                                    "status": "skipped"}, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+        assert [t.key for t in handoff.load_tracker(kept)] == ["acme::analyst"]
+        queue = [handoff.QueueRole(num=str(n), score=4.0, company="Google", role=role,
+                                   url=f"https://www.linkedin.com/jobs/view/30{n}",
+                                   status="Evaluated")
+                 for n, role in ((1, "Java开发工程师"), (2, "Java架构师"))]
+        assert [i.role for i in handoff.build_work_order(queue, loaded)] == ["Java架构师"]
+        handoff.write_tracker(ledger, loaded)
+        assert all(json.loads(line)["keyed"] == handoff.IDENTITY_RULE
+                   for line in ledger.read_text(encoding="utf-8").splitlines())
+        again = {}
+        assert {t.key for t in handoff.load_tracker(ledger, before=again)} == {mine, "acme::swe"}
+        assert again == {}
+
+    def _upgrade(self, tmp_path, rows, ledger, work_order=()):
+        """A folder as a version before IDENTITY_RULE 2 left it."""
+        co = tmp_path / "career-ops"
+        (co / "data").mkdir(parents=True)
+        (co / "data" / "applications.md").write_text(
+            self.APPS.split("|---|")[0] + "|---|------|---------|------|-------|--------|-----|"
+            "--------|-------|\n" + "".join(
+                f"| {n} | 2026-12-01 | {c} | {r} | {sc}/5 | {st} | X | [00{n}](reports/00{n}.md) "
+                f"| https://www.linkedin.com/jobs/view/10{n} |\n"
+                for n, c, r, sc, st in rows), encoding="utf-8")
+        out = tmp_path / "handoff"
+        out.mkdir()
+        (out / handoff.DEFAULT_TRACKER_NAME).write_text(
+            "".join(json.dumps(o, ensure_ascii=False) + "\n" for o in ledger), encoding="utf-8")
+        if work_order:
+            handoff.work_order_paths(out, "linkedin")[0].write_text(
+                "".join(json.dumps(o, ensure_ascii=False) + "\n" for o in work_order),
+                encoding="utf-8")
+        return co, out
+
+    def _offered(self, out):
+        path = handoff.work_order_paths(out, "linkedin")[0]
+        if not path.exists():
+            return []
+        return [(o["company"], o["status"]) for o in map(json.loads, filter(
+            None, path.read_text(encoding="utf-8").splitlines()))]
+
+    SC = ("サイボウズ", "エンジニア")
+
+    def test_roles_that_shared_an_old_key_are_named_once(self, tmp_path, capsys):
+        """As a version before this left it: the agent applied to the Japanese
+        role, the outcome landed on the Russian row, and one "::" entry hid all
+        three. Nothing on disk says which status is whose, so the run marks
+        nothing, offers the role nothing is recorded for — the old work-order
+        offered only one role per key, so the agent never saw it — and names
+        every role with what is recorded and what applications.md says, once."""
+        co, out = self._upgrade(tmp_path, [
+            (1, *self.JP[:2], 4.6, "Evaluated"), (2, *self.RU[:2], 4.0, "Applied"),
+            (3, *self.SC, 3.9, "Evaluated")],
+            [{"key": "::", "company": self.JP[0], "role": self.JP[1], "status": "applied",
+              "url": self.JP[2], "source": "writeback"}])
+        assert handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co) == 0
+        printed = capsys.readouterr().out
+        assert "these roles shared one key" in printed
+        assert f"{self.JP[0]} - {self.JP[1]} (recorded applied, applications.md Evaluated)" in printed
+        assert f"{self.RU[0]} - {self.RU[1]} (nothing recorded, applications.md Applied)" in printed
+        assert f"{self.SC[0]} - {self.SC[1]} (nothing recorded, applications.md Evaluated)" in printed
+        apps = co / "data" / "applications.md"
+        assert [r["status"] for r in app_data.parse_applications(apps)] == \
+            ["Evaluated", "Applied", "Evaluated"]                        # nothing marked
+        assert self._offered(out) == [(self.SC[0], "")]
+        assert handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co) == 0
+        assert "shared one key" not in capsys.readouterr().out
+        assert self._offered(out) == [(self.SC[0], "")]
+
+    def test_an_old_pre_fill_is_not_read_as_the_agents(self, tmp_path, capsys):
+        """The older build put the Russian role's filled form on the Japanese
+        row, which ranked first. Read back, it recorded a form for a role
+        nobody filled: no ready entry of this ledger has its key, so it is not
+        read, on that run or any later one, and the form waiting is the one
+        the entry names."""
+        prefill = {"company": self.JP[0], "role": self.JP[1], "url": self.JP[2],
+                   "status": "ready-to-submit", "resume_from": "ready-to-submit"}
+        co, out = self._upgrade(tmp_path, [
+            (1, *self.JP[:2], 4.6, "Evaluated"), (2, *self.RU[:2], 4.0, "Evaluated"),
+            (3, *self.SC, 3.9, "Evaluated")],
+            [{"key": "::", "company": self.RU[0], "role": self.RU[1],
+              "status": "ready-to-submit", "url": self.RU[2], "source": "writeback"}],
+            [prefill])
+        assert handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co,
+                           board="indeed") == 0           # a narrowed run rewrites nothing here
+        assert handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co) == 0
+        assert self._offered(out) == [(self.RU[0], "ready-to-submit"), (self.JP[0], ""),
+                                      (self.SC[0], "")]
+        ledger = {o["key"]: o["status"] for o in map(json.loads, filter(None, (
+            out / handoff.DEFAULT_TRACKER_NAME).read_text(encoding="utf-8").splitlines()))}
+        assert ledger == {handoff.role_key(*self.RU[:2]): "ready-to-submit"}
+
+    def test_a_latin_waiting_form_survives_a_lost_ledger(self, tmp_path):
+        """The work-order is a second record of a filled form: with
+        role-status.jsonl gone, a Latin role's pre-fill still brings it back
+        as waiting, as it always has. Only a row whose key moved is checked
+        against the ledger."""
+        co, out = self._upgrade(tmp_path, [
+            (1, "Acme", "Data Analyst", 4.6, "Evaluated"), (2, "Globex", "SWE", 4.0, "Evaluated")],
+            [], [{"company": "Acme", "role": "Data Analyst",
+                  "url": "https://www.linkedin.com/jobs/view/101",
+                  "status": "ready-to-submit", "resume_from": "ready-to-submit"}])
+        (out / handoff.DEFAULT_TRACKER_NAME).unlink()
+        assert handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co) == 0
+        assert self._offered(out) == [("Acme", "ready-to-submit"), ("Globex", "")]
+
+    def test_the_notice_is_said_before_the_ledger_is_stamped(self, tmp_path, capsys, monkeypatch):
+        """It is said only on the run that stamps the ledger, so a run that
+        stops after the stamp has still said it."""
+        co, out = self._upgrade(tmp_path, [
+            (1, *self.JP[:2], 4.6, "Evaluated"), (2, *self.RU[:2], 4.0, "Evaluated")],
+            [{"key": "::", "company": self.JP[0], "role": self.JP[1], "status": "applied",
+              "url": self.JP[2], "source": "writeback"}])
+
+        def stop(*a, **k):
+            raise KeyboardInterrupt
+        monkeypatch.setattr(handoff, "build_sessions", stop)
+        with pytest.raises(KeyboardInterrupt):
+            handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co)
+        assert "these roles shared one key" in capsys.readouterr().out
+        stamps = [json.loads(line).get("keyed") for line in (out / handoff.DEFAULT_TRACKER_NAME)
+                  .read_text(encoding="utf-8").splitlines()]
+        assert stamps == [handoff.IDENTITY_RULE]
+
+    def test_an_outcome_written_over_an_old_pre_fill_is_read(self, tmp_path):
+        """What the person or the agent wrote over that pre-fill is what they
+        did on that row's posting, and is recorded and marked as written."""
+        co, out = self._upgrade(tmp_path, [
+            (1, *self.JP[:2], 4.6, "Evaluated"), (2, *self.RU[:2], 4.0, "Evaluated")],
+            [{"key": "::", "company": self.RU[0], "role": self.RU[1],
+              "status": "ready-to-submit", "url": self.RU[2], "source": "writeback"}],
+            [{"company": self.JP[0], "role": self.JP[1], "url": self.JP[2],
+              "status": "applied", "resume_from": "ready-to-submit"}])
+        assert handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co) == 0
+        assert [r["status"] for r in app_data.parse_applications(co / "data" / "applications.md")] \
+            == ["Applied", "Evaluated"]
+
+    def test_a_latin_ledger_is_restamped_and_nothing_said(self, tmp_path, capsys):
+        """Every copy's ledger predates the stamp, and a Latin name keys as it
+        did: the first run stamps it and says nothing."""
+        co, out = self._upgrade(tmp_path, [
+            (1, "Acme", "Data Analyst", 4.6, "Evaluated"), (2, "Globex", "SWE", 4.0, "Evaluated")],
+            [{"key": "acme::dataanalyst", "company": "Acme", "role": "Data Analyst",
+              "status": "skipped", "source": "writeback"}])
+        assert handoff.run(queue_path=tmp_path / "missing.jsonl", out_dir=out, career_ops=co) == 0
+        assert "shared one key" not in capsys.readouterr().out
+        assert self._offered(out) == [("Globex", "")]
+        assert [json.loads(line)["keyed"] for line in (out / handoff.DEFAULT_TRACKER_NAME)
+                .read_text(encoding="utf-8").splitlines()] == [handoff.IDENTITY_RULE]
 
 
 class TestHandoffReadme:

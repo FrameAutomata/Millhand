@@ -1,5 +1,6 @@
 """Tests for pipeline/app/data.py — applications.md parsing + report lookup."""
 
+import json
 import re
 from pathlib import Path
 
@@ -769,6 +770,55 @@ class TestRowLocator:
         assert data.target_row(rows, "2", "", "Analyst", "https://x/b")["num"] == "2"
         assert data.row_locator(rows)("7", _ident("Applied", "", "Analyst"))["num"] == "2"
         assert data.target_row(rows, "2", "", "Engineer", "https://x/b") is None
+
+    def test_a_name_with_no_latin_letter_is_an_identity_of_its_own(self):
+        """normalize_company keeps ASCII letters and digits only, so every
+        fully non-Latin row keyed as ("", ""), which the locator refused:
+        nothing could be set on it from the board. identity_key keys such a
+        name in its own script, and a Latin name as before."""
+        rows = data.parse_applications_text(_apps(
+            (1, "Acme", "Eng", "Evaluated"),
+            (5, "株式会社テスト", "データアナリスト", "Evaluated", "https://x/5"),
+            (6, "Яндекс", "Аналитик", "Evaluated", "https://x/6"),
+            (7, "Sony", "ソフトウェアエンジニア", "Evaluated", "https://x/7"),
+            (8, "Sony", "Designer", "Evaluated", "https://x/8")))
+        assert data.target_row(rows, "5", "株式会社テスト", "データアナリスト", "https://x/5")["num"] == "5"
+        assert data.target_row(rows, "6", "ЯНДЕКС", "аналитик")["num"] == "6"      # case-folded
+        assert data.target_row(rows, "5", "Яндекс", "Аналитик", "https://x/5")["num"] == "6"
+        # A Latin company with a non-Latin title was a company-only anchor,
+        # matching any Sony row; now the title is part of it.
+        assert data.row_locator(rows)("9", _ident("Applied", "Sony", "ソフトウェアエンジニア"))["num"] == "7"
+        assert not data._same_row(rows[1], rows[2])
+        assert data._row_identity(rows[0]) == "acme::eng"
+        assert data.identity_key("Acme, Inc.") == "acmeinc"
+        assert data.identity_key("株式会社 テスト!") == "株式会社テスト"
+        assert data.identity_key("—") == "" and data.identity_key(None) == ""
+
+
+    def test_a_name_with_non_latin_letters_is_keyed_in_full(self):
+        """Its ASCII residue alone made unrelated rows one identity: "SK하이닉스"
+        and "SK텔레콤" were both "sk". A Latin name keys as it always has."""
+        rows = data.parse_applications_text(_apps(
+            (1, "SK하이닉스", "Data Analyst", "Evaluated", "https://x/1"),
+            (2, "SK텔레콤", "Data Analyst", "Evaluated", "https://x/2"),
+            (3, "Nestlé", "Engineer", "Evaluated", "https://x/3")))
+        assert not data._same_row(rows[0], rows[1])
+        assert data.target_row(rows, "1", "SK텔레콤", "Data Analyst")["num"] == "2"
+        hynix, telecom = (_ident("Applied", c, "Data Analyst") for c in ("SK하이닉스", "SK텔레콤"))
+        assert data.override_matches_row(hynix, rows[0]) and not data.override_matches_row(telecom, rows[0])
+        assert not data._same_identity(hynix, telecom) and not data._same_target(hynix, telecom)
+        assert data._row_identity(rows[2]) == "nestl::engineer"
+        assert data.identity_key("ＮＴＴ") == data.identity_key("NTT") == "ntt"
+        assert data.identity_key("ＮＴＴデータ") == data.identity_key("NTTデータ") == "nttデータ"
+        # Latin-script letters Unicode does not name LATIN, and a name with no
+        # letter or number at all, key as they did.
+        assert data.identity_key("µTorrent") == "torrent"
+        assert data.identity_key("🚀\ufe0f") == "" and data.identity_key("—") == ""
+        # The full key leaves out what is no part of a name, and folds case
+        # whole: a variation selector, ™, a final sigma.
+        assert data.identity_key("テスト\ufe0f") == data.identity_key("テスト")
+        assert data.identity_key("ソニー™") == data.identity_key("ソニー")
+        assert data.identity_key("ΑΣ") == data.identity_key("ασ")
 
 
 class TestRowLocatorPostingUrl:
