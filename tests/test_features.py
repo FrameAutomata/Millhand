@@ -341,9 +341,12 @@ class TestSetup:
             lambda name, *a, **k: "/usr/bin/gh" if name == "gh" else None),
         features.SETUP_SCRIPT: lambda root, mp: (root / "setup-profile.mjs").unlink(),
         features.SETUP_DEPS: lambda root, mp: (root / "node_modules" / "pdf-parse").rmdir(),
-        features.GITHUB: lambda root, mp: mp.setattr(
-            features.shutil, "which",
-            lambda name, *a, **k: "/usr/bin/node" if name == "node" else None),
+        # gh.py also looks in Windows' standard install folders, where a CI
+        # runner has a real gh, so those are emptied too.
+        features.GITHUB: lambda root, mp: (
+            mp.setattr(features.shutil, "which",
+                       lambda name, *a, **k: "/usr/bin/node" if name == "node" else None),
+            mp.setattr(features.gh, "_WIN_GH_FALLBACKS", ())),
     }
 
     @pytest.mark.parametrize("code", list(CASES))
