@@ -2552,13 +2552,12 @@ def _merge_lock(career_ops: Path):
 
 
 # Credentials kept out of the environment of the subprocesses that fetch,
-# install or run career-ops code (`node_env`: merge-tracker, and hosted
-# provision's git and npm): gh's own token names, the LAN UI's password, and
+# install or run career-ops or npm code (`node_env`: merge-tracker, hosted
+# provision's git and npm, and the Setup wizard's setup-profile.mjs call,
+# `onboard.run_generation`): gh's own token names, the LAN UI's password, and
 # every name shaped like a key or a secret, provider keys included. The
 # digest's SMTP password and Discord webhook are named because they fit no
-# suffix, and each is as good as a password to whoever holds it. Not every node
-# subprocess of ours: the Setup wizard's setup-profile.mjs call
-# (`onboard.run_generation`) still inherits the whole environment.
+# suffix, and each is as good as a password to whoever holds it.
 _NODE_ENV_DROP = frozenset({
     "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
     "UI_PASSWORD", "DIGEST_SMTP_PASS", "DIGEST_DISCORD_WEBHOOK",
@@ -2568,8 +2567,9 @@ _NODE_ENV_DROP_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
 
 def node_env(env=None) -> dict[str, str]:
     """A copy of `env` (the process environment when None) with credentials
-    removed, for the subprocesses that fetch, install or run career-ops code:
-    merge-tracker, and hosted provision's git and npm. career-ops ships no
+    removed, for the subprocesses that fetch, install or run career-ops or npm
+    code: merge-tracker, hosted provision's git and npm, and the Setup wizard's
+    setup-profile.mjs (`onboard.run_generation`). career-ops ships no
     lockfile, so `npm install` there resolves whatever its unpinned
     dependencies have become, and whatever that is runs inside every merge,
     started by a process that holds the provider keys and can reach a gh token.

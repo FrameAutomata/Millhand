@@ -12,9 +12,12 @@ import pytest
 
 from pipeline.app import gh
 
-# Captured before the autouse fixture patches it, so one test can exercise the
-# real origin-resolution logic with a mocked subprocess.
+# Captured before the autouse fixtures patch them, so a test can exercise the
+# real logic with a mocked subprocess.
 _REAL_ORIGIN_REPO = gh._origin_repo
+_REAL_RUN = gh._run
+_REAL_LIST_SECRET_NAMES = gh.list_secret_names
+_REAL_LIST_VARIABLES = gh.list_variables
 
 
 def _completed(stdout="", returncode=0, stderr=""):
@@ -29,6 +32,10 @@ def _isolate_repo_target(monkeypatch):
     Tests that care about repo targeting override _origin_repo / set the env."""
     monkeypatch.delenv("JOB_SEARCH_REPO", raising=False)
     monkeypatch.setattr(gh, "_origin_repo", lambda: None)
+    # conftest stands these in for every test; here they are under test.
+    monkeypatch.setattr(gh, "_run", _REAL_RUN)
+    monkeypatch.setattr(gh, "list_secret_names", _REAL_LIST_SECRET_NAMES)
+    monkeypatch.setattr(gh, "list_variables", _REAL_LIST_VARIABLES)
 
 
 class TestResolveGh:
@@ -109,6 +116,17 @@ class TestRunErrorHandling:
                      return_value=_completed(returncode=1, stderr="error: not logged into any hosts"))
         with pytest.raises(gh.GhError, match="not authenticated"):
             gh.current_repo()
+
+    def test_a_permission_refusal_is_kept_verbatim(self, mocker):
+        """A token that reaches the repo but lacks a permission is not an
+        unauthenticated one, even when the URL gh quotes holds "auth"."""
+        denied = ("HTTP 403: Resource not accessible by personal access token "
+                  "(https://api.github.com/repos/pat/oauth-tools/actions/secrets)")
+        mocker.patch("pipeline.app.gh.subprocess.run",
+                     return_value=_completed(returncode=1, stderr=denied))
+        with pytest.raises(gh.GhError) as e:
+            gh.list_secret_names()
+        assert str(e.value) == denied
 
     def test_generic_failure_surfaces_stderr(self, mocker):
         mocker.patch("pipeline.app.gh.subprocess.run",
@@ -375,3 +393,66 @@ class TestDownloadArtifact:
         result = gh.download_artifact(999, cache)
         assert result.name == "pipeline-output-999"
         assert not stale.exists()
+
+
+class TestAccessProblem:
+    """A gh failure that is the token's, said for whoever can fix it."""
+
+    DENIED = gh.GhError("HTTP 403: Resource not accessible by personal access token "
+                        "(https://api.github.com/repos/pat/job-search/actions/variables)")
+
+    def test_a_missing_permission_hosted_names_the_admin(self):
+        said = gh.access_problem(self.DENIED, hosted=True)
+        assert said == ("The GitHub token this board uses can't read or write your copy's "
+                        "secrets and variables. Ask whoever runs this server to give it "
+                        "Secrets and Variables read and write.")
+
+    def test_a_missing_permission_locally_is_ghs_own_advice(self):
+        said = gh.access_problem(self.DENIED)
+        assert "Secrets and Variables" in said and "gh auth login" in said
+        assert gh.denied(self.DENIED)
+
+    @pytest.mark.parametrize("text", [gh.NOT_AUTHENTICATED, "HTTP 401: Bad credentials"])
+    def test_no_sign_in(self, text):
+        assert gh.access_problem(gh.GhError(text)) == gh.NOT_AUTHENTICATED
+        hosted = gh.access_problem(gh.GhError(text), hosted=True)
+        assert hosted.startswith("This board's GitHub sign-in isn't working")
+        assert not gh.denied(gh.GhError(text))
+
+    def test_no_gh_at_all_is_not_a_sign_in_failure(self, monkeypatch, tmp_path):
+        """The real not-found error, with nothing stood in but the machine:
+        its text ends with the sign-in step that comes after installing, and
+        read as prose it was taken for a sign-in failure, which hid the
+        install and GH_BIN advice behind "Run `gh auth login`"."""
+        monkeypatch.delenv("GH_BIN", raising=False)
+        monkeypatch.setenv("PATH", str(tmp_path))
+        monkeypatch.setattr(gh, "_WIN_GH_FALLBACKS", ())
+        with pytest.raises(gh.GhNotFound) as e:
+            gh.current_repo()
+        assert "gh CLI not found" in str(e.value) and "GH_BIN" in str(e.value)
+        assert gh.access_problem(e.value) is None
+        assert gh.access_problem(e.value, hosted=True) is None
+        assert not gh.denied(e.value)
+
+    def test_a_gh_that_will_not_launch_is_not_found_either(self, mocker):
+        mocker.patch("pipeline.app.gh._resolve_gh", return_value="/fake/gh")
+        mocker.patch("pipeline.app.gh.subprocess.run", side_effect=PermissionError(13, "denied"))
+        with pytest.raises(gh.GhNotFound) as e:
+            gh.current_repo()
+        assert gh.access_problem(e.value) is None
+
+    @pytest.mark.parametrize("about", ["secrets", "variables"])
+    def test_the_refused_call_is_named(self, about):
+        """A token can be allowed one and not the other, so the sentence names
+        the one refused, and still asks for both."""
+        for hosted in (False, True):
+            said = gh.access_problem(self.DENIED, hosted=hosted, about=about)
+            assert f"write {'your copy' + chr(39) + 's' if hosted else 'its'} {about}." in said
+            assert "Secrets and Variables" in said
+
+    @pytest.mark.parametrize("text", ["could not resolve host: api.github.com",
+                                      "HTTP 404: Not Found", "gh secret list timed out",
+                                      "HTTP 403: API rate limit exceeded for user ID 1."])
+    def test_anything_else_is_not_the_tokens(self, text):
+        assert gh.access_problem(gh.GhError(text)) is None
+        assert gh.access_problem(gh.GhError(text), hosted=True) is None

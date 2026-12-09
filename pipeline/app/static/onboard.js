@@ -4,7 +4,71 @@
 // multipart to /api/onboard, which generates the profile artifacts and writes
 // them as GitHub secrets.
 
-const STEP_TITLES = ["Resume", "About", "Roles", "Search", "Narrative", "Provider", "Local settings", "Review"];
+// ── Who the page is for ──────────────────────────────────────────────────────
+// /api/capabilities' `mode` (an open read). `local` and `admin` get the whole
+// wizard. A hosted board's `owner` gets it without what is the server's own:
+// every element marked data-local-only (the Local settings step, the Danger
+// zone) and every control in `refused_fields`, and reads the data-hosted
+// wording. `lan` — a phone on `run-ui.sh --lan`, another sign-in on a hosted
+// board — is refused every request this page makes, so it gets the server's
+// reason and no form (lockWizard). Unknown (an older server, a failed ask)
+// reads as local: the page as it was, and the server still refuses whatever
+// this caller may not do.
+let pageMode = {};
+const ownerPage = () => pageMode.kind === "owner";
+const hostedPage = () => pageMode.kind === "owner" || pageMode.kind === "lan";
+// The class app.js hides with, which styles.css makes win over any display
+// rule. Only applyPageMode, hideControl and lockWizard add it and nothing
+// removes it (tests/test_app_static_mode.py): revealDangerZone and showStep
+// set `hidden` on the same elements, and an attribute would come back.
+const MODE_OFF = "mode-off";
+
+// What the page says when a request never reached the board. Behind the
+// sign-in proxy an expired session is sent to sign in: a redirect the fetch
+// follows (the response is `redirected`) or one it cannot (it throws). app.js
+// says the same words (tests/test_app_static_mode.py holds the two equal).
+const SIGNED_OUT = "You may have been signed out — reload this page.";
+
+class Unreachable extends Error {}
+
+// Whether the board answers at all (any answer, a refusal included).
+async function boardAnswers() {
+  try {
+    await boardFetch("/api/capabilities");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// fetch, but a request that got no answer from the board is an Unreachable
+// carrying the sentence to show, rather than a TypeError or a sign-in page
+// parsed as the answer.
+async function boardFetch(url, options) {
+  let resp;
+  try {
+    resp = await fetch(url, options);
+  } catch {
+    throw new Unreachable(hostedPage() ? SIGNED_OUT
+      : "Couldn't reach the server — check that it's still running, then reload this page.");
+  }
+  if (resp.redirected) throw new Unreachable(SIGNED_OUT);
+  return resp;
+}
+
+// The wizard's two uploads are refused past these sizes, so a file is checked
+// before it is sent: past the hosted proxy's own limit the answer is an HTML
+// page, never a sentence. /api/onboard/load-config serves the server's numbers
+// (onboard.RESUME_UPLOAD_MAX_BYTES, GUIDANCE_IMPORT_MAX_BYTES); these are the
+// same until it answers (a test holds them equal).
+const uploadMaxBytes = { resume: 5 * 1024 * 1024, guidance: 5 * 1024 * 1024 };
+const megabytes = (bytes) => Math.floor(bytes / (1024 * 1024));
+
+// "a", "a and b", "a, b and c".
+function listWords(words) {
+  return words.length < 2 ? words.join("")
+    : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
 
 // BATCH_MODEL may be a comma-separated failover chain (tried in order on
 // overload). Python's gemini_limits._spec_models is the same split; these two
@@ -28,11 +92,16 @@ let geminiFreeTierPick = "";
 let limitsShownModel = null;
 
 const form = document.getElementById("wizard");
+// The steps in page order. Each is addressed by its data-name (stepNamed),
+// never by position, so a step added, or skipped on a hosted board, moves no
+// number anywhere else.
 const steps = [...document.querySelectorAll(".step")];
 const stepper = document.getElementById("steps");
 const backBtn = document.getElementById("back-btn");
 const nextBtn = document.getElementById("next-btn");
 const submitBtn = document.getElementById("submit-btn");
+// The go-ahead to replace a setup the copy has on GitHub (saveSetup).
+const replaceCloudBtn = document.getElementById("replace-cloud-btn");
 const cancelBtn = document.getElementById("cancel-btn");
 const actionMsg = document.getElementById("action-msg");
 const resumeInput = document.getElementById("resume");
@@ -64,33 +133,119 @@ let providerKeyOnFile = null;
 // between the user and the flattening.
 let searchDetailAtRisk = [];
 
-// Build the step indicator.
-STEP_TITLES.forEach((t, i) => {
-  const li = document.createElement("li");
-  li.textContent = `${i + 1}. ${t}`;
-  li.dataset.step = i;
-  stepper.appendChild(li);
-});
+// Steps this caller is not shown (data-local-only on a hosted board): the
+// stepper leaves them out and navigation steps over them, so nothing that
+// moves between steps has to know which.
+const skippedSteps = new Set();
+
+function stepNamed(name) {
+  return steps.findIndex((s) => s.dataset.name === name);
+}
+
+// The next step from `i` in direction `dir` (+1 or -1) that this caller is
+// shown, or `i` itself when there is none.
+function stepAfter(i, dir) {
+  for (let j = i + dir; j >= 0 && j < steps.length; j += dir) {
+    if (!skippedSteps.has(j)) return j;
+  }
+  return i;
+}
+
+// The step indicator, numbered over the steps this caller is shown.
+function renderStepper() {
+  stepper.innerHTML = "";
+  let n = 0;
+  steps.forEach((s, i) => {
+    if (skippedSteps.has(i)) return;
+    const li = document.createElement("li");
+    li.textContent = `${++n}. ${s.dataset.title}`;
+    li.dataset.step = i;
+    stepper.appendChild(li);
+  });
+}
 
 function showStep(i) {
-  current = Math.max(0, Math.min(steps.length - 1, i));
-  steps.forEach((s) => (s.hidden = Number(s.dataset.step) !== current));
-  [...stepper.children].forEach((li, idx) => {
+  i = Math.max(0, Math.min(steps.length - 1, i));
+  // Never land on a skipped step, whoever asks for it: on to the next one
+  // shown, else back to the one before.
+  if (skippedSteps.has(i)) i = stepAfter(i, 1) !== i ? stepAfter(i, 1) : stepAfter(i, -1);
+  current = i;
+  steps.forEach((s, idx) => (s.hidden = idx !== current));
+  [...stepper.children].forEach((li) => {
+    const idx = Number(li.dataset.step);
     li.classList.toggle("active", idx === current);
     li.classList.toggle("done", idx < current);
   });
-  backBtn.disabled = current === 0;
-  const last = current === steps.length - 1;
+  backBtn.disabled = stepAfter(current, -1) === current;
+  const last = stepAfter(current, 1) === current;
   nextBtn.hidden = last;
   submitBtn.hidden = !last;
+  // Saving goes out only from the last step, where Review is: the go-ahead
+  // to replace the cloud setup is a Save, so it goes when the person steps back.
+  if (!last) replaceCloudBtn.hidden = true;
   // On the final step the wizard is effectively complete, so leaving means
   // "done" rather than abandoning setup.
   cancelBtn.textContent = last ? "Finish" : "Cancel";
   if (last) renderReview();
   // Refresh provider detection whenever the Local eval step is shown so it
   // reflects any key just saved from the cloud Provider step.
-  if (current === 6) loadLocalProviders();
+  if (current === stepNamed("local")) loadLocalProviders();
 }
+
+// A settings control this caller may not set (mode.refused_fields): its label
+// goes, and so does everything onboard.html marks data-goes-with its id.
+function hideControl(id) {
+  const el = document.getElementById(id);
+  if (el) (el.closest("label") || el).classList.add(MODE_OFF);
+  document.querySelectorAll(`[data-goes-with="${id}"]`).forEach((c) => c.classList.add(MODE_OFF));
+}
+
+// What a hosted board shows (see pageMode). Runs once, when the mode is known;
+// a step the person is on that goes is left for the next one shown.
+function applyPageMode() {
+  if (!hostedPage()) return;
+  document.querySelectorAll("[data-local-only]").forEach((el) => el.classList.add(MODE_OFF));
+  steps.forEach((s, i) => { if ("localOnly" in s.dataset) skippedSteps.add(i); });
+  Object.values(pageMode.refused_fields || {}).forEach(hideControl);
+  if (ownerPage()) {
+    document.querySelectorAll("[data-hosted]").forEach((el) => { el.textContent = el.dataset.hosted; });
+  }
+  renderStepper();
+  showStep(current);
+}
+
+async function loadMode() {
+  let caps = {};
+  try {
+    const resp = await boardFetch("/api/capabilities");
+    caps = (resp.ok ? await resp.json() : {}) || {};
+    if (caps.mode && typeof caps.mode === "object") pageMode = caps.mode;
+  } catch { /* unknown reads as local; the requests below say what failed */ }
+  applyPageMode();
+  // Said before the steps rather than at the end of them: what this server
+  // lacks to save a setup at all, in the sentence its Save is refused with
+  // (features.setup). Submit stays enabled, since the gap may close while the
+  // page is open, and the server says it again if not.
+  const setup = caps.features && caps.features.setup;
+  const banner = document.getElementById("setup-banner");
+  if (banner && setup && setup.available === false && setup.message) {
+    banner.textContent = `⚠ ${setup.message}`;
+    banner.hidden = false;
+  }
+}
+
+// A caller the server refuses the wizard gets its reason and no form, since
+// every step would end in that refusal — nor the notices about saving, which
+// are no concern of theirs.
+function lockWizard(reason) {
+  for (const id of ["wizard", "danger-zone", "access-banner", "cloud-setup-banner", "setup-banner"]) {
+    document.getElementById(id)?.classList.add(MODE_OFF);
+  }
+  repoLine.textContent = reason;
+}
+
+// "this board" or "this machine": where the page's own server keeps things.
+const here = () => (ownerPage() ? "this board" : "this machine");
 
 function showAction(text, kind) {
   actionMsg.textContent = text;
@@ -209,6 +364,7 @@ function refreshApiKeyHint() {
       ? "paste your key"
       : "leave blank to keep your saved key";
   }
+  showBoardKey();
 }
 
 // Name what Save would drop, beside the fields that would do the dropping.
@@ -217,10 +373,13 @@ function showSearchDetailWarning(items) {
   const el = document.getElementById("search-detail-warning");
   if (!el || !items.length) return;
   el.hidden = false;
-  el.textContent =
-    "⚠ Your config/search.yml sets things these fields can't hold: " +
-    items.join("; ") + ". Saving rewrites the search passes from this step, " +
-    "so those would be lost — edit search.yml directly to keep them.";
+  // Hosted there is no search.yml the person can edit, so no advice to.
+  el.textContent = ownerPage()
+    ? "⚠ Your saved search sets things these fields can't hold: " + items.join("; ") +
+      ". Saving rewrites your searches from this step, so those would be lost."
+    : "⚠ Your config/search.yml sets things these fields can't hold: " +
+      items.join("; ") + ". Saving rewrites the search passes from this step, " +
+      "so those would be lost — edit search.yml directly to keep them.";
 }
 
 function renderReview() {
@@ -270,9 +429,11 @@ function renderReview() {
     `Free tier:     ${freeTierLabel}`,
     `Daily digest:  ${digestLabel}`,
     `Weekly update: ${f.auto_update_weekly === "no" ? "no" : "yes"}`,
-    `Agent CLI:     ${cliLabel}`,
-    `At Submit:     ${policyLabel}`,
   ];
+  // The two Local-step answers, only where that step is shown.
+  if (!skippedSteps.has(stepNamed("local"))) {
+    lines.push(`Agent CLI:     ${cliLabel}`, `At Submit:     ${policyLabel}`);
+  }
   // Review is the last screen before Save rewrites `searches:`, so the warning
   // has to be here too — not only on a step the user may never open.
   if (searchDetailAtRisk.length) {
@@ -286,7 +447,7 @@ function renderReview() {
 function validateStep(i) {
   // A resume is required only when there isn't one already — asked of the disk,
   // not of whether this wizard has been submitted before.
-  if (i === 0 && !resumeInput.files[0] && !resumeOnFile) {
+  if (i === stepNamed("resume") && !resumeInput.files[0] && !resumeOnFile) {
     showAction("Please choose a resume (Markdown, DOCX, ODT, or PDF) to continue.", "error");
     return false;
   }
@@ -335,7 +496,7 @@ function prefillForm(saved) {
 function allowExistingResume() {
   resumeOnFile = true;
   resumeInput.removeAttribute("required");
-  const resumeHint = document.querySelector('[data-step="0"] .hint');
+  const resumeHint = document.getElementById("resume-hint");
   if (resumeHint) {
     resumeHint.textContent =
       "Resume already on file. Upload a new Markdown, DOCX, ODT, or PDF resume to replace it, or skip this step to keep the existing one.";
@@ -349,67 +510,122 @@ function enterEditMode() {
   submitBtn.textContent = "Save changes";
 }
 
-nextBtn.addEventListener("click", async () => {
-  if (!validateStep(current)) return;
-  // Leaving the cloud Provider step (5) → save the key to .env first, then
-  // advance. Awaiting the save ensures loadLocalProviders() (called by
-  // showStep(6)) sees the key in os.environ and shows it as configured.
-  if (current === 5) {
-    const cloudProvider = form.querySelector('[name="provider"]')?.value;
-    const cloudModel    = form.querySelector('[name="batch_model"]')?.value;
-    const apiKey        = form.querySelector('[name="api_key"]')?.value?.trim();
-    const hasKey        = !!apiKey || !apiKeyRequired();
-    const limits        = readGeminiLimits();
-    if (limits.error) { showAction(limits.error, "error"); return; }
-    if (cloudProvider && hasKey) {
-      const body = {
-        batch_provider: cloudProvider,
-        batch_model:    cloudModel || "",
-        batch_cli:      "",
-        api_key:        apiKey || "",
-        gemini_limits:  limits.limits,
-        // handoff_submit_policy is deliberately absent: only the screen that
-        // SHOWS a field may write it, and this step's select is still on its
-        // static first option until loadLocalProviders() resolves.
-      };
-      // The free-tier answers belong to THIS step, so this is where they reach
-      // .env and config/gemini-limits.json — the same values the submit writes
-      // as repository variables, so a local run and the cloud daily conform to
-      // one set of numbers. Sent ONLY while the row is visible: hidden for a
-      // non-Gemini CLOUD provider, the checkbox is not an answer, and an
-      // explicit `false` would clear GEMINI_FREE_TIER for a user whose cloud
-      // runs on OpenAI while their local eval and tailoring run on a free
-      // Gemini key — with no control left anywhere to turn it back on.
-      // Omitting the field is the "didn't mention it, don't touch it" case
-      // LocalConfigRequest.gemini_free_tier is `bool | None` for.
-      const ftRow = document.getElementById("gemini-free-tier-row");
-      if (ftRow && !ftRow.hidden) body.gemini_free_tier = geminiFreeTierOn();
-      await fetch("/api/onboard/local-config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }).catch(() => {});
-    }
+// Leaving the cloud Provider step saves its answers to this server's .env
+// (/api/onboard/local-config) first, awaited so loadLocalProviders() on the
+// Local step sees the key as configured, and so what the server answers is
+// shown: on a hosted board, that the board keeps the key whoever runs it set,
+// or keeps its provider for want of a key (`warning`). Answers whether to move
+// on: not after a refusal (400: the answer needs fixing here) or a request
+// that never arrived, and not the FIRST time the board could not take the
+// provider, since that sentence asks for the key on this step — Next again
+// goes on. Any other failure is said and passed: the Save does not need it.
+let providerSkipSaidFor = null;
+
+async function saveProviderStep() {
+  const cloudProvider = form.querySelector('[name="provider"]')?.value;
+  const cloudModel    = form.querySelector('[name="batch_model"]')?.value;
+  const apiKey        = form.querySelector('[name="api_key"]')?.value?.trim();
+  const hasKey        = !!apiKey || !apiKeyRequired();
+  const limits        = readGeminiLimits();
+  if (limits.error) { showAction(limits.error, "error"); return false; }
+  if (!(cloudProvider && hasKey)) return true;
+  const body = {
+    batch_provider: cloudProvider,
+    batch_model:    cloudModel || "",
+    batch_cli:      "",
+    api_key:        apiKey || "",
+    gemini_limits:  limits.limits,
+    // handoff_submit_policy is deliberately absent: only the screen that
+    // SHOWS a field may write it, and this step's select is still on its
+    // static first option until loadLocalProviders() resolves.
+  };
+  // The free-tier answers belong to THIS step, so this is where they reach
+  // .env and config/gemini-limits.json — the same values the submit writes
+  // as repository variables, so a local run and the cloud daily conform to
+  // one set of numbers. Sent ONLY while the row is visible: hidden for a
+  // non-Gemini CLOUD provider, the checkbox is not an answer, and an
+  // explicit `false` would clear GEMINI_FREE_TIER for a user whose cloud
+  // runs on OpenAI while their local eval and tailoring run on a free
+  // Gemini key — with no control left anywhere to turn it back on.
+  // Omitting the field is the "didn't mention it, don't touch it" case
+  // LocalConfigRequest.gemini_free_tier is `bool | None` for.
+  const ftRow = document.getElementById("gemini-free-tier-row");
+  if (ftRow && !ftRow.hidden) body.gemini_free_tier = geminiFreeTierOn();
+  let resp, answer;
+  try {
+    resp = await boardFetch("/api/onboard/local-config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    answer = await resp.json().catch(() => ({}));
+  } catch (e) {
+    showAction(e.message, "error");
+    return false;
   }
-  showStep(current + 1);
-});
-backBtn.addEventListener("click", () => showStep(current - 1));
+  if (!resp.ok) {
+    showAction(typeof answer.detail === "string" && answer.detail ? answer.detail
+      : `Couldn't save these settings on ${here()} (error ${resp.status}).`, "error");
+    return resp.status !== 400;
+  }
+  if (answer.warning) showAction(answer.warning, "warn");
+  const skipped = Array.isArray(answer.skipped) && answer.skipped.length > 0;
+  if (skipped && providerSkipSaidFor !== cloudProvider) {
+    providerSkipSaidFor = cloudProvider;
+    return false;
+  }
+  return true;
+}
+
+async function goNext() {
+  if (!validateStep(current)) return;
+  if (current === stepNamed("provider")) {
+    nextBtn.disabled = true;     // one save at a time
+    const go = await saveProviderStep().finally(() => { nextBtn.disabled = false; });
+    if (!go) return;
+  }
+  showStep(stepAfter(current, 1));
+}
+nextBtn.addEventListener("click", goNext);
+backBtn.addEventListener("click", () => showStep(stepAfter(current, -1)));
 
 // When a resume is chosen, parse it and autofill the About fields. Only fills
 // fields the user hasn't already typed into, so it never clobbers manual edits.
 const ABOUT_FIELDS = ["name", "email", "phone", "location", "linkedin", "github", "website"];
 const autofillNote = document.getElementById("about-autofill-note");
 
+// Why an upload was refused: the server's own sentence, else the size one (a
+// proxy refuses a body past its own limit with an HTML page), else the status.
+function uploadRefusal(resp, body, limit, advice) {
+  if (typeof body.detail === "string" && body.detail) return body.detail;
+  if (resp.status === 413) return `That file is over ${megabytes(limit)} MB — ${advice}.`;
+  return `Couldn't read that file just now (error ${resp.status}) — try again.`;
+}
+
 resumeInput.addEventListener("change", async () => {
   const file = resumeInput.files[0];
+  showCloudSetupNotHere();
   if (!file) return;
+  // Checked before anything is sent, in the server's words. The input is
+  // cleared, so the Save cannot carry it either.
+  if (file.size > uploadMaxBytes.resume) {
+    resumeInput.value = "";
+    showCloudSetupNotHere();
+    showAction(`That file is over ${megabytes(uploadMaxBytes.resume)} MB — upload a smaller résumé.`,
+               "error");
+    return;
+  }
   showAction("Reading your resume…", "");
   try {
-    const fd = new FormData();
-    fd.append("resume", file);
-    const resp = await fetch("/api/onboard/parse-resume", { method: "POST", body: fd });
-    const info = await resp.json();
-    if (!resp.ok) throw new Error(info.detail || "could not read resume");
+    // The body is the file itself and the name says its format, as for the
+    // guidance import: the server refuses it at the cap as it arrives.
+    const resp = await boardFetch(
+      `/api/onboard/parse-resume?filename=${encodeURIComponent(file.name)}`,
+      { method: "POST", body: file });
+    const info = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(uploadRefusal(resp, info, uploadMaxBytes.resume, "upload a smaller résumé"));
+    }
     let filled = 0;
     for (const k of ABOUT_FIELDS) {
       const el = form.querySelector(`[name="${k}"]`);
@@ -441,15 +657,20 @@ guidanceImport.addEventListener("change", async () => {
   const file = guidanceImport.files[0];
   guidanceImport.value = "";            // choosing the same file again re-imports it
   if (!file) return;
+  const advice = "import a smaller document, or paste the guidance in";
+  if (file.size > uploadMaxBytes.guidance) {
+    showAction(`That file is over ${megabytes(uploadMaxBytes.guidance)} MB — ${advice}.`, "error");
+    return;
+  }
   if (guidanceBox.value.trim() &&
       !confirm(`Replace the tailoring instructions in the box with the text of ${file.name}?`)) return;
   showAction(`Reading ${file.name}…`, "");
   try {
-    const resp = await fetch(
+    const resp = await boardFetch(
       `/api/onboard/extract-text?filename=${encodeURIComponent(file.name)}`,
       { method: "POST", body: file });
     const body = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(body.detail || `could not read ${file.name} (${resp.status})`);
+    if (!resp.ok) throw new Error(uploadRefusal(resp, body, uploadMaxBytes.guidance, advice));
     guidanceBox.value = body.text;
     showAction(
       body.truncated
@@ -463,19 +684,46 @@ guidanceImport.addEventListener("change", async () => {
   }
 });
 
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
+// Why a Save was refused: the server's own sentence when it sent one. A proxy's
+// refusal is an HTML page, and the one an upload invites is 413.
+function saveRefusal(resp, body) {
+  if (typeof body.detail === "string" && body.detail) return body.detail;
+  if (resp.status === 413) {
+    return `That résumé is over ${megabytes(uploadMaxBytes.resume)} MB — upload a smaller one.`;
+  }
+  if (hostedPage()) {
+    return `The board couldn't save this just now (error ${resp.status}) — try again in a minute, `
+      + "and if it keeps happening, ask whoever runs this server.";
+  }
+  return `onboarding failed (${resp.status})`;
+}
+
+// The Save. `replaceCloud` is the person's go-ahead, given with the button the
+// server's cloud-overwrite refusal (409 with `cloud_setup`) brings up, to
+// replace a setup their copy has on GitHub and this server lacks; sent only on
+// that resend and never saved (the server drops it from the sidecar).
+async function saveSetup(replaceCloud) {
   const f = collectForm();
   // Each field is optional exactly when the thing it supplies already exists —
   // a resume on disk (the server extracts it), a provider secret on the repo.
   if (!resumeOnFile && !resumeInput.files[0]) {
-    showAction("A resume is required (Markdown, DOCX, ODT, or PDF).", "error"); showStep(0); return;
+    showAction("A resume is required (Markdown, DOCX, ODT, or PDF).", "error");
+    showStep(stepNamed("resume"));
+    return;
   }
   if (apiKeyRequired() && !f.api_key) {
-    showAction("An API key is required to evaluate jobs.", "error"); showStep(5); return;
+    // Hosted, the person has no key of their own until they get one, and the
+    // copy's cloud run cannot evaluate without one.
+    showAction(ownerPage()
+      ? "An API key is required so your daily cloud run can evaluate jobs. Gemini's is free "
+        + "(get one at aistudio.google.com), or ask whoever runs this server to share theirs."
+      : "An API key is required to evaluate jobs.", "error");
+    showStep(stepNamed("provider"));
+    return;
   }
   const limitsCheck = readGeminiLimits();
-  if (limitsCheck.error) { showAction(limitsCheck.error, "error"); showStep(5); return; }
+  if (limitsCheck.error) { showAction(limitsCheck.error, "error"); showStep(stepNamed("provider")); return; }
+  if (replaceCloud) f.replace_cloud_setup = true;
 
   const fd = new FormData();
   // Only attach the resume when one is actually selected. The server treats
@@ -484,28 +732,82 @@ form.addEventListener("submit", async (e) => {
   fd.append("form", JSON.stringify(f));
 
   submitBtn.disabled = true;
-  showAction("Generating your profile and writing secrets… this takes a few seconds.", "");
+  replaceCloudBtn.hidden = true;
+  showAction(ownerPage()
+    ? "Saving your setup on this board and on GitHub… this can take a few minutes."
+    : "Generating your profile and writing secrets… this can take a few minutes.", "");
+  let resp = null;
+  let body = {};
   try {
-    const resp = await fetch("/api/onboard", { method: "POST", body: fd });
-    const body = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(body.detail || `onboarding failed (${resp.status})`);
-    // A Save that worked can still carry something the person must act on —
-    // a Markdown resume whose upload PDF could not be rendered — so it is
-    // shown with the success line rather than lost in the server log.
-    const warnings = (body.warnings || []).join(" ");
-    showAction(
-      `Done — wrote ${body.secrets_written.length} secrets to ${body.repo}: ` +
-      `${body.secrets_written.join(", ")}. You can now go back and click "Run now".` +
-      (warnings ? ` Note: ${warnings}` : ""),
-      warnings ? "error" : "ok"
-    );
-    submitBtn.hidden = true;
-    nextBtn.hidden = true;
-  } catch (err) {
-    showAction(String(err.message || err), "error");
-    submitBtn.disabled = false;
+    resp = await fetch("/api/onboard", { method: "POST", body: fd });
+    body = await resp.json().catch(() => ({}));
+  } catch { /* no answer: below */ }
+  submitBtn.disabled = false;
+  // The Save runs to its end whether or not anyone waits for it, so a gateway
+  // that gave up (504) or an answer that never came may still be finishing. A
+  // redirect is the sign-in proxy turning the request away before the board
+  // saw it. Behind that proxy an expired session's redirect goes on to
+  // GitHub, which fetch cannot follow, so it throws just as a dropped answer
+  // does: hosted, a board that answers nothing now either is read as signed
+  // out. The status is read again either way, and says what it can.
+  if (!resp || resp.redirected || resp.status === 504) {
+    let said;
+    if (resp && resp.redirected) said = `${SIGNED_OUT} Nothing was saved.`;
+    else if (!resp && hostedPage() && !(await boardAnswers())) {
+      said = `${SIGNED_OUT} Your changes may not have been saved — sign in again and check them.`;
+    } else if (resp || hostedPage()) said = "This may still be finishing — reload this page in a minute.";
+    else said = "Lost contact with the server while saving — check that it's still running, then reload this page.";
+    showAction(said, "error");
+    loadStatus();
+    return;
   }
-});
+  if (resp.status === 409 && Array.isArray(body.cloud_setup) && body.cloud_setup.length) {
+    showAction(saveRefusal(resp, body), "error");
+    replaceCloudBtn.hidden = false;
+    return;
+  }
+  if (!resp.ok) {
+    showAction(saveRefusal(resp, body), "error");
+    return;
+  }
+  // A Save that worked can still carry something the person must act on —
+  // a Markdown resume whose upload PDF could not be rendered — so it is
+  // shown with the success line rather than lost in the server log.
+  const warnings = (body.warnings || []).join(" ");
+  const written = body.secrets_written || [];
+  const repo = body.repo || "your GitHub copy";
+  // Hosted, nothing about secret names, and no "Run now", which the board's
+  // owner cannot press there: the copy's daily picks the setup up by itself.
+  showAction(
+    (ownerPage()
+      ? `Done — your setup is saved on this board and in ${repo}, and your daily cloud run `
+        + "uses it from its next run."
+      : `Done — wrote ${written.length} secrets to ${repo}: ${written.join(", ")}. `
+        + 'You can now go back and click "Run now".')
+    + (warnings ? ` Note: ${warnings}` : ""),
+    warnings ? "error" : "ok"
+  );
+  submitBtn.hidden = true;
+  nextBtn.hidden = true;
+  cloudSetupNotHere = [];
+  showCloudSetupNotHere();
+}
+
+// Enter in a field submits the form from whichever step is showing: the
+// Save button, hidden until the last step, is still the form's default
+// button. Only the last step saves. Anywhere else Enter is Next, so the
+// Provider step's own save (the key the board keeps) still runs and Review
+// is not skipped.
+function onWizardSubmit(e) {
+  e.preventDefault();
+  if (stepAfter(current, 1) !== current) {
+    if (!nextBtn.disabled) nextBtn.click();
+    return;
+  }
+  saveSetup(false);
+}
+form.addEventListener("submit", onWizardSubmit);
+replaceCloudBtn.addEventListener("click", () => saveSetup(true));
 
 // Which digest channels the repo already has, by secret. Secrets are
 // write-only, so this is the only way an edit-mode visit can say "you already
@@ -514,6 +816,9 @@ form.addEventListener("submit", async (e) => {
 function showDigestStatus(s) {
   const el = document.getElementById("digest-status");
   if (!el) return;
+  // Unknown when the secrets could not be read (null): saying "none yet" then
+  // would invite pasting a webhook the repo already has.
+  if (s.secrets_readable === false) { el.hidden = true; return; }
   const have = [];
   if (s.has_digest_discord) have.push("Discord");
   if (s.has_digest_email) have.push("email");
@@ -564,50 +869,114 @@ function prefillCloudVariables(vars) {
   tick("gemini_free_tier", "GEMINI_FREE_TIER", (v) => v === "true");
 }
 
+// What GitHub would not let the server read: the token's problem, in the
+// server's own sentence (gh.access_problem; hosted, it says who to ask). The
+// page still uses whatever was readable.
+function showAccessProblem(s) {
+  const el = document.getElementById("access-banner");
+  if (!el || !s.token_problem) return;
+  const what = s.secrets_readable === false ? "secrets" : "variables";
+  el.textContent = ownerPage() ? `⚠ ${s.token_problem}`
+    : `⚠ Couldn't read this repo's ${what}: ${s.token_problem}`;
+  el.hidden = false;
+}
+
+// What a Save from here would replace in the copy's cloud setup (the server's
+// onboard.cloud_setup_at_risk), said before the steps, since the Save stops
+// and asks first. A résumé chosen on step 0 supplies the résumé, so the list
+// is said again whenever one is chosen.
+let cloudSetupNotHere = [];
+
+function showCloudSetupNotHere() {
+  const el = document.getElementById("cloud-setup-banner");
+  if (!el) return;
+  const items = cloudSetupNotHere.filter(
+    (x) => !(x.secret === "RESUME_TXT_B64" && resumeInput.files[0]));
+  el.hidden = !items.length;
+  if (!items.length) return;
+  const them = items.length === 1 ? "it" : "them";
+  el.textContent =
+    `⚠ Your copy already has ${listWords(items.map((x) => x.what))} saved on GitHub, and `
+    + `${here()} doesn't have ${them}. Saving here would replace ${them} with what you enter `
+    + "in these steps, so you'll be asked to confirm first."
+    + (ownerPage() ? " If your setup is on a computer of yours, whoever runs this server can "
+      + "copy it onto this board for you instead." : "");
+}
+
 // Load repo status up front so the user knows where secrets will go (and whether
-// the repo is private).
+// the repo is private). Answers false when the server refuses this caller the
+// wizard (403): the page is then locked with the server's reason, and nothing
+// else is asked.
 async function loadStatus() {
+  let resp, s;
   try {
-    const resp = await fetch("/api/onboard/status");
-    const s = await resp.json();
-    if (!resp.ok) throw new Error(s.detail || "could not read repo status");
-    repoLine.textContent = `Target repo: ${s.repo} (${s.visibility})`;
-    reviewRepo.textContent = s.repo;
-    providerKeyOnFile = !!s.has_provider;
-    refreshApiKeyHint();
-    showDigestStatus(s);
-    prefillCloudVariables(s.variables || {});
-    if (s.visibility === "PUBLIC") {
-      showBanner(
-        "⚠ This repo is PUBLIC. Make your fork private before onboarding — " +
-        "onboarding will refuse to write secrets to a public repo.", "warn");
-    }
-    // Note: the "already configured" banner is set inside loadSavedConfig
-    // (it knows whether we entered edit mode) so we don't double up here.
+    resp = await boardFetch("/api/onboard/status");
+    s = await resp.json().catch(() => ({}));
   } catch (err) {
-    repoLine.textContent = `Could not read repo status: ${err.message}. ` +
-      "Is gh installed and authenticated?";
+    repoLine.textContent = err.message;
+    return true;
   }
+  if (resp.status === 403) {
+    lockWizard(typeof s.detail === "string" && s.detail ? s.detail
+      : "Setup can't be changed from here.");
+    return false;
+  }
+  if (!resp.ok) {
+    // Hosted, the server's detail is already a sentence saying who can help.
+    repoLine.textContent = ownerPage()
+      ? (typeof s.detail === "string" && s.detail) || "This board couldn't read your GitHub "
+        + "copy just now — reload this page in a minute, and if it keeps happening, ask whoever "
+        + "runs this server."
+      : `Could not read repo status: ${s.detail || resp.status}. Is gh installed and authenticated?`;
+    return true;
+  }
+  repoLine.textContent = ownerPage() ? `Your GitHub copy: ${s.repo} (${s.visibility})`
+    : `Target repo: ${s.repo} (${s.visibility})`;
+  reviewRepo.textContent = s.repo;
+  // null when the secrets could not be read: unknown, which apiKeyRequired
+  // answers by the older rule rather than demand a key that may be there.
+  providerKeyOnFile = typeof s.has_provider === "boolean" ? s.has_provider : null;
+  refreshApiKeyHint();
+  showDigestStatus(s);
+  prefillCloudVariables(s.variables || {});
+  showAccessProblem(s);
+  cloudSetupNotHere = Array.isArray(s.cloud_setup_not_here) ? s.cloud_setup_not_here : [];
+  showCloudSetupNotHere();
+  if (s.visibility === "PUBLIC") {
+    showBanner(
+      "⚠ This repo is PUBLIC. Make your fork private before onboarding — " +
+      "onboarding will refuse to write secrets to a public repo.", "warn");
+  }
+  // Note: the "already configured" banner is set inside loadSavedConfig
+  // (it knows whether we entered edit mode) so we don't double up here.
+  return true;
 }
 
 // If this copy is already configured, prefill every form field from what it is
 // configured WITH so the user only has to touch the knob they want to change.
 // The API key is never prefilled (it lives in GitHub Secrets, write-only).
-// Fail OPEN on anything unexpected. Before the panel was hidden by default a
-// broken endpoint could not remove it; now a 500, a non-JSON body or a thrown
-// fetch would leave the user with no path to Reset and no error saying why.
-// Showing it costs nothing — the button still needs RESET typed — while hiding
-// it wrongly is unrecoverable from the UI.
+//
+// The reset panel shows only when the server says there are results to wipe.
+// A read that failed reveals nothing: it used to fail OPEN, which on a board
+// whose server refused the read put a reset on screen that the same server
+// refuses too, and anywhere else guessed at a destructive control. A local
+// copy whose read fails has that to fix first, and the panel is back once it
+// answers. A hosted board never shows it (data-local-only).
 function revealDangerZone(hasState) {
   const danger = document.getElementById("danger-zone");
-  if (danger && hasState !== false) danger.hidden = false;
+  if (danger && hasState === true) danger.hidden = false;
 }
 
 async function loadSavedConfig() {
   try {
-    const resp = await fetch("/api/onboard/load-config");
+    const resp = await boardFetch("/api/onboard/load-config");
+    if (!resp.ok) return;
     const { form: saved, configured, has_resume, has_state,
-            search_detail_at_risk } = await resp.json();
+            search_detail_at_risk, upload_max_bytes } = await resp.json();
+    for (const k of Object.keys(uploadMaxBytes)) {
+      const n = (upload_max_bytes || {})[k];
+      if (Number.isFinite(n) && n > 0) uploadMaxBytes[k] = n;
+    }
 
     // Gate the reset panel on has_state — job-search RESULTS exist — not on
     // setup. `saved` misses a CLI-set-up copy, and `has_resume` both
@@ -637,16 +1006,59 @@ async function loadSavedConfig() {
         "Change what you need and click Save changes; leave resume / API key " +
         "blank to keep them as they are."
       : "✓ This copy is already set up, but none of its settings could be read " +
-        "back — check config/search.yml and career-ops/config/profile.yml. The " +
+        "back — " + (ownerPage() ? "ask whoever runs this server if that's unexpected"
+          : "check config/search.yml and career-ops/config/profile.yml") + ". The " +
         "fields below are blank and will be saved as shown.", "ok");
-  } catch {
-    // Not necessarily first-time setup any more — the panel's default state is
-    // now "absent", so a failed probe must not read as "nothing to reset".
-    revealDangerZone(undefined);
-  }
+  } catch { /* nothing to prefill; the status line says whether the board answers */ }
+}
+
+// ── Which key the board uses (hosted) ───────────────────────────────────────
+// /api/onboard/providers, kept for the hint below: per provider, whether the
+// board has a key (`configured`) and, for a board's owner, whether it is the
+// one whoever runs the server set (`admin_key`) — which stays in charge on the
+// board (save_local_config keeps it), so a key typed here reaches the cloud
+// run but not the board.
+let boardProviders = [];
+
+// A provider as the Provider step's select names it ("Gemini", not "gemini").
+function providerLabel(name) {
+  const opt = form.querySelector(`select[name="provider"] option[value="${name}"]`);
+  return opt ? opt.textContent.split(" (")[0] : name;
+}
+
+function showBoardKey() {
+  const el = document.getElementById("board-key-hint");
+  if (!el || !ownerPage()) return;
+  const name = form.querySelector('[name="provider"]')?.value || "";
+  const p = boardProviders.find((x) => x.name === name);
+  el.hidden = !p;
+  if (!p) return;
+  const label = providerLabel(name);
+  // The board having a key says nothing about the copy's GitHub: leaving this
+  // step writes the key to the board's .env before the Save, so a Save that
+  // was refused or abandoned leaves the board keyed and the repo not — and
+  // the Save then needs the key again (apiKeyRequired).
+  const repoHasNone = providerKeyOnFile === false;
+  el.textContent = p.admin_key
+    ? `This board uses the ${label} key whoever runs this server set, and keeps using it. `
+      + (repoHasNone
+        ? "Your copy's GitHub has no AI key yet, so type yours here for its daily cloud run."
+        : "A key you type here is saved for your copy's daily cloud run.")
+    : p.configured && repoHasNone
+      ? `This board has your ${label} key, but your copy's GitHub doesn't have one yet — `
+        + "type it again here so your daily cloud run can use it."
+    : p.configured
+      ? `This board already has the ${label} key you saved before. Type a new one only to `
+        + "replace it, on this board and in your copy's daily cloud run."
+      : `This board has no ${label} key yet, so the one you type here is what the board uses.`
+        + (providerKeyOnFile ? " A key you saved to GitHub before can't be read back, so "
+          + "type it again to use it here." : "");
 }
 
 // ── Local settings — .env (step 6): eval provider, tailoring, handoff folder ──
+// Also what wires the Provider step's hints, so it runs at load in every mode.
+// A board's owner gets no agent CLIs, submit policies or server paths in the
+// payload (their step is skipped), so each of those is read as possibly absent.
 
 async function loadLocalProviders() {
   const detection = document.getElementById("local-provider-detection");
@@ -657,15 +1069,20 @@ async function loadLocalProviders() {
   const cliHint    = document.getElementById("local-cli-hint");
   if (!detection) return;
   try {
-    const resp = await fetch("/api/onboard/providers");
+    const resp = await boardFetch("/api/onboard/providers");
     const d = await resp.json();
+    if (!resp.ok) throw new Error(d.detail || `error ${resp.status}`);
+    const cliTools = Array.isArray(d.cli_tools) ? d.cli_tools : [];
+    boardProviders = Array.isArray(d.api_providers) ? d.api_providers : [];
+    d.current = d.current || {};
+    d.provider_defaults = d.provider_defaults || {};
 
     // Build detection summary.
-    const apiLines = d.api_providers.map((p) => {
+    const apiLines = boardProviders.map((p) => {
       const tick = p.configured ? "✓" : "✗";
       return `<span class="${p.configured ? "ok-text" : "muted"}">${tick} ${p.name}${p.configured ? "" : " (no key)"}</span>`;
     });
-    const cliLines = d.cli_tools.map((c) => {
+    const cliLines = cliTools.map((c) => {
       const tick = c.available ? "✓" : "✗";
       return `<span class="${c.available ? "ok-text" : "muted"}">${tick} ${c.name}</span>`;
     });
@@ -675,7 +1092,7 @@ async function loadLocalProviders() {
 
     // Populate provider select — only configured ones enabled.
     select.innerHTML = '<option value="">— auto-detect (first available key) —</option>';
-    for (const p of d.api_providers) {
+    for (const p of boardProviders) {
       const opt = document.createElement("option");
       opt.value = p.name;
       opt.textContent = p.name + (p.configured ? " ✓" : " (no key)");
@@ -693,7 +1110,7 @@ async function loadLocalProviders() {
     const tailorModel = document.getElementById("local-tailor-model");
     if (tailorSelect) {
       tailorSelect.innerHTML = '<option value="">— same as evaluation —</option>';
-      for (const p of d.api_providers) {
+      for (const p of boardProviders) {
         const opt = document.createElement("option");
         opt.value = p.name;
         opt.textContent = p.name + (p.configured ? " ✓" : " (needs key)");
@@ -769,9 +1186,11 @@ async function loadLocalProviders() {
       // capacity is the SUM across members, but these three fields edit one
       // model. Say so, rather than let a chain user think they've covered it.
       if (isChain(cloudModel && cloudModel.value)) {
-        limitStatus.textContent +=
-          " (Chain detected — these fields edit the first model only; add the others"
-          + " to config/gemini-limits.json by hand.)";
+        // Hosted, there is no file the person could add the others to.
+        limitStatus.textContent += ownerPage()
+          ? " (Chain detected — these fields set the first model's limits only.)"
+          : " (Chain detected — these fields edit the first model only; add the others"
+            + " to config/gemini-limits.json by hand.)";
       }
     }
 
@@ -787,14 +1206,18 @@ async function loadLocalProviders() {
         const isGemini = pName === "gemini";
         const rec = geminiFreeTierPick;
         cloudHint.hidden = !(isGemini && rec);
+        // Hosted, a blank Gemini model is the same pick on the board too
+        // (save_local_config), not the provider default's 20 requests a day.
         cloudHint.textContent = isGemini && rec
-          ? `Blank = ${rec} on Gemini's free tier (the highest-capacity row your limits allow); `
+          ? `Blank = ${rec} on Gemini's free tier (the highest-capacity row your limits allow)`
+            + (ownerPage() ? ", on this board and in the cloud" : "") + "; "
             + "other providers use their own default. The cloud's provider and model are "
             + "rewritten only when you paste a key above — leave it blank to keep the saved "
             + "key and they stay as they are."
           : "";
       }
       showLimits();
+      showBoardKey();
     }
     if (cloudProvider) cloudProvider.addEventListener("change", updateCloudProvider);
     if (cloudModel) cloudModel.addEventListener("input", showLimits);
@@ -815,9 +1238,9 @@ async function loadLocalProviders() {
     // free-first order is the registry's, not the markup's. The static options
     // in onboard.html stay as the no-JS fallback and as the drift guard's
     // subject (tests/test_app_onboard.py::TestOnboardHtmlAgentClis).
-    if (Array.isArray(d.cli_tools) && d.cli_tools.length) {
+    if (cliTools.length) {
       cliSelect.innerHTML = "";
-      for (const c of d.cli_tools) {
+      for (const c of cliTools) {
         const opt = document.createElement("option");
         opt.value = c.id || c.name;
         // `batch_note`: set on a CLI career-ops' batch runner can't run (#187).
@@ -828,14 +1251,14 @@ async function loadLocalProviders() {
       }
     }
     cliSelect.value = d.current.batch_cli
-      || (d.cli_tools.find((c) => c.default) || {}).id
+      || (cliTools.find((c) => c.default) || {}).id
       || cliSelect.value;
 
     // The hint is the registry's own tier note, verbatim — it is where the free
     // tier's real cost lives (daily/weekly quota, data use) — plus the install
     // line when the CLI isn't on PATH.
     function updateCliHint() {
-      const found = d.cli_tools.find((c) => (c.id || c.name) === cliSelect.value);
+      const found = cliTools.find((c) => (c.id || c.name) === cliSelect.value);
       if (!found) { cliHint.textContent = ""; return; }
       const parts = [];
       if (found.tier_note) parts.push(found.tier_note);
@@ -1012,13 +1435,17 @@ resetBtn.addEventListener("click", async () => {
   }
 });
 
-showStep(0);
-// Ordered, not raced: the status call (repository variables) has to have run
-// before the sidecar prefill, or cloudVariableFields is still empty when
-// prefillForm consults it and the precedence those two share is decided by
-// which fetch happened to finish first.
+renderStepper();
+showStep(stepNamed("resume"));
+// Ordered, not raced: the mode first, since it decides what is shown and how
+// each answer below is worded; then the status call (repository variables),
+// which has to have run before the sidecar prefill, or cloudVariableFields is
+// still empty when prefillForm consults it and the precedence those two share
+// is decided by which fetch happened to finish first. A caller the server
+// refuses the wizard is told why and asked nothing more.
 (async () => {
-  await loadStatus();
+  await loadMode();
+  if (!(await loadStatus())) return;
   await loadSavedConfig();
   loadLocalProviders();
 })();

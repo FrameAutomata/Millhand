@@ -337,10 +337,15 @@ class TestPinnedSource:
 
 # ── check ────────────────────────────────────────────────────────────────────
 
+_NODE_GAP = {"code": "node", "who": "admin", "blocks": True,
+             "message": "Node.js is not installed. Ask whoever runs this server.",
+             "fix": "node isn't on the board's PATH."}
+_PROFILE_GAP = {"code": "candidate_profile", "who": "you", "blocks": True,
+                "message": "Your profile isn't on this board yet. Finish ⚙ Setup to add it."}
 REPORT = {
-    "add_job": {"available": True, "missing": [], "who": "you", "message": ""},
-    "cover_letter": {"available": False, "missing": ["node"], "who": "admin",
-                     "message": "Node.js is not installed. Ask whoever runs this server."},
+    "add_job": {"available": True, "missing": [], "limits": [], "who": "you", "message": ""},
+    "cover_letter": {"available": False, "missing": [_NODE_GAP], "limits": [], "who": "admin",
+                     "message": _NODE_GAP["message"], "fix": _NODE_GAP["fix"]},
 }
 
 
@@ -350,8 +355,8 @@ def features(monkeypatch):
     seen = []
     module = types.ModuleType("pipeline.app.features")
 
-    def report(career_ops, *, hosted):
-        seen.append((career_ops, hosted))
+    def report(career_ops, *, hosted, root=None, for_admin=False):
+        seen.append((career_ops, hosted, root, for_admin))
         return module.result
     module.report = report
     module.result = REPORT
@@ -362,33 +367,69 @@ def features(monkeypatch):
 
 
 class TestCheck:
-    def test_one_line_per_feature(self, features, tmp_path, capsys):
+    def test_one_line_per_feature_tagged_with_who_fixes_it(self, features, tmp_path, capsys):
+        """The admin is told an admin gap's remedy, not the person's sentence,
+        which ends by telling them to ask the admin."""
         assert hosted.check(tmp_path) == 0
         assert capsys.readouterr().out.splitlines() == [
             "add_job: ready",
-            "cover_letter: not ready — Node.js is not installed. Ask whoever runs this server.",
+            "cover_letter: not ready — node isn't on the board's PATH. [yours to fix]",
         ]
+
+    def test_an_admin_gap_with_no_fix_says_the_persons_sentence(self, features, tmp_path,
+                                                                 capsys):
+        """A features module from before `fix` still prints something true."""
+        gap = {k: v for k, v in _NODE_GAP.items() if k != "fix"}
+        features.result = {"cover_letter": {"available": False, "missing": [gap],
+                                            "limits": [], "who": "admin",
+                                            "message": gap["message"]}}
+        hosted.check(tmp_path)
+        assert capsys.readouterr().out.splitlines() == [
+            f"cover_letter: not ready — {gap['message']} [yours to fix]"]
 
     def test_asks_about_this_boards_career_ops_as_a_hosted_board(self, features, tmp_path):
         hosted.check(tmp_path)
-        assert features.seen == [((tmp_path / "career-ops").resolve(), True)]
+        assert features.seen == [((tmp_path / "career-ops").resolve(), True, tmp_path, True)]
 
-    def test_strict_fails_when_anything_is_not_ready(self, features, tmp_path):
+    def test_strict_fails_on_a_gap_only_the_admin_can_fix(self, features, tmp_path):
         assert hosted.check(tmp_path, strict=True) == 1
 
     def test_strict_passes_when_everything_is_ready(self, features, tmp_path):
         features.result = {"add_job": REPORT["add_job"]}
         assert hosted.check(tmp_path, strict=True) == 0
 
+    def test_strict_passes_on_a_gap_the_owner_closes_in_setup(self, features, tmp_path,
+                                                              capsys):
+        """A board whose owner has not finished Setup is not a broken server:
+        millhand-check --strict stays green, and the line says whose it is."""
+        features.result = {"add_job": {"available": False, "missing": [_PROFILE_GAP],
+                                       "limits": [], "who": "you",
+                                       "message": _PROFILE_GAP["message"]}}
+        assert hosted.check(tmp_path, strict=True) == 0
+        assert capsys.readouterr().out.splitlines() == [
+            f"add_job: not ready — {_PROFILE_GAP['message']} [theirs to fix, in ⚙ Setup]"]
+
+    def test_every_other_gap_gets_a_line_of_its_own(self, features, tmp_path, capsys):
+        features.result = {"add_job": {"available": False,
+                                       "missing": [_PROFILE_GAP, _NODE_GAP], "limits": [],
+                                       "who": "you", "message": _PROFILE_GAP["message"]}}
+        assert hosted.check(tmp_path, strict=True) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f"add_job: not ready — {_PROFILE_GAP['message']} [theirs to fix, in ⚙ Setup]",
+            f"  - {_NODE_GAP['fix']} [yours to fix]",
+        ]
+
     def test_json_prints_the_report(self, features, tmp_path, capsys):
         assert hosted.main(["check", "--json", "--root", str(tmp_path)]) == 0
         assert json.loads(capsys.readouterr().out) == REPORT
 
     def test_a_missing_message_falls_back_to_the_codes(self, features, tmp_path, capsys):
+        """`missing` as bare codes, the shape it had before it said who."""
         features.result = {"pdf": {"available": False, "missing": ["soffice", "fonts"],
                                    "who": "admin", "message": ""}}
-        hosted.check(tmp_path)
-        assert capsys.readouterr().out.strip() == "pdf: not ready — missing: soffice, fonts"
+        assert hosted.check(tmp_path, strict=True) == 1
+        assert (capsys.readouterr().out.strip()
+                == "pdf: not ready — missing: soffice, fonts [yours to fix]")
 
     def test_a_features_module_that_will_not_load_is_a_failure(self, monkeypatch, tmp_path,
                                                                  capsys):
@@ -396,27 +437,31 @@ class TestCheck:
         assert hosted.check(tmp_path) == 1
         assert "features.py would not load" in capsys.readouterr().err
 
-    PASTE_ONLY = {"add_job": {"available": True, "missing": ["requests"], "who": "admin",
-                              "message": "", "paste_only": True}}
+    PASTE_ONLY = {"add_job": {"available": True, "missing": [], "limits": ["paste_only"],
+                              "who": "admin", "message": "", "paste_only": True}}
 
     def test_paste_only_says_the_board_cannot_open_links(self, features, tmp_path, capsys):
         """The person's page says links cannot be opened, and the remedy is the
         admin's: a bare "ready" told the admin nothing was wrong."""
         features.result = self.PASTE_ONLY
         assert hosted.check(tmp_path) == 0
-        out = capsys.readouterr().out.strip()
-        assert out.startswith("add_job: ready, paste only — ")
-        assert "cannot open links" in out and "missing: requests" in out
+        out = capsys.readouterr().out.splitlines()
+        assert out[0] == "add_job: ready"
+        assert "cannot open links" in out[1] and "requests" in out[1]
 
-    def test_strict_counts_paste_only_as_not_ready(self, features, tmp_path):
+    def test_strict_does_not_count_a_limit(self, features, tmp_path):
+        """A limit is the feature working as designed (features' `limits`)."""
         features.result = self.PASTE_ONLY
-        assert hosted.check(tmp_path, strict=True) == 1
+        assert hosted.check(tmp_path, strict=True) == 0
 
     def test_any_other_gap_on_a_ready_feature_is_named(self, features, tmp_path, capsys):
-        features.result = {"add_job": {"available": True, "missing": ["node"],
+        merge = {"code": "node", "who": "admin", "blocks": False,
+                 "message": "Evaluations wait until Node.js is installed."}
+        features.result = {"add_job": {"available": True, "missing": [merge], "limits": [],
                                        "who": "admin", "message": "", "paste_only": False}}
         assert hosted.check(tmp_path, strict=True) == 1
-        assert capsys.readouterr().out.strip() == "add_job: ready, with gaps (missing: node)"
+        assert capsys.readouterr().out.splitlines() == [
+            "add_job: ready, with gaps", f"  - {merge['message']} [yours to fix]"]
 
 
 def test_check_reads_the_boards_dotenv(tmp_path, monkeypatch, capsys):
@@ -439,8 +484,118 @@ def test_check_reads_the_boards_dotenv(tmp_path, monkeypatch, capsys):
     _plant(co, {"cv.md": b"# Pat Doe", "merge-tracker.mjs": b"// stand-in"})
     (co / "node_modules").mkdir()
     (tmp_path / ".env").write_text("GEMINI_API_KEY=from-dotenv\n", encoding="utf-8")
-    assert hosted.check(tmp_path, strict=True) == 0
-    assert capsys.readouterr().out.strip() == "add_job: ready"
+    hosted.check(tmp_path)
+    assert capsys.readouterr().out.splitlines()[0] == "add_job: ready"
+
+
+# ── what an owner board takes from its .env ──────────────────────────────────
+
+# A board's .env as a hosted Setup Save, a hand edit or an older laptop copy
+# could leave it: two names the page may set, the rest what changes what the
+# server runs, fetches or writes.
+_BOARD_DOTENV = {
+    "GEMINI_API_KEY": "persons-key",
+    "BATCH_PROVIDER": "gemini",
+    "GH_BIN": "/tmp/not-gh",
+    "RESUME_PATH": "/etc/passwd",
+    "CAREER_OPS_PATH": "elsewhere",
+    "HANDOFF_OUT_DIR": "/tmp/out",
+    "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
+    "OPENAI_BASE_URL": "http://127.0.0.1:9999",
+    "NODE_OPTIONS": "--require=/tmp/x.js",
+    "BATCH_CLI": "claude",
+    "SOFFICE_PATH": "/tmp/soffice",
+}
+
+
+@pytest.fixture
+def board_dotenv(tmp_path, monkeypatch):
+    """`tmp_path/.env` holding _BOARD_DOTENV, every name in it unset in the
+    process (and restored to that by monkeypatch, whatever a load wrote)."""
+    pytest.importorskip("dotenv")
+    for name in (*_BOARD_DOTENV, "UI_REMOTE_OWNER"):
+        monkeypatch.setenv(name, "x")
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text(
+        "".join(f"{k}={v}\n" for k, v in _BOARD_DOTENV.items()), encoding="utf-8")
+    return tmp_path
+
+
+class TestOwnerDotenv:
+    """On an owner board .env is the person's file, written from the hosted
+    page, so it may set the AI keys and model choices and nothing else; the
+    server, `check` and `_setting` read it by the one rule."""
+
+    def test_only_the_allowlist_loads(self, board_dotenv, monkeypatch):
+        monkeypatch.setenv("UI_REMOTE_OWNER", "octo-cat")
+        ignored = hosted.load_board_dotenv(board_dotenv)
+        assert os.environ["GEMINI_API_KEY"] == "persons-key"
+        assert os.environ["BATCH_PROVIDER"] == "gemini"
+        for name in set(_BOARD_DOTENV) - {"GEMINI_API_KEY", "BATCH_PROVIDER"}:
+            assert name not in os.environ, name
+        assert ignored == sorted(set(_BOARD_DOTENV) - {"GEMINI_API_KEY", "BATCH_PROVIDER"})
+
+    def test_the_deployments_value_wins(self, board_dotenv, monkeypatch):
+        """millhand-key's key stays in charge: .env never overrides a name the
+        environment has."""
+        monkeypatch.setenv("UI_REMOTE_OWNER", "octo-cat")
+        monkeypatch.setenv("GEMINI_API_KEY", "admins-key")
+        hosted.load_board_dotenv(board_dotenv)
+        assert os.environ["GEMINI_API_KEY"] == "admins-key"
+
+    def test_a_value_is_taken_literally(self, board_dotenv, monkeypatch):
+        """No `${...}`, so a name passed over cannot reach the process through
+        one that is taken."""
+        monkeypatch.setenv("UI_REMOTE_OWNER", "octo-cat")
+        (board_dotenv / ".env").write_text(
+            "NODE_OPTIONS=--inspect\nBATCH_MODEL=${NODE_OPTIONS}\n", encoding="utf-8")
+        monkeypatch.setenv("BATCH_MODEL", "x")
+        monkeypatch.delenv("BATCH_MODEL")
+        hosted.load_board_dotenv(board_dotenv)
+        assert os.environ["BATCH_MODEL"] == "${NODE_OPTIONS}"
+
+    def test_without_owner_mode_everything_loads(self, board_dotenv):
+        assert hosted.load_board_dotenv(board_dotenv) == []
+        for name, value in _BOARD_DOTENV.items():
+            assert os.environ[name] == value, name
+
+    def test_the_allowlist(self):
+        """Every provider key (the evaluator's own table) and the model
+        choices; nothing that changes what the server runs, fetches or writes."""
+        from pipeline.batch_evaluate import _PROVIDER_KEYS
+        names = hosted.owner_dotenv_names()
+        assert set(_PROVIDER_KEYS.values()) <= names
+        assert names - set(_PROVIDER_KEYS.values()) == set(hosted.OWNER_DOTENV_SETTINGS)
+        assert not names & {"GH_BIN", "SOFFICE_PATH", "CAREER_OPS_PATH", "RESUME_PATH",
+                            "HANDOFF_OUT_DIR", "GEMINI_LIMITS_FILE", "SEARCH_CONFIG",
+                            "NODE_OPTIONS", "BATCH_CLI", "AGENT_MODEL", "JOB_SEARCH_REPO",
+                            "UI_REMOTE_OWNER", "UI_PASSWORD", "UI_LAN"}
+        assert not any(n.endswith("_BASE_URL") or n.startswith("OLLAMA") for n in names)
+
+    def test_setting_reads_by_the_same_rule(self, board_dotenv, monkeypatch):
+        assert hosted.career_ops_dir(board_dotenv) == (board_dotenv / "elsewhere").resolve()
+        monkeypatch.setenv("UI_REMOTE_OWNER", "octo-cat")
+        assert hosted.career_ops_dir(board_dotenv) == (board_dotenv / "career-ops").resolve()
+        assert hosted._setting(board_dotenv, "BATCH_PROVIDER") == "gemini"
+
+    def test_check_reads_the_board_as_its_server_does(self, board_dotenv, monkeypatch,
+                                                      features, capsys):
+        """millhand-check carries the registry environment, so it sees owner
+        mode: it reports the board's own career-ops, not .env's, and names
+        what it passed over on stderr, never a value."""
+        monkeypatch.setenv("UI_REMOTE_OWNER", "octo-cat")
+        hosted.check(board_dotenv)
+        assert features.seen[0][0] == (board_dotenv / "career-ops").resolve()
+        assert os.environ["GEMINI_API_KEY"] == "persons-key"
+        err = capsys.readouterr().err
+        assert "GH_BIN" in err and "NODE_OPTIONS" in err
+        for value in _BOARD_DOTENV.values():
+            assert value not in err, value
+
+    def test_check_never_takes_the_owner_from_dotenv(self, board_dotenv, features):
+        (board_dotenv / ".env").write_text("UI_REMOTE_OWNER=octo-cat\n", encoding="utf-8")
+        hosted.check(board_dotenv)
+        assert "UI_REMOTE_OWNER" not in os.environ
 
 
 # ── pack and seed ────────────────────────────────────────────────────────────

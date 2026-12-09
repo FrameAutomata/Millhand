@@ -2,30 +2,49 @@
 missing and who can fix it.
 
 One answer with three readers: /api/capabilities (the page disables a control
-and shows the sentence), Add-Job's pre-flight (the route refuses with the same
-sentence before anything is spent) and `python -m pipeline.hosted check` (the
-admin's view of a board). Asked separately, the page could offer what the route
-then refuses, which is the failure this module exists to rule out.
+and shows the sentence), a route's pre-flight (Add-Job's, the hosted Setup
+Save's: the route refuses with the same sentence before anything is spent or
+written) and `python -m pipeline.hosted check` (the admin's view of a board).
+Asked separately, the page could offer what the route then refuses, which is
+the failure this module exists to rule out.
 
 A feature is a list of gaps, each one a small named check that returns what is
-missing (`Gap`); `report` folds each list into the shape the readers share. A
-later feature (a résumé PDF, a cover letter, a re-check) is another list of
-checks, most of them already here.
+missing (`Gap`); `report` folds each list into the shape the readers share,
+the convention every later feature copies:
+
+  available  whether the feature runs (no gap that blocks it)
+  missing    the gaps someone can fix, each {code, who, message, blocks};
+             `who` is `you` (the person, in ⚙ Setup or on their machine) or
+             `admin` (whoever runs the server). `hosted check --strict` fails
+             on an admin gap only. `message` is the person's sentence, so an
+             admin gap's ends by telling them to ask; what the admin does
+             about it is its `fix`, which only the admin's reader is handed
+             (`report(..., for_admin=True)`, which `hosted check` asks for).
+  limits     what the feature does without by design — it works around it,
+             and it never fails --strict (`paste_only`: no `requests`, so a
+             description is pasted rather than read from its link)
+  who, message  the first blocker's, which is what a person is told
 
 Cheap and side-effect free, because the page asks on every load: no network, no
 subprocess, no gh, nothing written. FastAPI-free, and nothing here pulls yaml or
 a provider SDK at import (pipeline.handoff does both), because `hosted check`
-must be able to name a missing dependency without needing one to start.
+must be able to name a missing dependency without needing one to start. No
+check reads GH_TOKEN: `millhand-check` runs without it, so the page and the
+check would disagree, and a token's problems are said when gh answers
+(gh.access_problem).
 """
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import shutil
 from pathlib import Path
 from typing import NamedTuple
 
 from pipeline import batch_evaluate as be
 from pipeline._batch_common import read_text
+from pipeline.app import gh
 
 # The codes `missing` carries. The page and `hosted check` read them; the route
 # maps them to an HTTP status.
@@ -36,29 +55,48 @@ REQUESTS = "requests"
 NODE = "node"
 CAREER_OPS_CHECKOUT = "career_ops_checkout"
 CAREER_OPS_DEPS = "career_ops_deps"
+GITHUB = "github"
+SETUP_SCRIPT = "setup_script"
+SETUP_DEPS = "setup_deps"
 
 YOU = "you"
 ADMIN = "admin"
 
-# Hosted, every gap in this list is the admin's: the person has no terminal,
-# and the Setup wizard does not run on the hosted page yet, so even their own
-# profile is something only the admin can put on the server. Every hosted
-# sentence ends by saying so, because a disabled button with no remedy leaves
-# the person nothing to do.
+# Gap codes that are a feature's by-design limit rather than something broken,
+# each with the name `limits` reports it under.
+_LIMITS = {REQUESTS: "paste_only"}
+
+# Hosted, a gap is the admin's unless the person can close it themselves in the
+# hosted ⚙ Setup: their own profile and their own AI key. Everything else needs
+# the server — a package, Node.js, gh — and the person has no terminal, so every
+# hosted sentence for it ends by saying who to ask, because a disabled button
+# with no remedy leaves the person nothing to do.
 _ASK = "Ask whoever runs this server"
+# The admin's remedies (`Gap.fix`), each named by what the board package and
+# `python -m pipeline.hosted` already provide.
+_PROVISION = "run `python -m pipeline.hosted provision` in the board's checkout"
+_BOARD_PACKAGE = "the board package (packages.<system>.board) carries it"
 # Also what a hosted Add-Job is refused with when it brings no description to
 # read instead (server._add_job_preflight), so the two say the same thing.
 NO_LINKS = "This server can't open links yet — paste the job description instead."
+# The hosted no-key sentence. A key saved to the copy's GitHub secrets earlier
+# cannot be read back onto the board, so "add yours" alone reads as done.
+NO_KEY_HOSTED = ("This board has no AI key yet. Add yours in ⚙ Setup (a key you saved to "
+                 "GitHub before can't be read back, so type it again), or ask whoever runs "
+                 "this server to set one.")
 
 
 class Gap(NamedTuple):
     """One thing a feature is missing. `blocks` is False for a gap the feature
     works around (paste-only without `requests`) or that a local copy has always
-    tolerated (the merge runs later)."""
+    tolerated (the merge runs later). `fix` is an admin gap said to the admin:
+    what is missing on the server and what to run or set — `message` is the
+    person's, and printed to the admin it told the admin to ask the admin."""
     code: str
     who: str
     message: str
     blocks: bool = True
+    fix: str = ""
 
 
 # ── the checks ───────────────────────────────────────────────────────────────
@@ -67,23 +105,29 @@ def provider_gaps(*, hosted: bool) -> list[Gap]:
     """The evaluation provider: one is chosen, its key is set, its SDK imports.
     Read through batch_evaluate's own detection, which is what the evaluation
     then calls, so the answer here cannot name a different provider. Looked up
-    on the module at call time, so a test can stand one in."""
+    on the module at call time, so a test can stand one in. Hosted, a missing
+    key is the person's to add in ⚙ Setup; a provider this does not know is
+    the server's configuration, so the admin's."""
     provider = be._detect_provider()
-    if not provider or provider not in be.PROVIDER_DEFAULTS:
+    if not provider:
+        if hosted:
+            return [Gap(PROVIDER_KEY, YOU, NO_KEY_HOSTED)]
+        return [Gap(PROVIDER_KEY, YOU, "No LLM provider configured. Use ⚙ Setup → Local "
+                                       "evaluation to pick one, or add an API key to .env.")]
+    if provider not in be.PROVIDER_DEFAULTS:
         if hosted:
             return [Gap(PROVIDER_KEY, ADMIN,
-                        f"This server has no AI provider set up yet. {_ASK} to add one.")]
-        if provider:
-            msg = (f"BATCH_PROVIDER is {provider!r}, which isn't a provider this knows. "
-                   "Use ⚙ Setup → Local evaluation to pick one.")
-        else:
-            msg = ("No LLM provider configured. Use ⚙ Setup → Local evaluation to pick "
-                   "one, or add an API key to .env.")
-        return [Gap(PROVIDER_KEY, YOU, msg)]
+                        f"This server has no AI provider set up yet. {_ASK} to add one.",
+                        fix=f"BATCH_PROVIDER is {provider!r}, which isn't a provider this "
+                            "knows — set one of "
+                            f"{', '.join(sorted(be.PROVIDER_DEFAULTS))} in the board's "
+                            "environment, or remove it.")]
+        return [Gap(PROVIDER_KEY, YOU,
+                    f"BATCH_PROVIDER is {provider!r}, which isn't a provider this knows. "
+                    "Use ⚙ Setup → Local evaluation to pick one.")]
     if be._check_provider(provider):
         if hosted:
-            return [Gap(PROVIDER_KEY, ADMIN,
-                        f"This server has no key for its AI provider yet. {_ASK} to add one.")]
+            return [Gap(PROVIDER_KEY, YOU, NO_KEY_HOSTED)]
         return [Gap(PROVIDER_KEY, YOU,
                     f"{provider} is the chosen provider but {be._PROVIDER_KEYS[provider]} "
                     "isn't set. Use ⚙ Setup → Local evaluation to add it, or add it to .env.")]
@@ -92,7 +136,10 @@ def provider_gaps(*, hosted: bool) -> list[Gap]:
         if hosted:
             return [Gap(PROVIDER_SDK, ADMIN,
                         "This server is missing the software for its AI provider "
-                        f"({module}). {_ASK}.")]
+                        f"({module}). {_ASK}.",
+                        fix=f"The Python package {module} ({provider}'s SDK) isn't "
+                            f"installed — {_BOARD_PACKAGE}, as requirements-board.txt "
+                            "does.")]
         return [Gap(PROVIDER_SDK, YOU,
                     f"{provider} needs the Python package {module}, which isn't installed "
                     "here. Run ./setup.sh again to install it.")]
@@ -103,7 +150,8 @@ def profile_gap(career_ops: Path, *, hosted: bool) -> Gap | None:
     """Whether the candidate's CV or profile is on disk — the check the
     evaluation prompt's builder makes (`server._load_eval_system_prompt`), and
     it asks here so the two cannot drift. A file that cannot be read counts as
-    absent: the evaluation could not read it either."""
+    absent: the evaluation could not read it either. The person's to fix in
+    either mode: ⚙ Setup writes it, on the hosted page too."""
     for rel in ("cv.md", "config/profile.yml"):
         try:
             if read_text(career_ops / rel):
@@ -111,8 +159,8 @@ def profile_gap(career_ops: Path, *, hosted: bool) -> Gap | None:
         except (OSError, UnicodeDecodeError):
             continue
     if hosted:
-        return Gap(CANDIDATE_PROFILE, ADMIN,
-                   f"Your profile isn't on this server yet. {_ASK} to set it up.")
+        return Gap(CANDIDATE_PROFILE, YOU,
+                   "Your profile isn't on this board yet. Finish ⚙ Setup to add it.")
     return Gap(CANDIDATE_PROFILE, YOU,
                "cv.md and profile.yml not found in career-ops. Complete the Setup wizard first.")
 
@@ -120,7 +168,7 @@ def profile_gap(career_ops: Path, *, hosted: bool) -> Gap | None:
 def link_gap(*, hosted: bool) -> Gap | None:
     """Whether the server can open a link at all. Without `requests` a pasted
     description still evaluates, so this makes a feature paste-only rather than
-    unavailable."""
+    unavailable (a limit: `_LIMITS`)."""
     if _importable("requests"):
         return None
     if hosted:
@@ -129,11 +177,18 @@ def link_gap(*, hosted: bool) -> Gap | None:
                               "be opened — paste the job description instead.", blocks=False)
 
 
-# What each merge prerequisite is, in the words a hosted refusal uses.
+# What each merge prerequisite is, in the words a hosted refusal uses, and
+# what the admin does about it.
 _MERGE_NEEDS = {
     NODE: "Node.js isn't installed",
     CAREER_OPS_CHECKOUT: "career-ops isn't installed",
     CAREER_OPS_DEPS: "career-ops' packages aren't installed",
+}
+_NODE_FIX = f"node isn't on the board's PATH — {_BOARD_PACKAGE}."
+_MERGE_FIXES = {
+    NODE: _NODE_FIX,
+    CAREER_OPS_CHECKOUT: f"career-ops/merge-tracker.mjs is missing — {_PROVISION}.",
+    CAREER_OPS_DEPS: f"career-ops/node_modules is missing — {_PROVISION}.",
 }
 
 
@@ -154,11 +209,82 @@ def merge_gaps(career_ops: Path, *, hosted: bool) -> list[Gap]:
             continue
         if hosted:
             gaps.append(Gap(code, ADMIN, "This server can't add jobs to your board yet "
-                                         f"({_MERGE_NEEDS[code]}). {_ASK}."))
+                                         f"({_MERGE_NEEDS[code]}). {_ASK}.",
+                            fix=_MERGE_FIXES[code]))
         else:
             gaps.append(Gap(code, YOU, "An evaluated job waits in career-ops/batch/"
                                        "tracker-additions until it can be merged "
                                        f"({_MERGE_NEEDS[code]}).", blocks=False))
+    return gaps
+
+
+def github_gap(*, hosted: bool, doing: str) -> Gap | None:
+    """Whether this server can reach the person's GitHub copy: gh on the path
+    gh.py runs (GH_BIN, else PATH) and, hosted, JOB_SEARCH_REPO, since a board
+    names its copy rather than reading a git remote (which would be a
+    subprocess here). Never the token: `millhand-check` runs without GH_TOKEN,
+    and what a token cannot do is said when gh answers (gh.access_problem).
+    `doing` finishes "This server can't … yet" for the feature asking."""
+    if gh._resolve_gh() is None:
+        if hosted:
+            return Gap(GITHUB, ADMIN, f"This server can't {doing} yet (the GitHub CLI isn't "
+                                      f"installed). {_ASK}.",
+                       fix=f"gh isn't on the board's PATH (or GH_BIN) — {_BOARD_PACKAGE}.")
+        return Gap(GITHUB, YOU, "The GitHub CLI (gh) isn't installed. Install it from "
+                                "https://cli.github.com, then run `gh auth login`.")
+    if hosted and not os.environ.get("JOB_SEARCH_REPO", "").strip():
+        return Gap(GITHUB, ADMIN, f"This server can't {doing} yet (it doesn't know which "
+                                  f"GitHub copy is yours). {_ASK}.",
+                   fix="JOB_SEARCH_REPO isn't set — set it to the owner's copy "
+                       "(owner/name) in the board's environment.")
+    return None
+
+
+def _package_names(root: Path) -> list[str]:
+    """The packages the checkout's package.json depends on — what
+    setup-profile.mjs imports (yaml, pdf-parse) — read from the file so a new
+    dependency needs no edit here. Unreadable, the two it imports today."""
+    try:
+        deps = json.loads((root / "package.json").read_text(encoding="utf-8"))["dependencies"]
+        return sorted(str(name) for name in deps)
+    except (OSError, ValueError, KeyError, TypeError):
+        return ["pdf-parse", "yaml"]
+
+
+def setup_gaps(root: Path, *, hosted: bool) -> list[Gap]:
+    """The Setup wizard's Save: node runs the checkout's setup-profile.mjs,
+    which imports the root package.json's packages (the root `npm ci` hosted
+    provision runs, apart from career-ops' own), and gh writes the copy's
+    secrets and variables. Every one is the server's, so hosted every gap is
+    the admin's; locally the person installs them."""
+    def gap(code: str, hosted_why: str, local: str, fix: str) -> Gap:
+        if hosted:
+            return Gap(code, ADMIN, f"This server can't save your setup yet ({hosted_why}). "
+                                    f"{_ASK}.", fix=fix)
+        return Gap(code, YOU, local)
+
+    gaps = []
+    if not shutil.which("node"):
+        gaps.append(gap(NODE, "Node.js isn't installed",
+                        "Node.js isn't installed — install it (https://nodejs.org) to save "
+                        "your setup.", _NODE_FIX))
+    if not (root / "setup-profile.mjs").is_file():
+        gaps.append(gap(SETUP_SCRIPT, "its checkout has no setup-profile.mjs",
+                        "setup-profile.mjs is missing from this checkout — pull it again "
+                        "from your copy.",
+                        "setup-profile.mjs is missing from the board's checkout — pull the "
+                        "checkout again."))
+    missing = [n for n in _package_names(root) if not (root / "node_modules" / n).is_dir()]
+    if missing:
+        gaps.append(gap(SETUP_DEPS, "the setup generator's packages aren't installed: "
+                                    f"{', '.join(missing)}",
+                        f"The setup generator's packages aren't installed ({', '.join(missing)}) "
+                        "— run ./setup.sh again.",
+                        f"The checkout root's node_modules lacks {', '.join(missing)} — "
+                        f"{_PROVISION} (its `npm ci` at the root installs them)."))
+    github = github_gap(hosted=hosted, doing="save your setup")
+    if github:
+        gaps.append(github)
     return gaps
 
 
@@ -186,25 +312,47 @@ def first_blocker(gaps: list[Gap]) -> Gap | None:
     return next((g for g in gaps if g.blocks), None)
 
 
-def summarize(gaps: list[Gap], *, hosted: bool) -> dict:
-    """The shape every reader shares. `who` is the first blocker's; with none it
-    is whoever would fix a gap on this board, so it is always one of the two."""
+def summarize(gaps: list[Gap], *, hosted: bool, for_admin: bool = False) -> dict:
+    """The shape every reader shares (see the module docstring). `who` is the
+    first blocker's; with none it is whoever would fix a gap on this board, so
+    it is always one of the two. `for_admin` adds each gap's `fix`, and the
+    first blocker's beside its `message`: the admin's reader, never the page."""
     blocker = first_blocker(gaps)
-    return {
+
+    def entry(g: Gap) -> dict:
+        d = {"code": g.code, "who": g.who, "message": g.message, "blocks": g.blocks}
+        return {**d, "fix": g.fix} if for_admin else d
+
+    summary = {
         "available": blocker is None,
-        "missing": [g.code for g in gaps],
+        "missing": [entry(g) for g in gaps if g.code not in _LIMITS],
+        "limits": [_LIMITS[g.code] for g in gaps if g.code in _LIMITS],
         "who": blocker.who if blocker else (ADMIN if hosted else YOU),
         "message": blocker.message if blocker else "",
     }
+    if for_admin:
+        summary["fix"] = blocker.fix if blocker else ""
+    return summary
 
 
-def report(career_ops: Path, *, hosted: bool) -> dict[str, dict]:
+# The checkout this module is part of: where setup-profile.mjs and the root
+# node_modules are when a caller names no other.
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def report(career_ops: Path, *, hosted: bool, root: Path | None = None,
+           for_admin: bool = False) -> dict[str, dict]:
     """Every feature's readiness, keyed by feature. `hosted` is a remote
-    owner's view of a hosted board: gaps are the admin's and the merge must be
-    able to run; otherwise a local copy, as it has always behaved."""
+    owner's view of a hosted board: the admin's gaps say to ask, and the merge
+    must be able to run; otherwise a local copy, as it has always behaved.
+    `root` is the checkout (default: this one). `for_admin` is `hosted check`
+    asking: each admin gap also carries what the admin does about it (`fix`)."""
     career_ops = Path(career_ops)
-    add_job = add_job_gaps(career_ops, hosted=hosted)
+    root = Path(root) if root is not None else _REPO_ROOT
+    add_job = summarize(add_job_gaps(career_ops, hosted=hosted), hosted=hosted,
+                        for_admin=for_admin)
     return {
-        "add_job": {**summarize(add_job, hosted=hosted),
-                    "paste_only": any(g.code == REQUESTS for g in add_job)},
+        # paste_only predates `limits` and stays for the page that reads it.
+        "add_job": {**add_job, "paste_only": "paste_only" in add_job["limits"]},
+        "setup": summarize(setup_gaps(root, hosted=hosted), hosted=hosted, for_admin=for_admin),
     }

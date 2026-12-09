@@ -572,8 +572,23 @@ def _split_models(model: str) -> list[str]:
     return [m.strip() for m in (model or "").split(",") if m.strip()]
 
 
+def _counted(caller: Caller, on_request: Callable[[], None] | None) -> Caller:
+    """`caller`, calling `on_request()` as each request goes out. Wrapped
+    around one model's caller, inside its pacing and inside a failover chain,
+    so a count is of requests sent — a chain's every member, after any wait
+    on our own budget — not of calls into the chain."""
+    if on_request is None:
+        return caller
+
+    def call(system: str, user: str) -> str:
+        on_request()
+        return caller(system, user)
+    return call
+
+
 def _build_failover_caller(provider: str, models: list[str], *,
-                           disable_thinking: bool = False) -> Caller:
+                           disable_thinking: bool = False,
+                           on_request: Callable[[], None] | None = None) -> Caller:
     """Try each model in order, falling over to the next when one is overloaded
     (429 / "engine_overloaded"). Raises the last overload error if ALL are busy —
     which _call_with_retry then backs off and retries (re-trying the whole chain).
@@ -585,7 +600,8 @@ def _build_failover_caller(provider: str, models: list[str], *,
     served it, rather than N attempts to the lead as one. `paced_caller` is a
     no-op for a model outside the free-tier table."""
     built = [(m, gemini_limits.paced_caller(
-                  _build_single_caller(provider, m, disable_thinking=disable_thinking), m))
+                  _counted(_build_single_caller(provider, m, disable_thinking=disable_thinking),
+                           on_request), m))
              for m in models]
 
     def call(system: str, user: str) -> str:
@@ -615,10 +631,12 @@ def _build_failover_caller(provider: str, models: list[str], *,
     return call
 
 
-def _build_caller(provider: str, model: str, *, disable_thinking: bool = False) -> Caller:
+def _build_caller(provider: str, model: str, *, disable_thinking: bool = False,
+                  on_request: Callable[[], None] | None = None) -> Caller:
     """Build the LLM caller. `model` may be a comma-separated failover chain
     (tried in order on overload). `disable_thinking` is honored per the
-    single-model builder."""
+    single-model builder. `on_request`, when given, is called as each request
+    goes out to the provider (_counted): what a spend line counts."""
     models = _split_models(model)
     # Gemini free-tier conforming: pace each call to the RPM and TPM of the
     # model it goes to. No-op unless GEMINI_FREE_TIER is set and that model is
@@ -628,11 +646,13 @@ def _build_caller(provider: str, model: str, *, disable_thinking: bool = False) 
     # which lead-pacing held to flash's 250,000 budget, 15x over, for the rest
     # of the run. So the chain builder paces each member as it builds it.
     if len(models) > 1:
-        caller = _build_failover_caller(provider, models, disable_thinking=disable_thinking)
+        caller = _build_failover_caller(provider, models, disable_thinking=disable_thinking,
+                                        on_request=on_request)
     else:
         only = models[0] if models else model
         caller = gemini_limits.paced_caller(
-            _build_single_caller(provider, only, disable_thinking=disable_thinking), only)
+            _counted(_build_single_caller(provider, only, disable_thinking=disable_thinking),
+                     on_request), only)
     # Warn HERE rather than at the eval stage, because this is where the no-op
     # happens: every caller in the repo is built through this function
     # (resume_tailor, cover_letters, article_digest and handoff's --handoff-tailor
@@ -765,7 +785,8 @@ def _check_provider(provider: str) -> str | None:
 
 def resolve_caller(provider: str | None = None, model: str | None = None, *,
                    lead_env: str | None = None, lead_provider_env: str | None = None,
-                   disable_thinking: bool = False):
+                   disable_thinking: bool = False,
+                   on_request: Callable[[], None] | None = None):
     """Build an LLM caller, resolving provider and model from one place (cover
     letters, resume tailoring, and the article digest all funnel through here
     instead of each re-implementing the precedence chain).
@@ -800,7 +821,8 @@ def resolve_caller(provider: str | None = None, model: str | None = None, *,
     if not model:
         raise RuntimeError(f"unknown LLM provider '{provider}' — no default model; "
                            "set BATCH_MODEL or use a known provider")
-    return _build_caller(provider, model, disable_thinking=disable_thinking)
+    return _build_caller(provider, model, disable_thinking=disable_thinking,
+                         on_request=on_request)
 
 
 # ── Worker ───────────────────────────────────────────────────────────────────

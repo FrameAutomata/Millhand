@@ -162,12 +162,14 @@ def _has_grounding(resume_text: str, repo_docs: dict[str, str]) -> bool:
     return bool((resume_text or "").strip()) or any((repo_docs or {}).values())
 
 
-def _build_caller(provider: str | None, api_key: str | None, model: str | None) -> Caller | None:
+def _build_caller(provider: str | None, api_key: str | None, model: str | None, *,
+                  on_request=None) -> Caller | None:
     """Build an LLM caller from an explicit provider + key. Onboarding hasn't
     written the key to the environment yet, so we inject it just long enough for
     batch_evaluate's env-based client builders to read it, then restore the env
     (the built client has already captured the key). Returns None when there's no
-    usable provider/key — best-effort, so the caller just skips generation."""
+    usable provider/key — best-effort, so the caller just skips generation.
+    `on_request` is batch_evaluate's: called as each request goes out."""
     provider = (provider or "").strip().lower()
     if not provider or not api_key:
         return None
@@ -179,7 +181,7 @@ def _build_caller(provider: str | None, api_key: str | None, model: str | None) 
     old = os.environ.get(key_var)
     os.environ[key_var] = api_key
     try:
-        return resolve_caller(provider, model)
+        return resolve_caller(provider, model, on_request=on_request)
     except Exception:
         return None
     finally:

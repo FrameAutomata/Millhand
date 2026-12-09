@@ -23,6 +23,10 @@ def co(tmp_path):
     return path
 
 
+# Where `node` and `gh` are found while everything is ready; a test removes one.
+_ON_PATH = ("node", "gh")
+
+
 @pytest.fixture
 def ready(co, monkeypatch):
     """Everything Add-Job needs, hosted included: a provider key whose SDK is
@@ -31,23 +35,51 @@ def ready(co, monkeypatch):
     monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda provider: None)
     monkeypatch.setattr(features, "_importable", lambda module: True)
     monkeypatch.setattr(features.shutil, "which",
-                        lambda name, *a, **k: f"/usr/bin/{name}" if name == "node" else None)
+                        lambda name, *a, **k: f"/usr/bin/{name}" if name in _ON_PATH else None)
+    monkeypatch.delenv("GH_BIN", raising=False)
     (co / "cv.md").write_text("# Pat Doe", encoding="utf-8")
     (co / "merge-tracker.mjs").write_text("// stand-in", encoding="utf-8")
     (co / "node_modules").mkdir()
     return co
 
 
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    """A checkout the Setup Save can run from: setup-profile.mjs, the root
+    package.json's packages installed, gh and node on PATH, and (hosted) the
+    copy it writes to."""
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / "setup-profile.mjs").write_text("// stand-in", encoding="utf-8")
+    (root / "package.json").write_text(
+        '{"dependencies": {"yaml": "^2", "pdf-parse": "^1"}}', encoding="utf-8")
+    for name in ("yaml", "pdf-parse"):
+        (root / "node_modules" / name).mkdir(parents=True)
+    monkeypatch.setattr(features.shutil, "which",
+                        lambda name, *a, **k: f"/usr/bin/{name}" if name in _ON_PATH else None)
+    monkeypatch.delenv("GH_BIN", raising=False)
+    monkeypatch.setenv("JOB_SEARCH_REPO", "pat/job-search")
+    return root
+
+
 def add_job(co, hosted):
     return features.report(co, hosted=hosted)["add_job"]
+
+
+def setup(root, hosted):
+    return features.report(root / "career-ops", hosted=hosted, root=root)["setup"]
+
+
+def codes(feature):
+    return [g["code"] for g in feature["missing"]]
 
 
 class TestShape:
     @pytest.mark.parametrize("hosted", [False, True])
     def test_a_ready_board(self, ready, hosted):
         assert add_job(ready, hosted) == {
-            "available": True, "missing": [], "who": "admin" if hosted else "you",
-            "message": "", "paste_only": False}
+            "available": True, "missing": [], "limits": [],
+            "who": "admin" if hosted else "you", "message": "", "paste_only": False}
 
     @pytest.mark.parametrize("hosted", [False, True])
     def test_who_is_always_one_of_the_two(self, co, hosted):
@@ -58,20 +90,53 @@ class TestShape:
         the page's sentence is the route's."""
         gaps = features.add_job_gaps(co, hosted=True)
         assert add_job(co, True)["message"] == features.first_blocker(gaps).message
-        assert add_job(co, True)["missing"] == [g.code for g in gaps]
+        assert codes(add_job(co, True)) == [g.code for g in gaps
+                                           if g.code not in features._LIMITS]
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_each_missing_gap_says_who_fixes_it(self, co, monkeypatch, hosted):
+        """The convention every feature copies: a gap is fixable, so it says by
+        whom, in a sentence, and whether it stops the feature."""
+        monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)
+        for feature in features.report(co, hosted=hosted, root=co).values():
+            assert feature["missing"], feature
+            for gap in feature["missing"]:
+                assert set(gap) == {"code", "who", "message", "blocks"}
+                assert gap["who"] in {features.YOU, features.ADMIN} and gap["message"]
+
+    def test_every_feature_has_the_shared_shape(self, ready):
+        for name, feature in features.report(ready, hosted=True).items():
+            assert {"available", "missing", "limits", "who", "message"} <= set(feature), name
 
 
 class TestProvider:
     def test_no_provider_locally_is_todays_sentence(self, ready, monkeypatch):
         monkeypatch.delenv("GEMINI_API_KEY")
         f = add_job(ready, False)
-        assert f["available"] is False and f["missing"] == [features.PROVIDER_KEY]
+        assert f["available"] is False and codes(f) == [features.PROVIDER_KEY]
         assert f["who"] == "you"
         assert f["message"] == ("No LLM provider configured. Use ⚙ Setup → Local evaluation "
                                 "to pick one, or add an API key to .env.")
 
-    def test_no_provider_hosted_is_the_admins(self, ready, monkeypatch):
+    def test_no_key_hosted_is_the_persons_to_add_in_setup(self, ready, monkeypatch):
+        """The hosted wizard writes the board's key, so this is theirs — and a
+        key saved to GitHub before cannot be read back, so the sentence says to
+        type it again rather than "add yours", which reads as done."""
         monkeypatch.delenv("GEMINI_API_KEY")
+        f = add_job(ready, True)
+        assert f["who"] == "you" and f["message"] == features.NO_KEY_HOSTED
+        assert "⚙ Setup" in f["message"] and "type it again" in f["message"]
+        assert "ask whoever runs this server" in f["message"]
+
+    def test_a_chosen_provider_with_no_key_hosted_is_the_persons_too(self, ready, monkeypatch):
+        monkeypatch.delenv("GEMINI_API_KEY")
+        monkeypatch.setenv("BATCH_PROVIDER", "anthropic")
+        f = add_job(ready, True)
+        assert f["who"] == "you" and f["message"] == features.NO_KEY_HOSTED
+
+    def test_an_unknown_provider_hosted_is_the_admins(self, ready, monkeypatch):
+        """Not one the wizard can choose, so the server's configuration."""
+        monkeypatch.setenv("BATCH_PROVIDER", "nonesuch")
         f = add_job(ready, True)
         assert f["who"] == "admin" and f["message"].startswith("This server has no AI provider")
         assert ASK in f["message"]
@@ -80,13 +145,13 @@ class TestProvider:
         monkeypatch.delenv("GEMINI_API_KEY")
         monkeypatch.setenv("BATCH_PROVIDER", "anthropic")
         f = add_job(ready, False)
-        assert f["missing"] == [features.PROVIDER_KEY]
+        assert codes(f) == [features.PROVIDER_KEY]
         assert "ANTHROPIC_API_KEY" in f["message"] and "Setup" in f["message"]
 
     def test_an_unknown_provider_is_not_configured(self, ready, monkeypatch):
         monkeypatch.setenv("BATCH_PROVIDER", "nonesuch")
         f = add_job(ready, False)
-        assert f["available"] is False and f["missing"] == [features.PROVIDER_KEY]
+        assert f["available"] is False and codes(f) == [features.PROVIDER_KEY]
         assert "'nonesuch'" in f["message"]
 
     def test_ollama_needs_no_key(self, ready, monkeypatch):
@@ -98,7 +163,7 @@ class TestProvider:
     def test_a_missing_sdk(self, ready, monkeypatch, hosted, who):
         monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda p: "google.genai")
         f = add_job(ready, hosted)
-        assert f["available"] is False and f["missing"] == [features.PROVIDER_SDK]
+        assert f["available"] is False and codes(f) == [features.PROVIDER_SDK]
         assert f["who"] == who and "google.genai" in f["message"]
 
     def test_the_sdk_is_asked_about_the_detected_provider(self, ready, monkeypatch):
@@ -119,12 +184,12 @@ class TestCandidateProfile:
 
     def test_whitespace_is_not_a_profile(self, ready):
         (ready / "cv.md").write_text("  \n\n ", encoding="utf-8")
-        assert add_job(ready, False)["missing"] == [features.CANDIDATE_PROFILE]
+        assert codes(add_job(ready, False)) == [features.CANDIDATE_PROFILE]
 
     def test_an_unreadable_file_is_not_a_profile(self, ready):
         (ready / "cv.md").unlink()
         (ready / "cv.md").mkdir()                     # IsADirectoryError on read
-        assert add_job(ready, False)["missing"] == [features.CANDIDATE_PROFILE]
+        assert codes(add_job(ready, False)) == [features.CANDIDATE_PROFILE]
 
     def test_locally_it_points_at_setup(self, ready):
         (ready / "cv.md").unlink()
@@ -133,14 +198,13 @@ class TestCandidateProfile:
         assert f["message"] == ("cv.md and profile.yml not found in career-ops. Complete "
                                 "the Setup wizard first.")
 
-    def test_hosted_it_is_the_admins(self, ready):
-        """The wizard does not run on the hosted page yet, so even the
-        person's own profile is something only the admin can put there."""
+    def test_hosted_it_is_the_persons_in_setup(self, ready):
+        """The Setup wizard runs on the hosted page, so the person's own
+        profile is theirs to put there, and the page offers ⚙ Setup."""
         (ready / "cv.md").unlink()
         f = add_job(ready, True)
-        assert f["who"] == "admin"
-        assert f["message"] == ("Your profile isn't on this server yet. Ask whoever runs "
-                                "this server to set it up.")
+        assert f["who"] == "you"
+        assert f["message"] == "Your profile isn't on this board yet. Finish ⚙ Setup to add it."
 
 
 class TestRequests:
@@ -149,7 +213,9 @@ class TestRequests:
         monkeypatch.setattr(features, "_importable", lambda module: module != "requests")
         f = add_job(ready, hosted)
         assert f["available"] is True and f["paste_only"] is True
-        assert f["missing"] == [features.REQUESTS] and f["message"] == ""
+        # A limit, not a gap: the feature works around it, and --strict
+        # never fails on one.
+        assert f["limits"] == ["paste_only"] and f["missing"] == [] and f["message"] == ""
 
     def test_the_hosted_sentence_is_the_routes(self, monkeypatch):
         monkeypatch.setattr(features, "_importable", lambda module: False)
@@ -160,6 +226,55 @@ class TestRequests:
         assert features._importable("requests") is False
         assert features._importable("no_such_module_anywhere") is False
         assert features._importable("json") is True
+
+
+class TestAdminFix:
+    """`hosted check` is read by the admin, and an admin gap's `message` is the
+    person's, ending "Ask whoever runs this server": printed there it told the
+    admin to ask the admin. Each admin gap also says what the admin does about
+    it, and only the admin's reader is handed that."""
+
+    @staticmethod
+    def _everything_missing(co, monkeypatch):
+        monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda p: "google.genai")
+        monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)
+        monkeypatch.delenv("JOB_SEARCH_REPO", raising=False)
+
+    def test_every_hosted_admin_gap_says_what_to_do(self, ready, monkeypatch, tmp_path):
+        self._everything_missing(ready, monkeypatch)
+        (ready / "merge-tracker.mjs").unlink()
+        (ready / "node_modules").rmdir()
+        gaps = (features.add_job_gaps(ready, hosted=True)
+                + features.setup_gaps(tmp_path / "empty-checkout", hosted=True)
+                + [features.github_gap(hosted=True, doing="x")])
+        monkeypatch.setenv("BATCH_PROVIDER", "nonesuch")
+        gaps += features.provider_gaps(hosted=True)
+        admin = [g for g in gaps if g.who == features.ADMIN and g.code not in features._LIMITS]
+        assert {g.code for g in admin} >= {
+            features.PROVIDER_KEY, features.PROVIDER_SDK, features.NODE,
+            features.CAREER_OPS_CHECKOUT, features.CAREER_OPS_DEPS, features.GITHUB,
+            features.SETUP_SCRIPT, features.SETUP_DEPS}
+        for g in admin:
+            assert g.fix, g
+            assert ASK not in g.fix, g
+
+    def test_the_two_github_causes_have_their_own_fix(self, monkeypatch):
+        monkeypatch.setattr(features.gh, "_resolve_gh", lambda: None)
+        assert "gh isn't on the board's PATH" in features.github_gap(hosted=True, doing="x").fix
+        monkeypatch.setattr(features.gh, "_resolve_gh", lambda: "/usr/bin/gh")
+        monkeypatch.delenv("JOB_SEARCH_REPO", raising=False)
+        assert "JOB_SEARCH_REPO" in features.github_gap(hosted=True, doing="x").fix
+
+    def test_only_the_admins_reader_is_handed_it(self, ready, monkeypatch):
+        """The page's payload keeps its shape; `hosted check` asks for_admin."""
+        self._everything_missing(ready, monkeypatch)
+        page = features.report(ready, hosted=True, root=ready)
+        assert all("fix" not in g for f in page.values() for g in f["missing"])
+        assert all("fix" not in f for f in page.values())
+        admin = features.report(ready, hosted=True, root=ready, for_admin=True)
+        assert admin["add_job"]["fix"] == next(
+            g for g in features.add_job_gaps(ready, hosted=True) if g.blocks).fix
+        assert all("fix" in g for f in admin.values() for g in f["missing"])
 
 
 class TestMerge:
@@ -173,7 +288,7 @@ class TestMerge:
     def test_hosted_each_one_blocks(self, ready, monkeypatch, code):
         self.CASES[code](ready, monkeypatch)
         f = add_job(ready, True)
-        assert f["available"] is False and f["missing"] == [code] and f["who"] == "admin"
+        assert f["available"] is False and codes(f) == [code] and f["who"] == "admin"
         assert f["message"].startswith("This server can't add jobs to your board yet (")
         assert f["message"].endswith(f"{ASK}.")
         assert features._MERGE_NEEDS[code] in f["message"]
@@ -182,12 +297,12 @@ class TestMerge:
     def test_locally_each_one_is_listed_and_does_not_block(self, ready, monkeypatch, code):
         self.CASES[code](ready, monkeypatch)
         f = add_job(ready, False)
-        assert f["available"] is True and f["missing"] == [code] and f["message"] == ""
+        assert f["available"] is True and codes(f) == [code] and f["message"] == ""
 
     def test_node_is_looked_up_on_path(self, ready, monkeypatch):
         asked = []
         monkeypatch.setattr(features.shutil, "which", lambda name, *a, **k: asked.append(name))
-        add_job(ready, False)
+        features.add_job_gaps(ready, hosted=False)
         assert asked == ["node"]
 
 
@@ -198,16 +313,89 @@ class TestOrder:
         monkeypatch.setattr(features, "_importable", lambda module: False)
         monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)
         f = add_job(co, True)
-        assert f["missing"] == [features.PROVIDER_KEY, features.CANDIDATE_PROFILE,
-                                features.REQUESTS, features.NODE,
-                                features.CAREER_OPS_CHECKOUT, features.CAREER_OPS_DEPS]
-        assert f["message"].startswith("This server has no AI provider")
-        assert f["paste_only"] is True
+        assert codes(f) == [features.PROVIDER_KEY, features.CANDIDATE_PROFILE,
+                            features.NODE, features.CAREER_OPS_CHECKOUT,
+                            features.CAREER_OPS_DEPS]
+        assert f["message"] == features.NO_KEY_HOSTED
+        assert f["paste_only"] is True and f["limits"] == ["paste_only"]
 
     def test_profile_before_merge(self, ready):
         (ready / "cv.md").unlink()
         (ready / "node_modules").rmdir()
-        assert add_job(ready, True)["message"].startswith("Your profile isn't on this server")
+        assert add_job(ready, True)["message"].startswith("Your profile isn't on this board")
+
+
+class TestSetup:
+    """The Setup wizard's Save: node runs setup-profile.mjs, which imports the
+    root package.json's packages, and gh writes the copy's secrets. All the
+    server's, so hosted every gap is the admin's."""
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_a_ready_checkout(self, checkout, hosted):
+        f = setup(checkout, hosted)
+        assert f["available"] is True and f["missing"] == [] and f["limits"] == []
+
+    CASES = {
+        features.NODE: lambda root, mp: mp.setattr(
+            features.shutil, "which",
+            lambda name, *a, **k: "/usr/bin/gh" if name == "gh" else None),
+        features.SETUP_SCRIPT: lambda root, mp: (root / "setup-profile.mjs").unlink(),
+        features.SETUP_DEPS: lambda root, mp: (root / "node_modules" / "pdf-parse").rmdir(),
+        # gh.py also looks in Windows' standard install folders, where a CI
+        # runner has a real gh, so those are emptied too.
+        features.GITHUB: lambda root, mp: (
+            mp.setattr(features.shutil, "which",
+                       lambda name, *a, **k: "/usr/bin/node" if name == "node" else None),
+            mp.setattr(features.gh, "_WIN_GH_FALLBACKS", ())),
+    }
+
+    @pytest.mark.parametrize("code", list(CASES))
+    def test_hosted_each_one_is_the_admins(self, checkout, monkeypatch, code):
+        self.CASES[code](checkout, monkeypatch)
+        f = setup(checkout, True)
+        assert f["available"] is False and codes(f) == [code] and f["who"] == "admin"
+        assert f["message"].startswith("This server can't save your setup yet (")
+        assert f["message"].endswith(f"{ASK}.")
+
+    @pytest.mark.parametrize("code", list(CASES))
+    def test_locally_each_one_is_yours_and_blocks(self, checkout, monkeypatch, code):
+        self.CASES[code](checkout, monkeypatch)
+        f = setup(checkout, False)
+        assert f["available"] is False and codes(f) == [code] and f["who"] == "you"
+
+    def test_the_packages_are_the_root_package_jsons(self, checkout):
+        """Read from the file setup-profile.mjs is installed by, so a new
+        dependency needs no edit here."""
+        (checkout / "package.json").write_text(
+            '{"dependencies": {"yaml": "^2", "pdf-parse": "^1", "left-pad": "^1"}}',
+            encoding="utf-8")
+        f = setup(checkout, True)
+        assert codes(f) == [features.SETUP_DEPS] and "left-pad" in f["message"]
+
+    def test_hosted_the_copy_must_be_named(self, checkout, monkeypatch):
+        """A board names its copy (JOB_SEARCH_REPO); reading a git remote would
+        be a subprocess. A local copy reads its origin, so it is not asked."""
+        monkeypatch.delenv("JOB_SEARCH_REPO")
+        assert codes(setup(checkout, True)) == [features.GITHUB]
+        assert setup(checkout, False)["available"] is True
+
+    def test_gh_bin_is_where_gh_is_looked_for_first(self, checkout, monkeypatch, tmp_path):
+        """gh.py's own resolution, so a board whose gh is GH_BIN reads ready."""
+        binary = tmp_path / "gh-elsewhere"
+        binary.write_text("", encoding="utf-8")
+        monkeypatch.setenv("GH_BIN", str(binary))
+        self.CASES[features.GITHUB](checkout, monkeypatch)
+        assert setup(checkout, True)["available"] is True
+
+    def test_the_token_is_never_asked_about(self, checkout, monkeypatch):
+        """millhand-check runs without GH_TOKEN; the page and it must agree."""
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        assert setup(checkout, True)["available"] is True
+
+    def test_root_defaults_to_this_checkout(self):
+        assert features._REPO_ROOT == ROOT
+        assert (ROOT / "setup-profile.mjs").is_file() and (ROOT / "package.json").is_file()
 
 
 class TestCheap:
@@ -221,6 +409,7 @@ class TestCheap:
         monkeypatch.setattr(socket, "socket", refuse)
         monkeypatch.setattr(socket, "getaddrinfo", refuse)
         assert add_job(ready, True)["available"] is True
+        features.report(ready, hosted=True, root=ready)       # every feature, setup too
 
     def test_importable_without_its_optional_dependencies(self):
         """`hosted check` imports this to name what a board is missing, so it
@@ -240,13 +429,22 @@ class TestCheap:
         assert res.returncode == 0, res.stderr
 
 
-def test_hosted_check_reads_the_real_report(ready, tmp_path, monkeypatch, capsys):
+def test_hosted_check_reads_the_real_report(ready, checkout, monkeypatch, capsys):
     """The admin's view prints the same answer: pipeline/hosted.py was written
-    against this signature, and only a call through it holds the two together."""
+    against this signature, and only a call through it holds the two together.
+    A gap the person closes in ⚙ Setup is tagged theirs and passes --strict; one
+    only the admin can close fails it."""
     from pipeline import hosted
     monkeypatch.setenv("CAREER_OPS_PATH", str(ready))
     (ready / "cv.md").unlink()
-    assert hosted.check(tmp_path, strict=True) == 1
-    out = capsys.readouterr().out
-    assert out.strip() == ("add_job: not ready — Your profile isn't on this server yet. "
-                           "Ask whoever runs this server to set it up.")
+    assert hosted.check(checkout, strict=True) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "add_job: not ready — Your profile isn't on this board yet. Finish ⚙ Setup to add "
+        "it. [theirs to fix, in ⚙ Setup]",
+        "setup: ready",
+    ]
+    (checkout / "setup-profile.mjs").unlink()
+    assert hosted.check(checkout, strict=True) == 1
+    assert ("setup: not ready — setup-profile.mjs is missing from the board's checkout — "
+            "pull the checkout again. [yours to fix]"
+            in capsys.readouterr().out.splitlines())

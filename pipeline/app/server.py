@@ -36,6 +36,11 @@ from typing import NamedTuple
 UI_REMOTE_OWNER_ENV = "UI_REMOTE_OWNER"
 _NOT_FROM_DOTENV = (UI_REMOTE_OWNER_ENV,)
 _PRESENT_BEFORE_DOTENV = frozenset(n for n in _NOT_FROM_DOTENV if n in os.environ)
+# Every name the deployment's own environment carried, for the same reason: on
+# an owner board a key whoever runs the server set (millhand-key) stays in
+# charge, and the wizard's Save must not replace it in this process
+# (save_local_config's `kept`), as it never would on the next start.
+_ENV_BEFORE_DOTENV = frozenset(os.environ)
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
@@ -88,7 +93,7 @@ from pipeline.sites import (
 )
 from pipeline.stdio import line_buffer_stdout
 from pipeline.tailoring_guidance import read_guidance
-from pipeline import handoff, recheck, state_sync
+from pipeline import handoff, hosted, recheck, state_sync
 # Push and Refresh run in pipeline/state_sync.py, which owns the scratch dir,
 # the pushed-overrides overlay and the workflow names; their routes here are
 # wrappers. Read its paths through the module, never bound here: a copy bound
@@ -101,7 +106,9 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 # Load .env so JOB_SEARCH_REPO, API keys, BATCH_PROVIDER, etc. are visible to
 # the server. Pipeline scripts call load_dotenv themselves; the server didn't,
 # which meant .env values were silently ignored unless set in the shell.
-# override=False so a shell-level export always wins over .env.
+# override=False so a shell-level export always wins over .env. On an owner
+# board only the AI keys and model choices load (hosted.load_board_dotenv,
+# the rule `hosted check` reads by too): the hosted Setup wizard writes .env.
 #
 # Except for a name .env must never set. UI_REMOTE_OWNER says whose sign-in
 # may change this board (see the LAN section below), so it belongs to the
@@ -119,8 +126,9 @@ def _undo_dotenv(present_before, env=None) -> list[str]:
     return dropped
 
 
-from dotenv import load_dotenv
-load_dotenv(ROOT / ".env", override=False)
+if (_ignored := hosted.load_board_dotenv(ROOT)):
+    print(f"[ui] Owner mode: ignored {', '.join(_ignored)} from .env — on a hosted board "
+          ".env may set only AI keys and model choices.")
 for _name in _undo_dotenv(_PRESENT_BEFORE_DOTENV):
     print(f"[ui] Ignored {_name} from .env: it says whose sign-in may change this "
           "board, so only the deployment's own environment may set it.")
@@ -233,7 +241,9 @@ def _is_loopback_origin(origin: str) -> bool:
 #    password (`_peer_is_local_admin`). A proxy should still forward the real
 #    address (nginx `recommendedProxySettings`, uvicorn `--forwarded-allow-ips
 #    127.0.0.1`) so the rules apply per real client.
-#  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE. Opt-in
+#  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE (Add-Job and
+#    the Setup wizard's Save, its two upload probes and its local settings) and
+#    the reads in _OWNER_READS (the wizard's prefill and probes). Opt-in
 #    (UI_REMOTE_OWNER=<GitHub login>), for a deployment that signs each person
 #    in before the board: its nginx maps the login to a board, swaps in that
 #    board's UI_PASSWORD and sets X-Millhand-Login over anything the client
@@ -244,22 +254,30 @@ def _is_loopback_origin(origin: str) -> bool:
 #    the proxy every peer is loopback and the pair would make anyone who can
 #    sign in the admin.
 # Everything else — reset, template update, skill runs and launches, the folder
-# picker, onboarding, local config and search, cloud and local runs, re-check,
-# the synchronous Add-Job, the work-order build, the MCP registration — is
-# refused BY DEFAULT rather than by enumeration, so a new route stays refused
-# until someone adds it to a set on purpose (tests/test_app_server.py pins both
-# to registered routes). _OWNER_MUTABLE is keyed by (method, path), since one
-# path can carry two methods, and holds exact paths: an owner route is a
-# fixed-path POST with its ids in the body, and polling and downloads are GETs.
+# picker, local search, cloud and local runs, re-check, the synchronous
+# Add-Job, the work-order build, the MCP registration — is refused BY DEFAULT
+# rather than by enumeration, so a new route stays refused until someone adds
+# it to a set on purpose (tests/test_app_server.py pins both to registered
+# routes). _OWNER_MUTABLE is keyed by (method, path), since one path can carry
+# two methods, and holds exact paths: an owner route is a fixed-path POST with
+# its ids in the body, and polling and downloads are GETs. What the owner may
+# not set through a route they may reach is refused in the route
+# (_OWNER_REFUSED_FIELDS), and /api/capabilities says which, so the page hides it.
 # A read is open to every caller who has the password — the board, its
-# reports, the status polls, the page itself — except those in
+# reports, the status polls, the page itself (_OPEN_READS) — except those in
 # _LOCAL_ONLY_READS, which answer for a control only the person at this machine
 # is shown: the per-role hand-off prompt (it names paths on this server's
-# disk), the Setup wizard's prefill (the candidate's name, email and location)
-# and its two probes, and the template check (those last three run `gh` on the
-# server's credentials). Hiding the control hid nothing a URL could not fetch,
-# so they are judged by caller too, by route template, since one carries a path
-# parameter. Those are enumerated, because a read is open by default.
+# disk), the local search-config editor's seed (the person's location and
+# target roles; it sits inside the Run local panel), the Setup wizard's prefill
+# (the candidate's name, email and location) and its two probes, and the
+# template check (those last three run `gh` on the server's credentials). Of
+# those, _OWNER_READS are the owner's too: the wizard is theirs, and so is what
+# it prefills. The search editor stays the machine's, as Run local does.
+# Hiding the control hid nothing a URL could not fetch, so they are judged by
+# caller too, by route template, since one carries a path parameter. Every GET route is in exactly one of
+# _OPEN_READS and _LOCAL_ONLY_READS (a test holds it), so a new read is
+# classified on purpose: one that returns a person's résumé or answers belongs
+# in the second.
 # Basic auth over plain HTTP is for a trusted home network: stop the server
 # before joining another one. Outside UI_LAN the guard is byte-for-byte the
 # loopback-only one above. Every name here is read from os.environ at request
@@ -277,14 +295,42 @@ DEPLOYMENT_ENV_VARS = (UI_TRUST_LOOPBACK_PEER_ENV, UI_REMOTE_OWNER_ENV)
 # Set by the signing-in proxy, over whatever the client sent.
 OWNER_LOGIN_HEADER = "X-Millhand-Login"
 _LAN_MUTABLE = frozenset({"/api/status", "/api/push-status", "/api/refresh"})
-_OWNER_MUTABLE = frozenset({("POST", "/api/jobs/add-async")})
+_OWNER_MUTABLE = frozenset({
+    ("POST", "/api/jobs/add-async"),
+    ("POST", "/api/onboard"),
+    ("POST", "/api/onboard/parse-resume"),
+    ("POST", "/api/onboard/extract-text"),
+    ("POST", "/api/onboard/local-config"),
+})
 # Route templates, as the router matches them (_route_template).
 _LOCAL_ONLY_READS = frozenset({
     "/api/handoff/role-prompt/{num}",
+    "/api/local-search",
     "/api/onboard/status",
     "/api/onboard/load-config",
     "/api/onboard/providers",
     "/api/template/status",
+})
+# The local-only reads the remote owner may make too: the Setup wizard's.
+_OWNER_READS = frozenset({
+    "/api/onboard/status",
+    "/api/onboard/load-config",
+    "/api/onboard/providers",
+})
+# Every other GET route: open to whoever has the password.
+_OPEN_READS = frozenset({
+    "/api/jobs",
+    "/api/reports/{report_num}",
+    "/api/health",
+    "/api/run-local/status",
+    "/api/recheck-liveness/status",
+    "/api/capabilities",
+    "/api/skills/output/{filename}",
+    "/onboard",
+    "/api/jobs/add-status/{job_id}",
+    "/api/handoff/build-status/{job_id}",
+    # FastAPI's own API description and its two viewers: the route list, no data.
+    "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc",
 })
 # The methods the peer rule judges only for _LOCAL_ONLY_READS: the router hands
 # them only to read routes and the static files (tests/test_app_server.py holds
@@ -517,7 +563,8 @@ def _caller_may(request, method: str, path: str) -> bool:
     if not _lan_enabled():
         return True
     if method in _SAFE_METHODS:
-        return path not in _LOCAL_ONLY_READS or _peer_is_local_admin(request)
+        return (path not in _LOCAL_ONLY_READS or _peer_is_local_admin(request)
+                or (path in _OWNER_READS and _is_remote_owner(request)))
     if path in _LAN_MUTABLE or _peer_is_local_admin(request):
         return True
     return (method, path) in _OWNER_MUTABLE and _is_remote_owner(request)
@@ -535,16 +582,20 @@ def _caller_kind(request) -> str:
     return "lan"
 
 
-def _peer_refusal(method: str, path: str) -> str:
-    """The 403 detail for a request the peer rule refused. Under owner mode it
-    is one plain sentence, because the reader is then a signed-in person, and
-    nothing about loopback or the port is true there: owner mode refuses to
+def _peer_refusal(method: str, path: str, template: str | None = None) -> str:
+    """The 403 detail for a request the peer rule refused: `path` as sent,
+    `template` the route it matched (a read is judged by it). Under owner mode
+    it is one plain sentence, because the reader is then a signed-in person,
+    and nothing about loopback or the port is true there: owner mode refuses to
     start beside loopback trust, so no peer is the admin and the port refuses
-    exactly as the proxy does. Otherwise the reader is whoever started the
+    exactly as the proxy does. A request the owner could have made says so,
+    for a read as for a change. Otherwise the reader is whoever started the
     server, and the LAN half is built from _LAN_MUTABLE, so it cannot
     contradict the set."""
+    template = template or path
     if _remote_owner():
-        if (method, path) in _OWNER_MUTABLE:
+        if ((method, template) in _OWNER_MUTABLE
+                or (method in _SAFE_METHODS and template in _OWNER_READS)):
             return ("Only this board's owner can do that, and this sign-in isn't "
                     "theirs. If it should be, ask whoever runs this server.")
         return "That isn't available on the hosted board."
@@ -604,9 +655,10 @@ async def _same_origin_guard(request, call_next):
         )
     method, path = request.method, _route_path(request.scope)
     if method in _SAFE_METHODS:
-        if not _caller_may(request, method, _route_template(request.scope) or path):
+        template = _route_template(request.scope) or path
+        if not _caller_may(request, method, template):
             return JSONResponse(status_code=403,
-                                content={"detail": _peer_refusal(method, path)})
+                                content={"detail": _peer_refusal(method, path, template)})
         return await call_next(request)
     why = _lan_origin_refusal(request.headers.get("origin"), request.headers.get("host", ""))
     if why:
@@ -675,7 +727,8 @@ if _lan_enabled():
     if _remote_owner():
         print(f"[ui] Owner mode: a request signed in as {_remote_owner()} "
               f"({OWNER_LOGIN_HEADER}) may also make "
-              f"{', '.join(f'{m} {p}' for m, p in sorted(_OWNER_MUTABLE))}.")
+              f"{', '.join(f'{m} {p}' for m, p in sorted(_OWNER_MUTABLE))}, and read "
+              f"{', '.join(sorted(_OWNER_READS))}.")
 
 
 @app.get("/api/jobs")
@@ -839,15 +892,17 @@ def get_report(report_num: str) -> HTMLResponse:
 
 
 @app.get("/api/health")
-def health() -> dict:
+def health(request: Request) -> dict:
     """Basic readiness probe — confirms where the UI reads data from (always the
-    local install now) and whether the tracker exists yet."""
+    local install now) and whether the tracker exists yet. Where is a path on
+    this server's disk, so only the person at the machine is told it: a LAN
+    viewer or a hosted board's owner gets the rest (no page reads the path)."""
     apps_md = _career_ops() / "data" / "applications.md"
-    return {
-        "status": "ok",
-        "career_ops": str(_career_ops()),
-        "applications_md_exists": apps_md.exists(),
-    }
+    body = {"status": "ok"}
+    if _caller_kind(request) in ("local", "admin"):
+        body["career_ops"] = str(_career_ops())
+    body["applications_md_exists"] = apps_md.exists()
+    return body
 
 
 @app.post("/api/refresh")
@@ -1278,11 +1333,33 @@ _CONTROL_ROUTES = {
 }
 
 
+# The settings a remote owner may not change through a route they may reach
+# (POST /api/onboard/local-config): each LocalConfigRequest field, the id of
+# the wizard control that sets it (static/onboard.html, held by a test), and
+# what it is in a sentence. Each says where this server, not the person, runs
+# or writes something — the agent CLI it would launch, a folder on its disk,
+# what that agent does at Submit — so it is the admin's; save_local_config
+# refuses a non-empty one with 400, and `mode.refused_fields` hands the page
+# the controls to hide. Ollama is refused the same way (_OWNER_REFUSED_PROVIDERS):
+# it runs on this server's own machine, at an address only .env could name.
+_OWNER_REFUSED_FIELDS = {
+    "batch_cli": ("local-cli-select", "the agent CLI"),
+    "handoff_out_dir": ("local-handoff-dir", "the browser-agent handoff folder"),
+    "handoff_submit_policy": ("local-submit-policy", "what the agent does at Submit"),
+}
+_OWNER_REFUSED_PROVIDERS = frozenset({"ollama"})
+
+
 def _mode(request) -> dict:
-    """Who is asking (`_caller_kind`) and the controls they cannot use."""
-    return {"kind": _caller_kind(request),
+    """Who is asking (`_caller_kind`), the controls they cannot use, and —
+    for the owner — the settings fields they cannot set, each with its
+    control's id on the wizard page."""
+    kind = _caller_kind(request)
+    return {"kind": kind,
             "hide": [cid for cid, (method, path) in _CONTROL_ROUTES.items()
-                     if not _caller_may(request, method, path)]}
+                     if not _caller_may(request, method, path)],
+            "refused_fields": ({f: cid for f, (cid, _) in _OWNER_REFUSED_FIELDS.items()}
+                               if kind == "owner" else {})}
 
 
 @app.get("/api/capabilities")
@@ -1310,9 +1387,11 @@ def capabilities(request: Request) -> JSONResponse:
         "mode": mode,
         # What this server can do right now, per feature, and who can fix what
         # it cannot — the same answer Add-Job's pre-flight refuses with. A
-        # remote owner gets the hosted view: every gap is the admin's, and the
-        # merge must be able to run.
-        "features": features.report(_career_ops_local(), hosted=mode["kind"] == "owner"),
+        # remote owner gets the hosted view: their profile and AI key are theirs
+        # to add in ⚙ Setup, every other gap is the admin's, and the merge must
+        # be able to run.
+        "features": features.report(_career_ops_local(), hosted=mode["kind"] == "owner",
+                                    root=ROOT),
     })
 
 
@@ -1446,45 +1525,98 @@ def onboard_page() -> FileResponse:
     return FileResponse(str(page), headers={"Cache-Control": "no-cache"})
 
 
+# What a hosted owner is told when the board cannot reach their copy at all
+# and gh's answer is not a token problem (gh.access_problem says those).
+_OWNER_GITHUB_UNREACHABLE = ("This board can't reach your GitHub copy right now — try again, "
+                             "and if it keeps happening, ask whoever runs this server.")
+# And when there is no gh to run (features.github_gap says the same before).
+_OWNER_NO_GH = ("This board can't reach GitHub yet (its GitHub CLI isn't installed). "
+                "Ask whoever runs this server.")
+
+
+def _gh_problem(exc: Exception, owner: bool, *,
+                about: str | None = "secrets and variables") -> str:
+    """What a gh failure is said as: a token problem in its own words
+    (gh.access_problem, `about` the secrets or variables the call was on),
+    else gh's text for a local user, who can act on it — the install advice
+    when there is no gh (GhNotFound) — and one sentence for a hosted owner,
+    who cannot. A permission refused on anything but the secrets and
+    variables (`about=None`) is not the permission access_problem names, so
+    it is not said as one."""
+    if isinstance(exc, gh.GhNotFound):
+        return _OWNER_NO_GH if owner else str(exc)
+    problem = (gh.access_problem(exc, hosted=owner, about=about)
+               if about or not gh.denied(exc) else None)
+    return problem or (_OWNER_GITHUB_UNREACHABLE if owner else str(exc))
+
+
 @app.get("/api/onboard/status")
-def onboard_status() -> JSONResponse:
+def onboard_status(request: Request) -> JSONResponse:
     """Report the target repo, its visibility, and which required secrets are
-    already set — so the UI can show 'needs setup' vs 'already configured'."""
+    already set — so the UI can show 'needs setup' vs 'already configured'.
+
+    Three reads, each in its own try, because a token can be allowed one and
+    not the next (a board token from before the wizard opened to its owner
+    has no Secrets or Variables permission): the repo and its visibility,
+    without which there is no answer (502); the secret names, whose failure
+    is `secrets_readable: false` with the readiness fields null; and the
+    variables (`variables_readable`). `token_problem` is the sentence for the
+    first that failed, so the page can say it and still use what was read."""
+    owner = _caller_kind(request) == "owner"
     try:
         repo = gh.current_repo()
         visibility = gh.repo_visibility()
-        present = set(gh.list_secret_names())
     except gh.GhError as e:
-        raise HTTPException(status_code=502, detail=str(e))
-    required_present = [s for s in onboard.REQUIRED_SECRETS if s in present]
-    has_provider = any(v in present for v in onboard.PROVIDER_SECRETS.values())
-    ready = len(required_present) == len(onboard.REQUIRED_SECRETS) and has_provider
+        raise HTTPException(status_code=502, detail=_gh_problem(e, owner, about=None))
+    token_problem = None
+    try:
+        present: set | None = set(gh.list_secret_names())
+    except gh.GhError as e:
+        print(f"[onboard] could not list repository secrets: {e}")
+        present, token_problem = None, _gh_problem(e, owner, about="secrets")
     # Repository VARIABLES are readable (unlike secrets), so edit mode can
     # prefill the digest thresholds, the free-tier flag and the weekly-update
     # box with what the cloud actually runs on. Optional: a copy whose gh can
     # list secrets but not variables still gets a status, with none.
     try:
-        variables = gh.list_variables()
+        variables, variables_readable = gh.list_variables(), True
     except gh.GhError as e:
         print(f"[onboard] could not list repository variables (ignored): {e}")
-        variables = {}
+        variables, variables_readable = {}, False
+        token_problem = token_problem or _gh_problem(e, owner, about="variables")
+    readable = present is not None
+    names = present or set()
+    has_provider = any(v in names for v in onboard.PROVIDER_SECRETS.values())
+    required_present = [s for s in onboard.REQUIRED_SECRETS if s in names]
     return JSONResponse({
         "repo": repo,
         "visibility": visibility,
-        "secrets_present": sorted(present),
+        "secrets_readable": readable,
+        "variables_readable": variables_readable,
+        "token_problem": token_problem,
+        "secrets_present": sorted(names),
         # The digest's delivery channels, by the secrets the sender reads:
         # Discord needs the webhook; email needs an address AND a host (the
         # port, user and password have defaults or are optional).
-        "has_digest_discord": onboard.DIGEST_DISCORD_SECRET in present,
-        "has_digest_email": all(n in present for n in onboard.DIGEST_EMAIL_REQUIRED),
+        "has_digest_discord": onboard.DIGEST_DISCORD_SECRET in names if readable else None,
+        "has_digest_email": (all(n in names for n in onboard.DIGEST_EMAIL_REQUIRED)
+                             if readable else None),
         "variables": variables,
         # Whether an LLM key is already on the repo, which is what makes the
         # wizard's API-key field optional. Edit mode used to imply it — you only
         # got there by having submitted a key — but edit mode is now entered by
         # any configured copy, including one set up from the CLI that has never
-        # written a secret. Reported rather than inferred (#145).
-        "has_provider": has_provider,
-        "ready": ready,
+        # written a secret. Reported rather than inferred (#145). Null when the
+        # secrets could not be read: unknown, not "no".
+        "has_provider": has_provider if readable else None,
+        "ready": (len(required_present) == len(onboard.REQUIRED_SECRETS) and has_provider
+                  if readable else None),
+        # What a Save from here would replace in the copy's cloud setup with
+        # what the wizard generates from the form alone (the Save refuses it
+        # until told to, onboard.cloud_setup_at_risk), said before the person
+        # fills eight steps. The résumé counts as absent until one is on file,
+        # though an upload in the Save would supply it.
+        "cloud_setup_not_here": (onboard.cloud_setup_at_risk(ROOT, names) if readable else []),
     })
 
 
@@ -1546,32 +1678,79 @@ def onboard_load_config() -> JSONResponse:
         "search_detail_at_risk": (
             onboard.search_detail_at_risk(ROOT / "config" / "search.yml") if configured else []
         ),
+        # The largest file the wizard's two uploads take, so the page can say
+        # so before sending one (a proxy's own refusal of a larger body is an
+        # HTML page, never this sentence).
+        "upload_max_bytes": {"resume": onboard.RESUME_UPLOAD_MAX_BYTES,
+                             "guidance": onboard.GUIDANCE_IMPORT_MAX_BYTES},
     })
 
 
+def _too_big(limit: int, what: str) -> HTTPException:
+    return HTTPException(status_code=413,
+                         detail=f"That file is over {limit // (1024 * 1024)} MB — {what}.")
+
+
+async def _read_capped_body(request: Request, limit: int, too_big: HTTPException) -> bytes:
+    """The request's body, refused with `too_big` as soon as it passes `limit`
+    bytes — by its declared length before a byte is read, else as it arrives —
+    so an oversized upload is never held whole. The body is the file itself,
+    not a multipart form: a form part is spooled to disk whole before the
+    route runs, where a raw body can be refused at the cap."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        raise too_big
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise too_big
+    return bytes(body)
+
+
 @app.post("/api/onboard/parse-resume")
-async def onboard_parse_resume(resume: UploadFile = File(...)) -> JSONResponse:
+async def onboard_parse_resume(request: Request, filename: str = "") -> JSONResponse:
     """Extract contact details from an uploaded resume (Markdown / PDF / DOCX / ODT) to
     autofill the onboarding 'About' step. Pure local parse — no gh calls,
-    nothing written."""
-    data = await resume.read()
+    nothing written. The body is the file itself and `filename` names its
+    format, as for extract-text, capped at onboard.RESUME_UPLOAD_MAX_BYTES."""
+    from pipeline.resume_text import IMPORT_SUFFIXES
+
+    suffix = Path(filename).suffix.lower()
+    if suffix not in IMPORT_SUFFIXES:       # before a byte of the body is read
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file format {suffix or '(none)'!r}. "
+                   f"Use one of: {', '.join(IMPORT_SUFFIXES)}.")
+    data = await _read_capped_body(
+        request, onboard.RESUME_UPLOAD_MAX_BYTES,
+        _too_big(onboard.RESUME_UPLOAD_MAX_BYTES, "upload a smaller résumé"))
     if not data:
         raise HTTPException(status_code=400, detail="resume file is empty")
-    text = _extract_or_400(onboard.extract_resume_text, data, resume.filename or "",
-                           what="resume")
+    # Off the event loop: a long PDF is seconds of pdfplumber, and the UI is one
+    # worker, so every other request would wait for it.
+    text = await run_in_threadpool(_extract_or_400, onboard.extract_resume_text, data,
+                                   filename, what="that résumé")
     return JSONResponse(onboard.parse_resume_info(text))
 
 
 def _extract_or_400(extract, *args, what: str):
     """`extract(*args)`, its failures as the 400 the wizard shows. A ValueError
     (an unsupported format, text that is not UTF-8) already says what to do;
-    anything else is one of the per-format libraries' own errors."""
+    anything else is one of the per-format libraries' own errors, which can
+    name the temp file the upload was opened from on this server's disk, and
+    say nothing a person can act on: it goes to the log, and they are told
+    the likely causes (`what` is "that résumé" or the file's own name)."""
     try:
         return extract(*args)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"could not read {what}: {e}")
+        print(f"[onboard] could not read {what}: {type(e).__name__}: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=(f"Couldn't read {what} — it may be damaged or password-protected. Save it "
+                    "again as a PDF or DOCX and try that.")) from None
 
 
 def _no_text_found(what: str) -> HTTPException:
@@ -1589,10 +1768,9 @@ async def onboard_extract_text(request: Request, filename: str = "") -> JSONResp
     is removed before it returns.
 
     The body is the file itself and `filename` names its format, rather than a
-    multipart form: a form part is spooled to disk whole before this function
-    runs, where a raw body can be refused at the byte cap as it arrives. Like
-    every onboard route it is behind the cross-origin guard, and refused for a
-    LAN peer by default (`_LAN_MUTABLE` does not name it)."""
+    multipart form (_read_capped_body says why). Like every onboard route it is
+    behind the cross-origin guard, and refused for a LAN peer by default
+    (`_LAN_MUTABLE` does not name it); a hosted board's owner may use it."""
     from pipeline.resume_text import SUPPORTED_SUFFIXES
 
     suffix = Path(filename).suffix.lower()
@@ -1601,25 +1779,16 @@ async def onboard_extract_text(request: Request, filename: str = "") -> JSONResp
             status_code=400,
             detail=f"Unsupported file format {suffix or '(none)'!r}. "
                    f"Use one of: {', '.join(SUPPORTED_SUFFIXES)}.")
-    limit = onboard.GUIDANCE_IMPORT_MAX_BYTES
-    too_big = HTTPException(
-        status_code=413,
-        detail=f"That file is over {limit // (1024 * 1024)} MB — import a smaller "
-               "document, or paste the guidance in.")
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > limit:
-        raise too_big
-    body = bytearray()
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > limit:
-            raise too_big
+    body = await _read_capped_body(
+        request, onboard.GUIDANCE_IMPORT_MAX_BYTES,
+        _too_big(onboard.GUIDANCE_IMPORT_MAX_BYTES,
+                 "import a smaller document, or paste the guidance in"))
     if not body:
         raise HTTPException(status_code=400, detail="That file is empty.")
     # Off the event loop: a long PDF is seconds of pdfplumber, and the UI is one
     # worker, so every other request would wait for it.
     result = await run_in_threadpool(_extract_or_400, onboard.import_guidance_text,
-                                     bytes(body), filename, what=filename)
+                                     body, filename, what=filename)
     if not result["text"]:
         raise _no_text_found("that file")
     return JSONResponse(result)
@@ -1632,30 +1801,74 @@ _KNOWN_PROVIDERS = set(onboard.PROVIDER_SECRETS) | {"ollama"}
 
 
 @app.get("/api/onboard/providers")
-def get_providers() -> JSONResponse:
+def get_providers(request: Request) -> JSONResponse:
     """Return detected local LLM providers (API keys present in env) and
     installed CLI tools so the setup wizard can show what's available for
-    local Add Job evaluations."""
+    local Add Job evaluations.
+
+    A remote owner gets only what is about them: which providers the board has
+    a key for (booleans, never a value, and which of those keys is the one
+    whoever runs the server set, `admin_key`), the models and the free-tier
+    numbers. Nothing about the server itself — its agent CLIs, its paths, the
+    submit policies its agent follows, a local Ollama — which the owner can
+    neither use nor change (_OWNER_REFUSED_FIELDS); those keys are absent."""
+    owner = _caller_kind(request) == "owner"
     api_providers = []
     for name, key_var in onboard.PROVIDER_SECRETS.items():
-        api_providers.append({
+        entry = {
             "name": name,
             "configured": bool(os.environ.get(key_var, "").strip()),
             "key_var": key_var,
             "default_model": PROVIDER_DEFAULTS.get(name, ""),
-        })
+        }
+        if owner:
+            # Whether the board's key is the one its deployment set, which a
+            # key typed here does not replace on the board (save_local_config).
+            entry["admin_key"] = key_var in _ENV_BEFORE_DOTENV
+        api_providers.append(entry)
+    current = {
+        "batch_provider": os.environ.get("BATCH_PROVIDER", ""),
+        "batch_model": os.environ.get("BATCH_MODEL", ""),
+        "gemini_free_tier": gemini_limits.conforming_enabled(),
+        # The effective limits (baked table + this user's overrides), so the
+        # wizard's hint quotes real numbers instead of a fourth hand-copy of
+        # them, and can prefill the fields for the model already configured.
+        "gemini_limits": gemini_limits.effective_limits(),
+        "gemini_limits_user": gemini_limits.user_limits(),
+        # Tailoring model/provider (blank = inherit the eval model/provider).
+        "tailor_provider": os.environ.get("TAILOR_PROVIDER", ""),
+        "tailor_model": os.environ.get("TAILOR_MODEL", ""),
+    }
+    payload = {
+        "api_providers": api_providers,
+        # What a blank BATCH_MODEL resolves to on Gemini's free tier — computed
+        # from the limits table (never a baked string), the same call
+        # onboard_submit writes to the cloud when the model is left blank.
+        "free_tier_recommendation": gemini_limits.batch_recommendation() or "",
+        "current": current,
+        "provider_defaults": {k: v for k, v in PROVIDER_DEFAULTS.items()
+                              if not (owner and k in _OWNER_REFUSED_PROVIDERS)},
+    }
+    if owner:
+        return JSONResponse(payload)
     api_providers.append({
         "name": "ollama",
         "configured": bool(os.environ.get("OLLAMA_BASE_URL", "").strip()),
         "key_var": "OLLAMA_BASE_URL",
         "default_model": PROVIDER_DEFAULTS.get("ollama", "qwen2.5:32b"),
     })
+    current.update({
+        "batch_cli": agent_cli.resolve_cli().id,
+        "handoff_submit_policy": handoff.submit_policy(),
+        "gemini_limits_path": str(gemini_limits.override_path()),
+        "handoff_out_dir": os.environ.get("HANDOFF_OUT_DIR", ""),
+    })
     # The registry's view of every agent CLI. `name`/`available` are the
     # fields onboard.js read first; the rest let the wizard render the tier
     # (free/paid), the tier note verbatim, the install line, which one is the
     # default and the "apply only" note on a CLI --batch can't run, without a
     # second copy of any of it in the markup.
-    cli_tools = [
+    payload["cli_tools"] = [
         {
             "name": c.id, "available": agent_cli.cli_available(c),
             "id": c.id, "label": c.label, "tier": c.tier, "tier_note": c.tier_note,
@@ -1665,38 +1878,13 @@ def get_providers() -> JSONResponse:
         }
         for c in agent_cli.AGENT_CLIS.values()
     ]
-    return JSONResponse({
-        "api_providers": api_providers,
-        "cli_tools": cli_tools,
-        # The submit policies in display order with their glosses, so the
-        # wizard's select restates handoff.SUBMIT_POLICIES rather than a copy.
-        "submit_policies": [
-            {"id": pid, "gloss": gloss, "default": pid == handoff.DEFAULT_SUBMIT_POLICY}
-            for pid, gloss in handoff.SUBMIT_POLICIES.items()
-        ],
-        # What a blank BATCH_MODEL resolves to on Gemini's free tier — computed
-        # from the limits table (never a baked string), the same call
-        # onboard_submit writes to the cloud when the model is left blank.
-        "free_tier_recommendation": gemini_limits.batch_recommendation() or "",
-        "current": {
-            "batch_provider": os.environ.get("BATCH_PROVIDER", ""),
-            "batch_model": os.environ.get("BATCH_MODEL", ""),
-            "batch_cli": agent_cli.resolve_cli().id,
-            "handoff_submit_policy": handoff.submit_policy(),
-            "gemini_free_tier": gemini_limits.conforming_enabled(),
-            # The effective limits (baked table + this user's overrides), so the
-            # wizard's hint quotes real numbers instead of a fourth hand-copy of
-            # them, and can prefill the fields for the model already configured.
-            "gemini_limits": gemini_limits.effective_limits(),
-            "gemini_limits_user": gemini_limits.user_limits(),
-            "gemini_limits_path": str(gemini_limits.override_path()),
-            # Tailoring model/provider (blank = inherit the eval model/provider).
-            "tailor_provider": os.environ.get("TAILOR_PROVIDER", ""),
-            "tailor_model": os.environ.get("TAILOR_MODEL", ""),
-            "handoff_out_dir": os.environ.get("HANDOFF_OUT_DIR", ""),
-        },
-        "provider_defaults": dict(PROVIDER_DEFAULTS),
-    })
+    # The submit policies in display order with their glosses, so the
+    # wizard's select restates handoff.SUBMIT_POLICIES rather than a copy.
+    payload["submit_policies"] = [
+        {"id": pid, "gloss": gloss, "default": pid == handoff.DEFAULT_SUBMIT_POLICY}
+        for pid, gloss in handoff.SUBMIT_POLICIES.items()
+    ]
+    return JSONResponse(payload)
 
 
 class LocalConfigRequest(BaseModel):
@@ -1756,10 +1944,86 @@ def _validate_provider(name: str, label: str) -> str:
     return norm
 
 
+# Provider names as a person reads them, for the sentences below; any other is
+# its id capitalised.
+_PROVIDER_LABELS = {"openai": "OpenAI", "deepinfra": "DeepInfra",
+                    "openrouter": "OpenRouter", "deepseek": "DeepSeek"}
+# What each setting the owner may set is, for the sentence naming the ones the
+# deployment's own environment already sets (save_local_config's `kept`).
+_SETTING_WORDS = {
+    "BATCH_PROVIDER": "AI provider", "BATCH_MODEL": "model",
+    "GEMINI_FREE_TIER": "free-tier setting",
+    "TAILOR_PROVIDER": "tailoring provider", "TAILOR_MODEL": "tailoring model",
+}
+
+
+def _provider_label(provider: str) -> str:
+    return _PROVIDER_LABELS.get(provider, provider.capitalize())
+
+
+def _owner_config_refusal(req: LocalConfigRequest, provider: str,
+                          tailor_provider: str | None) -> str | None:
+    """Why a remote owner's settings are refused, or None. A refused field is
+    refused only when it carries something: the Provider step's post sends
+    `batch_cli: ""`."""
+    asked = [words for field, (_, words) in _OWNER_REFUSED_FIELDS.items()
+             if (getattr(req, field) or "").strip()]
+    if asked:
+        what = (asked[0] if len(asked) == 1
+                else f"{', '.join(asked[:-1])} and {asked[-1]}")
+        # Upper-case the first letter alone: str.capitalize() lowercases the
+        # rest, which turned "the agent CLI" into "the agent cli".
+        return (f"{what[:1].upper()}{what[1:]} can't be changed from the hosted board — "
+                f"whoever runs this server sets {'it' if len(asked) == 1 else 'them'}. "
+                "Nothing was saved.")
+    if provider in _OWNER_REFUSED_PROVIDERS or tailor_provider in _OWNER_REFUSED_PROVIDERS:
+        return ("Ollama runs on this server's own machine, so it can't be chosen from the "
+                "hosted board. Pick another provider. Nothing was saved.")
+    return None
+
+
+def _kept_sentence(kept: list[str]) -> str:
+    """What the owner is told when the deployment's environment already sets a
+    name they asked to set: the board keeps that value, and theirs waits in
+    .env, taking over only if the server's is ever removed."""
+    keys = {v: k for k, v in onboard.PROVIDER_SECRETS.items()}
+    out = []
+    for name in kept:
+        if name in keys:
+            label = _provider_label(keys[name])
+            out.append(f"This board keeps using the {label} key whoever runs this server "
+                       f"set; yours is saved for your copy's daily cloud run when you finish "
+                       "Setup.")
+    settings = [_SETTING_WORDS.get(n, n) for n in kept if n not in keys]
+    if settings:
+        out.append(f"This board keeps the {', '.join(settings)} whoever runs this server set.")
+    return " ".join(out)
+
+
+def _skipped_sentence(provider: str) -> str:
+    label = _provider_label(provider)
+    return (f"This board has no {label} key, so its AI provider wasn't changed. Type your "
+            f"{label} key on this step to use {label} on the board too.")
+
+
 @app.post("/api/onboard/local-config")
-def save_local_config(req: LocalConfigRequest) -> JSONResponse:
+def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse:
     """Write BATCH_PROVIDER, BATCH_MODEL, BATCH_CLI (and optionally the
-    provider API key) to the local .env and update os.environ immediately."""
+    provider API key) to the local .env and update os.environ immediately.
+
+    A hosted board's owner may set the keys and model choices and nothing
+    else (_OWNER_REFUSED_FIELDS, Ollama), and three more rules hold for
+    them. A name the deployment's own environment set (the admin's
+    millhand-key) is written to .env but not into this process — the board
+    keeps the admin's value, as it would on the next start, and theirs takes
+    over only if the admin removes it — and is listed in `kept`. The provider
+    choice (BATCH_PROVIDER/BATCH_MODEL, and the tailoring pair) is written only
+    when the board will have a key for it after this save, else listed in
+    `skipped`: the Provider step posts the cloud's provider on the way past,
+    and a working admin-keyed board must not be pointed at one it has no key
+    for. And a blank Gemini model is the free tier's recommendation, as the
+    cloud's is (onboard_submit), not the provider default's 20 requests a day.
+    `warning` says each in a sentence."""
     from dotenv import set_key, unset_key
 
     # Before any validation, so no message ever repeats the value. set_key with
@@ -1778,15 +2042,18 @@ def save_local_config(req: LocalConfigRequest) -> JSONResponse:
                         "it again as one line."),
             )
 
+    owner = _caller_kind(request) == "owner"
     provider = _validate_provider(req.batch_provider, "provider")
+    tailor_provider = (None if req.tailor_provider is None
+                       else _validate_provider(req.tailor_provider, "tailoring provider"))
+    if owner and (why := _owner_config_refusal(req, provider, tailor_provider)):
+        raise HTTPException(status_code=400, detail=why)
     cli = req.batch_cli.strip()
     if cli and cli not in _KNOWN_CLIS:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown CLI {cli!r}. Valid: {', '.join(_KNOWN_CLIS)}",
         )
-    tailor_provider = (None if req.tailor_provider is None
-                       else _validate_provider(req.tailor_provider, "tailoring provider"))
     submit_policy = (None if req.handoff_submit_policy is None
                      else req.handoff_submit_policy.strip())
     if submit_policy:
@@ -1824,24 +2091,43 @@ def save_local_config(req: LocalConfigRequest) -> JSONResponse:
         env_path.write_text("", encoding="utf-8")
 
     updated: list[str] = []
+    kept: list[str] = []
+    skipped: list[str] = []
 
     def _set(key: str, value: str) -> None:
         if value:
             set_key(str(env_path), key, value, quote_mode="never")
-            os.environ[key] = value
         else:
             unset_key(str(env_path), key)
-            os.environ.pop(key, None)
         updated.append(key)
+        if owner and key in _ENV_BEFORE_DOTENV:
+            kept.append(key)            # the deployment's value stays in effect
+        elif value:
+            os.environ[key] = value
+        else:
+            os.environ.pop(key, None)
 
-    _set("BATCH_PROVIDER", provider)
-    _set("BATCH_MODEL", req.batch_model.strip())
-    if cli:
-        _set("BATCH_CLI", cli)
-    # Write the provider's API key to .env so the server detects it immediately.
+    def _has_key(name: str) -> bool:
+        key = onboard.PROVIDER_SECRETS.get(name)
+        return key is None or bool(os.environ.get(key, "").strip())
+
+    # The provider's API key first, so the choice below is judged against a
+    # board that has it.
     api_key = req.api_key.strip()
     if api_key and provider and provider in onboard.PROVIDER_SECRETS:
         _set(onboard.PROVIDER_SECRETS[provider], api_key)
+    model = req.batch_model.strip()
+    if owner and provider == "gemini" and not model:
+        # The cloud's rule (onboard_submit): a blank model on Gemini is the free
+        # tier's best row, never the provider default's ~20 requests a day.
+        model = gemini_limits.batch_recommendation() or ""
+    if owner and provider and not _has_key(provider):
+        skipped += ["BATCH_PROVIDER", "BATCH_MODEL"]
+    else:
+        _set("BATCH_PROVIDER", provider)
+        _set("BATCH_MODEL", model)
+    if cli:
+        _set("BATCH_CLI", cli)
     # Opt into Gemini free-tier conforming (RPM + TPM pacing, RPD capping).
     # None = the request did not mention it; leave the key alone.
     if req.gemini_free_tier is not None:
@@ -1867,13 +2153,29 @@ def save_local_config(req: LocalConfigRequest) -> JSONResponse:
     # evaluate on Gemini, tailor on Anthropic) can authenticate. An ABSENT field
     # (None) is left alone — see LocalConfigRequest for why the two posting
     # screens need that distinction.
-    if tailor_provider is not None:
-        _set("TAILOR_PROVIDER", tailor_provider)
-    if req.tailor_model is not None:
-        _set("TAILOR_MODEL", req.tailor_model.strip())
     tailor_key = req.tailor_api_key.strip()
     if tailor_key and tailor_provider and tailor_provider in onboard.PROVIDER_SECRETS:
         _set(onboard.PROVIDER_SECRETS[tailor_provider], tailor_key)
+    if owner and tailor_provider and not _has_key(tailor_provider):
+        skipped += ["TAILOR_PROVIDER", "TAILOR_MODEL"]
+    else:
+        if tailor_provider is not None:
+            _set("TAILOR_PROVIDER", tailor_provider)
+        if req.tailor_model is not None:
+            _set("TAILOR_MODEL", req.tailor_model.strip())
+
+    sentences = []
+    if kept:
+        sentences.append(_kept_sentence(kept))
+    if "BATCH_PROVIDER" in skipped:
+        sentences.append(_skipped_sentence(provider))
+    if "TAILOR_PROVIDER" in skipped and tailor_provider != provider:
+        sentences.append(_skipped_sentence(tailor_provider))
+    if owner:
+        # Nothing below is the owner's (_OWNER_REFUSED_FIELDS refused each
+        # non-empty one above, and an empty one changes nothing on a board).
+        return JSONResponse({"ok": True, "updated": updated, "kept": kept,
+                             "skipped": skipped, "warning": " ".join(sentences)})
 
     # Where the browser-agent work-orders land. Setting it creates + seeds the dir
     # (the agent README); blank clears it so run() falls back to output/handoff;
@@ -1895,7 +2197,8 @@ def save_local_config(req: LocalConfigRequest) -> JSONResponse:
             # 500 — just report that the folder couldn't be prepared.
             seed_warning = f"saved, but couldn't create/seed {handoff_dir}: {e}"
 
-    return JSONResponse({"ok": True, "updated": updated, "warning": seed_warning})
+    return JSONResponse({"ok": True, "updated": updated, "kept": kept, "skipped": skipped,
+                         "warning": seed_warning})
 
 
 @app.post("/api/onboard/pick-folder")
@@ -1946,19 +2249,29 @@ def agent_cli_register(req: AgentCliRegisterRequest) -> JSONResponse:
 
 
 def _maybe_generate_article_digest(payload: dict, resume_text: str,
-                                   provider: str, api_key: str) -> None:
+                                   provider: str, api_key: str, *, owner: bool = False) -> None:
     """Best-effort: draft career-ops/article-digest.md (the proof-points corpus
     career-ops inlines into every evaluation) from the résumé + the candidate's
     GitHub repo READMEs, using the provider + key just entered. Skips silently
     when there's no key or a non-empty digest already exists; never raises — a
-    failed digest must not fail onboarding."""
+    failed digest must not fail onboarding. A call made prints the spend line."""
     if not (provider and api_key):
         return
+    model = (payload.get("batch_model") or "").strip() or None
+    calls = 0
+
+    def sent():
+        nonlocal calls
+        calls += 1
     try:
+        # Built here, and only when a digest is wanted, so each request it
+        # sends is counted (batch_evaluate._counted): the build lends the
+        # typed key to the process for a moment.
+        caller = (article_digest._build_caller(provider, api_key, model, on_request=sent)
+                  if article_digest.needs_digest(ROOT / "career-ops") else None)
         written = article_digest.generate_and_write(
             ROOT / "career-ops", resume_text, onboard.portfolio_urls(payload),
-            provider=provider, api_key=api_key,
-            model=(payload.get("batch_model") or "").strip() or None,
+            caller=caller, provider=provider, api_key=api_key, model=model,
         )
         # One-line signal for troubleshooting "why no digest?": None means we
         # wrote nothing (existing digest kept, no grounding, or the LLM was
@@ -1969,6 +2282,11 @@ def _maybe_generate_article_digest(payload: dict, resume_text: str,
     except Exception as e:
         # best-effort — onboarding succeeds regardless; log so it's not invisible.
         print(f"[onboard] article-digest generation errored (ignored): {e}")
+    finally:
+        # The model resolve_caller picks when none is given.
+        _spend("setup_digest", provider,
+               model or os.environ.get("BATCH_MODEL") or PROVIDER_DEFAULTS.get(provider, ""),
+               calls, owner=owner, api_key=api_key)
 
 
 # Wizard fields → repository VARIABLES (readable config, not secrets). The
@@ -1996,17 +2314,17 @@ def _flag(payload: dict, field: str) -> bool | None:
     return str(v or "").strip().lower() in _TRUTHY
 
 
-def _write_digest_variables(payload: dict) -> None:
+def _write_digest_variables(payload: dict, set_variable) -> None:
     for field, name in _DIGEST_VARIABLE_FIELDS.items():
         value = str(payload.get(field) or "").strip()
         if value:
-            gh.set_variable(name, value)
+            set_variable(name, value)
     weekly = _flag(payload, "auto_update_weekly")
     if weekly is not None:
-        gh.set_variable(AUTO_UPDATE_VARIABLE, "true" if weekly else "false")
+        set_variable(AUTO_UPDATE_VARIABLE, "true" if weekly else "false")
 
 
-def _write_gemini_free_tier_variables(payload: dict) -> None:
+def _write_gemini_free_tier_variables(payload: dict, set_variable) -> None:
     """GEMINI_FREE_TIER ("true" | "") and, when the wizard's RPM/TPM/RPD boxes
     carry a number, GEMINI_LIMITS_JSON — the daily's "Write Gemini limits" step
     hands that JSON to gemini_limits verbatim, and a malformed value degrades
@@ -2015,7 +2333,7 @@ def _write_gemini_free_tier_variables(payload: dict) -> None:
     both), so local runs and the cloud agree on the tier they conform to."""
     free_tier = _flag(payload, "gemini_free_tier")
     if free_tier is not None:
-        gh.set_variable("GEMINI_FREE_TIER", "true" if free_tier else "")
+        set_variable("GEMINI_FREE_TIER", "true" if free_tier else "")
     limits = payload.get("gemini_limits")
     if isinstance(limits, dict):
         rows = {
@@ -2024,11 +2342,79 @@ def _write_gemini_free_tier_variables(payload: dict) -> None:
         }
         rows = {m: r for m, r in rows.items() if r}
         if rows:
-            gh.set_variable("GEMINI_LIMITS_JSON", json.dumps(rows))
+            set_variable("GEMINI_LIMITS_JSON", json.dumps(rows))
+
+
+def _list_words(words: list[str]) -> str:
+    """"a", "a and b", "a, b and c"."""
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
+
+
+# What each secret and variable the Save sends to GitHub is, in a person's
+# words, for the sentence a refusal part-way through is said in
+# (_refused_part_way): the setup files first (onboard.SETUP_WORDS), then the
+# rest in the order the Save sends them. A name not listed is a variable.
+_CLOUD_WORDS = {
+    **onboard.SETUP_WORDS,
+    "PROFILE_MD_B64": "your profile", "PROFILE_MASTER_B64": "your profile",
+    "ARTICLE_DIGEST_B64": "your proof points",
+    **{secret: "your AI key" for secret in onboard.PROVIDER_SECRETS.values()},
+    "BATCH_PROVIDER": "your AI provider and model", "BATCH_MODEL": "your AI provider and model",
+    "GEMINI_FREE_TIER": "your free-tier settings", "GEMINI_LIMITS_JSON": "your free-tier settings",
+    **{secret: "your digest's delivery settings" for secret in onboard.DIGEST_SECRET_NAMES},
+    **{name: "your digest settings" for name in _DIGEST_VARIABLE_FIELDS.values()},
+    AUTO_UPDATE_VARIABLE: "your weekly-update setting",
+}
+
+
+# The repository variables the Save sets; every other name it sends is a secret.
+_VARIABLE_NAMES = frozenset({"BATCH_PROVIDER", "BATCH_MODEL", "GEMINI_FREE_TIER",
+                             "GEMINI_LIMITS_JSON", AUTO_UPDATE_VARIABLE,
+                             *_DIGEST_VARIABLE_FIELDS.values()})
+
+
+def _cloud_words(names: list[str]) -> list[str]:
+    return list(dict.fromkeys(_CLOUD_WORDS.get(n, "your copy's settings") for n in names))
+
+
+def _refused_part_way(saved_here: list[str], took: list[str], refused: str, problem: str,
+                      owner: bool) -> str:
+    """The 502 for a Save GitHub refused part-way: what this server already
+    holds, what GitHub took and what it refused — the Save sends nothing after
+    a refusal — and why. Said from what was sent, never as "the cloud keeps
+    its old setup" when GitHub had already taken the new one. A group GitHub
+    took some of and refused the rest of is said as refused."""
+    here = "this board" if owner else "this machine"
+    refused_words = _cloud_words([refused])
+    took_words = [w for w in _cloud_words(took) if w not in refused_words]
+    start = f"Saved on {here}: {_list_words(saved_here) if saved_here else 'your setup'}."
+    if not took_words:
+        cloud = ("GitHub refused the update, so your copy's daily cloud run keeps its old "
+                 "setup until a Save succeeds.")
+    else:
+        cloud = (f"GitHub took {_list_words(took_words)} but refused "
+                 f"{_list_words(refused_words)}, and nothing after that was sent, so your "
+                 "copy's daily cloud run uses what GitHub took, with the rest of its old "
+                 "setup, until a Save succeeds.")
+    return f"{start} {cloud} {problem}"
+
+
+# What a Save that would replace the copy's cloud setup answers with (409,
+# beside `cloud_setup`). The page asks the person, and resends with
+# `replace_cloud_setup: true` when they confirm.
+def _cloud_setup_sentence(at_risk: list[dict], owner: bool) -> str:
+    what = [item["what"] for item in at_risk]
+    listed = _list_words(what)
+    here = "this board" if owner else "this machine"
+    return (f"Your copy already has {listed} saved on GitHub, and {here} doesn't have "
+            f"{'it' if len(what) == 1 else 'them'}. Saving now would replace "
+            f"{'it' if len(what) == 1 else 'them'} with what you entered here, so nothing "
+            "was saved. Choose “Replace what's saved on GitHub” to go ahead.")
 
 
 @app.post("/api/onboard")
 async def onboard_submit(
+    request: Request,
     form: str = Form(...),
     resume: UploadFile = File(default=None),
 ) -> JSONResponse:
@@ -2043,11 +2429,22 @@ async def onboard_submit(
     A Markdown résumé is kept as resumes/resume.md, seeds cv.md as written, and
     is rendered to the PDF application forms are given
     (resume_markdown.ensure_base_pdf). A render that fails does not fail the
-    Save; the response's `warnings` says so."""
+    Save; the response's `warnings` says so.
+
+    It holds the board's work slot for its whole run (a second Save or an
+    Add-Job meanwhile is a 409), and runs in the threadpool, since node, the
+    digest's LLM call and a dozen gh calls take minutes and the UI is one
+    worker. It stays one request: the page reads a gateway timeout as "may
+    still be finishing" and re-reads the status."""
     try:
         payload = json.loads(form)
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="form field is not valid JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="form field is not a JSON object")
+    # Never saved with the rest: it answers this request, not the next visit.
+    replace = _flag(payload, "replace_cloud_setup") or False
+    payload.pop("replace_cloud_setup", None)
 
     provider = (payload.get("provider") or "").strip().lower()
     api_key = (payload.get("api_key") or "").strip()
@@ -2056,18 +2453,70 @@ async def onboard_submit(
             status_code=400,
             detail=f"Unknown provider {provider!r}. Valid: {', '.join(onboard.PROVIDER_SECRETS)}",
         )
+    owner = _caller_kind(request) == "owner"
+    if owner:
+        # Before anything is read or written: what the Save runs needs to be on
+        # this server, and only its admin can put it there (features.setup).
+        blocker = features.first_blocker(features.setup_gaps(ROOT, hosted=True))
+        if blocker:
+            raise HTTPException(status_code=503, detail=blocker.message)
 
+    # Resume: an upload is read whole here (FastAPI has already spooled the
+    # form), refused past the cap the wizard's parse holds it to.
+    resume_bytes = await resume.read() if resume is not None else b""
+    if len(resume_bytes) > onboard.RESUME_UPLOAD_MAX_BYTES:
+        raise _too_big(onboard.RESUME_UPLOAD_MAX_BYTES, "upload a smaller résumé")
+    filename = (resume.filename or "").strip() if resume is not None else ""
+
+    return await run_in_threadpool(_save_under_slot, payload, resume_bytes, filename,
+                                   provider, api_key, replace=replace, owner=owner)
+
+
+def _save_under_slot(*args, **kwargs) -> JSONResponse:
+    """_save_setup under the work slot, taken and freed in the worker thread:
+    the slot's lock is _add_job_lock, which run_local holds for as long as a
+    Cancel takes to finish, and waited on from the event loop it would stall
+    every request. A request cancelled meanwhile (the proxy gave up) leaves
+    the thread to run to its end — anyio's default — so the slot is never
+    freed while the Save is still writing."""
+    task_id = str(uuid.uuid4())
+    _claim_work("setup", task_id)
+    try:
+        return _save_setup(*args, **kwargs)
+    finally:
+        _release_work(task_id)
+
+
+def _save_setup(payload: dict, resume_bytes: bytes, filename: str, provider: str,
+                api_key: str, *, replace: bool, owner: bool) -> JSONResponse:
+    """onboard_submit's body, off the event loop and under the work slot."""
     # Privacy guard: never write secrets to a public repo.
     try:
         visibility = gh.repo_visibility()
     except gh.GhError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_gh_problem(e, owner, about=None))
     if visibility == "PUBLIC":
         raise HTTPException(
             status_code=409,
             detail=("Target repo is PUBLIC. Make your fork private before onboarding "
                     "so your job search stays off the public Actions tab."),
         )
+    # The cloud-overwrite guard, before anything is written — the résumé is
+    # stored and its rival formats removed next, so later is too late. A
+    # required secret the repo has whose source this machine lacks would be
+    # replaced with what the wizard generates from this form alone; refused
+    # until the request says to (`replace_cloud_setup`). Listing the secret
+    # names doubles as the token's Secrets-read check, so a board token
+    # without that permission is told so with nothing written.
+    try:
+        present = gh.list_secret_names()
+    except gh.GhError as e:
+        raise HTTPException(status_code=502,
+                            detail=f"{_gh_problem(e, owner, about='secrets')} Nothing was saved.")
+    at_risk = onboard.cloud_setup_at_risk(ROOT, present, uploading_resume=bool(resume_bytes))
+    if at_risk and not replace:
+        return JSONResponse(status_code=409, content={
+            "detail": _cloud_setup_sentence(at_risk, owner), "cloud_setup": at_risk})
 
     from pipeline import resume_markdown
     from pipeline import resume_text as _rt
@@ -2077,14 +2526,11 @@ async def onboard_submit(
     txt_path = resumes_dir / "resume.txt"
 
     # Resume: prefer a freshly-uploaded file (Markdown/PDF/DOCX/ODT); fall back
-    # to the persisted text from a prior submit. UploadFile is always non-None
-    # when the multipart field exists, so check size rather than identity.
-    resume_bytes = await resume.read() if resume is not None else b""
+    # to the persisted text from a prior submit.
     stored: Path | None = None
     if resume_bytes:
-        filename = (resume.filename or "").strip()
         resume_text = _extract_or_400(onboard.extract_resume_text, resume_bytes, filename,
-                                      what="resume")
+                                      what="that résumé")
         if not resume_text.strip():
             raise _no_text_found("the resume")
         resumes_dir.mkdir(parents=True, exist_ok=True)
@@ -2139,17 +2585,29 @@ async def onboard_submit(
     in_effect = _rt.resolve_resume_path(resume_env, ROOT)
     resume_markdown_text = onboard.markdown_resume(stored or in_effect)
     warnings: list[str] = []
+
+    def warn(local: str, hosted: str) -> None:
+        """A Save that worked, with something to act on. A hosted owner has no
+        terminal, browser agent or file on this server to fix it with, and
+        `local` may name a path here: they get `hosted`, and the log `local`."""
+        if owner:
+            print(f"[onboard] {local}")
+        warnings.append(hosted if owner else local)
+
     if stored is not None and in_effect != stored.resolve():
         # The split #278 is about, made visible rather than silent: the filter
         # scores, and the browser agent uploads, what RESUME_PATH names.
-        warnings.append(f"RESUME_PATH in .env names {in_effect}, so that file — not the "
-                        "one you just uploaded — is what the pipeline scores and the "
-                        "browser agent uploads. Clear RESUME_PATH to use the upload.")
-    # The PDF for the résumé in effect, the one upload_resume_path offers. Off
-    # the event loop: LibreOffice takes seconds, and can wait on the render lock
-    # a handoff build in this process holds.
-    if warning := await run_in_threadpool(resume_markdown.ensure_base_pdf, ROOT, in_effect):
-        warnings.append(warning)
+        warn(f"RESUME_PATH in .env names {in_effect}, so that file — not the one you just "
+             "uploaded — is what the pipeline scores and the browser agent uploads. Clear "
+             "RESUME_PATH to use the upload.",
+             "Your résumé is saved, but this board is set to read another résumé file, so "
+             "that one is what it scores jobs against. Ask whoever runs this server.")
+    # The PDF for the résumé in effect, the one upload_resume_path offers.
+    # LibreOffice takes seconds, and can wait on the render lock a handoff
+    # build in this process holds (this whole body is off the event loop).
+    if warning := resume_markdown.ensure_base_pdf(ROOT, in_effect):
+        warn(warning, "Your résumé is saved, but this board couldn't make a PDF copy of it. "
+                      "Ask whoever runs this server.")
 
     # Generate artifacts via the shared node generator, then collect base64.
     try:
@@ -2159,7 +2617,7 @@ async def onboard_submit(
                 keep_guidance_file=read_guidance(_career_ops_local()) is None))
         # Best-effort proof-points corpus, written before we snapshot files into
         # secrets so it rides along to the cloud. Never blocks onboarding.
-        _maybe_generate_article_digest(payload, resume_text, provider, api_key)
+        _maybe_generate_article_digest(payload, resume_text, provider, api_key, owner=owner)
         # The living PROFILE.md the evaluator prefers, seeded now that its
         # sources exist — or replacing the blank one setup left on a copy set up
         # before its CV (#283) — so the upload below carries a real one.
@@ -2167,26 +2625,47 @@ async def onboard_submit(
             handoff.bootstrap_handoff_dir(handoff.default_out_dir(),
                                           career_ops=_career_ops_local())
         except OSError as e:
-            warnings.append(f"Couldn't prepare the browser-agent handoff folder ({e}), so "
-                            "PROFILE.md wasn't seeded; the next handoff run tries again.")
+            warn(f"Couldn't prepare the browser-agent handoff folder ({e}), so PROFILE.md "
+                 "wasn't seeded; the next handoff run tries again.",
+                 "Your setup is saved, but this board couldn't refresh the profile it keeps "
+                 "for its AI features. Ask whoever runs this server.")
         blobs = onboard.collect_secret_blobs(ROOT)
     except onboard.OnboardError as e:
+        if owner:
+            # Node's own output is for whoever runs the server.
+            print(f"[onboard] profile generation failed: {e}")
+            raise HTTPException(
+                status_code=500,
+                detail=("This board couldn't build your profile from your answers, so "
+                        "nothing was sent to GitHub. Try again, and if it keeps happening, "
+                        "ask whoever runs this server.")) from None
         raise HTTPException(status_code=500, detail=str(e))
 
     # Write the artifact secrets, then the provider key (if supplied), then
     # optional vars. Blank api_key means "keep whatever's already in Secrets" —
     # supports the common edit-mode flow where the user only changed search
     # settings, not their provider.
-    written: list[str] = []
+    written: list[str] = []      # the secrets GitHub took
+    took: list[str] = []         # and every variable too, in the order sent
+    sending: list[str] = [""]    # what is being sent now: what a refusal refused
+
+    def put_secret(name: str, value: str) -> None:
+        sending[0] = name
+        gh.set_secret(name, value)
+        written.append(name)
+        took.append(name)
+
+    def put_variable(name: str, value: str) -> None:
+        sending[0] = name
+        gh.set_variable(name, value)
+        took.append(name)
+
     try:
         for name, b64 in blobs.items():
-            gh.set_secret(name, b64)
-            written.append(name)
+            put_secret(name, b64)
         if provider and api_key:
-            secret = onboard.PROVIDER_SECRETS[provider]
-            gh.set_secret(secret, api_key)
-            written.append(secret)
-            gh.set_variable("BATCH_PROVIDER", provider)
+            put_secret(onboard.PROVIDER_SECRETS[provider], api_key)
+            put_variable("BATCH_PROVIDER", provider)
             model = (payload.get("batch_model") or "").strip()
             if not model and provider == "gemini":
                 # A blank model on Gemini means the free tier's best row, not
@@ -2196,7 +2675,7 @@ async def onboard_submit(
                 # table (the user's own numbers win), never a baked string.
                 model = gemini_limits.batch_recommendation() or ""
             if model:
-                gh.set_variable("BATCH_MODEL", model)
+                put_variable("BATCH_MODEL", model)
         # The free-tier answer is NOT gated on the key, and that asymmetry is
         # the point. BATCH_PROVIDER/BATCH_MODEL say which provider the cloud
         # calls and with what, so a blank key — "keep the saved one" — must not
@@ -2209,7 +2688,7 @@ async def onboard_submit(
         # real Save, and the cloud daily then ran a free key unpaced into the
         # 429 the box exists to prevent, while the wizard reported success.
         if provider == "gemini":
-            _write_gemini_free_tier_variables(payload)
+            _write_gemini_free_tier_variables(payload, put_variable)
         # Delivery secrets for the daily digest: each non-blank value is written
         # under the name the sender reads; blank keeps the existing secret, the
         # same rule as the API key (edit mode must not need the webhook pasted
@@ -2218,20 +2697,34 @@ async def onboard_submit(
         for field, secret_name in onboard.DIGEST_FORM_SECRETS.items():
             value = str(payload.get(field) or "").strip()
             if value:
-                gh.set_secret(secret_name, value)
-                written.append(secret_name)
-        _write_digest_variables(payload)
+                put_secret(secret_name, value)
+        _write_digest_variables(payload, put_variable)
     except gh.GhError as e:
+        # This server's files are already the new setup, and GitHub has what
+        # it took before the refusal: both halves said, and what to do. The
+        # names are for the log.
+        refused = sending[0]
+        print(f"[onboard] GitHub refused {refused} after taking {', '.join(took) or 'nothing'}: "
+              f"{e}")
+        saved = [words for secret, words in onboard.SETUP_WORDS.items() if secret in blobs]
+        about = "secrets" if refused not in _VARIABLE_NAMES else "variables"
         raise HTTPException(
             status_code=502,
-            detail=f"Wrote {written} but then gh failed: {e}",
-        )
+            detail=_refused_part_way(saved, took, refused, _gh_problem(e, owner, about=about),
+                                     owner))
 
     # Sidecar the (non-sensitive parts of the) payload so the next wizard
     # visit can prefill instead of forcing a full re-fill.
     onboard.save_sidecar(ROOT, payload)
 
-    return JSONResponse({"ok": True, "repo": gh.current_repo(), "secrets_written": written,
+    # The repo's name for the success line. A Save that worked is never a 500
+    # for want of it.
+    try:
+        repo = gh.current_repo()
+    except gh.GhError as e:
+        print(f"[onboard] saved, but could not read the repo's name back: {e}")
+        repo = ""
+    return JSONResponse({"ok": True, "repo": repo, "secrets_written": written,
                          "warnings": warnings})
 
 
@@ -2265,7 +2758,79 @@ _SYNC_DURING_ADD_JOB = "A job is still being evaluated — wait for it to finish
 # which the page reads as "lost track of it" rather than polling for good.
 _ADD_JOB_TASKS_KEPT = 20
 _add_job_tasks: dict[str, dict] = {}
-_add_job_lock = threading.Lock()   # guards the slot, the sync count and the tasks
+_add_job_lock = threading.Lock()   # guards both slots, the sync count and the tasks
+
+# The board's one AI WORK slot, in every mode: (kind, id) of the task holding
+# it. The two AI tasks a remote owner can start take it — Add-Job (in
+# _claim_add_job, beside the evaluation slot above) and the Setup Save — and
+# the local-only spenders (the API résumé tailor, a tailored work-order build,
+# Run local) do not yet. A second holder is refused with a sentence naming the
+# first (_WORK_BUSY) rather than queued, as the evaluation slot refuses. One person
+# on one key, often a free row of 20 requests a day: two at once would split
+# it, and a Save rewrites cv.md, profile.yml and PROFILE.md while an evaluation
+# reads them, and lends its typed key to the process for its article digest
+# (article_digest._build_caller), which an evaluation then would spend. Refresh
+# and Push do not ask: they spend nothing and read none of it, and only
+# Add-Job keeps its tracker exclusivity (_no_add_job_in_flight). Held under
+# _add_job_lock, so there is no new lock to order.
+_work_running: tuple[str, str] | None = None
+# What a task asked for while another holds the slot is told, by the holder.
+_WORK_BUSY = {
+    "add_job": "A job is still being evaluated — try again when it finishes.",
+    "setup": "Your Setup save is still running — try again when it finishes.",
+}
+
+
+def _refuse_while_working() -> None:
+    """409 naming the task in the work slot, if any. Call under _add_job_lock."""
+    if _work_running is not None:
+        raise HTTPException(status_code=409, detail=_WORK_BUSY[_work_running[0]])
+
+
+def _claim_work(kind: str, task_id: str) -> None:
+    """Take the work slot for a task that is not an Add-Job, or 409."""
+    global _work_running
+    with _add_job_lock:
+        _refuse_while_working()
+        _work_running = (kind, task_id)
+
+
+def _release_work(task_id: str) -> None:
+    """Free the work slot if `task_id` holds it."""
+    global _work_running
+    with _add_job_lock:
+        if _work_running is not None and _work_running[1] == task_id:
+            _work_running = None
+
+
+# What a provider or model id looks like (a failover chain is ids and commas).
+# Anything else is printed as `custom`: the model can be a box the person typed
+# in (the Setup digest's), and a line break there would write a forged line
+# into the journal, a pasted key a secret.
+_SPEND_ID_RE = re.compile(r"[\w.:/@,+-]{1,120}", re.ASCII)
+
+
+def _spend_id(value: str, keys: tuple[str, ...]) -> str:
+    if not value:
+        return "-"
+    if not _SPEND_ID_RE.fullmatch(value) or any(len(k) >= 8 and k in value for k in keys):
+        return "custom"
+    return value
+
+
+def _spend(feature: str, provider: str, model: str, calls: int, *, owner: bool,
+           api_key: str = "") -> None:
+    """The one journal line a task that spent on a provider prints, so whoever
+    runs a board can see what it spent on whose key without a cap: the mode,
+    the feature, the provider, the model and how many requests went out. Never
+    a key, a name or anything the candidate wrote: an id that is not shaped
+    like one, or that holds a key this process has (or `api_key`, one typed
+    for this task), is `custom`."""
+    if not calls:
+        return
+    keys = (api_key, *(os.environ.get(v, "").strip() for v in onboard.PROVIDER_SECRETS.values()))
+    print(f"[spend] mode={'owner' if owner else 'local'} feature={feature} "
+          f"provider={_spend_id(provider, keys)} model={_spend_id(model, keys)} calls={calls}")
 
 # Which status a readiness gap answers with: the candidate's own setup is
 # incomplete (409, as the profile check always answered), while every other gap
@@ -2297,27 +2862,32 @@ _OWNER_CRASHED = ("Something went wrong while evaluating this job — try again,
 
 
 def _claim_add_job(job_id: str) -> None:
-    """Take the one evaluation slot for `job_id`, or 409. A local run is asked
-    about again here, under the lock run_local starts one under: the
-    pre-flight's own check comes before the readiness and duplicate checks, so
-    a run started in between would otherwise mint numbers beside this one."""
-    global _add_job_running
+    """Take the one evaluation slot for `job_id`, and the work slot with it, or
+    409. A local run is asked about again here, under the lock run_local starts
+    one under: the pre-flight's own check comes before the readiness and
+    duplicate checks, so a run started in between would otherwise mint numbers
+    beside this one."""
+    global _add_job_running, _work_running
     with _add_job_lock:
         if _add_job_running is not None:
             raise HTTPException(status_code=409, detail=_ADD_JOB_BUSY)
+        _refuse_while_working()
         if _tracker_syncs:
             raise HTTPException(status_code=409, detail=_BOARD_SYNCING)
         _refuse_during_local_run()
         _add_job_running = job_id
+        _work_running = ("add_job", job_id)
 
 
 def _release_add_job(job_id: str) -> None:
-    """Free the slot if `job_id` holds it, so a worker run without a claim (a
-    test calling it directly) cannot free another evaluation's."""
-    global _add_job_running
+    """Free both slots if `job_id` holds them, so a worker run without a claim
+    (a test calling it directly) cannot free another task's."""
+    global _add_job_running, _work_running
     with _add_job_lock:
         if _add_job_running == job_id:
             _add_job_running = None
+        if _work_running == ("add_job", job_id):
+            _work_running = None
 
 
 @contextlib.contextmanager
@@ -2664,11 +3234,20 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
     }
 
     model = os.environ.get("BATCH_MODEL") or PROVIDER_DEFAULTS[plan.provider]
-    caller = _build_caller(plan.provider, model)
+    calls = 0
+
+    def sent():
+        # Each request the provider is sent, a failover chain's every member
+        # and every retry (batch_evaluate._counted), not each call into it.
+        nonlocal calls
+        calls += 1
+    caller = _build_caller(plan.provider, model, on_request=sent)
     try:
         response_text = _call_with_retry(caller, system, build_user_message(job_meta, today))
     except Exception as exc:
         raise _LlmCallFailed(str(exc)) from exc
+    finally:
+        _spend("add_job", plan.provider, model, calls, owner=plan.owner)
 
     reports_dir.mkdir(parents=True, exist_ok=True)
     tracker_dir.mkdir(parents=True, exist_ok=True)
