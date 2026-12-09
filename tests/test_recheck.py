@@ -29,8 +29,10 @@ Design under test:
   `unverifiable`.
 """
 
+import contextlib
 import datetime as dt
 import json
+from pathlib import Path
 
 import pytest
 
@@ -75,6 +77,13 @@ _TRACKER = (
     "| 9 | 2026-06-01 | Wonka | Taster | 4.0/5 | Evaluated | ❌ | [009](reports/009.md) | "
     "https://www.glassdoor.com/job-listing/999 — glassdoor |\n"
 )
+
+
+@pytest.fixture(autouse=True)
+def _indeed_checkable(monkeypatch):
+    """This process can check Indeed unless a test says otherwise: whether
+    jobspy happens to be installed here must not decide what these assert."""
+    monkeypatch.setattr(screen, "indeed_liveness_available", lambda: True)
 
 
 @pytest.fixture
@@ -437,7 +446,7 @@ class TestRunReporting:
         summary = recheck.run(co, applications_md=apps)
         assert summary == {"checked": 0, "discarded": 0, "dead": [], "skipped": 0,
                            "unconfirmed": 0, "throttled": 0, "deferred": 0,
-                           "unverifiable": 0}
+                           "unverifiable": 0, "indeed_unchecked": 0}
         assert fake_fetch["urls"] == []
 
     def test_unverifiable_sites_counted_not_fetched(self, tracker, fake_fetch):
@@ -739,3 +748,180 @@ class TestThrottleQueueRotation:
             "front of the queue — it is still never expired, just not ahead of "
             "every other role forever"
         )
+
+
+# ── A board without jobspy ───────────────────────────────────────────────────
+
+class TestIndeedWithoutJobspy:
+    """A hosted board never scrapes, so it has no jobspy, whose headers the
+    Indeed check needs. One Indeed row used to raise ImportError mid-sweep —
+    after the LinkedIn fetches, before the write — and lose the whole sweep.
+    Now those rows are counted and left for the daily run in the cloud."""
+
+    @pytest.fixture
+    def no_jobspy(self, monkeypatch, fake_fetch):
+        monkeypatch.setattr(screen, "indeed_liveness_available", lambda: False)
+
+        def as_on_a_board(keys, timeout=8):
+            raise ImportError("No module named 'jobspy'")
+        monkeypatch.setattr(screen, "fetch_indeed_expiry", as_on_a_board)
+        return fake_fetch
+
+    def test_indeed_roles_are_counted_and_never_asked_about(self, tracker, no_jobspy):
+        co, apps = tracker
+        summary = recheck.run(co, applications_md=apps)
+        assert summary["indeed_unchecked"] == 1          # row 8
+        assert summary["checked"] == 3                   # rows 1, 2 and 6, on LinkedIn
+        assert summary["unverifiable"] == 1              # Glassdoor is still its own count
+
+    def test_the_linkedin_verdicts_are_still_written(self, tracker, no_jobspy):
+        co, apps = tracker
+        no_jobspy["results"] = {"111": ("expired", "HTTP 404")}
+        summary = recheck.run(co, applications_md=apps)
+        assert summary["discarded"] == 1 and _status_cell(apps, "1") == "Discarded"
+        assert _status_cell(apps, "8") == "Evaluated"
+        state = recheck._load_state(co / "data" / "recheck-state.tsv")
+        assert "https://www.linkedin.com/jobs/view/222" in state
+
+    def test_drain_reports_them_from_its_last_cycle(self, tracker, no_jobspy):
+        co, apps = tracker
+        agg = recheck.drain(co, applications_md=apps, budget=100, cooldown=0, max_cycles=3)
+        assert agg["indeed_unchecked"] == 1 and "error" not in agg
+
+    def test_a_jobspy_that_will_not_import_still_stops_the_sweep(self, tracker, no_jobspy,
+                                                                 monkeypatch):
+        """The backstop: installed but broken is not a throttle to retry
+        forever, so classify_indeed_each still raises it."""
+        co, apps = tracker
+        monkeypatch.setattr(screen, "indeed_liveness_available", lambda: True)
+        with pytest.raises(ImportError):
+            recheck.run(co, applications_md=apps)
+
+
+# ── The board's view: a status a person set is never Discarded over ─────────
+
+def _board_overlay(rows):
+    """What the UI passes: each pending change on the row it targets."""
+    app_data.apply_pending_overlay(rows, app_data.load_status_overrides())
+
+
+def _drag(apps, num, status):
+    rows = app_data.parse_applications(apps)
+    app_data.record_row_status(rows, next(r for r in rows if r["num"] == num), status)
+
+
+class TestOverlay:
+    """The tracker cell is the last-synced mirror. A drag is a pending
+    override only, and a pushed status lives in the pushed overlay until an
+    artifact carries it — so a sweep that read cells alone Discarded a role
+    the person had just marked Applied (its posting closing is the usual
+    reason), and the next Push sent Discarded to the cloud."""
+
+    def test_a_pending_applied_is_not_rechecked(self, tracker, fake_fetch):
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
+        _drag(apps, "1", "Applied")
+        summary = recheck.run(co, applications_md=apps, overlay=_board_overlay)
+        assert summary["discarded"] == 0 and summary["checked"] == 3
+        assert not any("/111" in u for u in fake_fetch["urls"])
+        assert [app_data.override_status(v) for v in _overrides().values()] == ["Applied"]
+
+    def test_without_an_overlay_the_cells_are_read_as_before(self, tracker, fake_fetch):
+        """orchestrate's --recheck-liveness passes none: the cloud has no
+        pending changes, and a local run's are the UI's to read."""
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
+        assert recheck.run(co, applications_md=apps)["discarded"] == 1
+
+
+class TestTheWriteReadsTheTrackerAgain:
+    """A sweep takes minutes, and an Add-Job may merge meanwhile (neither
+    refuses the other). The Discards are written under the merge lock, each
+    re-read first: a row re-evaluated onto a new posting, or given a status,
+    while the sweep ran is left as it is."""
+
+    @staticmethod
+    def _while_fetching(monkeypatch, change):
+        """Run `change()` once, during the sweep's first fetch."""
+        fetch = screen.fetch_and_classify
+        done = []
+
+        def fetching(url, timeout=8):
+            if not done:
+                done.append(True)
+                change()
+            return fetch(url, timeout)
+        monkeypatch.setattr(screen, "fetch_and_classify", fetching)
+
+    def test_a_row_re_evaluated_onto_a_new_posting_is_left(self, tracker, fake_fetch,
+                                                           monkeypatch, capsys):
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404"), "666": ("expired", "HTTP 404")}
+
+        def reevaluate():
+            apps.write_text(apps.read_text(encoding="utf-8").replace(
+                "jobs/view/111 — strong fit |",
+                "jobs/view/111 — strong fit; Re-eval 2026-12-08 (4.5→4.6): "
+                "https://www.linkedin.com/jobs/view/999 — re-posted |"), encoding="utf-8")
+        self._while_fetching(monkeypatch, reevaluate)
+        summary = recheck.run(co, applications_md=apps, concurrency=1)
+        assert _status_cell(apps, "1") == "Evaluated" and "1" not in _overrides()
+        assert _status_cell(apps, "6") == "Discarded"          # the rest still written
+        assert summary["discarded"] == 1 and [d["num"] for d in summary["dead"]] == ["6"]
+        assert "changed while the sweep ran: #1 Acme — Engineer" in capsys.readouterr().out
+
+    def test_a_status_set_while_it_ran_is_kept(self, tracker, fake_fetch, monkeypatch):
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
+        self._while_fetching(monkeypatch, lambda: _drag(apps, "1", "Applied"))
+        summary = recheck.run(co, applications_md=apps, overlay=_board_overlay, concurrency=1)
+        assert summary["discarded"] == 0
+        assert [app_data.override_status(v) for v in _overrides().values()] == ["Applied"]
+
+    def test_another_role_at_the_number_is_left(self, tracker, fake_fetch, monkeypatch,
+                                                 capsys):
+        """A Refresh in another process renumbers the rows only this board
+        has, so the number the sweep fetched under can name another role by
+        the write, with the same posting and still Evaluated: that role was
+        never judged."""
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
+        self._while_fetching(monkeypatch, lambda: apps.write_text(apps.read_text(
+            encoding="utf-8").replace("| Acme | Engineer |", "| Acme | Senior Engineer |"),
+            encoding="utf-8"))
+        summary = recheck.run(co, applications_md=apps, concurrency=1)
+        assert summary["discarded"] == 0 and summary["dead"] == []
+        assert _status_cell(apps, "1") == "Evaluated" and "1" not in _overrides()
+        assert "changed while the sweep ran: #1 Acme — Engineer" in capsys.readouterr().out
+
+    def test_a_row_another_writer_moved_on_is_kept(self, tracker, fake_fetch, monkeypatch):
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
+        self._while_fetching(monkeypatch, lambda: apps.write_text(apps.read_text(
+            encoding="utf-8").replace("| 4.5/5 | Evaluated |", "| 4.5/5 | Applied |"),
+            encoding="utf-8"))
+        assert recheck.run(co, applications_md=apps, concurrency=1)["discarded"] == 0
+        assert _status_cell(apps, "1") == "Applied"
+
+    def test_the_write_is_made_under_the_merge_lock(self, tracker, fake_fetch, monkeypatch):
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
+        seen = []
+
+        @contextlib.contextmanager
+        def merge_lock(career_ops):
+            seen.append(("lock", Path(career_ops)))
+            yield
+            seen.append(("unlock",))
+        monkeypatch.setattr(recheck, "_merge_lock", merge_lock)
+        write = app_data.record_status_changes
+        monkeypatch.setattr(app_data, "record_status_changes",
+                            lambda *a, **k: (seen.append(("write",)), write(*a, **k)))
+        recheck.run(co, applications_md=apps)
+        assert seen == [("lock", co), ("write",), ("unlock",)]
+
+    def test_the_real_lock_is_released(self, tracker, fake_fetch):
+        co, apps = tracker
+        fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
+        recheck.run(co, applications_md=apps)
+        assert not (co / "batch" / ".merge-lock").exists()

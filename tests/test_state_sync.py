@@ -1642,3 +1642,419 @@ class TestExportWorkflowMirror:
 
     def test_the_retention_is_the_uploads(self, upload):
         assert int(upload["retention-days"]) == state_sync.EXPORT_RETENTION_DAYS
+
+
+# ── The pipeline-state group: ▶ Run now, and Push's dispatch ────────────────
+
+# Every status a run can have that is not `completed` (GitHub's list for the
+# runs endpoint's `status` filter, less the conclusions), and null.
+NOT_COMPLETED = ["queued", "requested", "waiting", "pending", "in_progress",
+                 "action_required", None]
+
+
+def _gh_run(workflow, status, *, conclusion=None, created="2026-12-08T12:00:00Z",
+            started=None, updated=None, path=None, url="https://github.com/pat/js/actions/runs/1",
+            run_id=1):
+    """One run as gh.recent_runs answers it: `workflow` read off `path` by
+    gh's own rule, so a test cannot hand state_sync a shape it never gets."""
+    path = f".github/workflows/{workflow}" if path is None else path
+    return {"id": run_id, "path": path, "status": status, "conclusion": conclusion,
+            "event": "workflow_dispatch", "created_at": created, "run_started_at": started,
+            "updated_at": updated or created, "html_url": url,
+            "workflow": state_sync.gh.workflow_of(path)}
+
+
+@pytest.fixture
+def runs(monkeypatch):
+    """What GitHub lists: set `listed[:]`, or put a GhError in it to fail."""
+    listed: list = []
+
+    def recent_runs(*a, **k):
+        if listed and isinstance(listed[0], Exception):
+            raise listed[0]
+        return list(listed)
+    monkeypatch.setattr(state_sync.gh, "recent_runs", recent_runs)
+    return listed
+
+
+@pytest.fixture
+def dispatched(monkeypatch):
+    sent = []
+    monkeypatch.setattr(state_sync.gh, "trigger_workflow", lambda *a: sent.append(a))
+    return sent
+
+
+class TestGroupActivity:
+    @pytest.mark.parametrize("workflow", state_sync.STATE_GROUP_WORKFLOWS)
+    @pytest.mark.parametrize("status", NOT_COMPLETED)
+    def test_every_group_run_not_completed_is_busy(self, runs, workflow, status):
+        runs[:] = [_gh_run(workflow, status)]
+        assert state_sync.group_activity()["busy"] == runs
+
+    def test_finished_runs_and_runs_outside_the_group_are_not(self, runs):
+        """export-reports.yml restores and never saves, so it is outside the
+        group on purpose; a test run is nothing to do with the cache."""
+        runs[:] = [_gh_run("daily-pipeline.yml", "completed", conclusion="success"),
+                   _gh_run(state_sync.EXPORT_WORKFLOW, "in_progress"),
+                   _gh_run("tests.yml", "queued")]
+        assert state_sync.group_activity()["busy"] == []
+
+    def test_a_run_with_no_workflow_is_counted_busy(self, runs):
+        """Fail closed: a run whose `path` is missing could be the group's,
+        and reading it as not would reopen the eviction the check exists for."""
+        runs[:] = [{**_gh_run("daily-pipeline.yml", "queued"), "path": None, "workflow": ""}]
+        assert len(state_sync.group_activity()["busy"]) == 1
+        runs[:] = [{**runs[0], "status": "completed"}]
+        assert state_sync.group_activity()["busy"] == []
+
+    def test_the_ref_spelling_is_the_same_workflow(self, runs):
+        runs[:] = [_gh_run("", "in_progress",
+                           path=".github/workflows/edit-tracker.yml@refs/heads/main")]
+        assert state_sync.group_activity()["busy"][0]["workflow"] == state_sync.EDIT_WORKFLOW
+
+    def test_the_last_daily_is_the_newest_finished_one_with_its_minutes(self, runs):
+        runs[:] = [_gh_run("daily-pipeline.yml", "in_progress", created="2026-12-08T12:00:00Z"),
+                   _gh_run("daily-pipeline.yml", "completed", conclusion="failure",
+                           created="2026-12-07T12:00:00Z", started="2026-12-07T12:01:00Z",
+                           updated="2026-12-07T12:43:30Z"),
+                   _gh_run("daily-pipeline.yml", "completed", conclusion="success",
+                           created="2026-12-06T12:00:00Z", updated="2026-12-06T13:00:00Z")]
+        last = state_sync.group_activity()["last_daily"]
+        assert last["created_at"] == "2026-12-07T12:00:00Z" and last["conclusion"] == "failure"
+        assert last["minutes"] == 43          # 42.5 from its start, rounded up as billed
+
+    @pytest.mark.parametrize("run, minutes", [
+        ({"created_at": "2026-12-08T12:00:00Z", "updated_at": "2026-12-08T12:10:00Z"}, 10),
+        ({"created_at": "2026-12-08T12:00:00Z", "run_started_at": "2026-12-08T12:05:00Z",
+          "updated_at": "2026-12-08T12:05:10Z"}, 1),
+        ({"created_at": "nonsense", "updated_at": "2026-12-08T12:10:00Z"}, None),
+        ({"created_at": "2026-12-08T12:10:00Z", "updated_at": "2026-12-08T12:00:00Z"}, None),
+    ])
+    def test_run_minutes(self, run, minutes):
+        assert state_sync.run_minutes(run) == minutes
+
+
+class TestRunDaily:
+    """▶ Run now dispatches the daily unless a run of the pipeline-state group
+    is in its way: GitHub keeps one pending run per group and cancels it for
+    the next, so a Run then would cancel a queued Push's Edit Tracker (whose
+    changes Push has already cleared) or a queued daily."""
+
+    def test_nothing_in_the_way_starts_the_daily(self, runs, dispatched):
+        runs[:] = [_gh_run("daily-pipeline.yml", "completed", conclusion="success"),
+                   _gh_run(state_sync.EXPORT_WORKFLOW, "in_progress")]
+        assert state_sync.run_daily() == {"workflow": state_sync.DAILY_WORKFLOW}
+        assert dispatched == [(state_sync.DAILY_WORKFLOW,)]
+
+    @pytest.mark.parametrize("workflow, said", [
+        ("daily-pipeline.yml", "A search is already running on GitHub — its new roles arrive "
+                               "here after the next Refresh."),
+        ("edit-tracker.yml", "Your status changes are being saved to GitHub right now — try "
+                             "again in a minute or two."),
+        ("seed-reports.yml", "A maintenance job is running on your GitHub copy — try again "
+                             "later."),
+    ])
+    @pytest.mark.parametrize("status", NOT_COMPLETED)
+    def test_a_group_run_not_finished_refuses_it(self, runs, dispatched, workflow, said, status):
+        runs[:] = [_gh_run(workflow, status, created="2026-12-08T11:00:00Z",
+                           url="https://github.com/pat/js/actions/runs/9")]
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.run_daily()
+        assert e.value.status == 409 and e.value.detail == said
+        assert e.value.busy == [{"workflow": workflow, "status": status or "",
+                                 "created_at": "2026-12-08T11:00:00Z",
+                                 "url": "https://github.com/pat/js/actions/runs/9"}]
+        assert dispatched == []
+
+    def test_the_search_is_named_first(self, runs, dispatched):
+        """And comes first in `busy`, whose first entry is the time the page
+        shows beside the sentence: GitHub lists newest first, which put a
+        Push's Edit Tracker waiting behind the running search ahead of it."""
+        runs[:] = [_gh_run("edit-tracker.yml", "pending", created="2026-12-08T13:40:00Z"),
+                   _gh_run("daily-pipeline.yml", "in_progress", created="2026-12-08T12:00:00Z")]
+        for refused in (lambda: state_sync.run_daily(), lambda: state_sync.run_status()):
+            try:
+                said = refused()
+            except state_sync.SyncError as e:
+                said = {"detail": e.detail, "busy": e.busy}
+            assert said["detail"].startswith("A search is already running")
+            assert [(b["workflow"], b["created_at"]) for b in said["busy"]] == [
+                (state_sync.DAILY_WORKFLOW, "2026-12-08T12:00:00Z"),
+                (state_sync.EDIT_WORKFLOW, "2026-12-08T13:40:00Z")]
+
+    def test_of_two_searches_the_running_one_is_named(self, runs, dispatched):
+        """The sentence says a search is running, so the time beside it is the
+        running one's, not that of the scheduled one queued behind it."""
+        runs[:] = [_gh_run("daily-pipeline.yml", "pending", created="2026-12-08T12:00:00Z"),
+                   _gh_run("daily-pipeline.yml", "in_progress", created="2026-12-08T11:30:00Z")]
+        busy = state_sync.run_status()["busy"]
+        assert [(b["status"], b["created_at"]) for b in busy] == [
+            ("in_progress", "2026-12-08T11:30:00Z"), ("pending", "2026-12-08T12:00:00Z")]
+
+    def test_a_run_github_cannot_say_the_workflow_of_refuses_it(self, runs, dispatched):
+        runs[:] = [{**_gh_run("daily-pipeline.yml", "queued"), "path": None, "workflow": ""}]
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.run_daily()
+        assert e.value.status == 409 and "Something is already running" in e.value.detail
+        assert dispatched == []
+
+    def test_runs_it_cannot_list_start_nothing(self, runs, dispatched):
+        """Blind, a dispatch could cancel a queued Push: fail closed."""
+        runs[:] = [state_sync.gh.GhError("HTTP 502: Bad Gateway")]
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.run_daily()
+        assert e.value.status == 502 and "HTTP 502" in e.value.detail
+        assert isinstance(e.value.__cause__, state_sync.gh.GhError)
+        assert dispatched == []
+
+    def test_a_second_press_before_github_lists_the_first_is_refused(self, runs, dispatched,
+                                                                     monkeypatch):
+        """GitHub lists a dispatched run only seconds later, so the listing
+        alone would let a second press start a second search."""
+        clock = [1000.0]
+        monkeypatch.setattr(state_sync.time, "monotonic", lambda: clock[0])
+        state_sync.run_daily()
+        clock[0] += state_sync.RUN_SETTLE_SECONDS - 1
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.run_daily()
+        assert e.value.status == 409 and e.value.detail.startswith("A search is already running")
+        (busy,) = e.value.busy
+        assert busy["workflow"] == state_sync.DAILY_WORKFLOW and busy["status"] == "requested"
+        assert busy["created_at"].endswith("Z") and busy["url"] == ""
+        clock[0] += 2
+        state_sync.run_daily()
+        assert dispatched == [(state_sync.DAILY_WORKFLOW,)] * 2
+
+    def test_a_dispatch_gh_refused_is_not_remembered(self, runs, monkeypatch):
+        def refused(*a):
+            raise state_sync.gh.GhError("HTTP 403: Resource not accessible by integration")
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow", refused)
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.run_daily()
+        assert e.value.status == 502 and "HTTP 403" in e.value.detail
+        assert state_sync._dispatches == {}
+
+    def test_once_github_lists_the_dispatch_the_listing_decides(self, runs, dispatched,
+                                                                monkeypatch):
+        """Run ids only grow, so a run of the workflow newer than every run
+        listed before the dispatch is that dispatch (or one after it): from
+        then on what GitHub says about it is what counts."""
+        clock = [1000.0]
+        monkeypatch.setattr(state_sync.time, "monotonic", lambda: clock[0])
+        runs[:] = [_gh_run("daily-pipeline.yml", "completed", conclusion="success", run_id=7)]
+        state_sync.run_daily()
+        clock[0] += 5
+        runs[:] = [_gh_run("daily-pipeline.yml", "in_progress", run_id=8,
+                           created="2026-12-08T12:00:05Z"), *runs]
+        busy = state_sync.run_status()["busy"]
+        assert [(b["status"], b["created_at"]) for b in busy] == [
+            ("in_progress", "2026-12-08T12:00:05Z")]
+
+    def test_a_push_github_does_not_list_yet_refuses_it(self, career_ops, offline, pulled,
+                                                        runs, monkeypatch):
+        """A Push's Edit Tracker is running (or about to) before GitHub lists
+        it, and a search dispatched then would wait behind it — where the
+        next Push would cancel it. Once GitHub lists the Edit Tracker as
+        finished, nothing is in the way."""
+        clock = [1000.0]
+        monkeypatch.setattr(state_sync.time, "monotonic", lambda: clock[0])
+        data.record_status_override("1", "Applied")
+        state_sync.push_pending(career_ops)
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.run_daily()
+        assert e.value.detail.startswith("Your status changes are being saved")
+        assert [(b["workflow"], b["status"]) for b in e.value.busy] == [
+            (state_sync.EDIT_WORKFLOW, "requested")]
+        runs[:] = [_gh_run("edit-tracker.yml", "completed", conclusion="success", run_id=2)]
+        assert state_sync.run_daily() == {"workflow": state_sync.DAILY_WORKFLOW}
+
+    def test_one_start_at_a_time(self, runs, dispatched, monkeypatch):
+        listed = []
+        monkeypatch.setattr(state_sync.gh, "recent_runs", lambda *a, **k: listed.append(1) or [])
+        assert state_sync._run_lock.acquire(blocking=False)
+        try:
+            with pytest.raises(state_sync.SyncError) as e:
+                state_sync.run_daily()
+        finally:
+            state_sync._run_lock.release()
+        assert e.value.status == 409 and e.value.detail == state_sync.RUN_STARTING
+        assert listed == [] and dispatched == []
+
+    def test_the_status_says_what_the_last_run_took(self, runs):
+        runs[:] = [_gh_run("daily-pipeline.yml", "completed", conclusion="success",
+                           created="2026-12-07T12:00:00Z", started="2026-12-07T12:00:30Z",
+                           updated="2026-12-07T12:20:00Z", url="u")]
+        assert state_sync.run_status() == {
+            "busy": [], "detail": "",
+            "last": {"created_at": "2026-12-07T12:00:00Z", "started_at": "2026-12-07T12:00:30Z",
+                     "updated_at": "2026-12-07T12:20:00Z", "conclusion": "success",
+                     "minutes": 20, "url": "u"}}
+        runs[:] = []
+        assert state_sync.run_status() == {"busy": [], "detail": "", "last": None}
+
+
+class TestPushWaitsForAQueuedRun:
+    """Push refuses while a run of the group is `pending`: its Edit Tracker
+    would cancel that run, or a Push before it whose changes are already
+    cleared here. A run in progress is no reason — the dispatch queues behind
+    it — and a listing that fails is not either: Push working matters more."""
+
+    @pytest.mark.parametrize("workflow, what", [("daily-pipeline.yml", "A search"),
+                                                ("edit-tracker.yml", "Your last Push"),
+                                                ("seed-reports.yml", "A maintenance job")])
+    def test_a_pending_run_refuses_it_and_the_changes_stay(self, career_ops, offline, pulled,
+                                                           runs, workflow, what):
+        runs[:] = [_gh_run(workflow, "pending")]
+        data.record_status_override("1", "Applied")
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(career_ops)
+        assert e.value.status == 409
+        assert e.value.detail == state_sync.PUSH_WOULD_CANCEL.format(what=what)
+        assert offline == []
+        assert data.load_status_overrides() == {"1": "Applied"}
+        assert state_sync.load_pushed_overrides() == {}
+
+    @pytest.mark.parametrize("status", ["in_progress", "queued", "completed"])
+    def test_a_run_that_is_not_waiting_on_the_group_does_not(self, career_ops, offline, pulled,
+                                                             runs, status):
+        """But a Push sent behind a run that is going waits on GitHub as the
+        group's pending run, where a dispatch from outside the board — the
+        schedule, the Actions tab — would cancel it, possibly hours later:
+        the answer says so."""
+        runs[:] = [_gh_run("daily-pipeline.yml", status)]
+        data.record_status_override("1", "Applied")
+        result = state_sync.push_pending(career_ops)
+        assert result["pushed"] == 1
+        assert [w for w, _ in offline] == [state_sync.EDIT_WORKFLOW]
+        if status == "completed":
+            assert "queued_behind" not in result
+        else:
+            assert result["queued_behind"] == state_sync.QUEUED_BEHIND.format(
+                what="the search running there now")
+            assert "Actions tab" in result["queued_behind"]
+
+    def test_a_second_push_before_github_lists_the_first_is_refused(
+            self, career_ops, offline, pulled, runs, monkeypatch):
+        """With a search going, the first Push's Edit Tracker waits behind it
+        before GitHub lists it, and a second Push then would cancel it — its
+        changes already cleared here. Listed as pending, the listing says so
+        itself; past RUN_SETTLE_SECONDS the record is no longer believed."""
+        clock = [1000.0]
+        monkeypatch.setattr(state_sync.time, "monotonic", lambda: clock[0])
+        runs[:] = [_gh_run("daily-pipeline.yml", "in_progress", run_id=5)]
+        data.record_status_override("1", "Applied")
+        assert state_sync.push_pending(career_ops)["pushed"] == 1
+        data.record_status_override("1", "Rejected")
+        clock[0] += 5
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(career_ops)
+        assert e.value.status == 409
+        assert e.value.detail == state_sync.PUSH_WOULD_CANCEL.format(what="Your last Push")
+        assert len(offline) == 1
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == [
+            "Rejected"]
+        clock[0] += state_sync.RUN_SETTLE_SECONDS
+        assert state_sync.push_pending(career_ops)["pushed"] == 1
+
+    def test_a_push_behind_a_push_that_is_running_goes_ahead(self, career_ops, offline, pulled,
+                                                             runs, monkeypatch):
+        """Nothing else going: the first Push's Edit Tracker runs at once, and
+        the second waits behind it, cancelling nothing."""
+        monkeypatch.setattr(state_sync.time, "monotonic", lambda: 1000.0)
+        data.record_status_override("1", "Applied")
+        assert "queued_behind" not in state_sync.push_pending(career_ops)
+        data.record_status_override("1", "Rejected")
+        result = state_sync.push_pending(career_ops)
+        assert result["pushed"] == 1 and len(offline) == 2
+        assert result["queued_behind"] == state_sync.QUEUED_BEHIND.format(
+            what="the save from your last Push")
+
+    def test_a_push_behind_two_unlisted_dispatches_is_refused(self, career_ops, offline, pulled,
+                                                              runs, monkeypatch):
+        """A Run's search started first and the Push's Edit Tracker waits
+        behind it, neither listed yet: one run of the group runs at a time,
+        so of the two the newer is the one waiting, and a Push would cancel
+        it."""
+        monkeypatch.setattr(state_sync.time, "monotonic", lambda: 1000.0)
+        state_sync.run_daily()
+        data.record_status_override("1", "Applied")
+        first = state_sync.push_pending(career_ops)
+        assert first["queued_behind"] == state_sync.QUEUED_BEHIND.format(
+            what="the search running there now")
+        data.record_status_override("1", "Rejected")
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(career_ops)
+        assert e.value.detail == state_sync.PUSH_WOULD_CANCEL.format(what="Your last Push")
+
+    def test_runs_it_cannot_list_do_not_stop_it(self, career_ops, offline, pulled, runs, capsys):
+        runs[:] = [state_sync.gh.GhError("HTTP 502: Bad Gateway")]
+        data.record_status_override("1", "Applied")
+        result = state_sync.push_pending(career_ops)
+        assert result["pushed"] == 1 and "queued_behind" not in result
+        assert "couldn't list this copy's runs" in capsys.readouterr().out
+
+    def test_a_push_sent_blind_still_holds_off_the_next(self, career_ops, offline, pulled,
+                                                        runs, monkeypatch):
+        """A Push whose listing failed knows no newest run id to wait past, so
+        no run GitHub lists afterwards is its own. Read as 0, any older
+        finished Edit Tracker looked like it, and a second Push seconds later
+        cancelled the first's, waiting behind a search with its changes
+        already cleared here. It counts as in flight for the whole window."""
+        clock = [1000.0]
+        monkeypatch.setattr(state_sync.time, "monotonic", lambda: clock[0])
+        runs[:] = [state_sync.gh.GhError("HTTP 502: Bad Gateway")]
+        data.record_status_override("1", "Applied")
+        assert state_sync.push_pending(career_ops)["pushed"] == 1
+        runs[:] = [_gh_run("daily-pipeline.yml", "in_progress", run_id=1002),
+                   _gh_run("edit-tracker.yml", "completed", conclusion="success", run_id=1001)]
+        data.record_status_override("1", "Rejected")
+        clock[0] += 1
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(career_ops)
+        assert e.value.status == 409
+        assert e.value.detail == state_sync.PUSH_WOULD_CANCEL.format(what="Your last Push")
+        assert len(offline) == 1
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == [
+            "Rejected"]
+        clock[0] += state_sync.RUN_SETTLE_SECONDS
+        assert state_sync.push_pending(career_ops)["pushed"] == 1
+
+    def test_the_refusal_says_what_it_waits_for_not_a_time(self):
+        """A waiting run starts only when the one ahead finishes — a search
+        can take two hours — so "in a few minutes" would be refused again."""
+        said = state_sync.PUSH_WOULD_CANCEL.format(what="Your last Push")
+        assert "minutes" not in said and "once it has started" in said
+
+    def test_nothing_to_dispatch_asks_nothing(self, career_ops, offline, pulled, monkeypatch):
+        """Only a dispatch can cancel a run, so a Push that sends nothing to
+        the cloud (every change for a row only this board has) never asks."""
+        (career_ops / "data" / "applications.md").write_text(
+            _tracker(ACME, (2, "Beta", "Analyst", "Evaluated")), encoding="utf-8")
+        monkeypatch.setattr(state_sync.gh, "recent_runs",
+                            lambda *a, **k: pytest.fail("listed runs with nothing to send"))
+        rows = data.parse_applications(career_ops / "data" / "applications.md", commutable=())
+        data.record_row_status(rows, rows[1], "Applied")
+        assert state_sync.push_pending(career_ops)["saved_locally"] == 1
+
+    def test_what_was_saved_on_the_board_is_saved_and_said(self, career_ops, offline, runs):
+        """The local saves come before the dispatch, so a refusal after them
+        says they were made; the cloud's change stays pending."""
+        (career_ops / "data" / "applications.md").write_text(
+            _tracker(ACME, (2, "Beta", "Analyst", "Evaluated")), encoding="utf-8")
+        state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(ACME), encoding="utf-8")
+        runs[:] = [_gh_run("edit-tracker.yml", "pending")]
+        apps = career_ops / "data" / "applications.md"
+        rows = data.parse_applications(apps, commutable=())
+        data.record_row_status(rows, rows[0], "Applied")
+        data.record_row_status(rows, rows[1], "Rejected")
+        with pytest.raises(state_sync.SyncError) as e:
+            state_sync.push_pending(career_ops)
+        assert e.value.detail.endswith("(1 change to roles the cloud doesn't have yet was "
+                                       "saved on this board.)")
+        assert offline == []
+        statuses = {r["company"]: r["status_canonical"]
+                    for r in data.parse_applications(apps, commutable=())}
+        assert statuses == {"Acme": "Evaluated", "Beta": "Rejected"}
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == [
+            "Applied"]

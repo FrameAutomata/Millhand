@@ -190,3 +190,98 @@ class TestRecheckTrigger:
         assert [d["num"] for d in done["dead"]] == ["1", "2", "3"]
         assert done["unconfirmed"] == 4                    # cumulative 3 + 1 (not last-cycle 1)
         assert done["deferred"] == 0                       # final sweep underfilled → none still due
+
+
+class TestRecheckBesideASync:
+    """A Refresh or Push holds _recheck_lock for its whole run. The route used
+    to WAIT for it — on a hosted board, behind a proxy that gives up after five
+    minutes, a press during the hourly Refresh was a gateway timeout while the
+    sweep then started anyway. It is refused at once now, saying why."""
+
+    def test_a_press_during_a_sync_is_refused_at_once(self, client, server_mod, monkeypatch):
+        monkeypatch.setattr(recheck_mod, "drain",
+                            lambda *a, **k: pytest.fail("a sweep started beside a sync"))
+        assert server_mod._recheck_lock.acquire(blocking=False)
+        monkeypatch.setattr(server_mod, "_sync_in_flight", True)
+        try:
+            started = time.monotonic()
+            r = client.post("/api/recheck-liveness")
+            assert time.monotonic() - started < 2
+        finally:
+            server_mod._recheck_lock.release()
+        assert r.status_code == 409
+        assert r.json()["detail"] == server_mod._BOARD_SYNCING
+        assert client.get("/api/recheck-liveness/status").json()["running"] is False
+
+    def test_a_server_that_cannot_check_says_so(self, client, server_mod, monkeypatch):
+        """features.recheck's sentence, as the page shows on the click."""
+        monkeypatch.setattr(server_mod.features, "_importable", lambda module: False)
+        monkeypatch.setattr(recheck_mod, "drain", lambda *a, **k: pytest.fail("started"))
+        r = client.post("/api/recheck-liveness")
+        assert r.status_code == 503
+        assert "requests isn't installed" in r.json()["detail"]
+
+
+class TestRecheckWorker:
+    def test_it_reads_the_board_as_the_board_shows_it(self, client, server_mod, monkeypatch):
+        """The pending and pushed statuses the board overlays, so a status a
+        person set is never Discarded over."""
+        seen = {}
+
+        def fake_drain(career_ops, *, progress=None, **kw):
+            seen.update(kw)
+            return {"checked": 0, "discarded": 0, "dead": []}
+        monkeypatch.setattr(recheck_mod, "drain", fake_drain)
+        client.post("/api/recheck-liveness")
+        _wait_done(client)
+        assert seen["overlay"] is server_mod._effective_statuses
+
+    def test_the_indeed_roles_it_left_are_counted(self, client, monkeypatch):
+        monkeypatch.setattr(recheck_mod, "drain", lambda co, **kw: {
+            "checked": 3, "discarded": 0, "dead": [], "indeed_unchecked": 4})
+        assert client.get("/api/recheck-liveness/status").json()["indeed_unchecked"] == 0
+        client.post("/api/recheck-liveness")
+        assert _wait_done(client)["indeed_unchecked"] == 4
+
+    @pytest.mark.parametrize("where", ["raised", "reported"])
+    def test_a_hosted_board_says_a_sentence_and_logs_the_text(self, client, server_mod,
+                                                              monkeypatch, capsys, where):
+        """The status poll is an open read, so on a hosted board anyone with the
+        password reads it: the exception's text goes to the log instead."""
+        monkeypatch.setenv(server_mod.UI_REMOTE_OWNER_ENV, "octo-cat")
+        text = "HTTPSConnectionPool(host='www.linkedin.com'): Max retries exceeded"
+
+        def failing(career_ops, **kw):
+            if where == "raised":
+                raise RuntimeError(text)
+            return {"checked": 5, "discarded": 2, "dead": [], "error": text}
+        monkeypatch.setattr(recheck_mod, "drain", failing)
+        client.post("/api/recheck-liveness")
+        done = _wait_done(client)
+        assert done["ok"] is False and done["error"] == server_mod._RECHECK_FAILED_HOSTED
+        assert text in capsys.readouterr().out
+
+    def test_the_hosted_sentence_claims_nothing_was_kept(self, client, server_mod,
+                                                         monkeypatch):
+        """It is said of every failure, one before the first role included
+        (the real drain, its first sweep failing as an unreadable state file
+        does), and the sweep that fails keeps none of its own verdicts. What
+        was kept is the Discards already written, which the page adds from
+        `discarded`; a sentence saying "what it found so far is saved" was
+        false here."""
+        monkeypatch.setenv(server_mod.UI_REMOTE_OWNER_ENV, "octo-cat")
+
+        def unreadable_state(*a, **kw):
+            raise IsADirectoryError(21, "Is a directory", "data/recheck-state.tsv")
+        monkeypatch.setattr(recheck_mod, "run", unreadable_state)
+        client.post("/api/recheck-liveness")
+        done = _wait_done(client)
+        assert done["ok"] is False and done["checked"] == 0 and done["discarded"] == 0
+        assert done["error"] == server_mod._RECHECK_FAILED_HOSTED
+        assert not any(word in done["error"] for word in ("saved", "kept", "so far"))
+
+    def test_locally_the_text_is_the_error(self, client, monkeypatch):
+        monkeypatch.setattr(recheck_mod, "drain",
+                            lambda co, **kw: (_ for _ in ()).throw(RuntimeError("network down")))
+        client.post("/api/recheck-liveness")
+        assert _wait_done(client)["error"] == "network down"

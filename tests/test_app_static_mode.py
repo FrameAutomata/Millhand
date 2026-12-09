@@ -172,11 +172,63 @@ def test_the_run_local_log_is_named_only_where_it_can_be_shown():
     lines = [ln for ln in js.splitlines() if "see the log below the toolbar" in ln]
     assert lines, "the run-local failure messages no longer mention the log"
     for ln in lines:
-        assert "localLogShown()" in ln, f"names the log unconditionally: {ln.strip()}"
-    assert "localRun.panel.classList.contains(MODE_OFF)" in _js_function("localLogShown", js)
+        assert "localPanelShown()" in ln, f"names the log unconditionally: {ln.strip()}"
+    assert "localRun.panel.classList.contains(MODE_OFF)" in _js_function("localPanelShown", js)
     pairs = dict(re.findall(r'"([\w-]+)":\s*\[([^\]]*)\]', _js_const("MODE_COMPANIONS")))
     assert '"local-run-panel"' in pairs.get("run-local-btn", ""), \
-        "the panel no longer goes with Run local, so localLogShown answers the wrong question"
+        "the panel no longer goes with Run local, so localPanelShown answers the wrong question"
+
+
+class TestTheLocalSearchConfigIsAskedForWhereItShows:
+    """Its read is the machine's own on a hosted board (_LOCAL_ONLY_READS), and
+    asked unconditionally at load it put a 403 in every owner's and viewer's
+    console. The editor sits in the run-local panel, so it is asked for once
+    capabilities have landed, and only where that panel can be shown."""
+
+    def test_the_editor_sits_in_the_run_local_panel(self):
+        chain = {i for _, i in _page().ancestors["local-search-status"]}
+        assert "local-run-panel" in chain
+
+    def test_the_boot_asks_after_capabilities_and_through_the_gate(self):
+        js = _js()
+        assert not re.search(r"^loadLocalSearch\(", js, re.M), "asked before capabilities"
+        assert "capsLoaded.finally(loadLocalSearchIfShown);" in js
+
+    def test_a_put_away_panel_asks_nothing(self):
+        js = _js()
+        stub = """
+          const MODE_OFF = "mode-off";
+          let __off = false;
+          const localRun = {panel: {classList: {contains: (c) => __off && c === MODE_OFF}}};
+          const localSearch = {status: {}, clear: {}, text: {}};
+          function renderLocalSearchStatus() {}
+          const __calls = [];
+          async function fetch(url) {
+            __calls.push(url);
+            return {ok: true, json: async () => ({active: false, content: ""})};
+          }
+        """
+        funcs = "\n".join(_js_function(n, js) for n in ("localPanelShown", "loadLocalSearch",
+                                                         "loadLocalSearchIfShown"))
+        hosted, local = _run_node(stub + funcs, """
+          __off = true;
+          loadLocalSearchIfShown();
+          await new Promise((r) => setTimeout(r, 0));
+          __out.push(__calls.slice());
+          __off = false;
+          loadLocalSearchIfShown();
+          await new Promise((r) => setTimeout(r, 0));
+          __out.push(__calls.slice());
+        """)
+        assert hosted == [] and local == ["/api/local-search"]
+
+    def test_whoever_may_open_the_panel_may_make_the_read(self):
+        """The panel shows wherever Run local does, so a caller allowed Run
+        local and refused the read would still see a 403 in the console."""
+        assert "/api/local-search" in server._LOCAL_ONLY_READS
+        assert "/api/run-local" not in server._LAN_MUTABLE
+        if ("POST", "/api/run-local") in server._OWNER_MUTABLE:
+            assert "/api/local-search" in server._OWNER_READS
 
 
 # ── the phone rule for the Add Job fields ───────────────────────────────────
@@ -1018,9 +1070,11 @@ class TestTheSave:
         assert saved["sent"][1]["replace_cloud_setup"] is True
         assert not saved["replace"] and saved["kind"] == "ok"
 
-    def test_the_owner_is_not_sent_to_run_now(self):
-        """/api/run is not the owner's, so the hosted success line says where
-        the setup went and that the daily picks it up, with no secret names."""
+    def test_both_are_sent_to_the_boards_run_now(self):
+        """▶ Run now is the owner's too, so the hosted success line says where
+        the setup went, that the daily picks it up, and that the board's Run
+        now searches today — the button that says what a run costs and what
+        is in its way first. No secret names hosted."""
         owner, local = _save(f"""
           pageMode = {{kind: "owner"}};
           __answers = [{_SAVED}];
@@ -1031,9 +1085,12 @@ class TestTheSave:
           await saveSetup(false);
           __out.push(__state());
         """)
-        assert "Run now" not in owner["text"] and "CV_MD_B64" not in owner["text"]
+        assert "CV_MD_B64" not in owner["text"]
         assert "saved on this board and in pat/job-search" in owner["text"]
+        assert 'go back to your board and click "Run now"' in owner["text"]
         assert "Run now" in local["text"]
+        assert re.search(r'id="run-btn"[^>]*>▶ Run now<', (STATIC / "index.html").read_text(
+            encoding="utf-8")), "the wizard names a button the board no longer has"
 
     THROWN = "() => { throw new TypeError('Failed to fetch'); }"
 
@@ -1240,3 +1297,343 @@ class TestWhichKeyTheBoardUses:
         assert m, "the Provider step's hosted key sentence moved"
         assert "saved on this board" in m.group(1) and "GitHub secret" in m.group(1)
         assert "AI features" not in m.group(1) and "uses" not in m.group(1)
+
+
+# ── ▶ Run now and the re-check, run under node ───────────────────────────────
+
+_RUN_STUB = """
+let CAPS = {};
+const runBtn = { disabled: false };
+const actionMsg = { hidden: true };
+let __said = null;
+function showAction(text, kind) { __said = { text, kind }; actionMsg.hidden = false; }
+let __confirmed = true;
+let __asked = null;
+function confirm(text) { __asked = text; return __confirmed; }
+const __calls = [];
+let __answers = {};
+async function fetch(url, opts) {
+  __calls.push(`${(opts || {}).method || "GET"} ${url}`);
+  return __answers[url]();
+}
+const __json = (status, body, redirected = false) => () => (
+  {ok: status < 400, status, redirected, json: async () => body});
+const __state = () => ({ said: __said, asked: __asked, calls: __calls.slice(),
+                         disabled: runBtn.disabled, hidden: actionMsg.hidden });
+"""
+
+
+# What fetch throws when a request never reaches the board.
+_NO_ANSWER = "() => { throw new TypeError('Failed to fetch'); }"
+_UNREACHABLE = ("Couldn't reach the board — check your connection, or reload the page to sign "
+                "in again, then try again.")
+
+
+def _run_now(scenario: str) -> list:
+    js = _js()
+    decls = _declarations(js, ("RUN_STARTED", "SIGNED_OUT", "UNREACHABLE"))
+    funcs = "\n".join(_js_function(n, js) for n in ("localWhen", "runBusyText",
+                                                     "runConfirmText", "hostedMode",
+                                                     "requestFailedText", "startCloudRun"))
+    return _run_node(_RUN_STUB + decls + "\n" + funcs, scenario)
+
+
+_LAST = ('{created_at: "2026-12-07T12:00:00Z", started_at: "2026-12-07T12:00:00Z", '
+         'updated_at: "2026-12-07T12:31:00Z", conclusion: "success", minutes: 31, url: "u"}')
+_IDLE = f'__json(200, {{busy: [], detail: "", last: {_LAST}, monthly_minutes: 2000}})'
+
+
+class TestRunNow:
+    """The page asks what is in the way and what the last run took before it
+    starts one, and says both in words; the server refuses the same things."""
+
+    def test_a_server_that_cannot_start_one_says_so_on_the_click(self):
+        (seen,) = _run_now("""
+          CAPS = {features: {run_daily: {available: false,
+                  message: "This server can't start a search yet. Ask whoever runs this server."}}};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert seen["said"] == {"text": "This server can't start a search yet. Ask whoever runs "
+                                        "this server.", "kind": "error"}
+        assert seen["calls"] == [] and seen["asked"] is None
+
+    def test_the_confirmation_says_when_the_last_run_ended_and_what_it_took(self):
+        (seen,) = _run_now(f"""
+          __answers = {{"/api/run/status": {_IDLE},
+                        "/api/run": __json(200, {{ok: true, workflow: "daily-pipeline.yml"}})}};
+          await startCloudRun();
+          __out.push({{...__state(), when: new Date("2026-12-07T12:31:00Z").toLocaleString()}});
+        """)
+        assert seen["asked"] == (
+            "Search for new jobs now? This starts a run on GitHub, like the daily one. Your "
+            f"last run finished {seen['when']} and took about 31 minutes of your GitHub "
+            "account's 2,000 free minutes a month. New roles show up here after the next "
+            "Refresh.")
+        assert seen["calls"] == ["GET /api/run/status", "POST /api/run"]
+        assert seen["said"] == {"text": "Started on GitHub. New roles show up here after it "
+                                        "finishes and the board refreshes.", "kind": "ok"}
+        assert seen["disabled"] is False
+
+    @pytest.mark.parametrize("last, part", [
+        ("null", "A run usually takes 10 minutes to 2 hours of your GitHub account's 2,000 "
+                 "free minutes a month."),
+        ('{updated_at: "2026-12-07T12:31:00Z", conclusion: "failure", minutes: null}',
+         "failed"),
+        ('{updated_at: "2026-12-07T12:31:00Z", conclusion: "cancelled", minutes: 1}',
+         "was cancelled"),
+    ])
+    def test_the_confirmation_without_a_full_last_run(self, last, part):
+        (seen,) = _run_now(f"""
+          __answers = {{"/api/run/status": __json(200, {{busy: [], last: {last},
+                                                         monthly_minutes: 2000}}),
+                        "/api/run": __json(200, {{ok: true}})}};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert part in seen["asked"]
+
+    def test_the_minutes_are_the_servers_figure_or_none(self):
+        """The account's monthly minutes come from the server (the digest's
+        MONTHLY_MINUTES); without them the page names no number of its own."""
+        (seen,) = _run_now("""
+          __answers = {"/api/run/status": __json(200, {busy: [], last: null}),
+                       "/api/run": __json(200, {ok: true})};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert "your GitHub account's free minutes." in seen["asked"]
+        assert not re.search(r"\d,?\d{3}", seen["asked"])
+
+    def test_a_run_in_the_way_is_named_with_when_it_began_and_nothing_is_asked(self):
+        (seen,) = _run_now("""
+          __answers = {"/api/run/status": __json(200, {
+            detail: "A search is already running on GitHub — its new roles arrive here after "
+                    + "the next Refresh.",
+            busy: [{workflow: "daily-pipeline.yml", status: "in_progress",
+                    created_at: "2026-12-08T12:00:00Z", url: "u"}], last: null})};
+          await startCloudRun();
+          __out.push({...__state(), when: new Date("2026-12-08T12:00:00Z").toLocaleString()});
+        """)
+        assert seen["said"]["text"] == (
+            "A search is already running on GitHub — its new roles arrive here after the next "
+            f"Refresh. (started {seen['when']})")
+        assert seen["said"]["kind"] == "error"
+        assert seen["asked"] is None and seen["calls"] == ["GET /api/run/status"]
+
+    def test_saying_no_starts_nothing(self):
+        (seen,) = _run_now(f"""
+          __confirmed = false;
+          __answers = {{"/api/run/status": {_IDLE}}};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert seen["calls"] == ["GET /api/run/status"] and seen["hidden"] is True
+
+    def test_a_run_that_slipped_in_between_is_the_409s_sentence(self):
+        (seen,) = _run_now(f"""
+          __answers = {{"/api/run/status": {_IDLE},
+                        "/api/run": __json(409, {{detail: "Your status changes are being saved "
+                          + "to GitHub right now — try again in a minute or two.",
+                          busy: [{{workflow: "edit-tracker.yml", status: "pending",
+                                   created_at: "2026-12-08T12:00:00Z", url: ""}}]}})}};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert seen["said"]["text"].startswith("Your status changes are being saved")
+        assert "(queued " in seen["said"]["text"] and seen["said"]["kind"] == "error"
+
+    @pytest.mark.parametrize("answers", [
+        '{"/api/run/status": __json(200, {}, true)}',
+        f'{{"/api/run/status": {_IDLE}, "/api/run": __json(200, {{}}, true)}}',
+    ], ids=["status", "start"])
+    def test_a_sign_in_page_is_never_read_as_an_answer(self, answers):
+        (seen,) = _run_now(f"""
+          __answers = {answers};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert seen["said"] == {"text": "You may have been signed out — reload this page.",
+                                "kind": "error"}
+
+    def test_a_failed_status_check_starts_nothing(self):
+        (seen,) = _run_now("""
+          __answers = {"/api/run/status": __json(502, {detail: "Couldn't check your runs on "
+                       + "GitHub — try again in a few minutes."})};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert seen["said"]["text"].startswith("Couldn't check your runs on GitHub")
+        assert seen["calls"] == ["GET /api/run/status"] and seen["asked"] is None
+
+    @pytest.mark.parametrize("answers", [
+        f'{{"/api/run/status": {_NO_ANSWER}}}',
+        f'{{"/api/run/status": {_IDLE}, "/api/run": {_NO_ANSWER}}}',
+    ], ids=["status", "start"])
+    def test_a_request_that_never_reached_the_board_is_said_in_words(self, answers):
+        """Behind the sign-in proxy a fetch that throws is most often an
+        expired session; the browser's "Failed to fetch" says nothing to the
+        owner. Locally it is the error's own text, as before."""
+        hosted, local = _run_now(f"""
+          CAPS = {{mode: {{kind: "owner"}}}};
+          __answers = {answers};
+          await startCloudRun();
+          __out.push(__state());
+          CAPS = {{}};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert hosted["said"] == {"text": _UNREACHABLE, "kind": "error"}
+        assert local["said"] == {"text": "Failed to fetch", "kind": "error"}
+        assert hosted["disabled"] is False
+
+    def test_the_boards_own_refusal_is_still_its_sentence_hosted(self):
+        (seen,) = _run_now("""
+          CAPS = {mode: {kind: "owner"}};
+          __answers = {"/api/run/status": __json(502, {detail: "Couldn't check your runs on "
+                       + "GitHub — try again in a few minutes."})};
+          await startCloudRun();
+          __out.push(__state());
+        """)
+        assert seen["said"]["text"].startswith("Couldn't check your runs on GitHub")
+
+    def test_the_add_job_form_says_the_same_words(self):
+        """One sentence for a request that never reached the board, whichever
+        button sent it."""
+        js = _js()
+        assert "setAddJobStatus(hostedMode() ? UNREACHABLE" in js
+        assert js.count("Couldn't reach the board") == 1
+
+
+def _recheck_text(scenario: str) -> list:
+    js = _js()
+    return _run_node(_js_function("recheckDoneText", js), scenario)
+
+
+class TestRecheckSays:
+    def test_indeed_left_to_the_daily_and_discards_to_push(self):
+        (said,) = _recheck_text("""
+          __out.push(recheckDoneText({ok: true, checked: 5, discarded: 2, indeed_unchecked: 3}));
+        """)
+        assert said == ("Liveness re-check: 2 closed postings marked Discarded (of 5 checked). "
+                        "3 Indeed roles not checked — this server can't check Indeed; the "
+                        "daily run does. Press Push to send those Discards to your cloud copy.")
+
+    def test_one_discard_is_that_discard(self):
+        """Named rather than "them", which after the Indeed caveat read as the
+        Indeed roles."""
+        (said,) = _recheck_text("""
+          __out.push(recheckDoneText({ok: true, checked: 5, discarded: 1, indeed_unchecked: 3}));
+        """)
+        assert said.endswith("the daily run does. Press Push to send that Discard to your "
+                             "cloud copy.")
+
+    def test_nothing_discarded_asks_for_no_push(self):
+        (said,) = _recheck_text("""
+          __out.push(recheckDoneText({ok: true, checked: 4, discarded: 0, indeed_unchecked: 1}));
+        """)
+        assert said == ("Liveness re-check: 4 roles confirmed still open. 1 Indeed role not "
+                        "checked — this server can't check Indeed; the daily run does.")
+
+    def test_nothing_checked_is_not_nothing_open(self):
+        """A board whose roles are all on Indeed checks none of them, and "0
+        roles confirmed still open" read as "none of my roles are open". It
+        says nothing was checked, then why."""
+        (said,) = _recheck_text("""
+          __out.push(recheckDoneText({ok: true, checked: 0, discarded: 0, unverifiable: 1,
+                                      indeed_unchecked: 2}));
+        """)
+        assert said == ("Liveness re-check: no roles could be checked. 1 skipped (can't verify "
+                        "automatically, e.g. Glassdoor), 2 Indeed roles not checked — this "
+                        "server can't check Indeed; the daily run does.")
+
+    def test_nothing_due_is_not_all_open(self):
+        """Nothing checked and nothing in the way: every Evaluated role was
+        checked within RECHECK_MIN_AGE_HOURS, or there are none. "all 0 roles
+        still open" claimed a result it did not have."""
+        (said,) = _recheck_text("""
+          __out.push(recheckDoneText({ok: true, checked: 0, discarded: 0}));
+        """)
+        assert said == "Liveness re-check: no roles were due for a check."
+
+    @pytest.mark.parametrize("error, said", [
+        ("network down", "Liveness re-check failed: network down."),
+        # The hosted board's sentence, the server's own, is said as it is.
+        (server._RECHECK_FAILED_HOSTED, server._RECHECK_FAILED_HOSTED),
+    ])
+    def test_a_failure_says_what_was_kept(self, error, said):
+        (text,) = _recheck_text(f"""
+          __out.push(recheckDoneText({{ok: false, error: {json.dumps(error)}, discarded: 1}}));
+        """)
+        assert text == (f"{said} 1 closed posting marked Discarded before it stopped. "
+                        "Press Push to send that Discard to your cloud copy.")
+
+    @staticmethod
+    def _start(scenario: str) -> list:
+        js = _js()
+        return _run_node(
+            _RUN_STUB + "const recheckUi = {btn: {disabled: false}};\n"
+            "let __polled = 0;\nfunction pollRecheck() { __polled += 1; }\n"
+            + _declarations(js, ("SIGNED_OUT", "UNREACHABLE")) + "\n"
+            + "\n".join(_js_function(n, js) for n in ("hostedMode", "requestFailedText",
+                                                        "startRecheck")), scenario)
+
+    def test_a_server_that_cannot_check_says_so_on_the_click(self):
+        (seen,) = self._start("""
+          CAPS = {features: {recheck: {available: false,
+                  message: "This server can't check your roles yet."}}};
+          await startRecheck();
+          __out.push(__state());
+        """)
+        assert seen["said"] == {"text": "This server can't check your roles yet.",
+                                "kind": "error"}
+        assert seen["calls"] == []
+
+    def test_a_request_that_never_reached_the_board_is_said_in_words(self):
+        hosted, local = self._start(f"""
+          __answers = {{"/api/recheck-liveness": {_NO_ANSWER}}};
+          CAPS = {{mode: {{kind: "owner"}}}};
+          await startRecheck();
+          __out.push({{...__state(), polled: __polled}});
+          CAPS = {{}};
+          await startRecheck();
+          __out.push({{...__state(), polled: __polled}});
+        """)
+        assert hosted["said"] == {"text": _UNREACHABLE, "kind": "error"}
+        assert local["said"]["text"] == "Failed to fetch"
+        assert hosted["polled"] == 0
+
+    def test_a_sign_in_page_is_never_read_as_started(self):
+        (seen,) = self._start("""
+          CAPS = {mode: {kind: "owner"}};
+          __answers = {"/api/recheck-liveness": __json(200, {}, true)};
+          await startRecheck();
+          __out.push({...__state(), polled: __polled});
+        """)
+        assert seen["said"] == {"text": "You may have been signed out — reload this page.",
+                                "kind": "error"}
+        assert seen["polled"] == 0
+
+
+def _push_text(result: str) -> list:
+    js = _js()
+    return _run_node(_js_function("pushDoneText", js), f"__out.push(pushDoneText({result}));")
+
+
+class TestPushSays:
+    def test_a_push_queued_behind_a_run_says_what_to_watch_for(self):
+        """Its Edit Tracker waits on GitHub, where a run started from outside
+        the board cancels it while the board keeps showing the changes: the
+        server's sentence is the only thing that says so."""
+        (said,) = _push_text('{pushed: 2, saved_locally: 0, unresolved: 0, save_failed: 0, '
+                             'queued_behind: "Your changes wait on GitHub until the search '
+                             'running there now finishes."}')
+        assert said == {"text": "Pushed 2 changes to the cloud tracker. They stay shown here and "
+                                "will appear in the tracker after the next pipeline run. Your "
+                                "changes wait on GitHub until the search running there now "
+                                "finishes.", "kind": "ok"}
+
+    def test_a_push_with_nothing_ahead_says_nothing_more(self):
+        (said,) = _push_text('{pushed: 1, saved_locally: 0, unresolved: 0, save_failed: 0}')
+        assert said["text"] == ("Pushed 1 change to the cloud tracker. They stay shown here and "
+                                "will appear in the tracker after the next pipeline run.")

@@ -134,15 +134,18 @@ def test_index_served(client):
 
 def test_run_triggers_workflow(client, mocker):
     from pipeline.app import server
+    mocker.patch.object(server.gh, "_resolve_gh", return_value="/usr/bin/gh")
     trigger = mocker.patch.object(server.gh, "trigger_workflow")
     r = client.post("/api/run")
     assert r.status_code == 200
-    assert r.json()["ok"] is True
-    trigger.assert_called_once_with(server.DAILY_WORKFLOW)
+    assert r.json() == {"ok": True, "workflow": state_sync.DAILY_WORKFLOW}
+    trigger.assert_called_once_with(state_sync.DAILY_WORKFLOW)
 
 
 def test_run_surfaces_gh_error(client, mocker):
+    """Locally gh's own text is the answer, as it always was."""
     from pipeline.app import server
+    mocker.patch.object(server.gh, "_resolve_gh", return_value="/usr/bin/gh")
     mocker.patch.object(server.gh, "trigger_workflow",
                         side_effect=server.gh.GhError("gh not authenticated"))
     r = client.post("/api/run")
@@ -288,8 +291,10 @@ def test_the_board_sends_the_rows_identity_and_reports_local_saves():
     change = js[js.index("async function changeStatus("):js.index("function updatePushButton(")]
     assert "company: job.company" in change and "role: job.role" in change
     assert "url: job.posting_url" in change and "req: job.req_id" in change
-    push = js[js.index('els.pushBtn.addEventListener("click"'):]
+    # What a Push says is pushDoneText; the click handler after it shows it.
+    push = js[js.index("function pushDoneText("):]
     push = push[:push.index("// ── browser-agent handoff")]
+    assert "pushDoneText(r)" in push[push.index('els.pushBtn.addEventListener("click"'):]
     assert "r.saved_locally" in push and "doesn't have yet" in push
     # A save that failed is a disk problem, not a row that matched nothing.
     assert "r.save_failed" in push and "couldn't be saved" in push
@@ -1972,8 +1977,9 @@ class TestRemoteOwner:
         """The line _OWNER_MUTABLE draws, stated route by route so widening it
         is a deliberate act — several of these are meant to open later, each in
         its own change. The Setup wizard's Save, its two upload probes and its
-        local settings are the owner's; its folder picker and the browser-bridge
-        registration act on this server's own disk, so they are not."""
+        local settings are the owner's, and so are ▶ Run now and the re-check;
+        the wizard's folder picker and the browser-bridge registration act on
+        this server's own disk, so they are not, and nor does a local run."""
         registered = set(_mutating_routes(owner.module.app))
         c = owner.client()
         for method, path in [
@@ -1983,7 +1989,6 @@ class TestRemoteOwner:
             ("POST", "/api/run-local"), ("POST", "/api/run-local/cancel"),
             ("POST", "/api/local-search"), ("DELETE", "/api/local-search"),
             ("POST", "/api/handoff/build"), ("POST", "/api/jobs/add"),
-            ("POST", "/api/run"), ("POST", "/api/recheck-liveness"),
         ]:
             assert (method, path) in registered, f"{method} {path} is not a route — vacuous"
             assert c.request(method, path, json={}).status_code == 403, f"{method} {path}"
@@ -2384,7 +2389,8 @@ class TestCapabilitiesMode:
     """/api/capabilities' `mode` tells the page which controls this caller
     cannot use. `hide` is derived from the gate's own predicate, so the page
     cannot offer what the gate refuses: a local page and the admin hide
-    nothing, a LAN viewer keeps Push and Refresh, and the owner adds Add-Job."""
+    nothing, a LAN viewer keeps Push and Refresh, and the owner adds Add-Job,
+    ⚙ Setup, ▶ Run now and the re-check."""
 
     @staticmethod
     def _mode(c):
@@ -2405,11 +2411,12 @@ class TestCapabilitiesMode:
         assert mode["kind"] == "lan"
         assert set(mode["hide"]) == set(lan.module._CONTROL_ROUTES) - {"push-btn", "refresh-btn"}
 
-    def test_the_owner_also_keeps_add_job_and_setup(self, owner):
+    def test_the_owner_also_keeps_add_job_setup_run_and_recheck(self, owner):
         mode = self._mode(owner.client())
         assert mode["kind"] == "owner"
         assert set(mode["hide"]) == (set(owner.module._CONTROL_ROUTES)
-                                     - {"add-job-btn", "setup-link", "push-btn", "refresh-btn"})
+                                     - {"add-job-btn", "setup-link", "run-btn", "recheck-btn",
+                                        "push-btn", "refresh-btn"})
 
     def test_the_owner_is_told_the_settings_they_cannot_set(self, owner):
         """The route refuses them (TestOwnerLocalConfig), so the page hides
@@ -3445,6 +3452,182 @@ class TestCapabilitiesFeatures:
         _ready_to_evaluate(owner.module, monkeypatch, hosted=True)
         add_job = owner.client().get("/api/capabilities").json()["features"]["add_job"]
         assert add_job["available"] is True, add_job
+
+    def test_run_and_recheck_ride_along(self, owner, monkeypatch):
+        """The page explains a click on either from these, as the routes'
+        own pre-flights refuse with them."""
+        monkeypatch.delenv("JOB_SEARCH_REPO", raising=False)
+        feats = owner.client().get("/api/capabilities").json()["features"]
+        assert feats["run_daily"]["available"] is False
+        assert feats["run_daily"]["message"].endswith("Ask whoever runs this server.")
+        assert set(feats["recheck"]) == {"available", "missing", "limits", "who", "message"}
+
+
+def _workflow_run(workflow, status, **fields):
+    """A run as gh.recent_runs answers it."""
+    return {"id": 9, "path": f".github/workflows/{workflow}", "status": status,
+            "conclusion": None, "event": "workflow_dispatch",
+            "created_at": "2026-12-08T12:00:00Z", "run_started_at": None,
+            "updated_at": "2026-12-08T12:00:00Z",
+            "html_url": "https://github.com/octo-cat/job-search/actions/runs/9",
+            "workflow": workflow, **fields}
+
+
+class TestRunNow:
+    """▶ Run now on a hosted board: the owner starts a search on their own
+    copy's minutes. It is refused while a run of the pipeline-state group is in
+    the way (GitHub cancels a queued run of the group for the next), and an
+    owner never reads gh's text — a sentence that says who can fix it, with
+    gh's text in the server's log."""
+
+    @staticmethod
+    def _github(module, monkeypatch, runs=()):
+        """gh there, the copy named, `runs` listed; returns the dispatches."""
+        monkeypatch.setattr(module.gh, "_resolve_gh", lambda: "/usr/bin/gh")
+        monkeypatch.setenv("JOB_SEARCH_REPO", "octo-cat/job-search")
+
+        def recent_runs(*a, **k):
+            if runs and isinstance(runs[0], Exception):
+                raise runs[0]
+            return list(runs)
+        monkeypatch.setattr(module.gh, "recent_runs", recent_runs)
+        sent = []
+        monkeypatch.setattr(module.gh, "trigger_workflow", lambda *a: sent.append(a))
+        return sent
+
+    def test_the_owner_starts_a_search(self, owner, monkeypatch):
+        sent = self._github(owner.module, monkeypatch)
+        r = owner.client().post("/api/run")
+        assert r.status_code == 200, r.text
+        assert sent == [(state_sync.DAILY_WORKFLOW,)]
+
+    def test_a_run_in_the_way_is_a_409_naming_it(self, owner, monkeypatch):
+        sent = self._github(owner.module, monkeypatch, [_workflow_run("edit-tracker.yml",
+                                                                      "pending")])
+        r = owner.client().post("/api/run")
+        assert r.status_code == 409
+        assert r.json() == {
+            "detail": "Your status changes are being saved to GitHub right now — try again in "
+                      "a minute or two.",
+            "busy": [{"workflow": "edit-tracker.yml", "status": "pending",
+                      "created_at": "2026-12-08T12:00:00Z",
+                      "url": "https://github.com/octo-cat/job-search/actions/runs/9"}]}
+        assert sent == []
+
+    GH_TEXT = "HTTP 502: Bad Gateway (https://api.github.com/repos/octo-cat/job-search/actions)"
+
+    def test_runs_that_cannot_be_listed_are_a_sentence_for_the_owner(self, owner, monkeypatch,
+                                                                    capsys):
+        sent = self._github(owner.module, monkeypatch, [owner.module.gh.GhError(self.GH_TEXT)])
+        r = owner.client().post("/api/run")
+        assert r.status_code == 502
+        assert r.json()["detail"] == owner.module._OWNER_RUN_FAILED
+        assert "api.github.com" not in r.text
+        assert self.GH_TEXT in capsys.readouterr().out          # the admin's to read
+        assert sent == []
+
+    @pytest.mark.parametrize("error, said", [
+        ("HTTP 403: Resource not accessible by integration",
+         "The GitHub token this board uses can't read or write your copy's workflow runs. Ask "
+         "whoever runs this server to give it Actions read and write."),
+        ("HTTP 401: Bad credentials",
+         "This board's GitHub sign-in isn't working. Ask whoever runs this server to check "
+         "its GitHub token."),
+    ])
+    def test_a_token_problem_says_which(self, owner, monkeypatch, error, said):
+        self._github(owner.module, monkeypatch)
+
+        def refused(*a):
+            raise owner.module.gh.GhError(error)
+        monkeypatch.setattr(owner.module.gh, "trigger_workflow", refused)
+        r = owner.client().post("/api/run")
+        assert r.status_code == 502 and r.json()["detail"] == said
+
+    def test_not_ready_is_the_features_sentence_and_asks_github_nothing(self, owner,
+                                                                       monkeypatch):
+        sent = self._github(owner.module, monkeypatch)
+        monkeypatch.delenv("JOB_SEARCH_REPO")
+        monkeypatch.setattr(owner.module.gh, "recent_runs",
+                            lambda *a, **k: pytest.fail("asked GitHub on a board not ready"))
+        r = owner.client().post("/api/run")
+        assert r.status_code == 503
+        assert r.json()["detail"] == ("This server can't start a search yet (it doesn't know "
+                                      "which GitHub copy is yours). Ask whoever runs this "
+                                      "server.")
+        assert sent == []
+
+    @pytest.mark.parametrize("path", ["/api/run", "/api/recheck-liveness"])
+    def test_another_sign_in_is_told_it_is_the_owners(self, owner, path):
+        r = owner.client(login="someone-else").post(path)
+        assert r.status_code == 403
+        assert r.json()["detail"].startswith("Only this board's owner can do that")
+
+    def test_the_status_says_what_the_last_run_took(self, owner, monkeypatch):
+        last = _workflow_run("daily-pipeline.yml", "completed", conclusion="success",
+                             run_started_at="2026-12-07T12:00:00Z",
+                             created_at="2026-12-07T12:00:00Z",
+                             updated_at="2026-12-07T12:31:00Z")
+        self._github(owner.module, monkeypatch, [last])
+        r = owner.client().get("/api/run/status")
+        assert r.status_code == 200
+        from pipeline.daily_digest import MONTHLY_MINUTES      # the digest's own figure
+        assert r.json() == {"busy": [], "detail": "", "monthly_minutes": MONTHLY_MINUTES, "last": {
+            "created_at": "2026-12-07T12:00:00Z", "started_at": "2026-12-07T12:00:00Z",
+            "updated_at": "2026-12-07T12:31:00Z", "conclusion": "success", "minutes": 31,
+            "url": last["html_url"]}}
+
+    def test_the_status_is_an_open_read(self, owner, monkeypatch):
+        """Run times and links only, and a viewer's Refresh asks GitHub too."""
+        self._github(owner.module, monkeypatch)
+        assert owner.client(login=None).get("/api/run/status").status_code == 200
+        assert "/api/run/status" in owner.module._OPEN_READS
+
+    @pytest.mark.parametrize("login", [OWNER_LOGIN, None], ids=["the-owner", "a-viewer"])
+    def test_a_status_github_will_not_give_is_a_sentence_on_a_hosted_board(
+            self, owner, monkeypatch, login):
+        """An open read, so not only the owner reads it there."""
+        self._github(owner.module, monkeypatch, [owner.module.gh.GhError(self.GH_TEXT)])
+        r = owner.client(login=login).get("/api/run/status")
+        assert r.status_code == 502
+        assert r.json()["detail"] == owner.module._OWNER_RUN_STATUS_FAILED
+
+    def test_locally_the_status_failure_is_ghs_text(self, client, monkeypatch):
+        from pipeline.app import server
+        self._github(server, monkeypatch, [server.gh.GhError(self.GH_TEXT)])
+        r = client.get("/api/run/status")
+        assert r.status_code == 502 and self.GH_TEXT in r.json()["detail"]
+
+    def test_push_waits_for_a_queued_run(self, client, monkeypatch):
+        """In every mode: GitHub keeps one pending run per group, so Push's
+        Edit Tracker would cancel a queued daily. The change stays pending."""
+        from pipeline import state_sync as ss
+        from pipeline.app import data, server
+        _pulled_before()
+        monkeypatch.setattr(server.gh, "latest_successful_run", lambda *a, **k: None)
+        sent = self._github(server, monkeypatch, [_workflow_run("daily-pipeline.yml",
+                                                                "pending")])
+        assert client.post("/api/status", json={"num": "1", "status": "Applied"}).status_code == 200
+        r = client.post("/api/push-status")
+        assert r.status_code == 409
+        assert r.json()["detail"] == ss.PUSH_WOULD_CANCEL.format(what="A search")
+        assert sent == [] and len(data.load_status_overrides()) == 1
+
+    def test_a_push_behind_a_running_search_says_so(self, client, monkeypatch):
+        """Its Edit Tracker waits on GitHub as the group's pending run until
+        the search ends, where a run from outside the board cancels it: the
+        answer carries the sentence the page shows."""
+        from pipeline import state_sync as ss
+        from pipeline.app import server
+        _pulled_before()
+        monkeypatch.setattr(server.gh, "latest_successful_run", lambda *a, **k: None)
+        sent = self._github(server, monkeypatch, [_workflow_run("daily-pipeline.yml",
+                                                                "in_progress")])
+        assert client.post("/api/status", json={"num": "1", "status": "Applied"}).status_code == 200
+        body = client.post("/api/push-status").json()
+        assert body["pushed"] == 1 and len(sent) == 1
+        assert body["queued_behind"] == ss.QUEUED_BEHIND.format(
+            what="the search running there now")
+
 
 class TestCliSkillsScrubTheProfile:
     """Both routes that hand out a CLI-skill command scrub profile.yml first

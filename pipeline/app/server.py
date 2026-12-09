@@ -93,12 +93,15 @@ from pipeline.sites import (
 )
 from pipeline.stdio import line_buffer_stdout
 from pipeline.tailoring_guidance import read_guidance
+# Push, Refresh and ▶ Run now run in pipeline/state_sync.py, which owns the
+# scratch dir, the pushed-overrides overlay and the workflow names; their
+# routes here are wrappers. Read its paths through the module, never bound
+# here: a copy bound here is one a test could redirect while the core wiped
+# the real .ui-cache.
 from pipeline import handoff, hosted, recheck, state_sync
-# Push and Refresh run in pipeline/state_sync.py, which owns the scratch dir,
-# the pushed-overrides overlay and the workflow names; their routes here are
-# wrappers. Read its paths through the module, never bound here: a copy bound
-# here is one a test could redirect while the core wiped the real .ui-cache.
-from pipeline.state_sync import DAILY_WORKFLOW
+# The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
+# against: the digest's own figure.
+from pipeline.daily_digest import MONTHLY_MINUTES
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -241,8 +244,10 @@ def _is_loopback_origin(origin: str) -> bool:
 #    password (`_peer_is_local_admin`). A proxy should still forward the real
 #    address (nginx `recommendedProxySettings`, uvicorn `--forwarded-allow-ips
 #    127.0.0.1`) so the rules apply per real client.
-#  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE (Add-Job and
-#    the Setup wizard's Save, its two upload probes and its local settings) and
+#  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE (Add-Job,
+#    the Setup wizard's Save, its two upload probes and its local settings,
+#    ▶ Run now — a search on GitHub, on their own copy's minutes — and the
+#    liveness re-check, whose every fetch goes to a host the code builds) and
 #    the reads in _OWNER_READS (the wizard's prefill and probes). Opt-in
 #    (UI_REMOTE_OWNER=<GitHub login>), for a deployment that signs each person
 #    in before the board: its nginx maps the login to a board, swaps in that
@@ -254,8 +259,8 @@ def _is_loopback_origin(origin: str) -> bool:
 #    the proxy every peer is loopback and the pair would make anyone who can
 #    sign in the admin.
 # Everything else — reset, template update, skill runs and launches, the folder
-# picker, local search, cloud and local runs, re-check, the synchronous
-# Add-Job, the work-order build, the MCP registration — is refused BY DEFAULT
+# picker, local search, a local run, the synchronous Add-Job, the work-order
+# build, the MCP registration — is refused BY DEFAULT
 # rather than by enumeration, so a new route stays refused until someone adds
 # it to a set on purpose (tests/test_app_server.py pins both to registered
 # routes). _OWNER_MUTABLE is keyed by (method, path), since one path can carry
@@ -301,6 +306,8 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/onboard/parse-resume"),
     ("POST", "/api/onboard/extract-text"),
     ("POST", "/api/onboard/local-config"),
+    ("POST", "/api/run"),
+    ("POST", "/api/recheck-liveness"),
 })
 # Route templates, as the router matches them (_route_template).
 _LOCAL_ONLY_READS = frozenset({
@@ -324,6 +331,9 @@ _OPEN_READS = frozenset({
     "/api/health",
     "/api/run-local/status",
     "/api/recheck-liveness/status",
+    # Run times and the runs' links: nothing about the person, and a LAN
+    # viewer's Refresh already has the server ask GitHub.
+    "/api/run/status",
     "/api/capabilities",
     "/api/skills/output/{filename}",
     "/onboard",
@@ -731,6 +741,21 @@ if _lan_enabled():
               f"{', '.join(sorted(_OWNER_READS))}.")
 
 
+def _effective_statuses(rows: list[dict]) -> dict:
+    """Put on `rows` the statuses the board shows, and return the pending
+    overrides it applied: each pushed status until an artifact catches up,
+    then each pending one — local kanban drags, recheck discards and handoff
+    outcomes not yet pushed — on the row it targets, placed by the
+    company/role and posting URL it was recorded with (data.row_locator), so
+    a Refresh that renumbered the row does not move the status onto whichever
+    row took the number. The board's view and the re-check's (a status a
+    person set is never Discarded over) are this one function."""
+    state_sync.apply_pushed_overlay(rows)
+    overrides = data.load_status_overrides()
+    data.apply_pending_overlay(rows, overrides)
+    return overrides
+
+
 @app.get("/api/jobs")
 def list_jobs() -> JSONResponse:
     """Return tracker rows as JSON. Prefers the merged applications.md, falls
@@ -738,18 +763,7 @@ def list_jobs() -> JSONResponse:
     un-pushed status overrides so the board reflects pending edits across page
     reloads. Response: {"rows": [...], "source": ..., "pending": N}."""
     payload = data.load_jobs(_career_ops())
-    rows = payload["rows"]
-
-    state_sync.apply_pushed_overlay(rows)
-
-    # Apply pending-overrides: local kanban drags, recheck discards and handoff
-    # outcomes not yet pushed, each on the row it targets — placed by the
-    # company/role and posting URL it was recorded with (data.row_locator), so
-    # a Refresh that renumbered the row does not move the status onto
-    # whichever row took the number.
-    overrides = data.load_status_overrides()
-    data.apply_pending_overlay(rows, overrides)
-    payload["pending"] = len(overrides)
+    payload["pending"] = len(_effective_statuses(payload["rows"]))
     return JSONResponse(payload)
 
 
@@ -823,10 +837,11 @@ def _no_other_tracker_writer(doing: str):
     its own, _recheck_state_lock, so a status poll never waits on a sync): a
     sync that cannot take it is therefore told another sync is running
     (state_sync.SYNC_BUSY), not that a re-check is — which is what the hourly
-    Refresh's every collision with a person's Push used to say, on a board
-    that cannot start a re-check at all. A sweep in flight does not hold the
-    lock, so `running` is asked once it is held; and since recheck_liveness
-    marks itself running under it, no sweep can start meanwhile.
+    Refresh's every collision with a person's Push used to say, with no
+    re-check anywhere. A sweep in flight does not hold the lock, so `running`
+    is asked once it is held; and since recheck_liveness marks itself running
+    under it, taken without waiting, no sweep can start meanwhile, and one
+    asked for during a sync is refused rather than left hanging.
 
     The local run, the work-order build and the Add-Job are asked only AFTER
     this sync has counted itself in _tracker_syncs (_no_add_job_in_flight),
@@ -919,14 +934,49 @@ def refresh() -> JSONResponse:
 
 
 @app.post("/api/run")
-def run_pipeline() -> JSONResponse:
-    """Trigger a daily-pipeline run in the cloud via gh. Returns immediately —
-    the run executes on GitHub's schedule infra; Refresh later to pull results."""
+def run_pipeline(request: Request) -> JSONResponse:
+    """Start the copy's daily run on GitHub (▶ Run now) and return at once —
+    the run executes there; a Refresh after it pulls the results. Readiness
+    first (features.run_daily_gaps: 503 with its sentence), then
+    state_sync.run_daily, which refuses while a run of the pipeline-state
+    group is in the way (409, with `busy` — each run's workflow, status, start
+    and link, for the page to say when) and when the runs cannot be listed
+    (502, nothing started). A hosted owner never sees gh's text: it goes to
+    the log, and they get a sentence saying who can fix it; locally gh's text
+    is the answer, as it always was."""
+    owner = _caller_kind(request) == "owner"
+    blocker = features.first_blocker(features.run_daily_gaps(hosted=owner))
+    if blocker:
+        raise HTTPException(status_code=503, detail=blocker.message)
     try:
-        gh.trigger_workflow(DAILY_WORKFLOW)
-        return JSONResponse({"ok": True, "workflow": DAILY_WORKFLOW})
+        return JSONResponse({"ok": True, **state_sync.run_daily()})
+    except state_sync.SyncError as e:
+        if e.status == 409:
+            return JSONResponse(status_code=409, content={"detail": e.detail, "busy": e.busy})
+        if not owner:
+            raise HTTPException(status_code=e.status, detail=e.detail) from e
+        print(f"[ui] Run: {e.detail}")
+        raise HTTPException(status_code=e.status,
+                            detail=_run_problem(e.__cause__, _OWNER_RUN_FAILED)) from e
+
+
+@app.get("/api/run/status")
+def run_status() -> JSONResponse:
+    """What ▶ Run now would find (state_sync.run_status: the runs in its way
+    with the sentence it would be refused with, and the newest finished
+    daily's times and minutes), with the account's monthly Actions minutes,
+    so the page can say what a run costs before it asks. One gh call, made
+    only when the button is pressed: nothing polls it. An open read, so on a
+    hosted board every caller gets the sentence, not only the owner."""
+    try:
+        status = state_sync.run_status()
     except gh.GhError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        if not _remote_owner():
+            raise HTTPException(status_code=502, detail=str(e)) from e
+        print(f"[ui] Run status: {e}")
+        raise HTTPException(status_code=502,
+                            detail=_run_problem(e, _OWNER_RUN_STATUS_FAILED)) from e
+    return JSONResponse({**status, "monthly_minutes": MONTHLY_MINUTES})
 
 
 @app.get("/api/template/status")
@@ -1217,7 +1267,28 @@ def _recheck_running() -> bool:
 def _recheck_idle() -> dict:
     return {"running": False, "started_at": None, "checked": 0, "total": None,
             "discarded": 0, "unconfirmed": 0, "throttled": 0, "deferred": 0,
-            "unverifiable": 0, "dead": [], "done": False, "ok": None, "error": None}
+            "unverifiable": 0, "indeed_unchecked": 0, "dead": [], "done": False,
+            "ok": None, "error": None}
+
+
+_RECHECK_RUNNING = "A liveness re-check is already running."
+# What the status poll says of a sweep that failed, on a hosted board: the poll
+# is an open read, so anyone with the password sees it, and the exception's own
+# text goes to the log. It claims nothing was kept: a sweep can fail before it
+# checks a role, and the cycle that fails loses its own verdicts (recheck.drain
+# keeps completed cycles only). What was kept — the Discards already written —
+# the page adds from the poll's `discarded`.
+_RECHECK_FAILED_HOSTED = ("The re-check stopped before it finished. Try again later, and if it "
+                          "keeps happening, ask whoever runs this server.")
+
+
+def _recheck_error(error) -> str | None:
+    """What the status poll says of a sweep's error: on a hosted board a
+    sentence, the text itself in the log; otherwise the text, as it always was."""
+    if not error or not _remote_owner():
+        return error or None
+    print(f"[ui] Re-check failed: {error}")
+    return _RECHECK_FAILED_HOSTED
 
 
 def _run_recheck() -> None:
@@ -1230,40 +1301,63 @@ def _run_recheck() -> None:
         # drain() loops budgeted sweeps until the backlog is covered (it
         # self-limits to a single sweep when there are <= budget roles), so a
         # backlog larger than one budget is fully gone through from the UI
-        # instead of stopping at one budget with hundreds deferred.
-        summary = recheck.drain(_career_ops(), progress=_progress)
+        # instead of stopping at one budget with hundreds deferred. Each row is
+        # read as the board shows it (_effective_statuses), so a status set
+        # here and not yet in the tracker is never Discarded over.
+        summary = recheck.drain(_career_ops(), progress=_progress,
+                                overlay=_effective_statuses)
+        error = _recheck_error(summary.get("error"))
         with _recheck_state_lock:
             # A drain that hit an error mid-way still returns the completed
             # cycles' partial counts (already written to disk) — surface those
             # AND ok=False, rather than a zeroed failure.
             _recheck_state.update(
                 running=False, done=True, ok=not summary.get("error"),
-                error=summary.get("error"),
+                error=error,
                 checked=summary["checked"], discarded=summary["discarded"],
                 unconfirmed=summary.get("unconfirmed", 0),
                 throttled=summary.get("throttled", 0),
                 deferred=summary.get("deferred", 0),
-                unverifiable=summary.get("unverifiable", 0), dead=summary["dead"])
+                unverifiable=summary.get("unverifiable", 0),
+                indeed_unchecked=summary.get("indeed_unchecked", 0), dead=summary["dead"])
     except Exception as e:  # surface failure to the UI rather than hang on running
+        error = _recheck_error(str(e) or type(e).__name__)
         with _recheck_state_lock:
-            _recheck_state.update(running=False, done=True, ok=False, error=str(e))
+            _recheck_state.update(running=False, done=True, ok=False, error=error)
 
 
 @app.post("/api/recheck-liveness")
-def recheck_liveness() -> JSONResponse:
+def recheck_liveness(request: Request) -> JSONResponse:
     """Start a background liveness sweep of the Evaluated tracker roles. 409 if
-    one is already running or a local pipeline run is in progress. Poll
-    /api/recheck-liveness/status for progress + the dead list."""
+    one is already running, a local pipeline run is in progress, or a Refresh
+    or Push holds the tracker; 503 with features' sentence when this server
+    cannot check postings at all. Poll /api/recheck-liveness/status for
+    progress + the dead list. It spends no AI, so it takes no work slot, and
+    an Add-Job may run beside it: the sweep's Discards are written under the
+    merge lock, re-read first (recheck._still_dead)."""
     _refuse_during_local_run()
-    # Under _recheck_lock, which a sync holds for its whole run: a sweep never
-    # starts beside one (this waits for it to end instead).
-    with _recheck_lock, _recheck_state_lock:
-        if _recheck_state.get("running"):
-            raise HTTPException(status_code=409, detail="A liveness re-check is already running.")
-        _recheck_state.clear()
-        _recheck_state.update(_recheck_idle())
-        _recheck_state.update(running=True, started_at=time.time())
-        snapshot = dict(_recheck_state)
+    blocker = features.first_blocker(
+        features.recheck_gaps(hosted=_caller_kind(request) == "owner"))
+    if blocker:
+        raise HTTPException(status_code=503, detail=blocker.message)
+    # _recheck_lock is held by a sync for its whole run, so a sweep never
+    # starts beside one — refused at once rather than waited for: a Refresh
+    # holds it for minutes, and a request held that long behind a proxy is a
+    # gateway timeout while the sweep then starts anyway. Otherwise it is held
+    # only for the instant a sweep marks itself running, below.
+    if not _recheck_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409,
+                            detail=_BOARD_SYNCING if _sync_in_flight else _RECHECK_RUNNING)
+    try:
+        with _recheck_state_lock:
+            if _recheck_state.get("running"):
+                raise HTTPException(status_code=409, detail=_RECHECK_RUNNING)
+            _recheck_state.clear()
+            _recheck_state.update(_recheck_idle())
+            _recheck_state.update(running=True, started_at=time.time())
+            snapshot = dict(_recheck_state)
+    finally:
+        _recheck_lock.release()
     threading.Thread(target=_run_recheck, daemon=True).start()
     return JSONResponse(snapshot)
 
@@ -1548,6 +1642,29 @@ def _gh_problem(exc: Exception, owner: bool, *,
     problem = (gh.access_problem(exc, hosted=owner, about=about)
                if about or not gh.denied(exc) else None)
     return problem or (_OWNER_GITHUB_UNREACHABLE if owner else str(exc))
+
+
+# What a hosted owner is told when GitHub would not start a run, or list the
+# runs ▶ Run now checks first, and the cause is not the token's
+# (gh.access_problem says those).
+_OWNER_RUN_FAILED = ("Couldn't start a run on GitHub — try again in a few minutes, and if it "
+                     "keeps happening, ask whoever runs this server.")
+_OWNER_RUN_STATUS_FAILED = ("Couldn't check your runs on GitHub — try again in a few minutes, "
+                            "and if it keeps happening, ask whoever runs this server.")
+
+
+def _run_problem(exc, fallback: str) -> str:
+    """A hosted owner's sentence for a gh failure on the copy's workflow runs:
+    no gh, a token problem — runs need the token's Actions permission, not
+    the Secrets and Variables the wizard's calls do — or else `fallback`."""
+    if isinstance(exc, gh.GhNotFound):
+        return _OWNER_NO_GH
+    if isinstance(exc, gh.GhError):
+        problem = gh.access_problem(exc, hosted=True, about="workflow runs",
+                                    permission="Actions")
+        if problem:
+            return problem
+    return fallback
 
 
 @app.get("/api/onboard/status")

@@ -6,6 +6,7 @@ with real runs), so live behavior is verified manually.
 """
 
 import json
+import shutil
 import subprocess
 
 import pytest
@@ -18,6 +19,7 @@ _REAL_ORIGIN_REPO = gh._origin_repo
 _REAL_RUN = gh._run
 _REAL_LIST_SECRET_NAMES = gh.list_secret_names
 _REAL_LIST_VARIABLES = gh.list_variables
+_REAL_RECENT_RUNS = gh.recent_runs
 
 
 def _completed(stdout="", returncode=0, stderr=""):
@@ -36,6 +38,7 @@ def _isolate_repo_target(monkeypatch):
     monkeypatch.setattr(gh, "_run", _REAL_RUN)
     monkeypatch.setattr(gh, "list_secret_names", _REAL_LIST_SECRET_NAMES)
     monkeypatch.setattr(gh, "list_variables", _REAL_LIST_VARIABLES)
+    monkeypatch.setattr(gh, "recent_runs", _REAL_RECENT_RUNS)
 
 
 class TestResolveGh:
@@ -203,6 +206,109 @@ class TestLatestRun:
     def test_returns_none_when_no_runs(self, mocker):
         mocker.patch("pipeline.app.gh.subprocess.run", return_value=_completed("[]"))
         assert gh.latest_run("daily-pipeline.yml") is None
+
+
+class TestAvailable:
+    def test_it_is_the_resolver_asked(self, monkeypatch):
+        monkeypatch.setattr(gh, "_resolve_gh", lambda: "/usr/bin/gh")
+        assert gh.available() is True
+        monkeypatch.setattr(gh, "_resolve_gh", lambda: None)
+        assert gh.available() is False
+
+
+# A GET /repos/{owner}/{repo}/actions/runs answer cut down to what _RUNS_JQ
+# keeps, as gh prints it after the projection: the daily in progress, a Push's
+# Edit Tracker under the `@ref` spelling of `path`, and a run with none.
+_RUNS = [
+    {"id": 3, "path": ".github/workflows/daily-pipeline.yml", "status": "in_progress",
+     "conclusion": None, "event": "workflow_dispatch", "created_at": "2026-12-08T12:00:00Z",
+     "run_started_at": "2026-12-08T12:00:05Z", "updated_at": "2026-12-08T12:30:00Z",
+     "html_url": "https://github.com/pat/job-search/actions/runs/3"},
+    {"id": 2, "path": ".github/workflows/edit-tracker.yml@refs/heads/main", "status": "pending",
+     "conclusion": None, "event": "workflow_dispatch", "created_at": "2026-12-08T12:10:00Z",
+     "run_started_at": None, "updated_at": "2026-12-08T12:10:00Z",
+     "html_url": "https://github.com/pat/job-search/actions/runs/2"},
+    {"id": 1, "path": None, "status": "queued", "conclusion": None, "event": "schedule",
+     "created_at": "2026-12-08T11:00:00Z", "run_started_at": None,
+     "updated_at": "2026-12-08T11:00:00Z", "html_url": ""},
+]
+
+
+class TestRecentRuns:
+    """One call lists every workflow's runs, and each says which workflow file
+    it came from. Read off GitHub's "List workflow runs for a repository"
+    (Workflow Run object: `path`, `status`, `conclusion`, `created_at`,
+    `run_started_at`, `updated_at`, `html_url`), the fields gh's own run
+    commands read from the same endpoint."""
+
+    @pytest.fixture
+    def run(self, mocker):
+        mocker.patch.object(gh, "_resolve_gh", lambda: "/usr/bin/gh")
+        return mocker.patch("pipeline.app.gh.subprocess.run",
+                            return_value=_completed(json.dumps(_RUNS)))
+
+    def test_one_api_call_on_the_named_copy(self, run, monkeypatch):
+        monkeypatch.setenv("JOB_SEARCH_REPO", "pat/job-search")
+        gh.recent_runs()
+        args = run.call_args.args[0]
+        assert args[1:3] == ["api", "repos/pat/job-search/actions/runs?per_page=50"
+                                    "&exclude_pull_requests=true"]
+        assert args[3] == "--jq"
+        for field in ("path", "status", "conclusion", "created_at", "run_started_at",
+                      "updated_at", "html_url"):
+            assert field in args[4], field
+
+    def test_without_a_named_copy_gh_fills_it_in(self, run):
+        gh.recent_runs()
+        assert run.call_args.args[0][2].startswith("repos/{owner}/{repo}/actions/runs?")
+
+    @pytest.mark.parametrize("asked, sent", [(500, 100), (0, 1), (20, 20)])
+    def test_per_page_stays_inside_what_the_api_takes(self, run, asked, sent):
+        gh.recent_runs(asked)
+        assert f"per_page={sent}&" in run.call_args.args[0][2]
+
+    def test_each_run_says_its_workflow(self, run):
+        assert [r["workflow"] for r in gh.recent_runs()] == [
+            "daily-pipeline.yml", "edit-tracker.yml", ""]
+        assert gh.recent_runs()[0]["html_url"].endswith("/runs/3")
+
+    @pytest.mark.parametrize("path, workflow", [
+        (".github/workflows/daily-pipeline.yml", "daily-pipeline.yml"),
+        # The @ref is cut before the basename: refs/heads/main has slashes.
+        (".github/workflows/daily-pipeline.yml@refs/heads/main", "daily-pipeline.yml"),
+        ("octo/policies/.github/workflows/required.yml@0a1b2c3", "required.yml"),
+        ("dynamic/dependabot/dependabot-updates", "dependabot-updates"),
+        ("", ""), (None, ""), (42, ""),
+    ])
+    def test_the_workflow_a_path_names(self, path, workflow):
+        assert gh.workflow_of(path) == workflow
+
+    @pytest.mark.parametrize("out", ["<html>sign in</html>", '{"workflow_runs": []}',
+                                     "[1, 2]", '[{"id": 1}, "x"]'])
+    def test_an_answer_that_is_not_a_list_of_runs_raises(self, mocker, out):
+        """A caller deciding whether a run is in flight must not read an
+        unread answer as "nothing is"."""
+        mocker.patch.object(gh, "_resolve_gh", lambda: "/usr/bin/gh")
+        mocker.patch("pipeline.app.gh.subprocess.run", return_value=_completed(out))
+        with pytest.raises(gh.GhError):
+            gh.recent_runs()
+
+    def test_the_projection_keeps_a_missing_field_as_null(self, tmp_path):
+        """The jq program itself, run by jq on an answer shaped like GitHub's:
+        a run with no run_started_at (the schema does not mark it required)
+        still comes back, with the key null rather than dropped."""
+        jq = shutil.which("jq")
+        if not jq:
+            pytest.skip("jq is not installed")
+        answer = {"total_count": 2, "workflow_runs": [
+            {**{k: v for k, v in _RUNS[0].items()}, "name": "Daily", "workflow_id": 7,
+             "pull_requests": []},
+            {k: v for k, v in _RUNS[1].items() if k != "run_started_at"}]}
+        res = subprocess.run([jq, "-c", gh._RUNS_JQ], input=json.dumps(answer),
+                             capture_output=True, text=True, check=True)
+        out = json.loads(res.stdout)
+        assert out[0] == _RUNS[0]
+        assert out[1]["run_started_at"] is None and out[1]["path"] == _RUNS[1]["path"]
 
 
 class TestTriggerWorkflow:
@@ -449,6 +555,18 @@ class TestAccessProblem:
             said = gh.access_problem(self.DENIED, hosted=hosted, about=about)
             assert f"write {'your copy' + chr(39) + 's' if hosted else 'its'} {about}." in said
             assert "Secrets and Variables" in said
+
+    def test_the_permission_is_the_one_the_call_needs(self):
+        """A run is started and listed under the token's Actions permission,
+        not the Secrets and Variables the wizard's calls need, so asking for
+        those would send whoever runs the server to the wrong switch."""
+        said = gh.access_problem(self.DENIED, hosted=True, about="workflow runs",
+                                 permission="Actions")
+        assert said == ("The GitHub token this board uses can't read or write your copy's "
+                        "workflow runs. Ask whoever runs this server to give it Actions read "
+                        "and write.")
+        assert "Give your token Actions (read and write)" in gh.access_problem(
+            self.DENIED, about="workflow runs", permission="Actions")
 
     @pytest.mark.parametrize("text", ["could not resolve host: api.github.com",
                                       "HTTP 404: Not Found", "gh secret list timed out",

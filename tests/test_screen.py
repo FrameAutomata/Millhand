@@ -1090,6 +1090,123 @@ class TestIsLivenessVerifiable:
         assert not is_liveness_verifiable(None)
 
 
+class TestIndeedLivenessAvailable:
+    """Indeed's check takes its headers from jobspy, which a hosted board
+    never installs. Asked by find_spec, so jobspy (and pandas behind it) is
+    never imported to answer."""
+
+    @pytest.mark.parametrize("absent", ["jobspy", "requests"])
+    def test_either_missing_is_no(self, monkeypatch, absent):
+        import importlib.util
+        real = importlib.util.find_spec
+        monkeypatch.setattr(importlib.util, "find_spec",
+                            lambda name, *a: None if name == absent else real(name, *a))
+        assert screen_mod.indeed_liveness_available() is False
+
+    def test_both_present_is_yes(self, monkeypatch):
+        import importlib.util
+        asked = []
+        monkeypatch.setattr(importlib.util, "find_spec",
+                            lambda name, *a: asked.append(name) or object())
+        assert screen_mod.indeed_liveness_available() is True
+        assert asked == ["jobspy", "requests"]      # top-level names only
+
+    def test_a_module_blocked_in_sys_modules_is_no(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "jobspy", None)
+        assert screen_mod.indeed_liveness_available() is False
+
+
+class TestTheRecheckFetchesOnlyFixedHosts:
+    """A hosted board runs the re-check on a person's tracker without
+    net_guard, which is sound only while every URL is_liveness_verifiable
+    admits is fetched at a host the code builds — LinkedIn's guest endpoint,
+    Indeed's API — and never at the host the URL names. A site added later
+    that fetches the posting's own URL must pass `public_only` on a board.
+    This catches one that does for URL shapes in its corpus, which holds a
+    posting link of every job board the repo knows (handoff's board domains)
+    and of the common applicant-tracking hosts; a site outside both adds its
+    own."""
+
+    # Posting links of the boards beyond LinkedIn and Indeed, and of ATS hosts.
+    BOARD_PATHS = ["/job-listing/engineer-acme-JV_IC1_KO0,8_KE9,13.htm?jl=1009",
+                   "/Job/dallas-engineer-jobs-SRCH_IL.0,6.htm?jl=1009",
+                   "/partner/jobListing.htm?jobListingId=1009",
+                   "/c/Acme/Job/Engineer/-in-Dallas,TX?jid=abc123",
+                   "/jobs/acme-1a2b3c/engineer-4d5e6f", "/en/uae/jobs/engineer-4512345/",
+                   "/job-listings-engineer-acme-dallas-0-to-1-years-010101500123",
+                   "/jobdetails.asp?id=1234567", "/companies/acme/jobs/AbC123-engineer",
+                   "/acme/jobs/4012345", "/acme/5f8e2c1a-1234",
+                   "/en-US/External/job/Dallas/Engineer_R12345"]
+    HOSTS = ["www.linkedin.com", "linkedin.com", "uk.linkedin.com", "www.indeed.com",
+             "indeed.com", "de.indeed.com", "evil.example", "linkedin.com.evil.example",
+             "indeed.com.evil.example", "127.0.0.1", "localhost", "[::1]",
+             "192.168.1.1:8080", "metadata.google.internal", "boards.greenhouse.io",
+             "jobs.lever.co", "acme.wd1.myworkdayjobs.com"]
+    PATHS = ["/jobs/view/123", "/jobs/view/eng-at-acme-456/", "/comm/jobs/view/789",
+             "/jobs/search/?currentJobId=321", "/viewjob?jk=abc123", "/rc/clk?jk=def456&from=x",
+             "/jobs?q=x&vjk=fed789", "/linkedin.com/jobs/view/654",
+             "/?next=https://www.linkedin.com/jobs/view/987", "/job-listing/111", *BOARD_PATHS]
+
+    @classmethod
+    def _hosts(cls) -> list[str]:
+        """HOSTS, and every board domain handoff tags (a needle ending in a
+        dot, `glassdoor.`, given a TLD), bare, with `www.` and as a lookalike."""
+        from pipeline.handoff import _BOARD_DOMAINS
+        boards = [n + "com" if n.endswith(".") else n for n, _ in _BOARD_DOMAINS]
+        return cls.HOSTS + [h for b in boards for h in (b, f"www.{b}", f"{b}.evil.example")]
+
+    def _off_host_fetches(self, monkeypatch) -> tuple[int, list]:
+        """(how many URLs are admitted, [(url, what was fetched)] for each
+        fetched anywhere but the two fixed hosts)."""
+        import types
+        from urllib.parse import urlsplit
+
+        import requests
+        fetched = []
+        monkeypatch.setattr(screen_mod, "fetch_and_classify",
+                            lambda url, timeout=8: fetched.append(url) or ("active", "", ""))
+        monkeypatch.setattr(requests, "post", lambda url, **kw: fetched.append(url) or _FakeResp(
+            payload=_jobdata_payload(*[(k, False) for k in re.findall(
+                r'"(\w+)"', kw["json"]["query"])])))
+        # jobspy's headers, without needing jobspy: a board has none.
+        monkeypatch.setitem(sys.modules, "jobspy.indeed.constant",
+                            types.SimpleNamespace(api_headers={}))
+
+        admitted = [f"{scheme}://{host}{path}" for scheme in ("https", "http")
+                    for host in self._hosts() for path in self.PATHS
+                    if screen_mod.is_liveness_verifiable(f"{scheme}://{host}{path}")]
+        off_host = []
+        for url in admitted:
+            fetched.clear()
+            list(screen_mod.classify_liveness_each([url], lambda u: u, max_workers=1))
+            assert len(fetched) == 1, (url, fetched)
+            target = urlsplit(fetched[0])
+            guest = (target.scheme, target.hostname) == ("https", "www.linkedin.com") \
+                and target.path.startswith("/jobs-guest/jobs/api/jobPosting/")
+            if not guest and fetched[0] != "https://apis.indeed.com/graphql":
+                off_host.append((url, fetched[0]))
+        return len(admitted), off_host
+
+    def test_every_admitted_url_is_fetched_at_a_fixed_host(self, monkeypatch):
+        admitted, off_host = self._off_host_fetches(monkeypatch)
+        assert admitted > 20, "the URL corpus stopped reaching the verifiable shapes"
+        assert off_host == []
+
+    def test_a_site_added_that_fetches_its_own_host_is_caught(self, monkeypatch):
+        """The likeliest next site is Glassdoor, written host-checked as both
+        existing ones are; its own links are in the corpus, so admitting them
+        while fetching them where they point fails the test above."""
+        from urllib.parse import urlsplit
+        verifiable = screen_mod.is_liveness_verifiable
+
+        def with_glassdoor(url):
+            host = (urlsplit(url or "").hostname or "").lower()
+            return verifiable(url) or host == "glassdoor.com" or host.endswith(".glassdoor.com")
+        monkeypatch.setattr(screen_mod, "is_liveness_verifiable", with_glassdoor)
+        _, off_host = self._off_host_fetches(monkeypatch)
+        assert off_host and all("glassdoor.com" in fetched for _, fetched in off_host)
+
+
 class _FakeResp:
     def __init__(self, status_code=200, payload=None):
         self.status_code = status_code

@@ -474,19 +474,95 @@ refreshBtn.addEventListener("click", async () => {
   }
 });
 
-runBtn.addEventListener("click", async () => {
-  if (!confirm("Trigger a new pipeline run in the cloud? Results take a while; use Refresh later to pull them.")) return;
+// ▶ Run now starts the copy's daily on GitHub (/api/run). Before anything is
+// started the page asks what is in its way and what the last run took
+// (/api/run/status — one gh call, made on the press: nothing polls it), so a
+// run in the way is named with when it began, and the confirmation says what a
+// run costs of the account's free Actions minutes. A server that cannot start
+// one (features.run_daily) is explained on the click: the button stays
+// enabled, since a disabled one gives no reason and a phone has no hover.
+const RUN_STARTED = "Started on GitHub. New roles show up here after it finishes and the board refreshes.";
+
+// A time as the browser's own locale writes it, or "" for one it cannot read.
+function localWhen(iso) {
+  const d = new Date(iso || "");
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleString();
+}
+
+// What a run in the way is said as: the server's sentence, and when it began.
+function runBusyText(body) {
+  const run = Array.isArray(body.busy) ? body.busy[0] : null;
+  const when = run ? localWhen(run.created_at) : "";
+  const began = run && run.status === "in_progress" ? "started" : "queued";
+  return (body.detail || "Something is already running on GitHub — try again in a few minutes.")
+    + (when ? ` (${began} ${when})` : "");
+}
+
+// The confirmation before a run starts: what it is, and when the last one
+// ended and how much of the account's free minutes it took.
+function runConfirmText(status) {
+  // The server's figure (the digest's MONTHLY_MINUTES), never a copy here.
+  const budget = Number.isFinite(status.monthly_minutes)
+    ? `your GitHub account's ${status.monthly_minutes.toLocaleString()} free minutes a month`
+    : "your GitHub account's free minutes";
+  const usual = `A run usually takes 10 minutes to 2 hours of ${budget}.`;
+  const last = status.last;
+  const when = last ? localWhen(last.updated_at) : "";
+  let cost = usual;
+  if (when) {
+    const ended = last.conclusion === "success" ? "finished"
+      : last.conclusion === "cancelled" ? "was cancelled" : "failed";
+    cost = Number.isFinite(last.minutes) && last.minutes > 0
+      ? `Your last run ${ended} ${when} and took about ${last.minutes} minute`
+        + `${last.minutes === 1 ? "" : "s"} of ${budget}.`
+      : `Your last run ${ended} ${when}. ${usual}`;
+  }
+  return "Search for new jobs now? This starts a run on GitHub, like the daily one. "
+    + `${cost} New roles show up here after the next Refresh.`;
+}
+
+async function startCloudRun() {
+  const f = CAPS.features && CAPS.features.run_daily;
+  if (f && f.available === false) {
+    showAction(f.message || "Starting a search isn't set up on this server yet.", "error");
+    return;
+  }
   runBtn.disabled = true;
-  showAction("Triggering a pipeline run…", "");
   try {
-    await postAction("/api/run");
-    showAction("Run triggered. It executes on GitHub; click Refresh once it finishes.", "ok");
+    showAction("Checking GitHub…", "");
+    const asked = await fetch("/api/run/status");
+    // Behind the sign-in proxy an expired session's answer is the sign-in
+    // page: read as an answer, it says nothing is in the way, and the start
+    // that follows never reaches the board but reads as started.
+    if (asked.redirected) throw new Error(SIGNED_OUT);
+    const status = await asked.json().catch(() => ({}));
+    if (!asked.ok) throw new Error(status.detail || `Couldn't check GitHub (${asked.status}).`);
+    if (Array.isArray(status.busy) && status.busy.length) {
+      showAction(runBusyText(status), "error");
+      return;
+    }
+    if (!confirm(runConfirmText(status))) {
+      actionMsg.hidden = true;
+      return;
+    }
+    showAction("Starting a search on GitHub…", "");
+    const resp = await fetch("/api/run", { method: "POST" });
+    if (resp.redirected) throw new Error(SIGNED_OUT);
+    const body = await resp.json().catch(() => ({}));
+    if (resp.status === 409) {
+      showAction(runBusyText(body), "error");
+      return;
+    }
+    if (!resp.ok) throw new Error(body.detail || `Couldn't start a run (${resp.status}).`);
+    showAction(RUN_STARTED, "ok");
   } catch (e) {
-    showAction(String(e.message || e), "error");
+    showAction(requestFailedText(e), "error");
   } finally {
     runBtn.disabled = false;
   }
-});
+}
+
+runBtn.addEventListener("click", startCloudRun);
 
 // Template self-update: reveal the button only when this copy is behind the
 // maintainer's template. The check is best-effort (silent on error / offline).
@@ -596,20 +672,21 @@ async function pollLocalRun() {
     // log names what did not.
     try { await loadJobs(); } catch (_) { /* the message below is the point */ }
     showAction("Local pipeline run finished, but the tracker merge was not clean"
-      + (localLogShown() ? " — see the log below the toolbar for what did not merge." : "."), "error");
+      + (localPanelShown() ? " — see the log below the toolbar for what did not merge." : "."), "error");
     localRun.panel.hidden = false;
   } else {
     showAction(`Local pipeline run failed (exit ${s.exit_code})`
-      + (localLogShown() ? " — see the log below the toolbar." : "."), "error");
+      + (localPanelShown() ? " — see the log below the toolbar." : "."), "error");
     localRun.panel.hidden = false;
   }
 }
 
-// Whether the run's log can be shown. A hosted board puts the panel away with
-// Run local (applyMode's MODE_COMPANIONS), while an admin's run still reaches a
-// viewer's page through the resume-poll at boot, and a message pointing at a
-// log nobody there can open sends them looking for nothing.
-function localLogShown() {
+// Whether the run-local panel — the run's log, the search-config editor — can
+// be shown. A hosted board puts it away with Run local (applyMode's
+// MODE_COMPANIONS), while an admin's run still reaches a viewer's page through
+// the resume-poll at boot, and a message pointing at a log nobody there can
+// open sends them looking for nothing.
+function localPanelShown() {
   return !localRun.panel.classList.contains(MODE_OFF);
 }
 
@@ -742,7 +819,13 @@ localSearch.clear.addEventListener("click", async () => {
   }
 });
 
-loadLocalSearch();
+// Asked at boot once capabilities have landed (below). The editor sits in the
+// run-local panel, and where a hosted board puts that away its read is the
+// machine's own (_LOCAL_ONLY_READS): asked anyway, every page load logged a
+// 403 for a panel nobody there can open.
+function loadLocalSearchIfShown() {
+  if (localPanelShown()) loadLocalSearch();
+}
 
 // ── tracker liveness re-check ──────────────────────────────────────────────
 
@@ -776,56 +859,130 @@ async function pollRecheck() {
     return;
   }
   if (!s.done) return;                                 // nothing ran this session
-  if (s.ok) {
-    await loadJobs().catch(() => {});                  // surface the new Discarded rows
-    const n = s.discarded;
-    // Roles fetched this run but not conclusively read (uncertain or
-    // rate-limited) aren't "still open" — subtract them so a throttled sweep
-    // can't masquerade as a clean all-open result.
-    const caveats = [];
-    if (s.unconfirmed) caveats.push(`${s.unconfirmed} couldn't be reached`);
-    if (s.throttled) caveats.push(`${s.throttled} rate-limited (will retry)`);
-    if (s.deferred) caveats.push(`${s.deferred} deferred to a later run`);
-    if (s.unverifiable) caveats.push(`${s.unverifiable} skipped (can't verify automatically, e.g. Glassdoor)`);
-    const tail = caveats.length ? ` ${caveats.join(", ")}.` : "";
-    const open = s.checked - (s.unconfirmed || 0) - (s.throttled || 0);
-    showAction(
-      n
-        ? `Liveness re-check: ${n} closed posting${n === 1 ? "" : "s"} marked Discarded (of ${s.checked} checked).${tail}`
-        : tail
-          ? `Liveness re-check: ${open} role${open === 1 ? "" : "s"} confirmed still open.${tail}`
-          : `Liveness re-check: all ${s.checked} role${s.checked === 1 ? "" : "s"} still open.`,
-      "ok");
-  } else {
-    // A drain can fail mid-way after earlier cycles already marked closed roles
-    // Discarded (those writes are on disk) — surface that partial progress and
-    // refresh the board so the rows show, rather than a bare "failed".
-    if (s.discarded) await loadJobs().catch(() => {});
-    const partial = s.discarded
-      ? ` ${s.discarded} closed posting${s.discarded === 1 ? "" : "s"} marked Discarded before it stopped.`
-      : "";
-    showAction(`Liveness re-check failed${s.error ? `: ${s.error}` : ""}.${partial}`, "error");
-  }
+  // Either way the Discards on disk show: a drain can fail mid-way after
+  // earlier cycles already marked closed roles Discarded.
+  if (s.ok || s.discarded) await loadJobs().catch(() => {});
+  showAction(recheckDoneText(s), s.ok ? "ok" : "error");
 }
 
-recheckUi.btn.addEventListener("click", async () => {
+// What a finished sweep is said as. The Discards are pending changes on this
+// board until Push sends them, and the sentence names them, since the Indeed
+// caveat can stand between the count and it.
+function recheckDoneText(s) {
+  const n = s.discarded || 0;
+  const push = n
+    ? ` Press Push to send ${n === 1 ? "that Discard" : "those Discards"} to your cloud copy.`
+    : "";
+  if (!s.ok) {
+    // A failed drain still reports the partial progress it wrote, rather than
+    // a bare "failed". A hosted board's error is a sentence of its own; a
+    // local one is the exception's text.
+    const error = String(s.error || "");
+    const said = /[.!?]$/.test(error) ? error
+      : `Liveness re-check failed${error ? `: ${error}` : ""}.`;
+    const partial = n
+      ? ` ${n} closed posting${n === 1 ? "" : "s"} marked Discarded before it stopped.`
+      : "";
+    return said + partial + push;
+  }
+  // Roles fetched this run but not conclusively read (uncertain or
+  // rate-limited) aren't "still open" — subtract them so a throttled sweep
+  // can't masquerade as a clean all-open result.
+  const caveats = [];
+  if (s.unconfirmed) caveats.push(`${s.unconfirmed} couldn't be reached`);
+  if (s.throttled) caveats.push(`${s.throttled} rate-limited (will retry)`);
+  if (s.deferred) caveats.push(`${s.deferred} deferred to a later run`);
+  if (s.unverifiable) caveats.push(`${s.unverifiable} skipped (can't verify automatically, e.g. Glassdoor)`);
+  if (s.indeed_unchecked) {
+    caveats.push(`${s.indeed_unchecked} Indeed role${s.indeed_unchecked === 1 ? "" : "s"} not `
+      + "checked — this server can't check Indeed; the daily run does");
+  }
+  const tail = caveats.length ? ` ${caveats.join(", ")}.` : "";
+  const open = s.checked - (s.unconfirmed || 0) - (s.throttled || 0);
+  if (n) {
+    return `Liveness re-check: ${n} closed posting${n === 1 ? "" : "s"} marked Discarded `
+      + `(of ${s.checked} checked).${tail}${push}`;
+  }
+  // Nothing checked is not nothing open: on a hosted board whose roles are all
+  // on Indeed every sweep checks none, and "0 roles confirmed still open" read
+  // as "none of my roles are open". With no caveat, no role was due (each was
+  // checked within the min-age window, or there are none).
+  if (!s.checked) {
+    return tail ? `Liveness re-check: no roles could be checked.${tail}`
+      : "Liveness re-check: no roles were due for a check.";
+  }
+  return tail
+    ? `Liveness re-check: ${open} role${open === 1 ? "" : "s"} confirmed still open.${tail}`
+    : `Liveness re-check: all ${s.checked} role${s.checked === 1 ? "" : "s"} still open.`;
+}
+
+// Explained on the click, as ▶ Run now is, when this server cannot check
+// postings at all (features.recheck).
+async function startRecheck() {
+  const f = CAPS.features && CAPS.features.recheck;
+  if (f && f.available === false) {
+    showAction(f.message || "Re-checking isn't set up on this server yet.", "error");
+    return;
+  }
   recheckUi.btn.disabled = true;
   try {
     const resp = await fetch("/api/recheck-liveness", { method: "POST" });
+    // An expired session's sign-in page is no answer: nothing was started.
+    if (resp.redirected) throw new Error(SIGNED_OUT);
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(body.detail || `re-check failed (${resp.status})`);
     showAction("Liveness re-check started…", "ok");
     pollRecheck();
   } catch (e) {
     recheckUi.btn.disabled = false;
-    showAction(String(e.message || e), "error");
+    showAction(requestFailedText(e), "error");
   }
-});
+}
+
+recheckUi.btn.addEventListener("click", startRecheck);
 
 // Resume polling if a sweep is already in progress (e.g. the page was reloaded).
 fetch("/api/recheck-liveness/status").then((r) => r.json()).then((s) => {
   if (s.running) { renderRecheck(s); recheckUi.timer = setTimeout(pollRecheck, 2000); }
 }).catch(() => {});
+
+// What a Push that went through is said as, and in which colour.
+function pushDoneText(r) {
+  const parts = [];
+  if (r.pushed > 0) {
+    // The cloud cache is updated immediately by edit-tracker, but it only
+    // shows up in a downloaded artifact after the next pipeline run — so set
+    // that expectation instead of implying it's instantly visible on Refresh.
+    parts.push(`Pushed ${r.pushed} change${r.pushed === 1 ? "" : "s"} to the cloud tracker. ` +
+               "They stay shown here and will appear in the tracker after the next pipeline run.");
+  }
+  if (r.saved_locally > 0) {
+    // Roles only this board has (added here, from a local run, a second req
+    // for a title the cloud has, told apart by req ids): the cloud tracker
+    // has no row to send them to, so they are saved here instead.
+    parts.push(`Saved ${r.saved_locally} change${r.saved_locally === 1 ? "" : "s"} on this ` +
+               "board — roles the cloud tracker doesn't have yet.");
+  }
+  if (r.save_failed > 0) {
+    // They matched a row only this board has, and the tracker file could not
+    // be written (another program holding it open): a disk problem, not a row one.
+    parts.push(`${r.save_failed} change${r.save_failed === 1 ? "" : "s"} couldn't be saved ` +
+               "on this board — kept; press Push again.");
+  }
+  let msg = parts.join(" ") ||
+    "Nothing pushed — none of the pending changes matched a row in the current cloud tracker.";
+  if (r.unresolved) {
+    msg += ` (${r.unresolved} couldn't be matched to a current row and were kept for a later push.)`;
+  }
+  // Sent while a run of the group is going, the Edit Tracker waits behind
+  // it, where a run started from outside this board cancels it — and this
+  // board would keep showing the changes, so only this sentence says.
+  if (r.queued_behind) msg += ` ${r.queued_behind}`;
+  if (r.warning) msg += ` ${r.warning}`;
+  return { text: msg,
+           kind: r.save_failed > 0 || r.warning ? "error"
+             : r.pushed > 0 || r.saved_locally > 0 ? "ok" : "" };
+}
 
 els.pushBtn.addEventListener("click", async () => {
   els.pushBtn.disabled = true;
@@ -833,34 +990,8 @@ els.pushBtn.addEventListener("click", async () => {
   try {
     const r = await postAction("/api/push-status");
     await loadJobs();  // the pushed-override overlay keeps the change shown here
-    const parts = [];
-    if (r.pushed > 0) {
-      // The cloud cache is updated immediately by edit-tracker, but it only
-      // shows up in a downloaded artifact after the next pipeline run — so set
-      // that expectation instead of implying it's instantly visible on Refresh.
-      parts.push(`Pushed ${r.pushed} change${r.pushed === 1 ? "" : "s"} to the cloud tracker. ` +
-                 "They stay shown here and will appear in the tracker after the next pipeline run.");
-    }
-    if (r.saved_locally > 0) {
-      // Roles only this board has (added here, from a local run, a second req
-      // for a title the cloud has, told apart by req ids): the cloud tracker
-      // has no row to send them to, so they are saved here instead.
-      parts.push(`Saved ${r.saved_locally} change${r.saved_locally === 1 ? "" : "s"} on this ` +
-                 "board — roles the cloud tracker doesn't have yet.");
-    }
-    if (r.save_failed > 0) {
-      // They matched a row only this board has, and the tracker file could not
-      // be written (another program holding it open): a disk problem, not a row one.
-      parts.push(`${r.save_failed} change${r.save_failed === 1 ? "" : "s"} couldn't be saved ` +
-                 "on this board — kept; press Push again.");
-    }
-    let msg = parts.join(" ") ||
-      "Nothing pushed — none of the pending changes matched a row in the current cloud tracker.";
-    if (r.unresolved) {
-      msg += ` (${r.unresolved} couldn't be matched to a current row and were kept for a later push.)`;
-    }
-    if (r.warning) msg += ` ${r.warning}`;
-    showAction(msg, r.save_failed > 0 || r.warning ? "error" : r.pushed > 0 || r.saved_locally > 0 ? "ok" : "");
+    const said = pushDoneText(r);
+    showAction(said.text, said.kind);
   } catch (e) {
     showAction(String(e.message || e), "error");
     // A failed Push may still have changed things: its pull merged the newest
@@ -1229,12 +1360,14 @@ function renderPrereq(note) {
   return escapeHtml(note).replace(/`([^`]+)`/g, "<code>$1</code>");
 }
 
-// Boot: populate capabilities + the board, and check for a template update.
-// The check waits for capabilities: a hosted board hides ⬆ Update by design,
-// and answered first, the check would show it until they landed.
+// Boot: populate capabilities + the board, check for a template update and
+// read the local search config. Those two wait for capabilities: a hosted
+// board hides ⬆ Update and the run-local panel by design, and answered first,
+// the check would show the button until they landed, and the read is refused.
 const capsLoaded = loadCaps();
 loadJobs();
 capsLoaded.finally(checkTemplateUpdate);
+capsLoaded.finally(loadLocalSearchIfShown);
 
 // ── Add Job modal ────────────────────────────────────────────────────────────
 
@@ -1256,6 +1389,18 @@ const ADD_JOB_JD_PASTE_ONLY = "(this server can't open links, so paste the descr
 // Setup wizard says the same words (tests/test_app_static_mode.py holds the
 // two equal).
 const SIGNED_OUT = "You may have been signed out — reload this page.";
+// A request fetch itself threw on (a TypeError): it never reached the board.
+// Behind the sign-in proxy that is most often an expired session, whose
+// redirect to GitHub a fetch cannot follow, and the browser's own words
+// ("Failed to fetch") say nothing to the person there.
+const UNREACHABLE = "Couldn't reach the board — check your connection, or reload the page to sign in again, then try again.";
+
+// What a button's failed request is said as: UNREACHABLE on a hosted board
+// when it never got there, else the error's own text — the board's sentence
+// for an answer it gave, which the page threw on.
+function requestFailedText(e) {
+  return hostedMode() && e instanceof TypeError ? UNREACHABLE : String((e && e.message) || e);
+}
 
 // Add-Job's readiness as the server reports it (features.add_job), or null from
 // a server too old to report it, which answers a submit with its own sentence.
@@ -1549,9 +1694,7 @@ addJobForm.addEventListener("submit", async (e) => {
   } catch (err) {
     // fetch itself failed. Behind the sign-in proxy that is most often an
     // expired session, whose redirect to GitHub a fetch cannot follow.
-    setAddJobStatus(hostedMode()
-      ? "Couldn't reach the board — check your connection, or reload the page to sign in again, then try again."
-      : String(err.message || err), "error");
+    setAddJobStatus(hostedMode() ? UNREACHABLE : String(err.message || err), "error");
     addJobSubmit.disabled = false;
   }
 });

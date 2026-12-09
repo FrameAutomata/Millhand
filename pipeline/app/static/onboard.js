@@ -776,12 +776,13 @@ async function saveSetup(replaceCloud) {
   const warnings = (body.warnings || []).join(" ");
   const written = body.secrets_written || [];
   const repo = body.repo || "your GitHub copy";
-  // Hosted, nothing about secret names, and no "Run now", which the board's
-  // owner cannot press there: the copy's daily picks the setup up by itself.
+  // Hosted, nothing about secret names. Both are sent to the board's own
+  // ▶ Run now rather than given a second one here: it is the one that says
+  // what a run costs and what is in its way before it starts anything.
   showAction(
     (ownerPage()
       ? `Done — your setup is saved on this board and in ${repo}, and your daily cloud run `
-        + "uses it from its next run."
+        + 'uses it from its next run. To search today, go back to your board and click "Run now".'
       : `Done — wrote ${written.length} secrets to ${repo}: ${written.join(", ")}. `
         + 'You can now go back and click "Run now".')
     + (warnings ? ` Note: ${warnings}` : ""),

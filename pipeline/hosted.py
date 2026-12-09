@@ -15,7 +15,8 @@ them would go with them.
              update restarts a board whose checkout moved, so a pin bump or a
              lockfile change re-provisions on its own; a start with nothing
              changed costs one `git rev-parse`.
-  check      which AI features this board can offer, and for each one it
+  check      which features this board can offer (the AI ones, ▶ Run now and
+             the re-check), and for each one it
              cannot, why and who can fix it (pipeline/app/features.py), read
              against the .env the board takes (load_board_dotenv); --strict
              fails only on what the admin has to fix.
@@ -501,11 +502,17 @@ def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
                 print(f"{name}: ready, with gaps")
             else:
                 print(f"{name}: ready")
-            if "paste_only" in (feature.get("limits") or []) or feature.get("paste_only"):
+            limits = feature.get("limits") or []
+            if "paste_only" in limits or feature.get("paste_only"):
                 # The person's page already says links cannot be opened. A
                 # limit, not a failure: the feature works without them.
                 print("  - this server cannot open links, so a job description has to be "
                       "pasted (requests is not installed)")
+            if "indeed" in limits:
+                # By design on a board, which never scrapes: the re-check runs
+                # without Indeed, and the daily run on GitHub checks those roles.
+                print("  - Indeed roles are not checked here (python-jobspy is not installed, "
+                      "as on every board); the daily run on GitHub checks them")
             # Every gap on a line of its own, tagged, but the one the line above
             # already said, or any it already named by code.
             named = not feature.get("available") and not told
@@ -516,7 +523,7 @@ def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
                       f"[{_CHECK_WHO.get(who, _CHECK_WHO['admin'])}]")
     # Only the admin's gaps fail --strict: a gap the board's owner closes in
     # ⚙ Setup (their profile, their AI key) is theirs and no fault of the
-    # server, and a limit (paste only) is a feature working as designed.
+    # server, and a limit (paste only, no Indeed) is a feature working as designed.
     if strict and any(who == "admin" for feature in report.values()
                       for _, who, _, _ in map(_gap_fields, feature.get("missing") or [])):
         return 1
@@ -1014,7 +1021,7 @@ def main(argv=None) -> int:
 
     command("provision", "install career-ops at the career-ops.ref pin and the npm "
                          "dependencies, where anything changed")
-    c = command("check", "say which AI features this board can offer")
+    c = command("check", "say which features this board can offer")
     c.add_argument("--json", action="store_true", help="print the readiness as JSON")
     c.add_argument("--strict", action="store_true",
                    help="exit 1 when the server lacks something only its admin can fix "

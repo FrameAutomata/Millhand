@@ -1,10 +1,11 @@
 """What this board can do right now, and for each thing it cannot, what is
 missing and who can fix it.
 
-One answer with three readers: /api/capabilities (the page disables a control
-and shows the sentence), a route's pre-flight (Add-Job's, the hosted Setup
-Save's: the route refuses with the same sentence before anything is spent or
-written) and `python -m pipeline.hosted check` (the admin's view of a board).
+One answer with three readers: /api/capabilities (the page disables a control,
+or answers its click, with the sentence), a route's pre-flight (Add-Job's, the
+hosted Setup Save's, ▶ Run now's and the re-check's: the route refuses with the
+same sentence before anything is spent, started or written) and
+`python -m pipeline.hosted check` (the admin's view of a board).
 Asked separately, the page could offer what the route then refuses, which is
 the failure this module exists to rule out.
 
@@ -22,15 +23,17 @@ the convention every later feature copies:
              (`report(..., for_admin=True)`, which `hosted check` asks for).
   limits     what the feature does without by design — it works around it,
              and it never fails --strict (`paste_only`: no `requests`, so a
-             description is pasted rather than read from its link)
+             description is pasted rather than read from its link; `indeed`:
+             no jobspy, so the re-check leaves Indeed roles to the daily run)
   who, message  the first blocker's, which is what a person is told
 
 Cheap and side-effect free, because the page asks on every load: no network, no
 subprocess, no gh, nothing written. FastAPI-free, and nothing here pulls yaml or
-a provider SDK at import (pipeline.handoff does both), because `hosted check`
-must be able to name a missing dependency without needing one to start. No
-check reads GH_TOKEN: `millhand-check` runs without it, so the page and the
-check would disagree, and a token's problems are said when gh answers
+a provider SDK at import (pipeline.handoff does both; pipeline.screen, asked
+about Indeed, imports only the standard library and pipeline leaves), because
+`hosted check` must be able to name a missing dependency without needing one to
+start. No check reads GH_TOKEN: `millhand-check` runs without it, so the page
+and the check would disagree, and a token's problems are said when gh answers
 (gh.access_problem).
 """
 from __future__ import annotations
@@ -43,6 +46,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from pipeline import batch_evaluate as be
+from pipeline import screen
 from pipeline._batch_common import read_text
 from pipeline.app import gh
 
@@ -52,6 +56,7 @@ PROVIDER_KEY = "provider_key"
 PROVIDER_SDK = "provider_sdk"
 CANDIDATE_PROFILE = "candidate_profile"
 REQUESTS = "requests"
+JOBSPY = "jobspy"
 NODE = "node"
 CAREER_OPS_CHECKOUT = "career_ops_checkout"
 CAREER_OPS_DEPS = "career_ops_deps"
@@ -62,9 +67,9 @@ SETUP_DEPS = "setup_deps"
 YOU = "you"
 ADMIN = "admin"
 
-# Gap codes that are a feature's by-design limit rather than something broken,
-# each with the name `limits` reports it under.
-_LIMITS = {REQUESTS: "paste_only"}
+# The names `limits` reports a by-design limit under (Gap.limit).
+PASTE_ONLY = "paste_only"
+INDEED = "indeed"
 
 # Hosted, a gap is the admin's unless the person can close it themselves in the
 # hosted ⚙ Setup: their own profile and their own AI key. Everything else needs
@@ -91,12 +96,17 @@ class Gap(NamedTuple):
     works around (paste-only without `requests`) or that a local copy has always
     tolerated (the merge runs later). `fix` is an admin gap said to the admin:
     what is missing on the server and what to run or set — `message` is the
-    person's, and printed to the admin it told the admin to ask the admin."""
+    person's, and printed to the admin it told the admin to ask the admin.
+    `limit` names a gap that is the feature's limit by design, which `limits`
+    reports instead of `missing`: a property of the gap and not of its code,
+    since one package can be a limit for one feature (no `requests`: Add-Job
+    is paste-only) and a blocker for another (no `requests`: no re-check)."""
     code: str
     who: str
     message: str
     blocks: bool = True
     fix: str = ""
+    limit: str = ""
 
 
 # ── the checks ───────────────────────────────────────────────────────────────
@@ -168,13 +178,14 @@ def profile_gap(career_ops: Path, *, hosted: bool) -> Gap | None:
 def link_gap(*, hosted: bool) -> Gap | None:
     """Whether the server can open a link at all. Without `requests` a pasted
     description still evaluates, so this makes a feature paste-only rather than
-    unavailable (a limit: `_LIMITS`)."""
+    unavailable (a limit)."""
     if _importable("requests"):
         return None
     if hosted:
-        return Gap(REQUESTS, ADMIN, NO_LINKS, blocks=False)
+        return Gap(REQUESTS, ADMIN, NO_LINKS, blocks=False, limit=PASTE_ONLY)
     return Gap(REQUESTS, YOU, "The Python package requests isn't installed, so links can't "
-                              "be opened — paste the job description instead.", blocks=False)
+                              "be opened — paste the job description instead.", blocks=False,
+               limit=PASTE_ONLY)
 
 
 # What each merge prerequisite is, in the words a hosted refusal uses, and
@@ -225,7 +236,7 @@ def github_gap(*, hosted: bool, doing: str) -> Gap | None:
     subprocess here). Never the token: `millhand-check` runs without GH_TOKEN,
     and what a token cannot do is said when gh answers (gh.access_problem).
     `doing` finishes "This server can't … yet" for the feature asking."""
-    if gh._resolve_gh() is None:
+    if not gh.available():
         if hosted:
             return Gap(GITHUB, ADMIN, f"This server can't {doing} yet (the GitHub CLI isn't "
                                       f"installed). {_ASK}.",
@@ -307,6 +318,34 @@ def add_job_gaps(career_ops: Path, *, hosted: bool) -> list[Gap]:
     return gaps
 
 
+def run_daily_gaps(*, hosted: bool) -> list[Gap]:
+    """Start the copy's daily run on GitHub (▶ Run now): gh and, hosted, the
+    copy it names. What the token may do is said when GitHub answers."""
+    gap = github_gap(hosted=hosted, doing="start a search")
+    return [gap] if gap else []
+
+
+def recheck_gaps(*, hosted: bool) -> list[Gap]:
+    """Re-check the evaluated roles' postings (🩺 Re-check): `requests` for
+    every fetch. Without jobspy — never on a board, by design, since a board
+    never scrapes — Indeed roles are left to the daily run in the cloud
+    (screen.indeed_liveness_available, the answer the re-check itself
+    reads), a limit rather than a gap: the LinkedIn half runs as before."""
+    if not _importable("requests"):
+        if hosted:
+            return [Gap(REQUESTS, ADMIN, "This server can't check your roles yet (a package "
+                                         f"it needs isn't installed). {_ASK}.",
+                        fix=f"The Python package requests isn't installed — {_BOARD_PACKAGE}, "
+                            "as requirements-board.txt does.")]
+        return [Gap(REQUESTS, YOU, "The Python package requests isn't installed, so postings "
+                                   "can't be checked. Run ./setup.sh again to install it.")]
+    if not screen.indeed_liveness_available():
+        return [Gap(JOBSPY, ADMIN if hosted else YOU,
+                    "This server can't check Indeed roles; the daily run checks them.",
+                    blocks=False, limit=INDEED)]
+    return []
+
+
 def first_blocker(gaps: list[Gap]) -> Gap | None:
     """The gap a person is told about: the first that stops the feature."""
     return next((g for g in gaps if g.blocks), None)
@@ -325,8 +364,8 @@ def summarize(gaps: list[Gap], *, hosted: bool, for_admin: bool = False) -> dict
 
     summary = {
         "available": blocker is None,
-        "missing": [entry(g) for g in gaps if g.code not in _LIMITS],
-        "limits": [_LIMITS[g.code] for g in gaps if g.code in _LIMITS],
+        "missing": [entry(g) for g in gaps if not g.limit],
+        "limits": [g.limit for g in gaps if g.limit],
         "who": blocker.who if blocker else (ADMIN if hosted else YOU),
         "message": blocker.message if blocker else "",
     }
@@ -353,6 +392,9 @@ def report(career_ops: Path, *, hosted: bool, root: Path | None = None,
                         for_admin=for_admin)
     return {
         # paste_only predates `limits` and stays for the page that reads it.
-        "add_job": {**add_job, "paste_only": "paste_only" in add_job["limits"]},
+        "add_job": {**add_job, "paste_only": PASTE_ONLY in add_job["limits"]},
         "setup": summarize(setup_gaps(root, hosted=hosted), hosted=hosted, for_admin=for_admin),
+        "run_daily": summarize(run_daily_gaps(hosted=hosted), hosted=hosted,
+                               for_admin=for_admin),
+        "recheck": summarize(recheck_gaps(hosted=hosted), hosted=hosted, for_admin=for_admin),
     }

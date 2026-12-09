@@ -90,14 +90,16 @@ class TestShape:
         the page's sentence is the route's."""
         gaps = features.add_job_gaps(co, hosted=True)
         assert add_job(co, True)["message"] == features.first_blocker(gaps).message
-        assert codes(add_job(co, True)) == [g.code for g in gaps
-                                           if g.code not in features._LIMITS]
+        assert codes(add_job(co, True)) == [g.code for g in gaps if not g.limit]
 
     @pytest.mark.parametrize("hosted", [False, True])
     def test_each_missing_gap_says_who_fixes_it(self, co, monkeypatch, hosted):
         """The convention every feature copies: a gap is fixable, so it says by
         whom, in a sentence, and whether it stops the feature."""
         monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)
+        monkeypatch.setattr(features, "_importable", lambda module: False)
+        monkeypatch.delenv("GH_BIN", raising=False)
+        monkeypatch.setattr(features.gh, "_WIN_GH_FALLBACKS", ())
         for feature in features.report(co, hosted=hosted, root=co).values():
             assert feature["missing"], feature
             for gap in feature["missing"]:
@@ -249,11 +251,13 @@ class TestAdminFix:
                 + [features.github_gap(hosted=True, doing="x")])
         monkeypatch.setenv("BATCH_PROVIDER", "nonesuch")
         gaps += features.provider_gaps(hosted=True)
-        admin = [g for g in gaps if g.who == features.ADMIN and g.code not in features._LIMITS]
+        monkeypatch.setattr(features, "_importable", lambda module: False)
+        gaps += features.recheck_gaps(hosted=True) + features.run_daily_gaps(hosted=True)
+        admin = [g for g in gaps if g.who == features.ADMIN and not g.limit]
         assert {g.code for g in admin} >= {
             features.PROVIDER_KEY, features.PROVIDER_SDK, features.NODE,
             features.CAREER_OPS_CHECKOUT, features.CAREER_OPS_DEPS, features.GITHUB,
-            features.SETUP_SCRIPT, features.SETUP_DEPS}
+            features.SETUP_SCRIPT, features.SETUP_DEPS, features.REQUESTS}
         for g in admin:
             assert g.fix, g
             assert ASK not in g.fix, g
@@ -398,6 +402,95 @@ class TestSetup:
         assert (ROOT / "setup-profile.mjs").is_file() and (ROOT / "package.json").is_file()
 
 
+class TestRunDaily:
+    """▶ Run now: gh, and hosted the copy it names. The token is said when
+    GitHub answers, never asked about here."""
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_a_ready_checkout(self, checkout, hosted):
+        f = features.report(checkout / "career-ops", hosted=hosted, root=checkout)["run_daily"]
+        assert f == {"available": True, "missing": [], "limits": [],
+                     "who": "admin" if hosted else "you", "message": ""}
+
+    @pytest.mark.parametrize("hosted, who, said", [
+        (True, "admin", "This server can't start a search yet (the GitHub CLI isn't installed). "
+                        f"{ASK}."),
+        (False, "you", "The GitHub CLI (gh) isn't installed. Install it from "
+                       "https://cli.github.com, then run `gh auth login`."),
+    ])
+    def test_no_gh(self, checkout, monkeypatch, hosted, who, said):
+        TestSetup.CASES[features.GITHUB](checkout, monkeypatch)
+        f = features.report(checkout / "career-ops", hosted=hosted, root=checkout)["run_daily"]
+        assert f["available"] is False and codes(f) == [features.GITHUB]
+        assert (f["who"], f["message"]) == (who, said)
+
+    def test_hosted_the_copy_must_be_named(self, checkout, monkeypatch):
+        monkeypatch.delenv("JOB_SEARCH_REPO")
+        assert codes(features.report(checkout, hosted=True, root=checkout)["run_daily"]) == [
+            features.GITHUB]
+        assert features.run_daily_gaps(hosted=False) == []
+
+    def test_the_token_is_never_asked_about(self, checkout, monkeypatch):
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        assert features.run_daily_gaps(hosted=True) == []
+
+
+class TestRecheck:
+    """The re-check needs `requests` for every fetch; jobspy only for Indeed,
+    which a board never has, so its absence is a limit — the LinkedIn half
+    runs — and never a gap, which would fail `hosted check --strict` on every
+    board for good."""
+
+    @pytest.fixture
+    def indeed(self, monkeypatch):
+        """Whether this server can check Indeed, as screen answers it; and the
+        askings, so a test can see features asked screen and nothing else."""
+        state = {"available": True, "asked": 0}
+
+        def available():
+            state["asked"] += 1
+            return state["available"]
+        monkeypatch.setattr(features.screen, "indeed_liveness_available", available)
+        return state
+
+    def recheck(self, co, hosted):
+        return features.report(co, hosted=hosted, root=co)["recheck"]
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_ready_with_both(self, ready, indeed, hosted):
+        assert self.recheck(ready, hosted) == {
+            "available": True, "missing": [], "limits": [],
+            "who": "admin" if hosted else "you", "message": ""}
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_without_jobspy_indeed_is_a_limit(self, ready, indeed, hosted):
+        indeed["available"] = False
+        f = self.recheck(ready, hosted)
+        assert f["available"] is True and f["missing"] == [] and f["message"] == ""
+        assert f["limits"] == [features.INDEED]
+        assert indeed["asked"] >= 1          # the re-check's own answer, not a copy
+
+    @pytest.mark.parametrize("hosted, who, part", [(True, "admin", ASK),
+                                                   (False, "you", "./setup.sh")])
+    def test_without_requests_it_cannot_run(self, ready, indeed, monkeypatch, hosted, who, part):
+        monkeypatch.setattr(features, "_importable", lambda module: module != "requests")
+        f = self.recheck(ready, hosted)
+        assert f["available"] is False and codes(f) == [features.REQUESTS]
+        assert f["who"] == who and part in f["message"]
+        assert f["limits"] == []         # not Add-Job's paste-only: here it blocks
+
+    def test_add_job_and_the_recheck_read_requests_differently(self, ready, indeed,
+                                                               monkeypatch):
+        """One package, a limit for one feature and a blocker for the other:
+        why a limit is the gap's own (Gap.limit), not its code's."""
+        monkeypatch.setattr(features, "_importable", lambda module: module != "requests")
+        report = features.report(ready, hosted=True, root=ready)
+        assert report["add_job"]["limits"] == [features.PASTE_ONLY]
+        assert report["add_job"]["available"] is True
+        assert report["recheck"]["available"] is False
+
+
 class TestCheap:
     def test_report_starts_no_process_and_opens_no_socket(self, ready, monkeypatch):
         """The page asks on every load."""
@@ -434,14 +527,19 @@ def test_hosted_check_reads_the_real_report(ready, checkout, monkeypatch, capsys
     against this signature, and only a call through it holds the two together.
     A gap the person closes in ⚙ Setup is tagged theirs and passes --strict; one
     only the admin can close fails it."""
-    from pipeline import hosted
+    from pipeline import hosted, screen
     monkeypatch.setenv("CAREER_OPS_PATH", str(ready))
+    monkeypatch.setattr(screen, "indeed_liveness_available", lambda: False)   # a board's
     (ready / "cv.md").unlink()
     assert hosted.check(checkout, strict=True) == 0
     assert capsys.readouterr().out.splitlines() == [
         "add_job: not ready — Your profile isn't on this board yet. Finish ⚙ Setup to add "
         "it. [theirs to fix, in ⚙ Setup]",
         "setup: ready",
+        "run_daily: ready",
+        "recheck: ready",
+        "  - Indeed roles are not checked here (python-jobspy is not installed, as on every "
+        "board); the daily run on GitHub checks them",
     ]
     (checkout / "setup-profile.mjs").unlink()
     assert hosted.check(checkout, strict=True) == 1

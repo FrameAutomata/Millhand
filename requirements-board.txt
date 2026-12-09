@@ -4,10 +4,13 @@
 # The UI's own set, plus what those features import.
 #
 # A board never scrapes, so jobspy, yake, pandas and plyer stay in
-# requirements.txt only. flake.nix's `packages.<system>.board` is the same list
+# requirements.txt only — which is also why a board's liveness re-check skips
+# Indeed roles (their check takes jobspy's API headers) and leaves them to the
+# daily run on GitHub. flake.nix's `packages.<system>.board` is the same list
 # for Nix, and tests/test_board_package_deps.py holds the two together.
 -r requirements-ui.txt
-requests       # fetching the posting behind a link (pipeline/screen.py)
+requests       # fetching the posting behind a link, and the re-check's LinkedIn
+               # fetches (pipeline/screen.py)
 urllib3>=2.6   # requests brings it; listed because pipeline/net_guard.py imports it
                # itself. The guarded fetch reads through HTTPResponse.read1 and
                # unpacks the body with its own bounded decoders (screen._Inflate),
