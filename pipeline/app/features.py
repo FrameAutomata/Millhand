@@ -3,9 +3,9 @@ missing and who can fix it.
 
 One answer with three readers: /api/capabilities (the page disables a control,
 or answers its click, with the sentence), a route's pre-flight (Add-Job's, the
-hosted Setup Save's, ▶ Run now's and the re-check's: the route refuses with the
-same sentence before anything is spent, started or written) and
-`python -m pipeline.hosted check` (the admin's view of a board).
+hosted Setup Save's, ▶ Run now's, the re-check's and an apply kit's: the route
+refuses with the same sentence before anything is spent, started or written)
+and `python -m pipeline.hosted check` (the admin's view of a board).
 Asked separately, the page could offer what the route then refuses, which is
 the failure this module exists to rule out.
 
@@ -21,20 +21,27 @@ the convention every later feature copies:
              admin gap's ends by telling them to ask; what the admin does
              about it is its `fix`, which only the admin's reader is handed
              (`report(..., for_admin=True)`, which `hosted check` asks for).
-  limits     what the feature does without by design — it works around it,
-             and it never fails --strict (`paste_only`: no `requests`, so a
-             description is pasted rather than read from its link; `indeed`:
-             no jobspy, so the re-check leaves Indeed roles to the daily run)
+  limits     what the feature does without — it works around it, and it never
+             fails --strict: `indeed` (no jobspy, so the re-check leaves Indeed
+             roles to the daily run) because a board never scrapes, and
+             `paste_only` (no `requests`, so a description is pasted rather
+             than read from its link) because Add-Job has said it that way
+             since before `limits` existed; a board without `requests` still
+             fails --strict, through the re-check's blocking `requests` gap.
+             A part the board package ships whose absence only degrades a
+             feature is not a limit but `missing`, with `blocks` False and a
+             `fix`, so --strict names it (`resume_pdf`: no LibreOffice, so a
+             kit comes without a tailored résumé)
   who, message  the first blocker's, which is what a person is told
 
 Cheap and side-effect free, because the page asks on every load: no network, no
 subprocess, no gh, nothing written. FastAPI-free, and nothing here pulls yaml or
 a provider SDK at import (pipeline.handoff does both; pipeline.screen, asked
-about Indeed, imports only the standard library and pipeline leaves), because
-`hosted check` must be able to name a missing dependency without needing one to
-start. No check reads GH_TOKEN: `millhand-check` runs without it, so the page
-and the check would disagree, and a token's problems are said when gh answers
-(gh.access_problem).
+about Indeed, and pipeline.soffice, asked about LibreOffice, import only the
+standard library and pipeline leaves), because `hosted check` must be able to
+name a missing dependency without needing one to start. No check reads
+GH_TOKEN: `millhand-check` runs without it, so the page and the check would
+disagree, and a token's problems are said when gh answers (gh.access_problem).
 """
 from __future__ import annotations
 
@@ -46,7 +53,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from pipeline import batch_evaluate as be
-from pipeline import screen
+from pipeline import screen, soffice
 from pipeline._batch_common import read_text
 from pipeline.app import gh
 
@@ -63,6 +70,8 @@ CAREER_OPS_DEPS = "career_ops_deps"
 GITHUB = "github"
 SETUP_SCRIPT = "setup_script"
 SETUP_DEPS = "setup_deps"
+TAILOR_PROVIDER = "tailor_provider"
+RESUME_PDF = "resume_pdf"
 
 YOU = "you"
 ADMIN = "admin"
@@ -346,6 +355,90 @@ def recheck_gaps(*, hosted: bool) -> list[Gap]:
     return []
 
 
+def tailor_provider_gaps(*, hosted: bool) -> list[Gap]:
+    """The résumé's own provider, when TAILOR_PROVIDER names one: the tailor's
+    caller resolves it ahead of the evaluation's (batch_evaluate.resolve_caller),
+    so the evaluation's provider being ready says nothing about it. Known, its
+    key set, its SDK importable. The owner sets it, and its key, in ⚙ Setup."""
+    provider = os.environ.get("TAILOR_PROVIDER", "").strip().lower()
+    if not provider or provider == (be._detect_provider() or "").lower():
+        return []           # none of its own, or the evaluation's, which provider_gaps asks about
+    if provider not in be.PROVIDER_DEFAULTS:
+        unknown = f"TAILOR_PROVIDER is {provider!r}, which isn't a provider this knows"
+        if hosted:
+            return [Gap(TAILOR_PROVIDER, ADMIN,
+                        f"This server's résumé tailoring is set up wrong. {_ASK} to fix it.",
+                        fix=f"{unknown} — set one of {', '.join(sorted(be.PROVIDER_DEFAULTS))} "
+                            "in the board's environment, or remove it.")]
+        return [Gap(TAILOR_PROVIDER, YOU,
+                    f"{unknown}. Use ⚙ Setup → Local evaluation to pick one, or clear it.")]
+    if be._check_provider(provider):
+        key = be._PROVIDER_KEYS[provider]
+        if hosted:
+            return [Gap(TAILOR_PROVIDER, YOU,
+                        f"Résumé tailoring is set to use {provider}, and this board has no "
+                        f"{provider} key. Add it in ⚙ Setup, or choose another tailoring "
+                        "provider there.")]
+        return [Gap(TAILOR_PROVIDER, YOU,
+                    f"TAILOR_PROVIDER is {provider} but {key} isn't set. Use ⚙ Setup → Local "
+                    "evaluation to add it, or add it to .env.")]
+    module = be.provider_sdk_missing(provider)
+    if module:
+        if hosted:
+            return [Gap(TAILOR_PROVIDER, ADMIN,
+                        "This server is missing the software for its résumé-tailoring "
+                        f"provider ({module}). {_ASK}.",
+                        fix=f"The Python package {module} ({provider}'s SDK, for "
+                            f"TAILOR_PROVIDER) isn't installed — {_BOARD_PACKAGE}, as "
+                            "requirements-board.txt does.")]
+        return [Gap(TAILOR_PROVIDER, YOU,
+                    f"TAILOR_PROVIDER is {provider}, which needs the Python package {module}, "
+                    "which isn't installed here. Run ./setup.sh again to install it.")]
+    return []
+
+
+def resume_pdf_gap(*, hosted: bool) -> Gap | None:
+    """Whether this server can make a résumé PDF: LibreOffice for the render,
+    python-docx and pdfplumber for the one-page fit (pipeline/soffice.py, which
+    asks without importing either). Never blocks: without them a kit still has
+    the posting, a cover letter, the answers and the person's own résumé."""
+    no_soffice = soffice.find_soffice() is None
+    packages = soffice.pdf_tools_missing()
+    if not no_soffice and not packages:
+        return None
+    if hosted:
+        fixes = []
+        if no_soffice:
+            fixes.append("soffice isn't on the board's PATH (or SOFFICE_PATH) — "
+                         f"{_BOARD_PACKAGE}")
+        if packages:
+            fixes.append(f"the Python packages {' and '.join(packages)} aren't installed — "
+                         f"{_BOARD_PACKAGE}, as requirements-board.txt does")
+        return Gap(RESUME_PDF, ADMIN,
+                   "This server can't make résumé PDFs yet, so kits come without a tailored "
+                   f"résumé. {_ASK}.", blocks=False, fix="; ".join(fixes) + ".")
+    if no_soffice:
+        return Gap(RESUME_PDF, YOU, "LibreOffice isn't installed, so kits come without a "
+                                    "tailored résumé — install it (https://www.libreoffice.org) "
+                                    "to have one made.", blocks=False)
+    return Gap(RESUME_PDF, YOU, f"{' and '.join(packages)} aren't installed, so kits come "
+                                "without a tailored résumé — run ./setup.sh again to install "
+                                "them.", blocks=False)
+
+
+def kit_gaps(career_ops: Path, *, hosted: bool) -> list[Gap]:
+    """Build an apply kit for one role (pipeline/apply_kit.py), in the order
+    the route's pre-flight refuses: the providers its letter and its résumé
+    call, the profile, then whether a tailored résumé can be made — which
+    never blocks. A blocking gap stops only a build that would spend
+    (apply_kit.would_spend): a kit is still read, and a build with nothing to
+    call the AI for still runs."""
+    gaps = provider_gaps(hosted=hosted) + tailor_provider_gaps(hosted=hosted)
+    gaps += [g for g in (profile_gap(career_ops, hosted=hosted),
+                         resume_pdf_gap(hosted=hosted)) if g]
+    return gaps
+
+
 def first_blocker(gaps: list[Gap]) -> Gap | None:
     """The gap a person is told about: the first that stops the feature."""
     return next((g for g in gaps if g.blocks), None)
@@ -397,4 +490,14 @@ def report(career_ops: Path, *, hosted: bool, root: Path | None = None,
         "run_daily": summarize(run_daily_gaps(hosted=hosted), hosted=hosted,
                                for_admin=for_admin),
         "recheck": summarize(recheck_gaps(hosted=hosted), hosted=hosted, for_admin=for_admin),
+        "kit": kit_feature(career_ops, hosted=hosted, for_admin=for_admin),
     }
+
+
+def kit_feature(career_ops: Path, *, hosted: bool, for_admin: bool = False) -> dict:
+    """The apply kit's entry in `report`, which the kit's own view repeats:
+    the shared shape, and `tailors` — whether a kit can come with a tailored
+    résumé, so the page can say before a build that it will not."""
+    kit = summarize(kit_gaps(Path(career_ops), hosted=hosted), hosted=hosted,
+                    for_admin=for_admin)
+    return {**kit, "tailors": not any(g["code"] == RESUME_PDF for g in kit["missing"])}

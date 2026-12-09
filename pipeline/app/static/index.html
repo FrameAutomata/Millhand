@@ -44,8 +44,9 @@
         session at a time through your own logged-in browser. When it finishes, copy each site's kickoff
         prompt into your agent. The agent records each outcome back into the file; the next build folds
         those in so handled roles never reappear. <b>Limit / site</b> caps each site's session.
-        <b>Pre-tailor</b> builds a tailored resume per company from your <code>PROFILE.md</code> and
-        tailoring preferences (needs LibreOffice; spends LLM calls, can take minutes).</p>
+        <b>Pre-tailor</b> builds a tailored resume per role from your <code>PROFILE.md</code> and
+        tailoring preferences, into that role's apply kit (needs LibreOffice; spends LLM calls, can
+        take minutes).</p>
       <pre id="handoff-log" class="local-log" hidden></pre>
       <div id="handoff-result"></div>
     </div>
@@ -111,9 +112,12 @@
         <button id="report-close" title="Close">✕</button>
         <a id="report-link" href="#" target="_blank" rel="noopener">Open posting ↗</a>
         <select id="report-status" title="Set status for this role"></select>
+        <button id="kit-btn" type="button" title="Everything you need to apply to this role yourself: the posting, a résumé, a cover letter and your standing answers">📋 Apply kit</button>
         <span class="spacer"></span>
         <span id="skill-actions" class="skill-actions"></span>
       </div>
+      <p id="kit-unavailable" class="kit-unavailable" hidden></p>
+      <div id="kit-panel" class="kit-panel" hidden></div>
       <div id="skill-panel" class="skill-panel" hidden></div>
       <article id="report-body"></article>
     </aside>

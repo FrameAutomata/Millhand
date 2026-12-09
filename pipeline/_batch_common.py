@@ -2922,6 +2922,20 @@ def _addition_cells(text: str) -> list[str]:
     return [c.strip() for c in text.split("\t", len(ADDITION_COLUMNS) - 1)]
 
 
+def addition_row(text: str) -> dict[str, str] | None:
+    """One addition file's data row keyed by field name, however it is laid
+    out — by name for a headed file (`{}` when it has no single data row), by
+    position (ADDITION_COLUMNS) for a headerless one — or None for a headerless
+    row too short to carry a role. What merge-tracker merges is what this
+    reads, so a reader that must name the row an addition becomes (the loss
+    guard; Add-Job keeping the description it evaluated) asks here."""
+    row = headed_addition_row(text)
+    if row is not None:
+        return row
+    row = dict(zip(ADDITION_COLUMNS, _addition_cells(text)))
+    return row if "role" in row else None
+
+
 def _pending_additions(tracker_dir: Path) -> list[dict]:
     """One record per un-merged addition TSV: the file it came from, and the
     company, role and report number it carries — the raw cells, with both
@@ -2941,12 +2955,9 @@ def _pending_additions(tracker_dir: Path) -> list[dict]:
     lost trailing tab is routine (see `_restore_trailing_cells`)."""
     additions: list[dict] = []
     for f in sorted(tracker_dir.glob("*.tsv")):
-        text = read_addition(f)
-        row = headed_addition_row(text)
+        row = addition_row(read_addition(f))
         if row is None:
-            row = dict(zip(ADDITION_COLUMNS, _addition_cells(text)))
-            if "role" not in row:
-                continue
+            continue
         # A headed file with no single readable row is still counted, with no
         # identity: merge-tracker refuses it — archived (read as lost by
         # `_classify_landing`) or kept (reported as kept) by release — so

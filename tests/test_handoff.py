@@ -673,10 +673,10 @@ class TestDecorationStripIsStateCodeExact:
         assert handoff.norm_role("SWE - Fort Collins, CO") == handoff.norm_role("SWE")
 
 
-class TestEnrichOnePerCompany:
-    """Review bug: the tailor cache is company-keyed (<Company> - resume.pdf),
-    so tailoring two roles at one company aliases one file (and races under the
-    pool). Only the best-ranked row per company gets a pre-tailored resume."""
+class TestEnrichEveryRowAtTheLine:
+    """Each posting's résumé has a file of its own (its apply kit), so two roles
+    at one company are both tailored. The cache used to be company-keyed and
+    only the best row per company got a file, the sibling left to the agent."""
 
     def _items(self):
         return [
@@ -689,17 +689,103 @@ class TestEnrichOnePerCompany:
             handoff.WorkOrderItem(rank=3, num="3", score=4.5, company="Acme",
                                   role="Backend Engineer", board="linkedin", url="u3",
                                   resume_base="content_adhoc"),
+            handoff.WorkOrderItem(rank=4, num="4", score=3.5, company="Acme",
+                                  role="Intern", board="linkedin", url="u4",
+                                  resume_base="content_adhoc"),
         ]
 
-    def test_only_best_row_per_company_tailored(self):
+    def test_two_roles_at_one_company_each_get_their_own(self):
         items = self._items()
         calls = []
-        handoff.enrich_with_resumes(items, lambda i: calls.append(i.company) or f"{i.company}.pdf",
+        handoff.enrich_with_resumes(items, lambda i: calls.append(i.url) or f"{i.url}.pdf",
                                     min_score=4.0)
-        assert calls == ["JPMC", "Acme"]          # one call per company
-        assert items[0].resume_pdf == "JPMC.pdf"  # best JPMC row got the file
-        assert items[1].resume_pdf == ""          # sibling row left for the agent
-        assert items[2].resume_pdf == "Acme.pdf"
+        assert calls == ["u1", "u2", "u3"]             # every row at the line, none below
+        assert [i.resume_pdf for i in items] == ["u1.pdf", "u2.pdf", "u3.pdf", ""]
+
+    def test_two_openings_on_one_careers_page_each_get_their_own(self):
+        """A careers page two openings share is two kits (the role is in the
+        key), so both are tailored."""
+        page = "https://careers.acme.example/jobs"
+        items = [handoff.WorkOrderItem(rank=n, num=str(n), score=s, company="Acme", role=r,
+                                       board="other", url=u, resume_base="content_adhoc")
+                 for n, (s, r, u) in enumerate([(4.8, "Backend", page), (4.6, "Data", page + "/"),
+                                                (4.5, "QA", page + "/qa")], start=1)]
+        handoff.enrich_with_resumes(items, lambda i: f"{i.role}.pdf", min_score=4.0)
+        assert [i.resume_pdf for i in items] == ["Backend.pdf", "Data.pdf", "QA.pdf"]
+
+    def test_two_rows_naming_one_kit_get_one_file(self):
+        """A job board's posting listed twice is one kit folder whatever the
+        rows' titles: building both would alias one file, so the best-ranked
+        row gets it."""
+        post = "https://www.linkedin.com/jobs/view/42"
+        items = [handoff.WorkOrderItem(rank=n, num=str(n), score=s, company="Acme", role=r,
+                                       board="linkedin", url=u, resume_base="content_adhoc")
+                 for n, (s, r, u) in enumerate([(4.8, "Backend", post),
+                                                (4.6, "Backend Engineer", post + "/?refId=x"),
+                                                (4.5, "QA", "https://www.linkedin.com/jobs/view/43")],
+                                               start=1)]
+        handoff.enrich_with_resumes(items, lambda i: f"{i.role}.pdf", min_score=4.0)
+        assert [i.resume_pdf for i in items] == ["Backend.pdf", "", "QA.pdf"]
+
+    def test_the_tailor_builds_into_each_postings_kit(self, tmp_path, monkeypatch):
+        """The real tailor adapter, with the build stood in: the two JPMC roles
+        land in two kit folders."""
+        from pipeline import kit_files, resume_build, resume_content
+        co = tmp_path / "career-ops"
+        handoff_dir = tmp_path / "handoff"
+        handoff_dir.mkdir()
+        (handoff_dir / handoff.HANDOFF_PROFILE).write_text("# Pat\n## Role fact bank\nX",
+                                                           encoding="utf-8")
+        monkeypatch.setattr(resume_content, "render_tools_missing", lambda: "")
+        monkeypatch.setattr("pipeline.screen.fetch_and_classify",      # no network in tests
+                            lambda *a, **k: ("uncertain", "offline", ""))
+
+        def build(profile_md, jd, out_dir, **kw):
+            pdf = tmp_path / f"built-{len(list(tmp_path.glob('built-*')))}.pdf"
+            pdf.write_bytes(b"%PDF")
+            return resume_build.BuildResult(pdf=pdf, scale=1.0, fit=None), ""
+        monkeypatch.setattr(resume_content, "_build", build)
+        items = [handoff.WorkOrderItem(rank=1, num="1", score=4.8, company="JPMC", role="AWS",
+                                       board="linkedin", url="https://www.linkedin.com/jobs/view/1",
+                                       resume_base="content_adhoc"),
+                 handoff.WorkOrderItem(rank=2, num="2", score=4.6, company="JPMC", role="Java",
+                                       board="linkedin", url="https://www.linkedin.com/jobs/view/2",
+                                       resume_base="content_adhoc")]
+        handoff.enrich_with_resumes(items, handoff._make_tailor_fn(co, handoff_dir), min_score=4.0)
+        assert [Path(i.resume_pdf) for i in items] == [
+            kit_files.kit_dir(co, i.url, i.role) / kit_files.RESUME_PDF for i in items]
+        assert items[0].resume_pdf != items[1].resume_pdf
+
+
+class TestTheTailorLineIsTheKits:
+    def test_run_tailors_by_the_apply_kits_line(self, tmp_path, monkeypatch, queue_file):
+        """--handoff-tailor and an apply kit tailor by one line, read in one
+        place (apply_kit.tailor_line)."""
+        from pipeline import apply_kit
+        seen = []
+        monkeypatch.setattr(apply_kit, "tailor_line", lambda: 4.65)
+        monkeypatch.setattr(handoff, "_make_tailor_fn", lambda co, out: lambda item: None)
+        monkeypatch.setattr(handoff, "enrich_with_resumes",
+                            lambda items, fn, *, min_score, workers: seen.append(min_score))
+        handoff.run(queue_path=queue_file, out_dir=tmp_path / "out", tailor=True,
+                    career_ops=tmp_path / "co")
+        assert seen == [4.65]
+
+    @pytest.mark.parametrize("missing", ["pipeline.apply_kit", "pipeline.resume_build"])
+    def test_a_machine_without_the_resume_stack_still_gets_its_work_order(
+            self, tmp_path, monkeypatch, queue_file, capsys, missing):
+        """--handoff-tailor without python-docx is a work-order without résumé
+        files, said once. The line's import sat outside that guard, so a
+        machine without the stack got a traceback and no work-order at all."""
+        import sys
+        import pipeline
+        monkeypatch.setitem(sys.modules, missing, None)          # "No module named …"
+        monkeypatch.delattr(pipeline, missing.split(".")[1], raising=False)
+        out = tmp_path / "out"
+        assert handoff.run(queue_path=queue_file, out_dir=out, tailor=True,
+                           career_ops=tmp_path / "co") == 0
+        assert "--tailor unavailable" in capsys.readouterr().out
+        assert list(out.glob("next-roles-*.jsonl"))
 
 
 class TestActedOnQueueStatusesExcluded:
@@ -1165,6 +1251,11 @@ class TestResumeRunbook:
         assert "one page" in rb.lower()
         assert "--handoff-tailor" in rb             # how to rebuild via the pipeline
         assert "cowork" not in rb.lower()           # agent-agnostic
+
+    def test_names_where_each_postings_resume_is_cached(self):
+        rb = handoff.render_resume_runbook()
+        assert "career-ops/output/kits/<id>/resume.pdf" in rb
+        assert "<Company> - resume" not in rb
 
 
 class TestBootstrapHandoffDir:
@@ -1790,6 +1881,40 @@ class TestSeedFollowsTheCv:
         assert "99.95% uptime" in (out / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8")
 
 
+class TestProfileAfterBootstrap:
+    """profile_master_after_bootstrap: what PROFILE.md holds once bootstrap has
+    run, without running it — an apply kit's page shows the standing answers
+    before any build has seeded the folder. It must agree with bootstrap in
+    every case, and write nothing."""
+
+    @pytest.mark.parametrize("case", ["missing", "blank seed", "unedited, cv changed",
+                                      "edited", "no fingerprint", "no sources"])
+    def test_it_is_what_bootstrap_then_leaves(self, tmp_path, case):
+        out = tmp_path / "agent-home"
+        co = TestSeedFollowsTheCv._co(tmp_path, _FIXTURE_CV)
+        profile = out / handoff.HANDOFF_PROFILE
+        if case == "blank seed":
+            out.mkdir()
+            profile.write_text(handoff.render_profile_md(), encoding="utf-8")
+        elif case in ("unedited, cv changed", "edited"):
+            handoff.bootstrap_handoff_dir(out, career_ops=co)
+            if case == "edited":
+                profile.write_text(profile.read_text(encoding="utf-8") + "\n- learned: x\n",
+                                   encoding="utf-8")
+            TestSeedFollowsTheCv._co(tmp_path, _FIXTURE_CV.replace("99.999%", "99.95%"))
+        elif case == "no fingerprint":
+            out.mkdir()
+            profile.write_text(handoff.render_profile_md(cv_md="# Old CV"), encoding="utf-8")
+        elif case == "no sources":
+            (co / "cv.md").unlink()
+        snapshot = sorted((p, p.stat().st_mtime_ns) for p in tmp_path.rglob("*"))
+        predicted = handoff.profile_master_after_bootstrap(out, career_ops=co)
+        assert sorted((p, p.stat().st_mtime_ns) for p in tmp_path.rglob("*")) == snapshot
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        assert predicted == handoff.read_profile_master(profile)
+        assert bool(predicted) is (case != "no sources")
+
+
 class TestProfileReferencedInPrompts:
     """The kickoff (batch) and per-role prompts must both point the browser agent
     at the living PROFILE.md so it qualifies + tailors against it."""
@@ -1877,6 +2002,14 @@ class TestDefaultResumeInPrompts:
         role = handoff.role_prompt("Acme", "SWE", "https://www.linkedin.com/jobs/view/1",
                                    resume=tmp_path / "Acme - resume.pdf")
         assert "Tailored resume:" in role and "default résumé" not in role
+
+    def test_a_cover_letter_is_named_when_there_is_one(self, tmp_path, monkeypatch):
+        self._markdown_copy(tmp_path, monkeypatch)
+        url = "https://www.linkedin.com/jobs/view/1"
+        letter = tmp_path / "kits" / "0123456789abcdef" / "cover.md"
+        assert "Cover letter" not in handoff.role_prompt("Acme", "SWE", url)
+        role = handoff.role_prompt("Acme", "SWE", url, cover=letter)
+        assert f"Cover letter (use it where the form asks for one): {letter}" in role
 
 
 class TestRunPerSiteSessions:

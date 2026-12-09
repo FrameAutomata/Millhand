@@ -15,15 +15,88 @@ _TRACKER = """\
 """
 
 
-class TestCoverPath:
-    def test_naming(self, tmp_path):
-        assert cover_letters.cover_path(tmp_path, "Apexon").name == "Apexon - cover.md"
+def _job(company="Apexon", role="Engineer", url="https://www.linkedin.com/jobs/view/1",
+         report_path="reports/001.md", **kw):
+    return queue.ApplyJob(num="1", company=company, role=role, url=url, score=4.5,
+                          report_path=report_path, **kw)
 
-    def test_sanitizes_illegal_chars(self, tmp_path):
-        assert cover_letters.cover_path(tmp_path, 'Acme/Globex:Inc*').name == "Acme Globex Inc - cover.md"
 
-    def test_empty_company(self, tmp_path):
-        assert cover_letters.cover_path(tmp_path, "").name == "company - cover.md"
+class TestLetterPaths:
+    def test_the_letter_lives_in_the_postings_kit(self, tmp_path):
+        from pipeline import kit_files
+        cover, marker = cover_letters.letter_paths(tmp_path, _job())
+        assert cover.parent == kit_files.kit_dir(tmp_path, _job().url, _job().role)
+        assert (cover.name, marker.name) == (kit_files.COVER_MD, kit_files.COVER_MARKER)
+
+    def test_every_spelling_of_one_posting_is_one_letter(self, tmp_path):
+        a = cover_letters.letter_paths(tmp_path, _job(url="https://www.linkedin.com/jobs/view/1/"))
+        b = cover_letters.letter_paths(
+            tmp_path, _job(url="https://www.linkedin.com/jobs/view/1?trackingId=x&refId=y"))
+        assert a == b
+
+    def test_no_posting_is_no_letter(self, tmp_path):
+        import pytest
+        with pytest.raises(ValueError):
+            cover_letters.letter_paths(tmp_path, _job(url=""))
+        assert cover_letters.letter_status(tmp_path, _job(url="")) == ("", "")
+
+
+def _write_letter(co, job, text="MY LETTER", marker=None):
+    from pipeline import kit_files
+    cover, mark = cover_letters.letter_paths(co, job)
+    cover.parent.mkdir(parents=True, exist_ok=True)
+    cover.write_text(text, encoding="utf-8")
+    kit_files.write_marker(mark, cover_letters._written_for(job) if marker is None else marker)
+
+
+class TestLetterStatus:
+    """A letter is the posting's, and current only for the role and the
+    evaluation it was written for."""
+
+    def test_a_letter_for_this_role_and_evaluation_is_ready(self, tmp_path):
+        _write_letter(tmp_path, _job())
+        assert cover_letters.letter_status(tmp_path, _job()) == ("ready", "MY LETTER")
+        assert cover_letters.current_letter(tmp_path, _job()) == "MY LETTER"
+
+    def test_a_re_evaluation_makes_it_stale(self, tmp_path):
+        _write_letter(tmp_path, _job())
+        later = _job(report_path="reports/007-apexon-2026-12-01.md")
+        assert cover_letters.letter_status(tmp_path, later) == ("stale", "MY LETTER")
+        assert cover_letters.current_letter(tmp_path, later) == ""
+
+    def test_another_roles_letter_in_the_kit_is_not_this_ones(self, tmp_path):
+        """A job board's posting under two titles is one kit; the marker says
+        whose letter it holds."""
+        url = "https://www.linkedin.com/jobs/view/1"
+        _write_letter(tmp_path, _job(role="Backend Engineer", url=url))
+        assert cover_letters.letter_status(tmp_path, _job(role="Data Engineer", url=url)) == ("", "")
+
+    def test_two_openings_on_one_careers_page_are_two_letters(self, tmp_path):
+        url = "https://careers.acme.example/jobs"          # a page two openings share
+        a, b = _job(role="Backend Engineer", url=url), _job(role="Data Engineer", url=url)
+        assert cover_letters.letter_paths(tmp_path, a) != cover_letters.letter_paths(tmp_path, b)
+        _write_letter(tmp_path, a, text="BACKEND LETTER")
+        _write_letter(tmp_path, b, text="DATA LETTER")
+        assert cover_letters.letter_status(tmp_path, a) == ("ready", "BACKEND LETTER")
+        assert cover_letters.letter_status(tmp_path, b) == ("ready", "DATA LETTER")
+
+    def test_a_letter_without_its_marker_is_not_current(self, tmp_path):
+        _write_letter(tmp_path, _job())
+        cover_letters.letter_paths(tmp_path, _job())[1].unlink()
+        assert cover_letters.letter_status(tmp_path, _job()) == ("", "")
+
+    def test_a_legacy_company_letter_is_never_read(self, tmp_path):
+        (tmp_path / "output").mkdir()
+        (tmp_path / "output" / "Apexon - cover.md").write_text("OLD", encoding="utf-8")
+        assert cover_letters.letter_status(tmp_path, _job()) == ("", "")
+
+    def test_meta_is_never_handed_metabases_letter(self, tmp_path):
+        """The old lookup matched a company by substring, so "Meta" found any
+        letter whose name contained it — Metabase's."""
+        _write_letter(tmp_path, _job(company="Metabase", url="https://www.linkedin.com/jobs/view/2"))
+        (tmp_path / "output" / "Metabase - cover.md").parent.mkdir(exist_ok=True)
+        (tmp_path / "output" / "Metabase - cover.md").write_text("METABASE", encoding="utf-8")
+        assert cover_letters.current_letter(tmp_path, _job(company="Meta")) == ""
 
 
 class TestBuildPrompt:
@@ -38,40 +111,80 @@ class TestBuildPrompt:
         assert "never invent" in system.lower()
 
 
-class TestFindExisting:
-    def test_finds_broad_match(self, tmp_path):
-        out = tmp_path / "output"
-        out.mkdir()
-        (out / "Apexon - cover.md").write_text("MY LETTER", encoding="utf-8")
-        (out / "Globex - resume.txt").write_text("not a cover", encoding="utf-8")
-        assert cover_letters.find_existing(tmp_path, "Apexon") == "MY LETTER"
-
-    def test_requires_cover_in_name(self, tmp_path):
-        out = tmp_path / "output"
-        out.mkdir()
-        (out / "Apexon - notes.md").write_text("x", encoding="utf-8")
-        assert cover_letters.find_existing(tmp_path, "Apexon") == ""
-
-    def test_empty_when_dir_absent(self, tmp_path):
-        assert cover_letters.find_existing(tmp_path, "Apexon") == ""
-
-
 class TestGenerateForJob:
-    def test_returns_existing_without_calling_llm(self, tmp_path, monkeypatch):
-        (tmp_path / "output").mkdir(parents=True)
-        (tmp_path / "output" / "Apexon - cover.md").write_text("EXISTING", encoding="utf-8")
+    def test_returns_the_current_letter_without_calling_llm(self, tmp_path, monkeypatch):
+        _write_letter(tmp_path, _job(), "EXISTING")
         monkeypatch.setattr("pipeline.batch_evaluate._build_caller",
                             lambda p, m: (_ for _ in ()).throw(AssertionError("no LLM")))
-        job = queue.ApplyJob(num="1", company="Apexon", role="Eng", url="u", score=4.5)
-        assert cover_letters.generate_for_job(tmp_path, job, provider="deepinfra") == "EXISTING"
+        assert cover_letters.generate_for_job(tmp_path, _job(), provider="deepinfra") == "EXISTING"
 
     def test_generates_and_saves_when_missing(self, tmp_path):
         (tmp_path / "cv.md").write_text("CV", encoding="utf-8")
-        job = queue.ApplyJob(num="1", company="Apexon", role="Eng", url="u", score=4.5)
         text = cover_letters.generate_for_job(
-            tmp_path, job, caller=lambda s, u: "Generated letter\nJordan")
+            tmp_path, _job(), caller=lambda s, u: "Generated letter\nJordan")
         assert text == "Generated letter\nJordan"
-        assert (tmp_path / "output" / "Apexon - cover.md").exists()
+        assert cover_letters.letter_status(tmp_path, _job()) == ("ready", text)
+
+    def test_two_roles_at_one_company_keep_their_own_letters(self, tmp_path):
+        """Each posting has its own file, so the second role is written a
+        letter of its own — one call — and the first role's is left alone."""
+        calls = []
+
+        def caller(system, user):
+            calls.append(user)
+            return f"Letter {len(calls)}"
+        first = _job(role="Backend Engineer", url="https://www.linkedin.com/jobs/view/1")
+        second = _job(role="Data Engineer", url="https://www.linkedin.com/jobs/view/2")
+        assert cover_letters.generate_for_job(tmp_path, first, caller=caller) == "Letter 1"
+        assert cover_letters.generate_for_job(tmp_path, second, caller=caller) == "Letter 2"
+        assert len(calls) == 2 and "Data Engineer" in calls[1]
+        assert cover_letters.current_letter(tmp_path, first) == "Letter 1"
+        assert cover_letters.current_letter(tmp_path, second) == "Letter 2"
+
+    def test_a_failed_call_is_an_empty_letter_and_write_letter_says_why(self, tmp_path):
+        import pytest
+
+        def boom(system, user):
+            raise ValueError("provider said no")
+        assert cover_letters.generate_for_job(tmp_path, _job(), caller=boom) == ""
+        with pytest.raises(cover_letters.LetterFailed) as info:
+            cover_letters.write_letter(tmp_path, _job(), caller=boom, jd_text="")
+        assert str(info.value) == "the AI call failed"
+        assert "provider said no" in str(info.value.__cause__)      # for the log only
+        assert not cover_letters.letter_paths(tmp_path, _job())[0].exists()
+
+    def test_an_interrupted_write_never_leaves_another_roles_marker(self, tmp_path,
+                                                                    monkeypatch):
+        """A job board's posting under two titles is one kit. The letter used
+        to be replaced before its marker, so a crash or a failed marker write
+        left the Data Engineer's letter under the Backend Engineer's marker,
+        offered to that role as its own current letter."""
+        import pytest
+        from pipeline import kit_files
+        backend = _job(role="Backend Engineer")
+        data = _job(role="Data Engineer")
+        cover_letters.write_letter(tmp_path, backend, caller=lambda s, u: "BACKEND", jd_text="")
+        assert cover_letters.letter_status(tmp_path, backend) == ("ready", "BACKEND")
+
+        def full(path, text):
+            raise OSError("No space left on device")
+        monkeypatch.setattr(kit_files, "write_marker", full)
+        with pytest.raises(OSError):
+            cover_letters.write_letter(tmp_path, data, caller=lambda s, u: "DATA", jd_text="")
+        assert cover_letters.letter_status(tmp_path, backend) == ("", "")
+        assert cover_letters.letter_status(tmp_path, data) == ("", "")
+
+    def test_an_empty_answer_is_no_letter(self, tmp_path):
+        import pytest
+        with pytest.raises(cover_letters.LetterFailed):
+            cover_letters.write_letter(tmp_path, _job(), caller=lambda s, u: "  ", jd_text="")
+        assert cover_letters.letter_status(tmp_path, _job()) == ("", "")
+
+    def test_no_posting_is_refused_before_anything_is_spent(self, tmp_path):
+        import pytest
+        with pytest.raises(ValueError):
+            cover_letters.write_letter(tmp_path, _job(url=""),
+                                       caller=lambda s, u: pytest.fail("spent"), jd_text="")
 
 
 class TestRun:
@@ -98,21 +211,23 @@ class TestRun:
 
         n = cover_letters.run(co, min_score=4.0)
         assert n == 1                                  # only Apexon (4.2), not Lowball (2.0)
-        out = co / "output" / "Apexon - cover.md"
+        [job] = queue.select(co, min_score=4.0)
+        out = cover_letters.letter_paths(co, job)[0]
         assert out.exists() and "Dear Apexon" in out.read_text(encoding="utf-8")
         assert len(calls) == 1
         assert "Strong API match." in calls[0]         # report context fed in
 
     def test_skips_existing_unless_force(self, tmp_path, monkeypatch):
         co = self._career_ops(tmp_path)
-        (co / "output").mkdir()
-        (co / "output" / "Apexon - cover.md").write_text("old letter", encoding="utf-8")
+        [job] = queue.select(co, min_score=4.0)
+        _write_letter(co, job, "old letter")
         self._patch_caller(monkeypatch, lambda s, u: "new letter")
+        out = cover_letters.letter_paths(co, job)[0]
 
         assert cover_letters.run(co, min_score=4.0) == 0          # skipped
-        assert (co / "output" / "Apexon - cover.md").read_text(encoding="utf-8") == "old letter"
+        assert out.read_text(encoding="utf-8") == "old letter"
         assert cover_letters.run(co, min_score=4.0, force=True) == 1  # regenerated
-        assert "new letter" in (co / "output" / "Apexon - cover.md").read_text(encoding="utf-8")
+        assert "new letter" in out.read_text(encoding="utf-8")
 
     def test_no_jobs_no_calls(self, tmp_path, monkeypatch):
         co = self._career_ops(tmp_path)

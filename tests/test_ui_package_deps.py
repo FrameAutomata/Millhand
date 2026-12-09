@@ -148,3 +148,28 @@ def test_the_guard_is_reading_something():
     forever."""
     assert len(_requirements()) >= 4
     assert "fastapi" in _flake_packages() and "uvicorn" in _flake_packages()
+
+
+# What a triage-only board lacks: requirements-board.txt's own additions over
+# the UI's list (less pyyaml and python-dotenv, which uvicorn[standard] brings),
+# and the scraping stack, by the module each installs.
+_NOT_ON_A_UI_BOARD = ("docx", "pdfplumber", "odf", "requests", "urllib3", "anthropic",
+                      "openai", "google", "jobspy", "yake", "pandas")
+
+
+def test_the_server_starts_on_that_list():
+    """Agreeing lists prove nothing if the server imports past them: the apply
+    kit's import reached python-docx through the résumé build at module
+    scope, so `uvicorn pipeline.app.server:app` died at startup on this
+    package while every list check stayed green. A fresh interpreter, because
+    this one has all of it loaded; dotenv is blocked too, which the server
+    tolerates, so the probe never reads this checkout's .env."""
+    import subprocess
+    import sys
+    probe = ("import sys\n"
+             f"for m in {_NOT_ON_A_UI_BOARD + ('dotenv',)!r}:\n"
+             "    sys.modules[m] = None\n"
+             "import pipeline.app.server, pipeline.apply_kit, pipeline.handoff\n")
+    res = subprocess.run([sys.executable, "-c", probe], cwd=ROOT,
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr

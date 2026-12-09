@@ -295,6 +295,25 @@ installed:
 .venv/bin/python -m pipeline.agent_cli --register-mcp        # Windows (Git Bash): .venv/Scripts/python.exe -m ...
 ```
 
+### Applying by hand: the apply kit
+
+To apply to a role yourself, open its report in the UI and choose **📋 Apply
+kit**. It gathers the posting link, a résumé tailored to that role (a one-page
+PDF built from your `PROFILE.md`, which needs LibreOffice), a cover letter to
+copy or download as text, and your standing answers with a Copy button each.
+Roles below the tailoring line (`APPLY_TAILOR_MIN_SCORE`, 4.0 by default) and
+roles the evaluation said to skip get your own résumé, labelled "not tailored",
+and no letter until you choose **Tailor anyway**; anything tailored uses your AI
+key. When you've applied, **Mark Applied** sets the role's status.
+
+Tailored résumés and cover letters now live in one folder per posting,
+`career-ops/output/kits/<id>/`, so two roles at the same company no longer
+share, and overwrite, one file (two openings listed on one careers page get a
+folder each, too). The older `career-ops/output/<Company> -
+resume.pdf` and `<Company> - cover.md` files are left where they are and never
+used again; a kit makes a fresh one when you ask for it, and the work-order's
+`--handoff-tailor` writes into the same per-posting folders.
+
 ## Local triage UI
 
 A local web app for reading and triaging evaluation results, instead of scrolling raw markdown reports. Runs on your machine (FastAPI on localhost), and what leaves it is what you ask for: the cloud buttons below talk to your GitHub copy, and evaluating a job (**+ Add job**) or running a skill through the API sends the job and your profile to your AI provider.
@@ -388,7 +407,7 @@ board's owner do more from the page:
 - The server refuses to start with `UI_REMOTE_OWNER` unless `UI_LAN` is set,
   alongside `UI_TRUST_LOOPBACK_PEER`, or when it isn't a GitHub login.
 
-In this version owner mode unlocks four things. The first is **+ Add job**,
+In this version owner mode unlocks five things. The first is **+ Add job**,
 evaluating a job by its link. The server opens a link only at a public address on port 80 or 443,
 and re-checks every redirect, so a link can't be used to read the household's
 own services. On IPv6 a home network's addresses are public ones, so the server
@@ -460,14 +479,36 @@ reached the tracker yet is never Discarded over, and a re-check runs beside an
 evaluation rather than refusing it. Pressed during the hourly Refresh, it is
 refused at once rather than left waiting.
 
-A board runs one AI task at a time (an evaluation or a Setup save) and refuses
-a second with a sentence. Each of those tasks logs one line counting the
-requests it sent the AI provider, such as
-`[spend] mode=owner feature=add_job provider=gemini model=… calls=1`, so
-whoever runs the server can see what was spent on whose key. Each refusal or
-failure is explained in a plain sentence, and the ones only the server's admin
-can fix say "Ask whoever runs this server". Everything else stays refused, and
-the page hides its buttons.
+The fifth is the **📋 Apply kit** in a role's report, for applying to it by hand:
+the posting link, a résumé tailored to the role as a PDF, a cover letter to copy
+or download, and the person's standing answers (work authorization, pay,
+location) each with a Copy button, then a reminder that self-identification
+questions are theirs to answer on the form. A role that scored below the
+tailoring line, or one its evaluation said to skip, gets the person's own
+résumé, labelled "not tailored", and no letter, until they choose **Tailor
+anyway**. Tailoring uses the board's AI key, and the page asks first before a
+rebuild or Tailor anyway. When a part couldn't be made, or has gone out of date,
+the kit offers one button that builds just that part and keeps the rest. A board
+without LibreOffice still builds the rest of the kit and says, in words, that
+the résumé couldn't be tailored and to ask whoever runs the server (`hosted
+check` names what to install, and its `--strict` fails until it is); once it is
+installed, that note goes and the kit offers to build the résumé. A board with
+no AI key still opens a kit already built, and still builds one for a role below
+the line, since that uses no key; only the buttons that would use one are off,
+with the reason. The page shows the build's steps as they happen, and a build
+keeps going if the page is closed, so reopening the kit picks it up again. Once
+the application is sent, **Mark Applied** is the same status change as dragging
+the card, and Push sends it to the cloud tracker.
+
+A board runs one AI task at a time (an evaluation, a Setup save or an apply kit)
+and refuses a second with a sentence. Each of those tasks logs a line for each
+AI caller it paid, counting the requests it sent, such as
+`[spend] mode=owner feature=add_job provider=gemini model=… calls=1` — an apply
+kit can log two, one for the résumé and one for the letter, which may use
+different providers or models — so whoever runs the server can see what was
+spent on whose key. Each refusal or failure is explained in a plain sentence,
+and the ones only the server's admin can fix say "Ask whoever runs this
+server". Everything else stays refused, and the page hides its buttons.
 
 `packages.<system>.board` in [flake.nix](flake.nix) is that board: the UI plus
 [`requirements-board.txt`](requirements-board.txt) (the provider SDKs,

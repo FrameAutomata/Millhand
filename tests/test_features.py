@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline import batch_evaluate
+from pipeline import batch_evaluate, soffice
 from pipeline.app import features
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,11 +29,14 @@ _ON_PATH = ("node", "gh")
 
 @pytest.fixture
 def ready(co, monkeypatch):
-    """Everything Add-Job needs, hosted included: a provider key whose SDK is
-    there, a CV, `requests`, node, merge-tracker.mjs and its node_modules."""
+    """Everything Add-Job and an apply kit need, hosted included: a provider key
+    whose SDK is there, a CV, `requests`, node, merge-tracker.mjs and its
+    node_modules, LibreOffice and the PDF packages."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda provider: None)
     monkeypatch.setattr(features, "_importable", lambda module: True)
+    monkeypatch.setattr(soffice, "find_soffice", lambda: "/usr/bin/soffice")
+    monkeypatch.setattr(soffice, "pdf_tools_missing", lambda: [])
     monkeypatch.setattr(features.shutil, "which",
                         lambda name, *a, **k: f"/usr/bin/{name}" if name in _ON_PATH else None)
     monkeypatch.delenv("GH_BIN", raising=False)
@@ -173,7 +176,7 @@ class TestProvider:
         monkeypatch.setattr(batch_evaluate, "provider_sdk_missing",
                             lambda p: asked.append(p) or None)
         add_job(ready, False)
-        assert asked == ["gemini"]
+        assert asked and set(asked) == {"gemini"}      # every feature asks the same one
 
 
 class TestCandidateProfile:
@@ -510,12 +513,14 @@ class TestCheap:
         conftest has imported the server, yaml and the SDKs into this one."""
         probe = ("import sys\n"
                  "for m in ('fastapi', 'pydantic', 'starlette', 'markdown', 'yaml', "
-                 "'requests', 'urllib3', 'dotenv', 'anthropic', 'openai', 'google'):\n"
+                 "'requests', 'urllib3', 'dotenv', 'anthropic', 'openai', 'google', "
+                 "'docx', 'pdfplumber', 'pipeline.resume_tailor'):\n"
                  "    sys.modules[m] = None\n"
                  "import tempfile, pathlib\n"
                  "from pipeline.app import features\n"
                  "r = features.report(pathlib.Path(tempfile.mkdtemp()), hosted=True)\n"
                  "assert r['add_job']['paste_only'] is True, r\n"
+                 "assert r['kit']['tailors'] is False, r\n"
                  "assert 'pipeline.handoff' not in sys.modules\n")
         res = subprocess.run([sys.executable, "-c", probe], cwd=ROOT,
                              capture_output=True, text=True)
@@ -540,9 +545,129 @@ def test_hosted_check_reads_the_real_report(ready, checkout, monkeypatch, capsys
         "recheck: ready",
         "  - Indeed roles are not checked here (python-jobspy is not installed, as on every "
         "board); the daily run on GitHub checks them",
+        "kit: not ready — Your profile isn't on this board yet. Finish ⚙ Setup to add "
+        "it. [theirs to fix, in ⚙ Setup]",
     ]
     (checkout / "setup-profile.mjs").unlink()
     assert hosted.check(checkout, strict=True) == 1
     assert ("setup: not ready — setup-profile.mjs is missing from the board's checkout — "
             "pull the checkout again. [yours to fix]"
             in capsys.readouterr().out.splitlines())
+
+
+class TestKit:
+    """The apply kit: the providers its letter and its résumé call and the
+    profile block it; a server that cannot make a résumé PDF does not — the
+    kit still has the posting, a letter, the answers and the person's own
+    résumé — and says so."""
+
+    @staticmethod
+    def kit(co, hosted):
+        return features.report(co, hosted=hosted)["kit"]
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_a_ready_board(self, ready, hosted):
+        assert self.kit(ready, hosted) == {
+            "available": True, "missing": [], "limits": [],
+            "who": "admin" if hosted else "you", "message": "", "tailors": True}
+
+    def test_the_route_reads_the_same_list(self, co):
+        gaps = features.kit_gaps(co, hosted=True)
+        assert self.kit(co, True)["message"] == features.first_blocker(gaps).message
+        assert features.kit_feature(co, hosted=True) == self.kit(co, True)
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_no_profile_blocks(self, ready, hosted):
+        (ready / "cv.md").unlink()
+        k = self.kit(ready, hosted)
+        assert k["available"] is False and codes(k) == [features.CANDIDATE_PROFILE]
+        assert k["message"] == features.profile_gap(ready, hosted=hosted).message
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_no_provider_blocks(self, ready, monkeypatch, hosted):
+        monkeypatch.delenv("GEMINI_API_KEY")
+        k = self.kit(ready, hosted)
+        assert k["available"] is False and codes(k) == [features.PROVIDER_KEY]
+
+    @pytest.mark.parametrize("missing", ["soffice", "packages"])
+    def test_no_pdf_renderer_does_not_block(self, ready, monkeypatch, missing):
+        if missing == "soffice":
+            monkeypatch.setattr(soffice, "find_soffice", lambda: None)
+        else:
+            monkeypatch.setattr(soffice, "pdf_tools_missing", lambda: ["python-docx"])
+        local, hosted = self.kit(ready, False), self.kit(ready, True)
+        for k in (local, hosted):
+            assert k["available"] is True and k["tailors"] is False
+            assert codes(k) == [features.RESUME_PDF] and k["missing"][0]["blocks"] is False
+        assert hosted["missing"][0]["who"] == "admin"
+        assert hosted["missing"][0]["message"] == (
+            "This server can't make résumé PDFs yet, so kits come without a tailored "
+            f"résumé. {ASK}.")
+        assert local["missing"][0]["who"] == "you"
+        assert ("LibreOffice" if missing == "soffice" else "python-docx") in \
+            local["missing"][0]["message"]
+
+    def test_the_admin_is_told_what_to_install(self, ready, monkeypatch):
+        monkeypatch.setattr(soffice, "find_soffice", lambda: None)
+        monkeypatch.setattr(soffice, "pdf_tools_missing", lambda: ["pdfplumber"])
+        [gap] = features.report(ready, hosted=True, for_admin=True)["kit"]["missing"]
+        assert "soffice" in gap["fix"] and "pdfplumber" in gap["fix"] and ASK not in gap["fix"]
+
+    def test_an_add_job_is_unaffected_by_the_renderer(self, ready, monkeypatch):
+        monkeypatch.setattr(soffice, "find_soffice", lambda: None)
+        assert add_job(ready, True)["missing"] == []
+
+    @pytest.mark.parametrize("hosted, who", [(False, "you"), (True, "you")])
+    def test_a_tailoring_provider_without_its_key_blocks(self, ready, monkeypatch, hosted, who):
+        """The résumé's caller resolves TAILOR_PROVIDER ahead of the evaluation's
+        provider, so the evaluation being ready said nothing about it."""
+        monkeypatch.setenv("TAILOR_PROVIDER", "anthropic")
+        k = self.kit(ready, hosted)
+        assert k["available"] is False and codes(k) == [features.TAILOR_PROVIDER]
+        assert k["who"] == who and "anthropic" in k["message"]
+        assert add_job(ready, hosted)["available"] is True     # the evaluation is not its
+
+    def test_a_tailoring_provider_with_its_key_and_sdk_is_ready(self, ready, monkeypatch):
+        monkeypatch.setenv("TAILOR_PROVIDER", "anthropic")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+        assert self.kit(ready, True)["available"] is True
+
+    def test_a_tailoring_providers_sdk_is_asked_about(self, ready, monkeypatch):
+        monkeypatch.setenv("TAILOR_PROVIDER", "anthropic")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+        monkeypatch.setattr(batch_evaluate, "provider_sdk_missing",
+                            lambda p: "anthropic" if p == "anthropic" else None)
+        k = self.kit(ready, True)
+        assert codes(k) == [features.TAILOR_PROVIDER] and k["who"] == "admin"
+
+    def test_the_evaluations_own_provider_is_asked_about_once(self, ready, monkeypatch):
+        monkeypatch.setenv("BATCH_PROVIDER", "gemini")
+        monkeypatch.setenv("TAILOR_PROVIDER", "Gemini")
+        monkeypatch.delenv("GEMINI_API_KEY")
+        assert codes(self.kit(ready, True)) == [features.PROVIDER_KEY]
+
+    @pytest.mark.parametrize("hosted, who", [(False, "you"), (True, "admin")])
+    def test_an_unknown_tailoring_provider(self, ready, monkeypatch, hosted, who):
+        monkeypatch.setenv("TAILOR_PROVIDER", "nonesuch")
+        k = self.kit(ready, hosted)
+        assert codes(k) == [features.TAILOR_PROVIDER] and k["who"] == who
+
+
+def test_a_gap_the_admin_can_close_fails_strict_where_a_limit_does_not(ready, checkout,
+                                                                       monkeypatch, capsys):
+    """One convention for what a feature works around: a board without jobspy
+    is by design (the `indeed` limit, green under --strict), a board without
+    LibreOffice is not — the board package carries it — so the kit's
+    `resume_pdf` is a non-blocking admin gap, named with its fix, and --strict
+    fails on it while the kit itself stays available."""
+    from pipeline import hosted, screen
+    monkeypatch.setenv("CAREER_OPS_PATH", str(ready))
+    monkeypatch.setattr(screen, "indeed_liveness_available", lambda: False)
+    assert hosted.check(checkout, strict=True) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(soffice, "find_soffice", lambda: None)
+    assert hosted.check(checkout, strict=True) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert "kit: ready, with gaps" in out
+    assert any(line.startswith("  - soffice isn't on the board's PATH") and
+               line.endswith("[yours to fix]") for line in out), out

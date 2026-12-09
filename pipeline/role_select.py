@@ -32,6 +32,29 @@ class ApplyJob:
                              # every commutable metro (#180); "" when it does not
 
 
+def job_for_row(row: dict) -> ApplyJob | None:
+    """One tracker row (as `data.parse_applications` reads it) as the job the
+    per-role work takes, or None when its Notes name no posting. No filter:
+    which rows are worth spending on is the caller's policy — `select`'s for
+    the bulk tailors, the person's own for an apply kit, which may be built for
+    a role below the line, one the evaluator decided to Skip or one already
+    Applied to — so the kit, the per-role hand-off and the bulk tailors turn a
+    row into a job one way."""
+    url = _data.extract_url(row.get("notes", ""))
+    if not url:
+        return None
+    return ApplyJob(
+        num=str(row.get("num", "") or ""),
+        company=row.get("company", ""),
+        role=row.get("role", ""),
+        url=url,
+        score=row.get("score_value"),
+        report_path=row.get("report_path", ""),
+        report_num=row.get("report_num", ""),
+        area=str(row.get("area") or "").strip(),
+    )
+
+
 def select(
     career_ops: Path,
     *,
@@ -69,19 +92,9 @@ def select(
         score = row.get("score_value")
         if score is None or score < min_score:
             continue
-        url = _data.extract_url(row.get("notes", ""))
-        if not url:
-            continue
-        jobs.append(ApplyJob(
-            num=row.get("num", ""),
-            company=row.get("company", ""),
-            role=row.get("role", ""),
-            url=url,
-            score=score,
-            report_path=row.get("report_path", ""),
-            report_num=row.get("report_num", ""),
-            area=str(row.get("area") or "").strip(),
-        ))
+        job = job_for_row(row)
+        if job is not None:
+            jobs.append(job)
 
     # None scores were filtered above; out-of-area roles keep their score and
     # their place in the list, they just stop taking the top of a capped run.

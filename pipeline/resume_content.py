@@ -5,15 +5,25 @@ The LLM does the *content* decisions — tailor emphasis to the JD, add/remove s
 keep every metric — bounded hard to facts in the PROFILE (never invent an employer,
 date, title, or metric). The deterministic 3b toolchain then renders + fills the
 page. Reuses the tailor's caller (TAILOR_MODEL / TAILOR_PROVIDER) and retry wrapper,
-so there's no new provider config. On any failure this returns None and the caller
-falls back to the default résumé — exactly like resume_tailor.
+so there's no new provider config.
+
+The result is cached per POSTING, in its apply kit
+(`career-ops/output/kits/<key>/resume.pdf`, pipeline/kit_files.py), with a
+marker naming the role and preferences it was built for. It used to be
+`<Company> - resume.pdf`, one file for every role at a company, so building a
+second role replaced the first's and asking for the first again paid again.
+`build_resume` says why when there is no résumé; `generate_for_job` is the
+path-or-None wrapper the work-order build uses, which then falls back to the
+default résumé — exactly like resume_tailor.
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-from pipeline import resume_build
+# resume_build (python-docx, pdfplumber) is imported where a résumé is built,
+# not here: the UI server imports this module through the apply kit, and a
+# triage-only board (requirements-ui.txt, flake.nix's `ui` package) has neither.
 from pipeline.tailoring_guidance import guidance_section, tailoring_guidance
 
 # A concrete example of the generic content-JSON schema (3b) — shown to the model
@@ -109,15 +119,39 @@ _TRIM_FEEDBACK = (
 )
 
 
-def build_for_job(profile_md: str, jd: str, out_dir, *, report: str = "", guidance: str = "",
-                  caller=None, provider: str | None = None, model: str | None = None,
-                  max_attempts: int = 6, base_delay: float = 1.0, trim_rounds: int = 1):
-    """Build + fit a tailored résumé for one job: LLM → grounded content-JSON →
-    resume_build.fit_to_page. If the content overflows one page even at the
-    smallest scale, retry (up to trim_rounds) asking the LLM to trim — a too-long
-    tailoring is trimmed to fit, not dropped. Returns a BuildResult (possibly still
-    overflowing after the budget, which generate_for_job's guard then rejects), or
-    None on any failure so the caller falls back to the default résumé."""
+# Why build_resume made no résumé, in plain words: what the work-order build
+# prints and what an apply kit turns into a sentence for the person
+# (apply_kit). A résumé that spills is SPILLED followed by its page count.
+NO_PROFILE = "no profile"
+NO_SOFFICE = "LibreOffice not found"
+NO_PDF_TOOLS = "python-docx or pdfplumber not installed"
+CALL_FAILED = "the AI call failed"
+NOT_JSON = "model output wasn't JSON"
+RENDER_FAILED = "the PDF render failed"
+SPILLED = "spilled to"
+
+
+def render_tools_missing() -> str:
+    """Why this machine cannot make a résumé PDF, or "" when it can — asked
+    before the model is: without LibreOffice the one-page fit raises, and it
+    used to do so after the call had been paid for. Looked up through
+    resume_tailor, where every render looks LibreOffice up, so one stand-in
+    governs the check and the renders it guards."""
+    from pipeline import resume_tailor, soffice
+    if resume_tailor.find_soffice() is None:
+        return NO_SOFFICE
+    if soffice.pdf_tools_missing():
+        return NO_PDF_TOOLS
+    return ""
+
+
+def _build(profile_md: str, jd: str, out_dir, *, report: str = "", guidance: str = "",
+           caller=None, provider: str | None = None, model: str | None = None,
+           max_attempts: int = 6, base_delay: float = 1.0, trim_rounds: int = 1):
+    """build_for_job, with why there is no result: (BuildResult, "") or
+    (None, one of the reasons above). The fit is inside the failure handling:
+    a render that raises is a résumé that could not be made, said as one."""
+    from pipeline import resume_build
     system, user = build_prompt(profile_md, jd, report, guidance)
     if caller is None:
         from pipeline.resume_tailor import _resolve_caller
@@ -131,41 +165,115 @@ def build_for_job(profile_md: str, jd: str, out_dir, *, report: str = "", guidan
                                    max_attempts=max_attempts, base_delay=base_delay)
         except Exception as e:
             print(f"[build] résumé generation call failed ({type(e).__name__}: {e}) — using default")
-            return None
+            return None, CALL_FAILED
         try:
             content = parse_content_json(raw)
         except ValueError as e:
             print(f"[build] model output wasn't usable JSON ({e}) — using default")
-            return None
-        result = resume_build.fit_to_page(content, out_dir)
+            return None, NOT_JSON
+        try:
+            result = resume_build.fit_to_page(content, out_dir)
+        except Exception as e:
+            print(f"[build] the résumé could not be rendered ({type(e).__name__}: {e}) — "
+                  "using default")
+            return None, RENDER_FAILED
         if result.fit.pages == 1 or round_no == trim_rounds:
             # Fits one page (the scale handled the fill) — or still overflowing
             # with the trim budget spent, in which case the caller's guard
             # falls back. Either way the result handed back owns a live file.
-            return result
+            return result, ""
         # Overflowed even at min scale → trim and retry. The overflowing render
         # is not the answer, so it must not be left in out_dir (#164).
         result.discard()
         feedback = _TRIM_FEEDBACK
+    return None, CALL_FAILED       # unreachable: the last round always returns
 
 
-def generate_for_job(career_ops, job, *, profile_dir, caller=None,
-                     provider: str | None = None, model: str | None = None,
-                     report_base=None):
-    """Build + cache a tailored résumé for one job from the handoff PROFILE.md.
+def build_for_job(profile_md: str, jd: str, out_dir, *, report: str = "", guidance: str = "",
+                  caller=None, provider: str | None = None, model: str | None = None,
+                  max_attempts: int = 6, base_delay: float = 1.0, trim_rounds: int = 1):
+    """Build + fit a tailored résumé for one job: LLM → grounded content-JSON →
+    resume_build.fit_to_page. If the content overflows one page even at the
+    smallest scale, retry (up to trim_rounds) asking the LLM to trim — a too-long
+    tailoring is trimmed to fit, not dropped. Returns a BuildResult (possibly still
+    overflowing after the budget, which build_resume's guard then rejects), or
+    None on any failure so the caller falls back to the default résumé."""
+    return _build(profile_md, jd, out_dir, report=report, guidance=guidance, caller=caller,
+                  provider=provider, model=model, max_attempts=max_attempts,
+                  base_delay=base_delay, trim_rounds=trim_rounds)[0]
 
-    Reads PROFILE.md from profile_dir; reuses the company-cached PDF when it's at
-    least as new as the profile it was built from; otherwise fetches the JD + eval
-    report, builds (LLM → content-JSON → fit), and places the result at
-    career-ops/output/<Company> - resume.pdf (where the UI already looks). Returns
-    the PDF path, or None when there's no living profile or the build fails — the
-    caller then falls back to the default résumé (same contract as the slot-edit
-    tailor)."""
+
+def resume_paths(career_ops, job) -> tuple[Path, Path]:
+    """(the tailored PDF, its marker) in the kit of the opening `job` names.
+    ValueError when the job names no posting."""
+    from pipeline import kit_files
+    folder = kit_files.kit_dir(career_ops, getattr(job, "url", "") or "",
+                               getattr(job, "role", "") or "")
+    return folder / kit_files.RESUME_PDF, folder / kit_files.RESUME_MARKER
+
+
+def resume_status(career_ops, job, *, profile_dir) -> tuple[str, Path | None]:
+    """What the opening's kit holds for `job`, read and nothing else:
+    ("tailored", pdf) when it was built for this role and these tailoring
+    preferences and is at least as new as PROFILE.md; ("stale", pdf) for this
+    role from an older profile or other preferences — still this role's, but
+    not what a build would make now; ("", None) for none, one with no marker
+    (build_resume was interrupted), or one built for another role sharing the
+    kit (a job board's posting under two titles), which is not this role's to
+    offer.
+
+    The preferences are compared by content, not by their file's mtime:
+    clearing them removes the file, which leaves nothing newer than the cache
+    to notice. (Hand-edit-wins from the slot-edit tailor is intentionally not
+    carried: this path regenerates from PROFILE.md.)"""
+    from pipeline import kit_files
+    from pipeline.handoff import HANDOFF_PROFILE
+
+    try:
+        pdf, marker = resume_paths(career_ops, job)
+    except ValueError:
+        return "", None
+    if not pdf.is_file() or not marker.is_file():
+        return "", None
+    role = (getattr(job, "role", "") or "").strip()
+    built_for = kit_files.read_marker(marker)
+    if built_for == _built_for(role, tailoring_guidance(Path(career_ops))):
+        try:
+            current = pdf.stat().st_mtime >= (Path(profile_dir) / HANDOFF_PROFILE).stat().st_mtime
+        except OSError:
+            current = False
+        return ("tailored" if current else "stale"), pdf
+    if built_for.splitlines()[:1] == [role] or (not role and built_for.startswith("guidance ")):
+        return "stale", pdf
+    return "", None
+
+
+def cached_resume(career_ops, job, *, profile_dir) -> Path | None:
+    """The posting's tailored résumé when it is current for `job`
+    (resume_status), else None. Side-effect free, for a reader that must not
+    build: the kit's page."""
+    state, pdf = resume_status(career_ops, job, profile_dir=profile_dir)
+    return pdf if state == "tailored" else None
+
+
+def build_resume(career_ops, job, *, profile_dir, caller=None,
+                 provider: str | None = None, model: str | None = None,
+                 report_base=None, jd_text: str | None = None,
+                 force: bool = False) -> tuple[Path | None, str]:
+    """Build + cache a tailored résumé for one job from the handoff PROFILE.md:
+    (the PDF, "") or (None, why — one of the reasons above).
+
+    Reads PROFILE.md from profile_dir; reuses the posting's cached PDF when it
+    is current (resume_status) unless `force`; otherwise checks that this
+    machine can render one BEFORE the model is paid (render_tools_missing),
+    reads the JD (`jd_text`, else jd_text_for_job) and the eval report, builds
+    (LLM → content-JSON → fit), and places the result in the posting's kit."""
     # pipeline.* imports stay lazy: handoff↔resume_content would cycle at module
     # load, and a fully-cached run must not need a provider key.
-    from pipeline._batch_common import profile_master_for_prompt, read_report, read_text
+    from pipeline import kit_files
+    from pipeline._batch_common import profile_master_for_prompt, read_report
     from pipeline.handoff import HANDOFF_PROFILE
-    from pipeline.resume_tailor import jd_text_for_job, resume_paths
+    from pipeline.resume_tailor import jd_text_for_job
 
     career_ops = Path(career_ops)
     profile_path = Path(profile_dir) / HANDOFF_PROFILE
@@ -175,59 +283,68 @@ def generate_for_job(career_ops, job, *, profile_dir, caller=None,
     # only be placeholders.
     profile_md = profile_master_for_prompt(profile_path)
     if not profile_md.strip():
-        return None                         # no living profile yet → agent tailors this row
+        return None, NO_PROFILE             # no living profile yet → agent tailors this row
 
-    # The cache path is company-keyed (one file per company, where the UI looks),
-    # but a résumé is tailored to a specific ROLE — so a sidecar records which role
-    # the cached PDF was built for, and with which tailoring preferences. Reuse
-    # only when it's newer than PROFILE.md AND was built for THIS role and THESE
-    # preferences, else the same company's next role would be handed a résumé
-    # aimed at the wrong job, and a change of preferences would not reach a
-    # company already cached. The preferences are compared by content, not by
-    # their file's mtime: clearing them removes the file, which leaves nothing
-    # newer than the cache to notice. (Hand-edit-wins from the slot-edit tailor
-    # is intentionally not carried: this path regenerates from PROFILE.md.)
-    _, pdf_out = resume_paths(career_ops, job.company)
-    role_marker = Path(str(pdf_out) + ".role")
+    pdf_out, role_marker = resume_paths(career_ops, job)
+    if not force and (cached := cached_resume(career_ops, job, profile_dir=profile_dir)):
+        return cached, ""
+    if missing := render_tools_missing():
+        return None, missing                # before the call, which would be paid for nothing
     role = (getattr(job, "role", "") or "").strip()
     guidance = tailoring_guidance(career_ops)
-    built_for = _built_for(role, guidance)
-    if (pdf_out.exists() and pdf_out.stat().st_mtime >= profile_path.stat().st_mtime
-            and read_text(role_marker).strip() == built_for):
-        return pdf_out
 
-    jd = jd_text_for_job(career_ops, report_base, job)
+    jd = jd_text if jd_text is not None else jd_text_for_job(career_ops, report_base, job)
     # By number when the link is dead (#162) — the report's proof-points are
     # half of what makes the build role-specific, and losing them was silent.
     report = read_report(Path(report_base or career_ops), getattr(job, "report_path", ""),
                          label="build", company=getattr(job, "company", ""),
                          num_text=getattr(job, "report_num", ""))
 
-    result = build_for_job(profile_md, jd, pdf_out.parent, report=report,
-                           guidance=guidance,
-                           caller=caller, provider=provider, model=model)
+    result, why = _build(profile_md, jd, pdf_out.parent, report=report,
+                         guidance=guidance, caller=caller, provider=provider, model=model)
     if result is None:
-        return None
+        return None, why
     if result.fit is not None and result.fit.pages > 1:
         # Overflowed one page even after the trim round — a 2-page résumé is
         # worse than the default. Fall back, and remove the render: left in
-        # career-ops/output/ it sits beside the one-page products under a
-        # near-identical name, the wrong file for a human to pick (#164).
+        # the kit it sits beside the product under a near-identical name, the
+        # wrong file for a human to pick (#164).
         print(f"[build] {job.company}: built résumé spills to {result.fit.pages} pages — using default")
         result.discard()
-        return None
-    os.replace(result.pdf, pdf_out)         # atomic: never leaves a truncated cache
-    role_marker.write_text(built_for, encoding="utf-8")
-    return pdf_out
+        return None, f"{SPILLED} {result.fit.pages} pages"
+    pdf_out.parent.mkdir(parents=True, exist_ok=True)
+    # os.replace is atomic, so never a truncated cache; and the old marker goes
+    # first (replace_marked), so an interruption leaves a PDF with no marker,
+    # which reads as none, never one still marked for another role.
+    try:
+        kit_files.replace_marked(role_marker, lambda: os.replace(result.pdf, pdf_out),
+                                 _built_for(role, guidance))
+    except OSError:
+        result.discard()                    # a no-op once it has been moved into place
+        raise
+    return pdf_out, ""
+
+
+def generate_for_job(career_ops, job, *, profile_dir, caller=None,
+                     provider: str | None = None, model: str | None = None,
+                     report_base=None):
+    """build_resume's PDF, or None when there is none — the work-order build's
+    contract: the caller then falls back to the default résumé (same contract
+    as the slot-edit tailor). Why there is none is printed."""
+    pdf, why = build_resume(career_ops, job, profile_dir=profile_dir, caller=caller,
+                            provider=provider, model=model, report_base=report_base)
+    if pdf is None and why not in (NO_PROFILE,):
+        print(f"[build] {getattr(job, 'company', '')}: no tailored résumé ({why})")
+    return pdf
 
 
 def _built_for(role: str, guidance: str) -> str:
-    """The `.role` sidecar's content: the role, plus a fingerprint of the
-    tailoring preferences when there are any — so a copy without preferences
-    keeps the role-only markers it already has."""
+    """The marker's content: the role, plus a fingerprint of the tailoring
+    preferences when there are any — so a copy without preferences keeps the
+    role-only markers it already has."""
     if not guidance:
         return role
     import hashlib
-    # Stripped, as the sidecar is read back stripped: an empty role would
+    # Stripped, as the marker is read back stripped: an empty role would
     # otherwise lead with a newline and never match.
     return f"{role}\nguidance {hashlib.sha256(guidance.encode('utf-8')).hexdigest()[:16]}".strip()

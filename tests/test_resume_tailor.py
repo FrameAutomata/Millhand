@@ -644,30 +644,145 @@ class TestSofficeDiscovery:
         monkeypatch.setenv("SOFFICE_PATH", str(fake))
         assert rt.find_soffice() == str(fake)
 
+    def test_it_lives_in_the_stdlib_leaf_and_is_re_exported(self):
+        """features asks it on every page load and may not import this module
+        (it reaches yaml); every render here still looks it up here."""
+        from pipeline import soffice
+        assert rt.find_soffice is soffice.find_soffice
+
+    def test_the_pdf_packages_are_asked_without_importing_them(self, monkeypatch):
+        import importlib.util
+        from pipeline import soffice
+        monkeypatch.setattr(importlib.util, "find_spec",
+                            lambda name: None if name == "pdfplumber" else object())
+        assert soffice.pdf_tools_missing() == ["pdfplumber"]
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+        assert soffice.pdf_tools_missing() == []
+
+
+class TestRenderEnvironment:
+    def test_soffice_runs_without_the_servers_credentials(self, tmp_path, monkeypatch):
+        """A render runs on a person's behalf in a server whose environment
+        holds the provider keys, gh's token and the UI's password; it needs
+        none of them (_batch_common.node_env)."""
+        seen = {}
+
+        def run(args, **kw):
+            seen.update(kw)
+            (tmp_path / "out" / "r.pdf").write_bytes(b"%PDF")
+        monkeypatch.setattr(rt, "find_soffice", lambda: "/usr/bin/soffice")
+        monkeypatch.setattr(rt.subprocess, "run", run)
+        monkeypatch.setattr(rt, "ROOT", tmp_path)
+        monkeypatch.setenv("GEMINI_API_KEY", "secret-key")
+        monkeypatch.setenv("GH_TOKEN", "secret-token")
+        monkeypatch.setenv("UI_PASSWORD", "secret-password")
+        docx = tmp_path / "r.docx"
+        docx.write_bytes(b"PK")
+        assert rt.render_pdf(docx, tmp_path / "out") == tmp_path / "out" / "r.pdf"
+        env = seen["env"]
+        assert not {"GEMINI_API_KEY", "GH_TOKEN", "UI_PASSWORD"} & set(env)
+        assert env.get("PATH") == __import__("os").environ.get("PATH")
+
+
+def _queue(base, rows):
+    """batch-input.tsv under `base` with (id, url) rows, and each id's cached JD."""
+    (base / "batch" / "jds").mkdir(parents=True, exist_ok=True)
+    lines = ["id\turl\tsource\tnotes"]
+    for job_id, url, jd in rows:
+        lines.append(f"{job_id}\t{url}\tlinkedin\t")
+        if jd is not None:
+            (base / "batch" / "jds" / f"{job_id}.txt").write_text(jd, encoding="utf-8")
+    (base / "batch" / "batch-input.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
 
 class TestJdText:
-    def test_prefers_local_jds_file(self, tmp_path):
+    """Where a description comes from, in order: the posting's kit, its queue
+    row's cached JD, a LinkedIn guest fetch that read a live posting."""
+
+    URL = "https://www.linkedin.com/jobs/view/123/"
+
+    def _job(self, num="7", url=URL):
+        return ApplyJob(num=num, company="X", role="Y", url=url, score=4.0)
+
+    def test_the_queue_row_is_found_by_its_posting_not_the_tracker_number(self, tmp_path):
+        """batch/jds is keyed by the QUEUE id. The tracker's # is minted
+        apart, so reading <#>.txt tailored to whichever posting had that id."""
+        from pipeline.cover_letters import JD_QUEUED, jd_for_job
+        co = tmp_path / "career-ops"
+        _queue(co, [("7", "https://www.linkedin.com/jobs/view/999", "SOMEONE ELSE'S JD"),
+                    ("12", "https://www.linkedin.com/jobs/view/123?trackingId=abc", "THIS JD")])
+        assert jd_for_job(co, None, self._job(num="7")) == ("THIS JD", JD_QUEUED)
+
+    def test_the_newest_queue_entry_wins(self, tmp_path):
+        """Newest by NUMBER: ids chosen so that the first by text ("12"), the
+        last by text ("6") and the oldest by number are each an older copy."""
         from pipeline.cover_letters import jd_text_for_job
         co = tmp_path / "career-ops"
-        (co / "batch" / "jds").mkdir(parents=True)
-        (co / "batch" / "jds" / "7.txt").write_text("CACHED JD", encoding="utf-8")
-        job = ApplyJob(num="7", company="X", role="Y", url="u", score=4.0)
-        assert jd_text_for_job(co, None, job) == "CACHED JD"
+        _queue(co, [("6", self.URL, "COPY 6"), ("12", self.URL, "COPY 12"),
+                    ("50", self.URL, "NEW COPY"),
+                    ("51", self.URL, None)])          # queued, its JD never cached
+        assert jd_text_for_job(co, None, self._job()) == "NEW COPY"
 
-    def test_falls_back_to_artifact_then_fetch(self, tmp_path, monkeypatch):
-        from pipeline.cover_letters import jd_text_for_job
+    def test_the_kits_description_comes_first(self, tmp_path):
+        from pipeline import kit_files
+        from pipeline.cover_letters import JD_SAVED, jd_for_job
+        co = tmp_path / "career-ops"
+        _queue(co, [("12", self.URL, "QUEUED JD")])
+        assert kit_files.save_jd(co, self.URL, "Y", "ADD-JOB JD")
+        assert jd_for_job(co, None, self._job()) == ("ADD-JOB JD", JD_SAVED)
+
+    def test_falls_back_to_the_artifact_then_a_fetch(self, tmp_path, monkeypatch):
+        from pipeline.cover_letters import JD_FETCHED, jd_for_job
         co = tmp_path / "career-ops"
         co.mkdir()
         art = tmp_path / "artifact"
-        (art / "batch" / "jds").mkdir(parents=True)
-        (art / "batch" / "jds" / "7.txt").write_text("ARTIFACT JD", encoding="utf-8")
-        job = ApplyJob(num="7", company="X", role="Y", url="u", score=4.0)
-        assert jd_text_for_job(co, art, job) == "ARTIFACT JD"
-        job2 = ApplyJob(num="8", company="X", role="Y",
-                        url="https://www.linkedin.com/jobs/view/123/", score=4.0)
+        _queue(art, [("4", self.URL, "ARTIFACT JD")])
+        assert jd_for_job(co, art, self._job())[0] == "ARTIFACT JD"
+        asked = []
+
+        def fetch(url, timeout=8, *, public_only=False):
+            asked.append((url, public_only))
+            return "active", "", "<body>FETCHED JD</body>"
+        monkeypatch.setattr("pipeline.screen.fetch_and_classify", fetch)
+        job2 = self._job(url="https://www.linkedin.com/jobs/view/456/")
+        text, source = jd_for_job(co, art, job2)
+        assert "FETCHED JD" in text and source == JD_FETCHED
+        assert asked == [("https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/456", False)]
+
+    @pytest.mark.parametrize("verdict", ["expired", "throttled", "uncertain"])
+    def test_a_fetch_is_taken_only_from_a_live_posting(self, tmp_path, monkeypatch, verdict):
+        """A 404, a rate-limit wall and a bot challenge all have text; none of
+        it is a job description."""
+        from pipeline.cover_letters import jd_for_job
         monkeypatch.setattr("pipeline.screen.fetch_and_classify",
-                            lambda url, timeout=8: ("active", "", "<body>FETCHED JD</body>"))
-        assert "FETCHED JD" in jd_text_for_job(co, art, job2)
+                            lambda url, timeout=8, *, public_only=False:
+                            (verdict, "x", "<body>Sign in to see this job, or try again</body>"))
+        assert jd_for_job(tmp_path, None, self._job()) == ("", "")
+
+    def test_a_hosted_fetch_goes_through_the_guard(self, tmp_path, monkeypatch):
+        from pipeline.cover_letters import jd_text_for_job
+        seen = []
+        monkeypatch.setattr("pipeline.screen.fetch_and_classify",
+                            lambda url, timeout=8, *, public_only=False:
+                            seen.append(public_only) or ("active", "", "<body>JD</body>"))
+        jd_text_for_job(tmp_path, None, self._job(), public_only=True)
+        assert seen == [True]
+
+    def test_a_refused_fetch_is_no_description(self, tmp_path, monkeypatch):
+        from pipeline import net_guard
+        from pipeline.cover_letters import jd_text_for_job
+
+        def refuse(url, timeout=8, *, public_only=False):
+            raise net_guard.BlockedURL("no")
+        monkeypatch.setattr("pipeline.screen.fetch_and_classify", refuse)
+        assert jd_text_for_job(tmp_path, None, self._job(), public_only=True) == ""
+
+    def test_another_boards_link_is_not_fetched(self, tmp_path, monkeypatch):
+        from pipeline.cover_letters import jd_text_for_job
+        monkeypatch.setattr("pipeline.screen.fetch_and_classify",
+                            lambda *a, **k: pytest.fail("fetched a page that is not a JD endpoint"))
+        assert jd_text_for_job(tmp_path, None,
+                               self._job(url="https://www.indeed.com/viewjob?jk=abc")) == ""
 
     def test_empty_when_nothing_available(self, tmp_path):
         from pipeline.cover_letters import jd_text_for_job
