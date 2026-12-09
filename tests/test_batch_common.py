@@ -4815,6 +4815,49 @@ class TestPromptGuardFallsBackToPyYAML:
         assert _batch_common.redact_profile_yml(once) == once
 
 
+class TestCandidateProfileSection:
+    """The evaluation prompt's candidate block, extracted so interview prep
+    sends the same one (candidate_profile_for_prompt). The evaluation prompt
+    must not change by a byte for it."""
+
+    SEEDS = dict(cv="# Pat\nCV text", profile_yml=PROFILE_KEPT + PROFILE_DISCLOSURES,
+                 profile_md="- **Remote roles:** Score 5.0 (ideal)\nkeep me",
+                 article_digest="digest")
+
+    def test_the_seed_block_is_exactly_what_it_was(self):
+        block = _batch_common.candidate_profile_section(**self.SEEDS)
+        assert block == (
+            "### CV (read-only)\n# Pat\nCV text\n\n### Profile (profile.yml)\n"
+            f"{PROFILE_KEPT}\n\n### User Customizations (_profile.md)\nkeep me\n"
+            "\n### Proof Points (article-digest.md)\ndigest\n")
+        assert ("## CANDIDATE PROFILE\n\n" + block + "\n## EVALUATION FRAMEWORK") in \
+            _batch_common.build_system_prompt(**self.SEEDS)
+
+    def test_the_master_block_is_exactly_what_it_was(self):
+        master = "# Pat\n## Standing answers\n- **Gender:** x\n- **Work authorization:** US\n"
+        block = _batch_common.candidate_profile_section("# cv", "a: 1", profile_master=master)
+        assert block.startswith("### Candidate Profile (PROFILE.md — the living master)\n")
+        assert "Work authorization" in block and "Gender" not in block
+        assert ("## CANDIDATE PROFILE\n\n" + block + "\n## EVALUATION FRAMEWORK") in \
+            _batch_common.build_system_prompt("# cv", "a: 1", profile_master=master)
+
+    def test_read_from_a_checkout_it_is_the_evaluators(self, tmp_path, monkeypatch):
+        co = tmp_path / "career-ops"
+        write_profile_yml(co)
+        (co / "cv.md").write_text("# Pat\n", encoding="utf-8")
+        monkeypatch.setenv("HANDOFF_OUT_DIR", str(tmp_path / "handoff"))
+        block = _batch_common.candidate_profile_for_prompt(co)
+        assert block in _batch_common.eval_system_prompt(co)
+        assert "voluntary_disclosures" not in block and "Jane Roe" in block
+        (tmp_path / "handoff").mkdir()
+        (tmp_path / "handoff" / "PROFILE.md").write_text(
+            "# Jane Roe\n\n## Standing answers\n- **Veteran status:** yes\n- **Pay:** 90k\n",
+            encoding="utf-8")
+        block = _batch_common.candidate_profile_for_prompt(co)
+        assert block in _batch_common.eval_system_prompt(co)
+        assert "90k" in block and "Veteran" not in block
+
+
 class TestNoUnredactedProfileReads:
     """No prompt may read profile.yml or PROFILE.md raw (#165).
 

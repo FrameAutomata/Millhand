@@ -3,8 +3,9 @@ missing and who can fix it.
 
 One answer with three readers: /api/capabilities (the page disables a control,
 or answers its click, with the sentence), a route's pre-flight (Add-Job's, the
-hosted Setup Save's, ▶ Run now's, the re-check's and an apply kit's: the route
-refuses with the same sentence before anything is spent, started or written)
+hosted Setup Save's, ▶ Run now's, the re-check's, an apply kit's and interview
+prep's: the route refuses with the same sentence before anything is spent,
+started or written)
 and `python -m pipeline.hosted check` (the admin's view of a board).
 Asked separately, the page could offer what the route then refuses, which is
 the failure this module exists to rule out.
@@ -439,6 +440,15 @@ def kit_gaps(career_ops: Path, *, hosted: bool) -> list[Gap]:
     return gaps
 
 
+def interview_prep_gaps(career_ops: Path, *, hosted: bool) -> list[Gap]:
+    """Write interview prep for one role (pipeline/app/skills.py,
+    interview_prep_markdown): the provider its one call goes to and the profile
+    it reads. Nothing it writes reaches the tracker, so no merge gap; and it
+    reads no link, so no `requests` limit."""
+    gap = profile_gap(career_ops, hosted=hosted)
+    return provider_gaps(hosted=hosted) + ([gap] if gap else [])
+
+
 def first_blocker(gaps: list[Gap]) -> Gap | None:
     """The gap a person is told about: the first that stops the feature."""
     return next((g for g in gaps if g.blocks), None)
@@ -491,6 +501,8 @@ def report(career_ops: Path, *, hosted: bool, root: Path | None = None,
                                for_admin=for_admin),
         "recheck": summarize(recheck_gaps(hosted=hosted), hosted=hosted, for_admin=for_admin),
         "kit": kit_feature(career_ops, hosted=hosted, for_admin=for_admin),
+        "interview_prep": summarize(interview_prep_gaps(career_ops, hosted=hosted),
+                                    hosted=hosted, for_admin=for_admin),
     }
 
 

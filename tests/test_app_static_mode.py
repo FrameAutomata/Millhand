@@ -1652,9 +1652,15 @@ class TestPushSays:
 # ── the apply kit (app.js's kit section) ────────────────────────────────────
 
 def _kit_js() -> str:
-    """app.js's kit section, from its banner to the boot lines."""
+    """app.js's kit section, from its banner to interview prep's."""
     js = _js()
-    return js[js.index("// ── Apply kit"):js.index("// Boot: populate capabilities")]
+    return js[js.index("// ── Apply kit"):js.index("// ── Interview prep")]
+
+
+def _prep_js() -> str:
+    """app.js's interview prep section, from its banner to the boot lines."""
+    js = _js()
+    return js[js.index("// ── Interview prep"):js.index("// Boot: populate capabilities")]
 
 
 def _js_block(start: str, js: str) -> str:
@@ -1774,13 +1780,14 @@ class TestTheKitSendsTheRowAsAStatusWriteDoes:
 
 _KIT_FUNCTIONS = (
     "kitEl", "rowIdentity", "sameRowNow", "kitFeature", "kitBlockedSentence", "kitSetupLink",
-    "applyKitFeature", "kitFetch", "kitRefusal", "kitRefused", "showKitMessage", "kitElapsed",
-    "showKitProgress", "applyKitButtons", "resetKit", "openKit", "loadKit", "startKitBuild",
-    "watchKitBuild", "finishKitBuild", "renderKit", "kitHead", "kitActions", "httpUrl",
-    "kitDownload", "kitCopyButton", "kitSection", "kitSections", "kitMarkApplied", "markApplied",
-    "toggleKit", "setupCanFix", "hostedMode", "kitBlocked", "requestFailedText",
+    "applyKitFeature", "kitFetch", "kitRefusal", "followRefusal", "kitRefused",
+    "showKitMessage", "watchTask", "kitElapsed", "showTaskProgress", "showKitProgress",
+    "applyKitButtons", "resetKit", "openKit", "loadKit", "startKitBuild", "watchKitBuild",
+    "finishKitBuild", "renderKit", "kitHead", "kitActions", "httpUrl", "kitDownload",
+    "kitCopyButton", "kitSection", "kitSections", "kitMarkApplied", "markApplied", "toggleKit",
+    "setupCanFix", "hostedMode", "kitBlocked", "requestFailedText",
 )
-_KIT_DECLS = ("KIT_BTN_TITLE", "KIT_POLL_MS", "KIT_WATCH_MS", "KIT_POLL_MISSES",
+_KIT_DECLS = ("KIT_BTN_TITLE", "TASK_POLL_MS", "KIT_WATCH_MS", "TASK_POLL_MISSES",
               "KIT_TAILOR_CONFIRM", "SIGNED_OUT", "UNREACHABLE", "MODE_OFF", "KitUnreached")
 
 _KIT_DOM = """
@@ -1825,7 +1832,12 @@ let STATES = ["Evaluated", "Applied", "Rejected"];
 let selectedJob = null;
 let selectedNum = null;
 let pending = 0;
-const els = { reportStatus: { value: "Evaluated" } };
+// The report area: what interview prep puts there, as markup, is recorded,
+// and the links a scenario puts in __anchors are what the markup holds.
+const __anchors = [];
+const els = { reportStatus: { value: "Evaluated" },
+              reportBody: { _html: null, set innerHTML(v) { this._html = String(v); },
+                            querySelectorAll: (sel) => (sel === 'a[href^="http"]' ? __anchors : []) } };
 let __nextJobs = [];
 let __reloads = 0;
 async function loadJobs() { __reloads += 1; JOBS = __nextJobs; }
@@ -2595,3 +2607,624 @@ class TestTheKitRefusals:
         assert redirected == "You may have been signed out — reload this page."
         assert local == ("Couldn't reach the server — check that it's still running, then "
                          "reload this page.")
+
+
+
+# ── interview prep ───────────────────────────────────────────────────────────
+
+class TestThePrepButtonIsTheOwners:
+    """Interview prep sits beside the kit, outside #skill-actions (which every
+    caller but the machine's loses), so a hosted board's owner keeps it."""
+
+    def test_it_is_in_the_report_header_outside_skill_actions(self):
+        page = _page()
+        chain = {i for _, i in page.ancestors["prep-btn"]}
+        assert "report-pane" in chain and "skill-actions" not in chain
+        for companion in ("prep-bar", "prep-panel", "prep-notes"):
+            around = {i for _, i in page.ancestors[companion]}
+            assert "report-pane" in around, companion
+            assert not around & {"skill-actions", "skill-panel", "kit-panel"}, companion
+
+    def test_it_is_held_to_the_request_it_makes(self):
+        assert server._CONTROL_ROUTES["prep-btn"] == ("POST", "/api/skills/start")
+        start = _js_function("startPrep")
+        assert 'kitFetch("/api/skills/start", {' in start and 'method: "POST"' in start
+
+    def test_its_bar_and_form_go_with_it(self):
+        pairs = dict(re.findall(r'"([\w-]+)":\s*\[([^\]]*)\]', _js_const("MODE_COMPANIONS")))
+        assert set(re.findall(r'"([^"]+)"', pairs.get("prep-btn", ""))) == {"prep-bar",
+                                                                            "prep-panel"}
+
+    def test_the_paths_it_reads_are_routes(self):
+        paths = {r.path for r in server.app.routes}
+        assert {"/api/skills/prep/{num}", "/api/skills/prep/{num}/file", "/api/skills/start",
+                "/api/tasks/{task_id}"} <= paths
+        url = _js_function("prepUrl")
+        assert "`/api/skills/prep/${encodeURIComponent(String(job.num))}${tail || \"\"}`" in url
+        assert 'prepUrl(prepUi.job, "/file")' in _js_function("renderPrepBar")
+        assert "watchTask(taskId, {" in _js_function("watchPrep")
+
+    def test_only_the_servers_inert_prep_goes_in_as_markup(self):
+        """The prep is the server's render of it (data.render_markdown_html, as
+        a report is); everything else here — the dates, the notes, every
+        sentence — is set as text."""
+        code = re.sub(r"^\s*//.*$", "", _prep_js(), flags=re.M)
+        assert re.findall(r".*innerHTML.*", code) == [
+            "  els.reportBody.innerHTML = prepUi.state.html;"]
+
+    def test_the_notes_box_holds_what_the_server_takes_and_says_so(self):
+        from pipeline.app import skills
+        assert _page().attrs["prep-notes"]["maxlength"] == str(skills.PREP_NOTES_MAX)
+        html = (Path(server.__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+        label = re.search(r'<label for="prep-notes">(.*?)</label>', html, re.S).group(1)
+        assert f"up to {skills.PREP_NOTES_MAX:,} characters" in label
+
+    def test_the_form_says_where_the_notes_go(self):
+        """An invite carries a join link, a passcode and names; the notes are
+        sent to the AI provider, and the person is told before they paste."""
+        hint = _js_const("PREP_HINT")
+        assert "go to your AI provider" in hint
+        assert "meeting links, passcodes and phone numbers" in hint
+
+    def test_the_prep_s_hints_sit_flush(self):
+        """`.hint` carries a bottom margin of its own; in the prep's bar it sits
+        beside buttons in a centred row, so the prep resets it as the kit does."""
+        css = (Path(server.__file__).parent / "static" / "styles.css").read_text(encoding="utf-8")
+        rule = re.search(r"\.prep-bar \.hint, \.prep-panel \.hint \{([^}]*)\}", css).group(1)
+        assert re.search(r"(^|;)\s*margin:\s*0\s*;", rule)
+
+    def test_links_in_the_report_area_are_readable(self):
+        """A prep's closing research list is all links, and the browser's own
+        blue (rgb(0, 0, 238)) is close to unreadable on the dark report pane:
+        #report-body's links take the accent colour, visited ones too, as the
+        header's, the kit's and the prep bar's already did."""
+        rules = {sel.strip(): body for prelude, body, _ in _css_blocks(_css())
+                 if not prelude.startswith("@") for sel in prelude.split(",")}
+        for sel in ("#report-body a", "#report-body a:visited"):
+            assert sel in rules, f"styles.css has no {sel} rule"
+            assert re.search(r"(^|;)\s*color:\s*var\(--accent\)", rules[sel]), sel
+
+    def test_the_start_sends_every_field_the_server_reads_and_no_other(self):
+        start = _js_function("startPrep")
+        body = re.search(r"JSON\.stringify\((\{.*?\})\),\n", start, re.S).group(1)
+        assert "...rowIdentity(job)" in body
+        keys = set(_object_pairs(body.replace("...rowIdentity(job),", ""))) | set(
+            _object_pairs(re.search(r"return (\{[^}]*\});", _js_function("rowIdentity")).group(1)))
+        assert keys == set(server.SkillStartRequest.model_fields)
+
+    def test_the_reads_take_the_identity_as_their_query(self):
+        import inspect
+        ident = set(_object_pairs(re.search(r"return (\{[^}]*\});",
+                                            _js_function("rowIdentity")).group(1)))
+        for route in (server.prep_view, server.prep_file):
+            assert ident <= set(inspect.signature(route).parameters), route.__name__
+        assert "new URLSearchParams(rowIdentity(job))" in _js_function("prepUrl")
+
+    def test_the_watch_outlasts_what_the_server_allows_a_prep(self):
+        """One AI call, given LLM_JOB_BUDGET by the server plus the request in
+        flight (LLM_TIMEOUT). A shorter watch abandons a prep that finishes."""
+        from pipeline import batch_evaluate
+        ms = eval(_js_const("PREP_WATCH_MS").split("=", 1)[1].strip().rstrip(";"), {})  # noqa: S307
+        assert ms / 1000 >= batch_evaluate._llm_job_budget() + batch_evaluate._llm_timeout()
+
+    def test_the_page_wires_it_in(self):
+        js = _js()
+        assert 'prepUi.btn.addEventListener("click", togglePrep);' in js
+        assert 'prepUi.start.addEventListener("click", startPrep);' in js
+        assert 'prepUi.notes.addEventListener("input", notePrepNotesCap);' in js
+        for fn in ("openReport", "closeReportPane"):
+            assert "resetPrep();" in _js_function(fn, js), fn
+        assert "loadPrepFor(job);" in _js_function("openReport", js)
+        assert "applyPrepFeature();" in _js_function("loadCaps", js)
+
+
+_PREP_FUNCTIONS = (
+    "prepFeature", "applyPrepFeature", "prepOffered", "prepUrl", "showPrepMessage", "resetPrep",
+    "loadPrepFor", "loadPrep", "renderPrepBar", "showPrep", "showEvaluation", "renderPrepForm",
+    "notePrepNotesCap", "togglePrep", "startPrep", "watchPrep", "linksOpenAside",
+)
+_PREP_DECLS = ("PREP_WATCH_MS", "PREP_AGAIN_CONFIRM", "PREP_OTHER_CONFIRM", "PREP_HINT",
+               "PREP_NOTES_NOT_KEPT",
+               "PREP_NOT_OURS", "PREP_NOT_OURS_HOSTED", "PREP_UNPLACED", "reportBodyShown")
+
+
+def _prep_state(**over) -> str:
+    """Interview prep as GET /api/skills/prep/{num} answers it, as a JS expression."""
+    state = {"exists": True, "ours": True, "prepared_at": "2026-12-09", "from_report": "007",
+             "current_report": "007", "stale": False, "html": "<h2>Process Overview</h2>",
+             "building": None}
+    state.update(over)
+    return json.dumps(state)
+
+
+def _prep(scenario: str, *, real_report: bool = False) -> list:
+    """Interview prep's code under node. `real_report` runs app.js's own
+    showReportBody (and what it calls) in place of the stub that counts calls,
+    for the race between a report answering late and the prep put in its place."""
+    js = _js()
+    names = (*_KIT_FUNCTIONS, *_PREP_FUNCTIONS)
+    if real_report:
+        names += ("showReportBody", "reportMissing", "escapeHtml")
+        report = ("let __reportShown = 0;\n"
+                  "els.reportLink = { href: \"\", getAttribute: () => \"https://x\" };\n")
+    else:
+        report = "let __reportShown = 0;\nasync function showReportBody() { __reportShown += 1; }\n"
+    funcs = "\n".join(_js_function(n, js) for n in names)
+    program = (_KIT_DOM + report
+               + funcs + "\n" + _js_block("const kitUi = {", js) + "\n"
+               + _js_block("const prepUi = {", js) + "\n"
+               + _declarations(js, (*_KIT_DECLS, *_PREP_DECLS)) + "\n"
+               + "const __prep = () => ({ msg: prepUi.msg.textContent, cls: prepUi.msg.className,"
+               " panel: prepUi.panel.hidden, bar: prepUi.bar.hidden ? null : prepUi.bar.textContent,"
+               " start: prepUi.start.textContent, disabled: prepUi.start.disabled,"
+               " hint: prepUi.hint.textContent, watching: prepUi.watching,"
+               " progress: prepUi.progress.hidden ? null : prepUi.progress.textContent,"
+               " shown: els.reportBody._html, asked: __asked.map((a) => a.method + ' ' + a.url),"
+               " bodies: __asked.filter((a) => a.body).map((a) => a.body) });\n"
+               # As a report opening leaves it: the page's own `hidden` attributes.
+               + "resetPrep();\n")
+    return _run_node(program, scenario)
+
+
+class TestThePrepOnThePage:
+    def test_a_prep_on_disk_shows_its_bar_and_its_view(self):
+        bar, viewed, back = _prep(f"""
+          selectedJob = __job();
+          __answer = () => __json(200, {_prep_state()});
+          await loadPrepFor(selectedJob);
+          __out.push(__prep());
+          __flat(prepUi.bar).find((n) => n.textContent === "View").click();
+          __out.push(Object.assign(__prep(), {{download: __flat(prepUi.bar).find(
+            (n) => n.className === "kit-download").href}}));
+          __flat(prepUi.bar).find((n) => n.textContent === "← Back to the evaluation").click();
+          __out.push(Object.assign(__prep(), {{reports: __reportShown}}));
+        """)
+        assert bar["bar"] == "🎤 Interview prepprepared 2026-12-09View⬇ Download"
+        assert bar["asked"] == ["GET /api/skills/prep/7?company=Acme&role=Analyst&url="
+                                "https%3A%2F%2Fwww.linkedin.com%2Fjobs%2Fview%2F123&req="]
+        assert bar["shown"] is None and bar["panel"] is True
+        assert viewed["shown"] == "<h2>Process Overview</h2>"
+        assert viewed["bar"].endswith("← Back to the evaluation⬇ Download")
+        assert viewed["download"].startswith("/api/skills/prep/7/file?company=Acme&role=Analyst")
+        assert back["reports"] == 1 and back["bar"].endswith("View⬇ Download")
+
+    def test_a_prep_from_an_earlier_evaluation_says_so(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __answer = () => __json(200, {_prep_state(stale=True, from_report="003",
+                                                    current_report="007")})
+          await loadPrepFor(selectedJob);
+          __out.push(__prep());
+        """)
+        assert ("Made from an earlier evaluation of this role (#003); it has been evaluated "
+                "again since (#007). Prepare again to use the new one.") in seen["bar"]
+
+    def test_a_viewer_asks_for_nothing(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          prepUi.btn.classList.add(MODE_OFF);
+          __answer = () => __json(200, {_prep_state()});
+          await loadPrepFor(selectedJob);
+          __out.push(__prep());
+        """)
+        assert seen["asked"] == [] and seen["bar"] is None
+
+    def test_prepare_sends_the_row_and_the_notes_then_shows_the_prep(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          let __made = false;
+          __answer = (url, opts) => {{
+            if (url === "/api/skills/start") return __json(200, {{task_id: "t1"}});
+            if (url.startsWith("/api/tasks/")) {{ __made = true;
+              return __json(200, {{status: "done", steps: [], elapsed: 40, result: {{report_num: "007"}}}}); }}
+            return __json(200, __made ? {_prep_state()} : {_prep_state(exists=False, ours=False,
+                                                                       prepared_at="", html="")});
+          }};
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          prepUi.notes.value = "Zoom with Dana";
+          await startPrep();
+          await __settle();
+          __out.push(__prep());
+        """)
+        assert seen["bodies"] == [{"skill": "interview-prep", "num": "7", "company": "Acme",
+                                   "role": "Analyst",
+                                   "url": "https://www.linkedin.com/jobs/view/123", "req": "",
+                                   "notes": "Zoom with Dana", "force": False}]
+        assert "GET /api/tasks/t1" in seen["asked"]
+        assert seen["shown"] == "<h2>Process Overview</h2>" and seen["panel"] is True
+        assert seen["watching"] is None and seen["progress"] is None
+
+    def test_prepare_again_asks_first(self):
+        declined, accepted = _prep(f"""
+          selectedJob = __job();
+          __answer = (url) => url === "/api/skills/start" ? __json(200, {{task_id: "t1"}})
+            : url.startsWith("/api/tasks/") ? __json(200, {{status: "pending", steps: [], elapsed: 1}})
+            : __json(200, {_prep_state()});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          __confirmAnswer = false;
+          await startPrep();
+          __out.push(Object.assign(__prep(), {{confirms: __confirms.slice()}}));
+          __confirmAnswer = true;
+          await startPrep();
+          __out.push(__prep());
+        """)
+        assert declined["start"] == "↻ Prepare again" and declined["bodies"] == []
+        assert declined["confirms"] == ["Prepare again? This replaces the interview prep you "
+                                        "have for this role, and uses your AI key."]
+        assert accepted["bodies"][0]["force"] is True and accepted["watching"] == "t1"
+
+    def test_prepare_again_says_the_notes_are_not_kept(self):
+        """The notes a prep was written from are not stored, so the box opens
+        empty under Prepare again; without them the new prep loses the format
+        and the people they named, and the form says so — only there."""
+        again, fresh, other = _prep(f"""
+          selectedJob = __job();
+          for (const state of [{_prep_state()}, {_prep_state(exists=False, ours=False)},
+                               {_prep_state(other_opening=True)}]) {{
+            __answer = () => __json(200, state);
+            resetPrep();
+            await loadPrepFor(selectedJob);
+            await togglePrep();
+            __out.push(__prep());
+          }}
+        """)
+        said = "Your notes aren't kept with a prep — paste them again to use them in the new one."
+        assert f'"{said}";' in _js_const("PREP_NOTES_NOT_KEPT")
+        assert again["start"] == "↻ Prepare again" and again["hint"].endswith(" " + said)
+        assert again["hint"].startswith(_js_const("PREP_HINT").split('"')[1])
+        assert said not in fresh["hint"] and said not in other["hint"]
+
+    def test_a_prep_written_here_takes_its_notes_with_it(self):
+        """Written in this view, the prep is shown and the panel put away; the
+        notes it was written from go too, so Prepare again opens on the empty
+        box its hint describes rather than the old notes under "paste them
+        again". A prep that failed keeps them for the retry."""
+        written, failed = _prep(f"""
+          for (const outcome of ["done", "error"]) {{
+            selectedJob = __job();
+            resetPrep();
+            let __made = false;
+            __answer = (url) => {{
+              if (url === "/api/skills/start") return __json(200, {{task_id: "t1"}});
+              if (url.startsWith("/api/tasks/")) {{
+                __made = outcome === "done";
+                return __json(200, {{status: outcome, steps: [], elapsed: 40, error: "It failed."}});
+              }}
+              return __json(200, __made ? {_prep_state()} : {_prep_state(exists=False, ours=False,
+                                                                         prepared_at="", html="")});
+            }};
+            await loadPrepFor(selectedJob);
+            await togglePrep();
+            prepUi.notes.value = "Zoom with Dana";
+            await startPrep();
+            await __settle();
+            if (prepUi.panel.hidden) await togglePrep();
+            __out.push(Object.assign(__prep(), {{notes: prepUi.notes.value}}));
+          }}
+        """)
+        said = "Your notes aren't kept with a prep — paste them again to use them in the new one."
+        assert written["shown"] == "<h2>Process Overview</h2>"
+        assert written["start"] == "↻ Prepare again" and written["hint"].endswith(" " + said)
+        assert written["notes"] == ""
+        assert failed["notes"] == "Zoom with Dana" and failed["msg"] == "It failed."
+
+    def test_an_agents_prep_is_offered_but_not_replaced(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __answer = () => __json(200, {_prep_state(ours=False)});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          __out.push(__prep());
+        """)
+        assert seen["disabled"] is True and seen["start"] == "Prepare"
+        assert seen["hint"] == ("This role's interview prep wasn't written here (an agent may "
+                                "have written it, with web research), so it isn't replaced here.")
+        assert "not written here · 2026-12-09" in seen["bar"]
+
+    def test_on_a_hosted_board_a_prep_not_written_there_says_who_to_ask(self):
+        """The server knows only that it didn't write it; an owner has no agent."""
+        (seen,) = _prep(f"""
+          CAPS = {{mode: {{kind: "owner"}}}};
+          selectedJob = __job();
+          __answer = () => __json(200, {_prep_state(ours=False)});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          __out.push(__prep());
+        """)
+        assert seen["hint"] == ("This role's interview prep wasn't written on this board, so "
+                                "it isn't replaced. Ask whoever runs this server.")
+        assert "agent" not in seen["hint"] and "agent" not in seen["bar"]
+
+    def test_another_openings_prep_is_said_to_be_its(self):
+        """Two openings with one title share a file: the other one's prep is
+        not "an earlier evaluation of this role", and replacing it says whose
+        it is."""
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __answer = (url) => url === "/api/skills/start" ? __json(200, {{task_id: "t1"}})
+            : url.startsWith("/api/tasks/") ? __json(200, {{status: "pending", steps: [], elapsed: 1}})
+            : __json(200, {_prep_state(other_opening=True, from_report="001",
+                                       current_report="007")});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          const label = prepUi.start.textContent;
+          await startPrep();
+          __out.push(Object.assign(__prep(), {{label, confirms: __confirms.slice()}}));
+        """)
+        assert ("Written for another opening with the same title (evaluation #001); this "
+                "role's is #007. Preparing here replaces it.") in seen["bar"]
+        assert "earlier" not in seen["bar"] and seen["label"] == "Prepare"
+        assert seen["confirms"] == ["Prepare for this role? The interview prep saved under this "
+                                    "title was written for another opening with the same title; "
+                                    "this replaces it, and uses your AI key."]
+        assert seen["bodies"][0]["force"] is True
+
+    def test_a_prep_from_a_higher_numbered_evaluation_is_not_called_earlier(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __answer = () => __json(200, {_prep_state(stale=True, from_report="007",
+                                                    current_report="003")});
+          await loadPrepFor(selectedJob);
+          __out.push(__prep());
+        """)
+        assert ("Made from evaluation #007, not this role's current one (#003). Prepare again "
+                "to write it from that one.") in seen["bar"]
+        assert "earlier" not in seen["bar"] and "again since" not in seen["bar"]
+
+    def test_a_server_that_cant_prepare_says_why_and_posts_nothing(self):
+        (seen,) = _prep(f"""
+          CAPS = {{features: {{interview_prep: {{available: false, who: "admin",
+                    message: "This server has no AI provider set up yet. Ask whoever runs this server to add one."}}}}}};
+          selectedJob = __job();
+          __answer = () => __json(200, {_prep_state(exists=False, ours=False, html="")});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          __out.push(__prep());
+        """)
+        assert seen["disabled"] is True and seen["panel"] is False
+        assert seen["hint"] == ("This server has no AI provider set up yet. Ask whoever runs "
+                                "this server to add one.")
+        assert all(not a.startswith("POST") for a in seen["asked"])
+
+    def test_a_gap_the_person_can_close_links_to_setup(self):
+        (seen,) = _prep(f"""
+          CAPS = {{features: {{interview_prep: {{available: false, who: "you",
+                    message: "Add an AI key in ⚙ Setup to write interview prep."}}}}}};
+          selectedJob = __job();
+          __answer = () => __json(200, {_prep_state(exists=False, ours=False, html="")});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          __out.push(Object.assign(__prep(), {{links: __flat(prepUi.hint)
+            .filter((n) => n.tagName === "a").map((n) => [n.textContent, n.href])}}));
+        """)
+        assert seen["disabled"] is True
+        assert seen["hint"].startswith("Add an AI key in ⚙ Setup to write interview prep.")
+        assert seen["links"] == [["→ ⚙ Setup", "/onboard"]]
+
+    def test_a_reloaded_page_finds_its_prep_again(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __answer = (url) => url.startsWith("/api/skills/prep/")
+            ? __json(200, {_prep_state(exists=False, ours=False, html="", building="t9")})
+            : __json(200, {{status: "pending", steps: ["Reading the evaluation"], elapsed: 3}});
+          await loadPrepFor(selectedJob);
+          await __settle();
+          __out.push(__prep());
+        """)
+        assert seen["watching"] == "t9" and "GET /api/tasks/t9" in seen["asked"]
+        assert seen["panel"] is False and seen["progress"].startswith("⏳ Reading the evaluation…")
+        assert "interview prep usually takes a minute or two" in seen["progress"]
+
+    def test_a_failed_prep_is_said_in_the_form_reopened(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __answer = (url) => url.startsWith("/api/skills/prep/")
+            ? __json(200, {_prep_state(exists=False, ours=False, html="", building="t9")})
+            : __json(200, {{status: "error", steps: [], elapsed: 9,
+                           error: "The AI couldn't finish your interview prep, so nothing was saved."}});
+          await loadPrepFor(selectedJob);
+          prepUi.panel.hidden = true;              // put away while it was being written
+          await __settle();
+          __out.push(__prep());
+        """)
+        assert seen["msg"] == "The AI couldn't finish your interview prep, so nothing was saved."
+        assert "error" in seen["cls"] and seen["panel"] is False and seen["watching"] is None
+        assert seen["disabled"] is False
+
+    def test_lost_track_reads_the_prep_again(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          let __n = 0;
+          __answer = (url) => url.startsWith("/api/skills/prep/")
+            ? __json(200, (__n += 1) === 1
+                ? {_prep_state(exists=False, ours=False, html="", building="t9")}
+                : {_prep_state()})
+            : __json(404, {{detail: "Unknown task"}});
+          await loadPrepFor(selectedJob);
+          await __settle();
+          __out.push(__prep());
+        """)
+        assert seen["msg"].startswith("Lost track of the interview prep")
+        assert [a for a in seen["asked"] if a.startswith("GET /api/skills/prep/")].__len__() == 2
+        assert seen["bar"].startswith("🎤 Interview prepprepared 2026-12-09")
+
+    def test_a_board_changed_under_the_tab_is_followed_once(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __nextJobs = [__job({{num: 9}})];
+          __answer = (url) => url.startsWith("/api/skills/prep/7")
+            ? __json(409, {{detail: "The board changed"}}) : __json(200, {_prep_state()});
+          await loadPrepFor(selectedJob);
+          __out.push(Object.assign(__prep(), {{num: selectedJob.num, reloads: __reloads}}));
+        """)
+        assert seen["reloads"] == 1 and seen["num"] == 9
+        assert [a.split("?")[0] for a in seen["asked"]] == ["GET /api/skills/prep/7",
+                                                            "GET /api/skills/prep/9"]
+        assert seen["bar"] is not None
+
+    def test_a_board_changed_while_the_prep_was_written_is_followed_too(self):
+        """Every read follows the row, the one after a prep is written
+        included: it said the board "has been reloaded" when nothing had been,
+        and the prep just written was not shown."""
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __nextJobs = [__job({{num: 9}})];
+          __answer = (url) => url === "/api/skills/start" ? __json(200, {{task_id: "t1"}})
+            : url.startsWith("/api/tasks/") ? __json(200, {{status: "done", steps: [], elapsed: 30}})
+            : url.startsWith("/api/skills/prep/7") && __asked.length > 1
+              ? __json(409, {{detail: "The board changed since this page loaded — it has been reloaded; open the interview prep again."}})
+            : __json(200, url.startsWith("/api/skills/prep/9") ? {_prep_state()}
+                         : {_prep_state(exists=False, ours=False, html="")});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          await startPrep();
+          await __settle();
+          __out.push(Object.assign(__prep(), {{num: selectedJob.num, reloads: __reloads}}));
+        """)
+        assert seen["reloads"] == 1 and seen["num"] == 9
+        assert seen["shown"] == "<h2>Process Overview</h2>" and seen["msg"] == ""
+        assert seen["bar"].startswith("🎤 Interview prepprepared 2026-12-09")
+
+    def test_a_row_gone_from_the_board_closes_the_pane_and_says_why(self):
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __nextJobs = [];
+          __answer = () => __json(409, {{detail: "The board changed — it has been reloaded."}});
+          await loadPrepFor(selectedJob);
+          __out.push(Object.assign(__prep(), {{closed: __closed, action: __action}}));
+        """)
+        assert seen["closed"] == 1
+        assert seen["action"] == {"text": "The board changed — it has been reloaded.",
+                                  "kind": "error"}
+        assert len(seen["asked"]) == 1
+
+    def test_a_row_the_server_cant_place_is_not_a_board_that_changed(self):
+        """A 409 for a row the reload shows at its number, as it was (today a
+        company and title that both read as empty to the board's identity key,
+        such as one with no Latin letter or digit): read again, every open
+        reloaded the board and every click on the button did again and said
+        "the board changed … reloaded". One reload as the role opens; the form
+        says what is, Prepare is off, and a click reads nothing. The next role
+        opened starts afresh."""
+        unplaced = json.loads(_js_const("PREP_UNPLACED").split("=", 1)[1].strip().rstrip(";"))
+        opened, clicked, other = _prep(f"""
+          const row = {{company: "株式会社テスト", role: "データアナリスト"}};
+          selectedJob = __job(row);
+          __nextJobs = [__job(row)];
+          __answer = () => __json(409, {{detail: "The board changed since this page loaded (a Refresh brought new roles) — it has been reloaded; open the interview prep again."}});
+          await loadPrepFor(selectedJob);
+          __out.push(Object.assign(__prep(), {{reloads: __reloads, closed: __closed}}));
+          await togglePrep();
+          await startPrep();
+          __out.push(Object.assign(__prep(), {{reloads: __reloads}}));
+          resetPrep();
+          selectedJob = __job();
+          __nextJobs = [selectedJob];
+          __answer = () => __json(200, {_prep_state()});
+          await loadPrepFor(selectedJob);
+          await togglePrep();
+          __out.push(Object.assign(__prep(), {{reloads: __reloads}}));
+        """)
+        assert opened["reloads"] == 1 and opened["closed"] == 0
+        assert opened["bar"] is None and opened["panel"] is True and opened["msg"] == ""
+        assert [a.split("?")[0] for a in opened["asked"]] == ["GET /api/skills/prep/7"]
+        assert clicked["reloads"] == 1 and clicked["asked"] == opened["asked"]
+        assert clicked["panel"] is False and clicked["msg"] == ""
+        assert clicked["hint"] == unplaced and clicked["disabled"] is True
+        assert "changed" not in clicked["hint"]
+        assert other["reloads"] == 1 and other["bar"] is not None
+        assert other["disabled"] is False and other["hint"] != unplaced
+
+    def test_the_button_says_why_the_prep_couldnt_be_read(self):
+        """A read that failed as the role opened leaves no bar; opening the
+        form reads it again, so the form says why."""
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          __answer = () => __json(500, {{}});
+          await loadPrepFor(selectedJob);
+          const quiet = prepUi.msg.textContent;
+          await togglePrep();
+          __out.push(Object.assign(__prep(), {{quiet}}));
+        """)
+        assert seen["quiet"] == "" and seen["bar"] is None
+        assert [a.split("?")[0] for a in seen["asked"]] == ["GET /api/skills/prep/7"] * 2
+        assert seen["msg"] == ("The server couldn't do that (error 500) — the terminal running "
+                               "the UI says why.")
+        assert "error" in seen["cls"] and seen["panel"] is False
+
+    def test_notes_at_the_limit_say_so(self):
+        """The box's maxlength cuts a long paste without a word; the form says it."""
+        full, shorter, other = _prep("""
+          selectedJob = __job();
+          prepUi.notes.maxLength = 4000;
+          prepUi.notes.value = "x".repeat(4000);
+          notePrepNotesCap();
+          __out.push(__prep());
+          prepUi.notes.value = "x".repeat(3999);
+          notePrepNotesCap();
+          __out.push(__prep());
+          showPrepMessage("Something else went wrong.", "error");
+          notePrepNotesCap();
+          __out.push(__prep());
+        """)
+        assert full["msg"] == ("Your notes reached the 4,000-character limit, so anything past "
+                               "it was left out — keep the part about who you're meeting and "
+                               "the format.")
+        assert "warn" in full["cls"]
+        assert shorter["msg"] == "" and other["msg"] == "Something else went wrong."
+
+    def test_links_in_the_prep_open_beside_the_board(self):
+        """The research list is a list of links to follow; each one opened in
+        the board's own tab left the role."""
+        (seen,) = _prep(f"""
+          selectedJob = __job();
+          const link = {{target: "", rel: ""}};
+          __anchors.push(link);
+          __answer = () => __json(200, {_prep_state()});
+          await loadPrepFor(selectedJob);
+          showPrep();
+          __out.push(link);
+        """)
+        assert seen == {"target": "_blank", "rel": "noopener noreferrer"}
+
+    def test_a_report_answering_late_does_not_replace_the_prep(self):
+        """The report is asked for as the role opens; when it answers after the
+        prep was put in its place, the prep stays."""
+        prep, control = _prep(f"""
+          for (const viewPrep of [true, false]) {{
+            resetPrep();
+            selectedJob = __job();
+            let release = null;
+            __answer = (url) => url.startsWith("/api/reports/")
+              ? new Promise((done) => {{ release = () => done({{ ok: true, status: 200,
+                  redirected: false, text: async () => "<p>the evaluation</p>" }}); }})
+              : __json(200, {_prep_state()});
+            const loading = showReportBody(selectedJob);
+            await loadPrepFor(selectedJob);
+            if (viewPrep) showPrep();
+            release();
+            await loading;
+            __out.push(els.reportBody._html);
+          }}
+        """, real_report=True)
+        assert prep == "<h2>Process Overview</h2>"
+        assert control == "<p>the evaluation</p>"
+
+
+def test_a_prep_another_tab_made_is_read_again_after_the_refusal():
+    (seen,) = _prep(f"""
+      selectedJob = __job();
+      __nextJobs = [__job()];
+      let __there = false;
+      __answer = (url) => url === "/api/skills/start"
+        ? (__there = true, __json(409, {{detail: "Interview prep for this role already exists — Prepare again to replace it."}}))
+        : __json(200, __there ? {_prep_state()} : {_prep_state(exists=False, ours=False, html="")});
+      await loadPrepFor(selectedJob);
+      await togglePrep();
+      await startPrep();
+      __out.push(__prep());
+    """)
+    assert seen["msg"].startswith("Interview prep for this role already exists")
+    assert seen["start"] == "↻ Prepare again" and seen["bar"].startswith("🎤 Interview prep")

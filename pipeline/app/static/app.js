@@ -326,19 +326,34 @@ async function openReport(job) {
   selectedJob = job;
   resetSkillPanel();
   resetKit();
+  resetPrep();
   // A kit the server could not build when the page loaded may be buildable
   // now (a key saved in ⚙ Setup since), so a blocked kit asks again.
   if (kitBlocked(kitFeature())) refreshKitFeature();
   render();
   els.reportLink.href = extractUrl(job) || "#";
   els.reportStatus.value = STATES.includes(job.status_canonical) ? job.status_canonical : STATES[0];
-  els.reportBody.innerHTML = "<p class='empty'>Loading…</p>";
   els.reportPane.hidden = false;
+  loadPrepFor(job);
+  await showReportBody(job);
+}
+
+// What the report area shows: bumped by each thing put there, so a report that
+// answers after the interview prep was put in its place does not replace it.
+let reportBodyShown = 0;
+
+// The row's evaluation report, in the report area.
+async function showReportBody(job) {
+  const shown = ++reportBodyShown;
+  els.reportBody.innerHTML = "<p class='empty'>Loading…</p>";
   try {
     const resp = await fetch(`/api/reports/${encodeURIComponent(job.report_num)}`);
-    els.reportBody.innerHTML = resp.ok
+    const html = resp.ok
       ? await resp.text()
       : `<p class='empty'>${escapeHtml(await reportMissing(resp))}</p>`;
+    if (shown !== reportBodyShown) return;
+    els.reportBody.innerHTML = html;
+    linksOpenAside(els.reportBody);
     // Fallback: rows evaluated before the URL-into-notes splice landed (or
     // produced by a provider that ignored the splice) have no URL in the
     // tracker's notes cell, so extractUrl returned null and the link is "#".
@@ -349,7 +364,19 @@ async function openReport(job) {
       if (m) els.reportLink.href = m[0];
     }
   } catch (e) {
+    if (shown !== reportBodyShown) return;
     els.reportBody.innerHTML = `<p class='empty'>Error loading report: ${escapeHtml(String(e))}</p>`;
+  }
+}
+
+// Links in a report or an interview prep open beside the board rather than in
+// its place, so following one — the prep's research list is a list of them —
+// does not leave the role. Set on the server's inert markup once it is in the
+// page, as attributes: no markup is written.
+function linksOpenAside(root) {
+  for (const a of root.querySelectorAll('a[href^="http"]')) {
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
   }
 }
 
@@ -407,6 +434,7 @@ function closeReportPane() {
   els.reportPane.hidden = true;
   selectedNum = null;
   resetKit();
+  resetPrep();
   render();
 }
 els.reportClose.addEventListener("click", closeReportPane);
@@ -1162,6 +1190,7 @@ async function loadCaps() {
   } catch { /* leave defaults; buttons explain the no-capability case */ }
   applyMode();
   applyKitFeature();
+  applyPrepFeature();
   renderSkillActions();
 }
 
@@ -1181,7 +1210,7 @@ const MODE_OFF = "mode-off";
 // A panel opened by a hidden toggle goes with it: the resume-polling at boot
 // opens the run-local panel by itself when a run is in flight, and the kit's
 // line saying why it can't be built is shown whenever a report opens.
-const MODE_COMPANIONS = { "run-local-btn": ["local-run-panel"], "handoff-btn": ["handoff-panel"], "kit-btn": ["kit-panel", "kit-unavailable"] };
+const MODE_COMPANIONS = { "run-local-btn": ["local-run-panel"], "handoff-btn": ["handoff-panel"], "kit-btn": ["kit-panel", "kit-unavailable"], "prep-btn": ["prep-bar", "prep-panel"] };
 
 function applyMode() {
   const mode = CAPS.mode || {};
@@ -1421,7 +1450,6 @@ const kitUi = {
   buttons: [],      // the panel's build buttons, off while either of those is
 };
 const KIT_BTN_TITLE = kitUi.btn.title;
-const KIT_POLL_MS = 3000;
 // A build is up to three AI calls — the résumé, a second when the first comes
 // out longer than a page (resume_content's trim round), and the letter — each
 // of which the server keeps retrying for up to LLM_JOB_BUDGET (ten minutes)
@@ -1429,10 +1457,6 @@ const KIT_POLL_MS = 3000;
 // minutes at worst. The watch runs longer, so a build that will finish is not
 // abandoned (a test holds it to those numbers).
 const KIT_WATCH_MS = 45 * 60 * 1000;
-// Polls in a row that got no answer before the page stops and says why, as
-// Add-Job's watch does (a blip is not the end; a stopped server or an expired
-// sign-in is).
-const KIT_POLL_MISSES = 4;
 const KIT_TAILOR_CONFIRM = "Tailor your résumé and write a cover letter for this role anyway? This uses your AI key.";
 
 // An element with its text set as text — never as markup.
@@ -1540,19 +1564,22 @@ function kitRefusal(resp, body) {
     : `The server couldn't do that (error ${resp.status}) — the terminal running the UI says why.`;
 }
 
-// After a refusal. A 409 is the board having changed under this tab — the
-// server's sentence says it has been reloaded, so it is — or work already
-// running, where the reload changes nothing anyone sees. Either way the pane
-// then follows its row by what it is; when the row is gone the pane closes and
-// the sentence moves to the header, where it stays readable.
-async function kitRefused(resp, body, view) {
+// After a refused request from the report pane (the kit's, interview prep's).
+// A 409 is the board having changed under this tab — the server's sentence
+// says it has been reloaded, so it is — or work already running, where the
+// reload changes nothing anyone sees. Either way the pane then follows its row
+// by what it is; when the row is gone the pane closes and the sentence moves to
+// the header, where it stays readable. `ui`: current() — whether the view that
+// asked is still the one shown; adopt(row) — the row, found again; say(text,
+// kind) — where the sentence goes.
+async function followRefusal(resp, body, ui) {
   const sentence = kitRefusal(resp, body);
   if (resp.status !== 409) {
-    showKitMessage(sentence, "error");
+    ui.say(sentence, "error");
     return;
   }
   await loadJobs().catch(() => {});
-  if (view !== kitUi.view) return;
+  if (!ui.current()) return;
   const row = selectedJob ? sameRowNow(selectedJob) : null;
   if (!row) {
     closeReportPane();
@@ -1560,8 +1587,13 @@ async function kitRefused(resp, body, view) {
     return;
   }
   selectedJob = row;
-  kitUi.job = row;
-  showKitMessage(sentence, "error");
+  ui.adopt(row);
+  ui.say(sentence, "error");
+}
+
+async function kitRefused(resp, body, view) {
+  await followRefusal(resp, body, { current: () => view === kitUi.view,
+                                    adopt: (row) => { kitUi.job = row; }, say: showKitMessage });
 }
 
 function showKitMessage(text, kind) {
@@ -1570,16 +1602,83 @@ function showKitMessage(text, kind) {
   kitUi.msg.hidden = !text;
 }
 
+// How often a background task is asked about, and how many asks in a row that
+// get no answer stop the watch, as Add-Job's does (a blip is not the end; a
+// stopped server or an expired sign-in is).
+const TASK_POLL_MS = 3000;
+const TASK_POLL_MISSES = 4;
+
+// Watch one background task (GET /api/tasks/{id}: a kit build, interview prep)
+// every few seconds until it is done, fails, or can't be followed. A chain of
+// timeouts rather than an interval, so a slow answer cannot overlap the next
+// ask. `opts`: current() — false once the view that started it moved on (the
+// task goes on without it, and the watch just stops); progress(task); done(
+// result); failed(error); stop(sentence, kind, why) — the watch ended without
+// an outcome, `why` one of signedOut, unreachable, lostTrack, refused,
+// deadline; `said` — the sentence for each of those but refused, which is the
+// server's own; watchMs — how long before it gives up.
+function watchTask(taskId, opts) {
+  const deadline = Date.now() + opts.watchMs;
+  let misses = 0;
+  const end = (why, kind) => opts.stop(opts.said[why], kind, why);
+  const tick = async () => {
+    if (!opts.current()) return;
+    let resp = null;
+    let body = {};
+    try {
+      resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      body = (await resp.json().catch(() => null)) || {};
+    } catch (_) { /* no answer — counted below */ }
+    if (!opts.current()) return;
+    // A redirect is the sign-in proxy's, whose page is no answer about the task.
+    if (resp && resp.redirected) {
+      end("signedOut", "warn");
+      return;
+    }
+    misses = resp ? 0 : misses + 1;
+    if (misses >= TASK_POLL_MISSES) {
+      end("unreachable", "warn");
+      return;
+    }
+    // An unknown id stays unknown (the server restarted, or forgot the task).
+    if (resp && resp.status === 404) {
+      end("lostTrack", "warn");
+      return;
+    }
+    if (resp && resp.ok && body.status === "done") {
+      await opts.done(body.result || {});
+      return;
+    }
+    if (resp && resp.ok && body.status === "error") {
+      await opts.failed(body.error || "");
+      return;
+    }
+    // A refusal (403) will not change by asking again; a gateway's 5xx while
+    // the board restarts is an answer, and keeps the watch going.
+    if (resp && !resp.ok && resp.status < 500) {
+      opts.stop(kitRefusal(resp, body), "error", "refused");
+      return;
+    }
+    if (resp && resp.ok) opts.progress(body);
+    if (Date.now() >= deadline) {
+      end("deadline", "warn");
+      return;
+    }
+    setTimeout(tick, TASK_POLL_MS);
+  };
+  tick();
+}
+
 // "45 s", "2 min 05 s".
 function kitElapsed(seconds) {
   const s = Math.max(0, Math.round(Number(seconds) || 0));
   return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
 }
 
-// A running build's steps (the server's names for them, in order: each one
-// reached is done but the last) and how long it has run; null puts it away.
-function showKitProgress(task) {
-  const box = kitUi.progress;
+// A running task's steps (the server's names for them, in order: each one
+// reached is done but the last) and how long it has run, in `box`, the time
+// said by `took(elapsed)`; null puts it away. The kit's and interview prep's.
+function showTaskProgress(box, task, took) {
   box.textContent = "";
   box.hidden = !task;
   if (!task) return;
@@ -1590,8 +1689,12 @@ function showKitProgress(task) {
                           current ? `⏳ ${label}…` : `✓ ${label}`));
   });
   if (!steps.length) box.appendChild(kitEl("div", "kit-step current", "⏳ Starting…"));
-  box.appendChild(kitEl("div", "hint",
-    `Building for ${kitElapsed(task.elapsed)} — a kit usually takes a minute or two.`));
+  box.appendChild(kitEl("div", "hint", took(kitElapsed(task.elapsed))));
+}
+
+function showKitProgress(task) {
+  showTaskProgress(kitUi.progress, task,
+                   (t) => `Building for ${t} — a kit usually takes a minute or two.`);
 }
 
 // The build buttons are off while a build request is out or a build runs; and
@@ -1692,13 +1795,10 @@ async function startKitBuild(opts) {
   watchKitBuild(job, body.task_id, view);
 }
 
-// Watch one build every few seconds — its steps and how long it has run —
-// until it is done (the kit is read again and shown), fails (its sentence, and
-// what it did make), or can't be followed. A chain of timeouts rather than an
-// interval, so a slow answer cannot overlap the next request.
+// Watch one build — its steps and how long it has run — until it is done (the
+// kit is read again and shown), fails (its sentence, and what it did make), or
+// can't be followed (watchTask).
 function watchKitBuild(job, taskId, view) {
-  const deadline = Date.now() + KIT_WATCH_MS;
-  let misses = 0;
   kitUi.watching = taskId;
   applyKitButtons();
   showKitProgress({ steps: [], elapsed: 0 });
@@ -1708,58 +1808,28 @@ function watchKitBuild(job, taskId, view) {
     applyKitButtons();
     showKitMessage(text, kind);
   };
-  const tick = async () => {
-    if (view !== kitUi.view) return;   // the panel moved on; the build goes on without it
-    let resp = null;
-    let body = {};
-    try {
-      resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
-      body = (await resp.json().catch(() => null)) || {};
-    } catch (_) { /* no answer — counted below */ }
-    if (view !== kitUi.view) return;
-    // A redirect is the sign-in proxy's, whose page is no answer about the build.
-    if (resp && resp.redirected) {
-      stop(`${SIGNED_OUT} Your kit keeps building, and will be here when you open it again.`, "warn");
-      return;
-    }
-    misses = resp ? 0 : misses + 1;
-    if (misses >= KIT_POLL_MISSES) {
-      stop(hostedMode()
-        ? `${SIGNED_OUT} Your kit keeps building, and will be here when you open it again.`
-        : "Lost contact with the server — check that it's still running, then reload the page "
-          + "to see the kit.", "warn");
-      return;
-    }
-    // An unknown id stays unknown (the server restarted, or forgot the build).
-    if (resp && resp.status === 404) {
-      stop("Lost track of this build — the server may have restarted. Reload the page to see "
-        + "what the kit holds.", "warn");
-      return;
-    }
-    if (resp && resp.ok && body.status === "done") {
-      await finishKitBuild(job, view, body.result || {});
-      return;
-    }
-    if (resp && resp.ok && body.status === "error") {
-      stop(body.error || "The kit couldn't be built.", "error");
+  const keeps = `${SIGNED_OUT} Your kit keeps building, and will be here when you open it again.`;
+  watchTask(taskId, {
+    watchMs: KIT_WATCH_MS,
+    current: () => view === kitUi.view,   // the panel moved on; the build goes on without it
+    progress: showKitProgress,
+    done: (result) => finishKitBuild(job, view, result),
+    failed: async (error) => {
+      stop(error || "The kit couldn't be built.", "error");
       await loadKit(job, view);
-      return;
-    }
-    // A refusal (403) will not change by asking again; a gateway's 5xx while
-    // the board restarts is an answer, and keeps the watch going.
-    if (resp && !resp.ok && resp.status < 500) {
-      stop(kitRefusal(resp, body), "error");
-      return;
-    }
-    if (resp && resp.ok) showKitProgress(body);
-    if (Date.now() >= deadline) {
-      stop("This build is taking far longer than it should, so the page stopped watching it. "
-        + "Open the kit again in a few minutes to see what it holds.", "warn");
-      return;
-    }
-    setTimeout(tick, KIT_POLL_MS);
-  };
-  tick();
+    },
+    stop,
+    said: {
+      signedOut: keeps,
+      unreachable: hostedMode() ? keeps
+        : "Lost contact with the server — check that it's still running, then reload the page "
+          + "to see the kit.",
+      lostTrack: "Lost track of this build — the server may have restarted. Reload the page to "
+        + "see what the kit holds.",
+      deadline: "This build is taking far longer than it should, so the page stopped watching "
+        + "it. Open the kit again in a few minutes to see what it holds.",
+    },
+  });
 }
 
 // A finished build: read the kit again and say how it went. What a step could
@@ -2062,6 +2132,398 @@ function toggleKit() {
 kitUi.progress.hidden = true;
 kitUi.msg.hidden = true;
 kitUi.btn.addEventListener("click", toggleKit);
+
+// ── Interview prep ───────────────────────────────────────────────────────────
+// One role's interview notes, written on the server from its evaluation, the
+// person's profile and anything they know about the interview, with their AI
+// key and no web research (POST /api/skills/start; pipeline/app/skills.py says
+// what code writes around the AI's text). Watched through /api/tasks/{id}, and
+// read back from GET /api/skills/prep/{num}, whose `building` names a prep still
+// being written, so a reloaded page finds it again. The button sits outside
+// #skill-actions, beside the kit's, since a hosted board's owner prepares too;
+// the launchpad's own "Interview prep" is a CLI agent's, with web research.
+// It shares the kit's helpers above: elements set as text (kitEl), the row's
+// identity, kitFetch and kitRefusal, the task watch and its progress, and the
+// refusal that follows the row. The prep itself goes into the report area as
+// the server's inert HTML (data.render_markdown_html, as a report's), which is
+// the one thing here set through innerHTML; everything else is text.
+
+const prepUi = {
+  btn: document.getElementById("prep-btn"),
+  bar: document.getElementById("prep-bar"),
+  panel: document.getElementById("prep-panel"),
+  notes: document.getElementById("prep-notes"),
+  hint: document.getElementById("prep-hint"),
+  start: document.getElementById("prep-start"),
+  cancel: document.getElementById("prep-cancel"),
+  progress: document.getElementById("prep-progress"),
+  msg: document.getElementById("prep-msg"),
+  job: null,        // the row the bar and the panel are for
+  state: null,      // the prep as the server last described it
+  view: 0,          // bumped when the pane moves on, so an older view's work stops
+  watching: null,   // the prep this view is watching
+  starting: false,  // a request to start one is out
+  showing: false,   // the report area shows the prep rather than the report
+  capSaid: false,   // the form says the notes reached their limit
+  unplaced: false,  // the server can't place this row, and nothing moved (loadPrep)
+};
+// One AI call, which the server keeps retrying for up to LLM_JOB_BUDGET (ten
+// minutes) plus the call in flight (LLM_TIMEOUT); the watch runs longer (a
+// test holds it to those numbers).
+const PREP_WATCH_MS = 15 * 60 * 1000;
+const PREP_AGAIN_CONFIRM = "Prepare again? This replaces the interview prep you have for this role, and uses your AI key.";
+const PREP_OTHER_CONFIRM = "Prepare for this role? The interview prep saved under this title was written for another opening with the same title; this replaces it, and uses your AI key.";
+const PREP_HINT = "Written from this role's evaluation and your profile, with your AI key, in a minute or two. Nothing is looked up on the web: the notes end with searches to do yourself. Your notes go to your AI provider with the request, so leave out meeting links, passcodes and phone numbers.";
+// Said under Prepare again: the notes a prep was written from are not kept
+// (an invite's names and details stay off this server's disk), so the box
+// opens empty, and a new prep without them would lose what they told it.
+const PREP_NOTES_NOT_KEPT = "Your notes aren't kept with a prep — paste them again to use them in the new one.";
+// What the page knows of a prep the server didn't write is only that: an
+// agent's, with web research, or one the person edited the banner out of.
+const PREP_NOT_OURS = "This role's interview prep wasn't written here (an agent may have written it, with web research), so it isn't replaced here.";
+const PREP_NOT_OURS_HOSTED = "This role's interview prep wasn't written on this board, so it isn't replaced. Ask whoever runs this server.";
+// Said when the server refuses the row while the reloaded board has it where it
+// was, as it was (loadPrep): nothing changed under the tab, so the server's
+// "the board changed" would not be true, and asking again gets the same answer.
+const PREP_UNPLACED = "The board can't tell which role this is from its company and title, so its interview prep can't be read or prepared here.";
+
+// Interview prep's readiness as the server reports it (features.interview_prep), or null.
+function prepFeature() {
+  const f = CAPS.features && CAPS.features.interview_prep;
+  return f && typeof f === "object" ? f : null;
+}
+
+// A server whose features name no interview prep has no prep routes (a page
+// reloaded after ⬆ Update, before the restart), so the button goes; one that
+// sent no features at all keeps it, and its refusal says why. The button
+// stays enabled whatever the server can do: a prep already written is still
+// read, and the form says why a new one can't be.
+function applyPrepFeature() {
+  prepUi.btn.hidden = Boolean(CAPS.features && typeof CAPS.features === "object" && !prepFeature());
+}
+
+// Whether this page reads interview prep at all: not where the server says
+// the person can't prepare (a viewer's; its reads are refused them too).
+function prepOffered() {
+  return !prepUi.btn.hidden && !prepUi.btn.classList.contains(MODE_OFF);
+}
+
+// The prep's routes, by the row's number and its identity as the board shows
+// it, as a status write sends them: a number alone may be another row's now.
+function prepUrl(job, tail) {
+  return `/api/skills/prep/${encodeURIComponent(String(job.num))}${tail || ""}`
+    + `?${new URLSearchParams(rowIdentity(job))}`;
+}
+
+function showPrepMessage(text, kind) {
+  prepUi.msg.textContent = text || "";
+  prepUi.msg.className = "kit-msg" + (kind ? " " + kind : "");
+  prepUi.msg.hidden = !text;
+}
+
+// Put the bar and the panel away and forget the view: a watch still running for
+// it stops at its next tick, while the prep itself goes on and is found again
+// through `building` the next time the role is opened.
+function resetPrep() {
+  prepUi.view += 1;
+  prepUi.job = null;
+  prepUi.state = null;
+  prepUi.watching = null;
+  prepUi.starting = false;
+  prepUi.showing = false;
+  prepUi.bar.hidden = true;
+  prepUi.bar.textContent = "";
+  prepUi.panel.hidden = true;
+  prepUi.notes.value = "";
+  prepUi.capSaid = false;
+  prepUi.unplaced = false;
+  showTaskProgress(prepUi.progress, null);
+  showPrepMessage("", "");
+}
+
+// Read this row's prep when its report opens: the bar if there is one, and a
+// prep still being written is watched. A refusal leaves the bar away, and a
+// click on the button reads it again and says why (togglePrep).
+async function loadPrepFor(job) {
+  if (!prepOffered()) return;
+  prepUi.job = job;
+  await loadPrep(job, prepUi.view);
+}
+
+// GET /api/skills/prep/{num}: the prep as it stands, put in the bar and the
+// form. Every read comes here, so a board changed under the tab (409) is
+// followed one way whoever asked: reloaded, the row found again by what it is
+// (followRefusal, which closes the pane when it is gone), and read once more.
+// A refusal of a row the reload shows unmoved is not a board that changed: the
+// server can't place that row, and the form says so (`unplaced`), with nothing
+// read again until the pane moves on. Any other refusal is said in the form
+// when it is open. Returns the prep, or null.
+async function loadPrep(job, view) {
+  if (prepUi.unplaced) return null;
+  for (let follow = true; ; follow = false) {
+    let resp;
+    let body;
+    try {
+      resp = await kitFetch(prepUrl(job));
+      body = (await resp.json().catch(() => null)) || {};
+    } catch (e) {
+      if (view === prepUi.view && !prepUi.panel.hidden) showPrepMessage(String(e.message || e), "error");
+      return null;
+    }
+    if (view !== prepUi.view) return null;
+    if (resp.ok) {
+      prepUi.state = body;
+      renderPrepBar();
+      renderPrepForm();
+      if (body.building && body.building !== prepUi.watching) watchPrep(job, body.building, view);
+      return body;
+    }
+    if (resp.status === 409 && follow) {
+      const asked = `${job.num}\n${JSON.stringify(rowIdentity(job))}`;
+      let found = null;
+      await followRefusal(resp, body, { current: () => view === prepUi.view,
+                                        adopt: (row) => { found = row; }, say: () => {} });
+      if (!found || view !== prepUi.view) return null;
+      prepUi.job = job = found;
+      if (`${found.num}\n${JSON.stringify(rowIdentity(found))}` === asked) {
+        // The reloaded board has the row at its number, as it was: nothing
+        // moved, and the server still can't place the row by what it is (a
+        // company and title that both read as empty to the board's identity
+        // key, data.row_locator). Reading again would reload the board again
+        // and say it changed; the bar stays away and the form says what is.
+        prepUi.unplaced = true;
+        showPrepMessage("", "");
+        renderPrepForm();
+        return null;
+      }
+      continue;
+    }
+    if (!prepUi.panel.hidden) showPrepMessage(kitRefusal(resp, body), "error");
+    return null;
+  }
+}
+
+// "🎤 Interview prep · prepared 2026-12-09 · View · ⬇ Download", and a line
+// when it was made from another evaluation than the role's current one: an
+// earlier one of this role's, or another opening's with the same title, whose
+// prep shares this one's file.
+function renderPrepBar() {
+  const bar = prepUi.bar;
+  const s = prepUi.state;
+  bar.textContent = "";
+  bar.hidden = !(s && s.exists);
+  if (bar.hidden) return;
+  const line = kitEl("div", "kit-row");
+  line.appendChild(kitEl("strong", "", "🎤 Interview prep"));
+  line.appendChild(kitEl("span", "hint", s.ours
+    ? `prepared ${s.prepared_at}`
+    : `not written here · ${s.prepared_at}`));
+  const view = kitEl("button", "", prepUi.showing ? "← Back to the evaluation" : "View");
+  view.type = "button";
+  view.disabled = !prepUi.showing && !s.html;
+  view.addEventListener("click", () => (prepUi.showing ? showEvaluation() : showPrep()));
+  line.appendChild(view);
+  const file = kitEl("a", "kit-download", "⬇ Download");
+  file.href = prepUrl(prepUi.job, "/file");
+  file.setAttribute("download", "");
+  line.appendChild(file);
+  bar.appendChild(line);
+  if (s.other_opening) {
+    bar.appendChild(kitEl("p", "hint",
+      `Written for another opening with the same title (evaluation #${s.from_report}); this `
+      + `role's is #${s.current_report}. Preparing here replaces it.`));
+  } else if (s.stale) {
+    bar.appendChild(kitEl("p", "hint", Number(s.from_report) < Number(s.current_report)
+      ? `Made from an earlier evaluation of this role (#${s.from_report}); it has been `
+        + `evaluated again since (#${s.current_report}). Prepare again to use the new one.`
+      : `Made from evaluation #${s.from_report}, not this role's current one `
+        + `(#${s.current_report}). Prepare again to write it from that one.`));
+  }
+}
+
+// The prep in the report area, as the server rendered it (inert, as a report
+// is), and the bar's View becomes the way back.
+function showPrep() {
+  if (!prepUi.state || !prepUi.state.html) return;
+  reportBodyShown += 1;
+  els.reportBody.innerHTML = prepUi.state.html;
+  linksOpenAside(els.reportBody);
+  prepUi.showing = true;
+  renderPrepBar();
+}
+
+function showEvaluation() {
+  prepUi.showing = false;
+  renderPrepBar();
+  if (selectedJob) showReportBody(selectedJob);
+}
+
+// The panel's Prepare as the prep stands and the server's readiness: Prepare
+// again over this role's (with a confirm), Prepare over another opening's
+// (with one too), none over a prep the server didn't write, and none while the
+// server says it can't — the reason said instead, with ⚙ Setup's link when the
+// person can close it there.
+function renderPrepForm() {
+  const f = prepFeature();
+  const s = prepUi.state || {};
+  const busy = Boolean(prepUi.starting || prepUi.watching);
+  const unplaced = Boolean(prepUi.unplaced);
+  const notOurs = Boolean(s.exists && !s.ours);
+  const blocked = Boolean(f && f.available === false);
+  const again = Boolean(s.exists && s.ours && !s.other_opening);
+  prepUi.start.textContent = again ? "↻ Prepare again" : "Prepare";
+  prepUi.start.disabled = busy || unplaced || notOurs || blocked;
+  prepUi.notes.disabled = busy;
+  prepUi.hint.textContent = unplaced ? PREP_UNPLACED
+    : notOurs ? (hostedMode() ? PREP_NOT_OURS_HOSTED : PREP_NOT_OURS)
+    : blocked ? (f.message || "") : again ? `${PREP_HINT} ${PREP_NOTES_NOT_KEPT}` : PREP_HINT;
+  const said = unplaced || (blocked && !notOurs);
+  prepUi.hint.className = said ? "hint kit-blocked" : "hint";
+  if (!unplaced && blocked && !notOurs && setupCanFix(f)) prepUi.hint.appendChild(kitSetupLink());
+}
+
+// A paste longer than the box takes is cut by the browser without a word (the
+// box's maxlength is the server's limit), so the form says so when the notes
+// reach it, and stops saying so when they are shorter again.
+function notePrepNotesCap() {
+  const cap = Number(prepUi.notes.maxLength) || 0;
+  const full = cap > 0 && prepUi.notes.value.length >= cap;
+  if (full) {
+    showPrepMessage(`Your notes reached the ${cap.toLocaleString("en-US")}-character limit, so `
+      + "anything past it was left out — keep the part about who you're meeting and the format.",
+                    "warn");
+  } else if (prepUi.capSaid) {
+    showPrepMessage("", "");
+  }
+  prepUi.capSaid = full;
+}
+
+// The button opens the form and puts it away again; a prep being written goes
+// on either way, its progress in the form. Opening reads the prep again when
+// the read as the role opened came to nothing, so the form says why there is
+// no bar (a row the server can't place is not read again: the form already
+// says that), and asks the server's readiness again: a key saved in ⚙ Setup
+// since the page loaded is the usual reason it changed.
+async function togglePrep() {
+  if (!selectedJob) return;
+  if (!prepUi.panel.hidden) {
+    prepUi.panel.hidden = true;
+    return;
+  }
+  const view = prepUi.view;
+  prepUi.job = prepUi.job || selectedJob;
+  prepUi.panel.hidden = false;
+  if (!prepUi.watching) showPrepMessage("", "");
+  renderPrepForm();
+  if (!prepUi.state && !prepUi.watching) await loadPrep(prepUi.job, view);
+  if (view === prepUi.view && await askFeatures()) renderPrepForm();
+}
+
+// Ask the server to write this role's prep, then watch it. A request for a
+// role already being prepared (a second tab) is answered with that prep's id,
+// so it is watched rather than started twice.
+async function startPrep() {
+  const job = prepUi.job || selectedJob;
+  const view = prepUi.view;
+  if (!job || prepUi.starting || prepUi.watching || prepUi.unplaced) return;
+  const again = Boolean(prepUi.state && prepUi.state.exists && prepUi.state.ours);
+  if (again && !confirm(prepUi.state.other_opening ? PREP_OTHER_CONFIRM : PREP_AGAIN_CONFIRM)) return;
+  prepUi.starting = true;
+  renderPrepForm();
+  showPrepMessage("Starting…", "");
+  let resp;
+  let body;
+  try {
+    resp = await kitFetch("/api/skills/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ skill: "interview-prep", num: String(job.num), ...rowIdentity(job),
+                             notes: prepUi.notes.value, force: again }),
+    });
+    body = (await resp.json().catch(() => null)) || {};
+  } catch (e) {
+    if (view !== prepUi.view) return;
+    prepUi.starting = false;
+    renderPrepForm();
+    showPrepMessage(String(e.message || e), "error");
+    return;
+  }
+  if (view !== prepUi.view) return;
+  prepUi.starting = false;
+  if (!resp.ok || !body.task_id) {
+    renderPrepForm();
+    await followRefusal(resp, body, { current: () => view === prepUi.view,
+                                      adopt: (row) => { prepUi.job = row; },
+                                      say: showPrepMessage });
+    // A 409 may mean another tab prepared it, or is preparing it now: read
+    // the prep again, so the form and the bar say what is there.
+    if (resp.status === 409 && view === prepUi.view && prepUi.job) await loadPrep(prepUi.job, view);
+    return;
+  }
+  showPrepMessage("", "");
+  watchPrep(job, body.task_id, view);
+}
+
+// Watch one prep (watchTask) in the panel until it is written — then it is
+// read again and shown — fails, or can't be followed. Lost track of (the
+// server restarted), it is read again too: the prep may have been saved first.
+function watchPrep(job, taskId, view) {
+  prepUi.watching = taskId;
+  prepUi.panel.hidden = false;
+  renderPrepForm();
+  const took = (t) => `Writing for ${t} — interview prep usually takes a minute or two.`;
+  showTaskProgress(prepUi.progress, { steps: [], elapsed: 0 }, took);
+  // What ends the watch is said in the form, opened again if it was put away.
+  const stop = (text, kind) => {
+    prepUi.watching = null;
+    showTaskProgress(prepUi.progress, null);
+    renderPrepForm();
+    showPrepMessage(text, kind);
+    if (text) prepUi.panel.hidden = false;
+  };
+  const keeps = `${SIGNED_OUT} Your interview prep keeps being written, and will be here when you open this role again.`;
+  watchTask(taskId, {
+    watchMs: PREP_WATCH_MS,
+    current: () => view === prepUi.view,
+    progress: (task) => showTaskProgress(prepUi.progress, task, took),
+    done: async () => {
+      stop("", "");
+      const state = await loadPrep(job, view);
+      if (!state || typeof state !== "object" || view !== prepUi.view) return;
+      if (state.exists) {
+        // Written: the notes it was written from go with it, so Prepare again
+        // opens on an empty box, as its hint (PREP_NOTES_NOT_KEPT) says.
+        prepUi.notes.value = "";
+        prepUi.capSaid = false;
+        prepUi.panel.hidden = true;
+        showPrep();
+        return;
+      }
+      showPrepMessage("The interview prep was written, but it can't be read back — reload the page.", "warn");
+    },
+    failed: async (error) => stop(error || "The interview prep couldn't be written.", "error"),
+    stop: async (text, kind, why) => {
+      stop(text, kind);
+      if (why === "lostTrack") await loadPrep(job, view);
+    },
+    said: {
+      signedOut: keeps,
+      unreachable: hostedMode() ? keeps
+        : "Lost contact with the server — check that it's still running, then reload the page.",
+      lostTrack: "Lost track of the interview prep — the server may have restarted. If it was "
+        + "saved first, it is shown above; if not, prepare it again.",
+      deadline: "The interview prep is taking far longer than it should, so the page stopped "
+        + "watching it. Open this role again in a few minutes to see whether it was saved.",
+    },
+  });
+}
+
+prepUi.progress.hidden = true;
+prepUi.msg.hidden = true;
+prepUi.btn.addEventListener("click", togglePrep);
+prepUi.start.addEventListener("click", startPrep);
+prepUi.notes.addEventListener("input", notePrepNotesCap);
+prepUi.cancel.addEventListener("click", () => { prepUi.panel.hidden = true; });
 
 // Boot: populate capabilities + the board, check for a template update and
 // read the local search config. Those two wait for capabilities: a hosted

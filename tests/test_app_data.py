@@ -1459,6 +1459,106 @@ class TestRenderReportHtml:
         assert "<h1>" in html.lower()
 
 
+class TestWidenListNesting:
+    """Python-Markdown nests a list only four spaces in; a model nests the
+    CommonMark way, two or three, which rendered flat. The pre-pass widens a
+    copy for rendering."""
+
+    def _html(self, text):
+        pytest.importorskip("markdown")
+        return data.render_markdown_html(data.widen_list_nesting(text))
+
+    @pytest.mark.parametrize("pad", [2, 3, 4])
+    def test_an_answer_nests_under_its_question(self, pad):
+        sp = " " * pad
+        html = self._html(f"1. Q one\n{sp}- answer one\n2. Q two\n{sp}- answer two\n")
+        assert re.search(r"<li>Q one<ul>\s*<li>answer one</li>\s*</ul>\s*</li>", html)
+        assert html.count("<li>") == 4 and html.count("<ol>") == 1
+
+    def test_deeper_levels_and_four_space_text_are_kept(self):
+        two = "- a\n  - b\n    - c\n- d\n"
+        four = "- a\n    - b\n        - c\n- d\n"
+        assert data.widen_list_nesting(two) == four
+        assert data.widen_list_nesting(four) == four
+        assert re.search(r"<li>b<ul>\s*<li>c</li>", self._html(two))
+
+    def test_a_paragraph_after_a_blank_line_stays_in_its_item(self):
+        html = self._html("1. Q one\n\n   The answer.\n\n2. Q two\n")
+        assert re.search(r"<li>\s*<p>Q one</p>\s*<p>The answer\.</p>\s*</li>", html)
+        assert html.count("<ol>") == 1
+
+    def test_what_is_not_in_a_list_is_left_alone(self):
+        text = ("Intro line\n  indented text\n\n```\n  - not an item\n\tcode\n```\n\n"
+                "| a | b |\n|---|---|\n\n- - -\n\n  - after a rule\n")
+        out = data.widen_list_nesting(text)
+        assert "```\n  - not an item\n\tcode\n```" in out                 # a fence is not read
+        assert "  indented text" in out and "- after a rule" in out
+        assert "\n- - -\n" in out
+
+    def test_a_heading_ends_the_lists(self):
+        assert data.widen_list_nesting("- a\n  - b\n## H\n  - c\n") == \
+            "- a\n    - b\n## H\n- c\n"
+
+    @pytest.mark.parametrize("text", [
+        "Two stories fit:\n1. Migration\n2. Audit\n\n   Both need numbers.\n",
+        "**Phone screen:**\n- Keep the opener short.\n  - Lead with the migration.\n\n"
+        "  Have the **pay target** ready.\n",
+        "| 1 | migration |\n- Gap\n  - sub\n\n  Say so plainly.\n",
+        "> A quote\n- a\n  - b\n\n  After it.\n",
+        "1) Q\n   - a\n\n   More **detail**.\n",            # `1)` is no marker to it
+    ], ids=["sentence", "bold-label", "table-row", "quote", "paren-marker"])
+    def test_an_item_straight_under_text_opens_no_list(self, text):
+        """Python-Markdown needs a blank line between text and a list, and
+        reads an item line straight under a sentence, a label, a table row or a
+        quote as that text's next line. Opening a list there moved the
+        paragraph after the blank line four spaces in, which made it a code
+        block with its markdown showing."""
+        assert data.widen_list_nesting(text) == text
+        assert self._html(text) == data.render_markdown_html(text)
+        assert "<pre>" not in self._html(text)
+
+    def test_a_list_opens_after_a_heading_a_rule_or_a_fence(self):
+        assert data.widen_list_nesting("## H\n- a\n  - b\n") == "## H\n- a\n    - b\n"
+        assert data.widen_list_nesting("x\n\n---\n- a\n  - b\n").endswith("- a\n    - b\n")
+        assert data.widen_list_nesting("```\nc\n```\n- a\n  - b\n").endswith("- a\n    - b\n")
+        # A fence or an indented rule at the margin ends the list above it, as
+        # Python-Markdown splits the block there.
+        assert data.widen_list_nesting("- a\n```\nc\n```\n  - b\n") == "- a\n```\nc\n```\n- b\n"
+        assert data.widen_list_nesting("- a\n  - b\n  ---\n  - c\n") == "- a\n    - b\n  ---\n- c\n"
+
+    @pytest.mark.parametrize("text", [
+        "- a\n  - b\n\n````md\n```\n  - inner code\n```\n  - still code\n````\n",
+        "- a\n\n```text\nx\n```python\n  - code item\n```\n",
+    ], ids=["longer-fence", "info-string-line"])
+    def test_a_fence_closes_only_on_its_own_marker(self, text):
+        """Python-Markdown closes a fence on its exact marker alone on a line;
+        closing on any run of three let a line inside the code block close it
+        here, and the code's own list lines were re-indented."""
+        code = text[text.index("\n\n") + 2:]
+        assert data.widen_list_nesting(text).endswith(code)
+
+    def test_an_indented_code_block_at_the_margin_is_left_as_written(self):
+        text = "Config:\n\n    - name: x\n      value: 1\n    - name: y\n\n    - name: z\n\nAfter.\n"
+        assert data.widen_list_nesting(text) == text
+        assert "<pre><code>- name: x" in self._html(text)
+        assert data.widen_list_nesting("## H\n    - c\n") == "## H\n    - c\n"
+
+    def test_the_copy_grows_by_a_constant_a_line_however_deep_the_list(self):
+        """Each level adds four spaces to everything under it, a fence's
+        contents included, so a deep list over a long fence made a copy
+        quadratic in the file; past _MAX_LIST_DEPTH levels an item is put
+        beside the deepest one."""
+        depth, lines = 400, 20000
+        deep = "".join(" " * i + "- x\n" for i in range(depth))
+        text = deep + "\n" + " " * (depth + 1) + "```\n" + "y\n" * lines + "```\n"
+        out = data.widen_list_nesting(text)
+        extra = 4 * data._MAX_LIST_DEPTH
+        assert len(out) <= len(text) + extra * text.count("\n")
+        assert max(len(ln) - len(ln.lstrip()) for ln in out.split("\n")
+                   if ln.strip() == "y") <= depth + 1 + extra
+        assert out.count("\n- x") == 0 and out.startswith("- x\n    - x\n        - x\n")
+
+
 class TestReportHtmlIsInert:
     """A report is written by a model reading an untrusted posting, and the
     page inserts the rendered HTML with innerHTML: markup or a script URL

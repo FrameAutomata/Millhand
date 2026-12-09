@@ -407,7 +407,7 @@ board's owner do more from the page:
 - The server refuses to start with `UI_REMOTE_OWNER` unless `UI_LAN` is set,
   alongside `UI_TRUST_LOOPBACK_PEER`, or when it isn't a GitHub login.
 
-In this version owner mode unlocks five things. The first is **+ Add job**,
+In this version owner mode unlocks six things. The first is **+ Add job**,
 evaluating a job by its link. The server opens a link only at a public address on port 80 or 443,
 and re-checks every redirect, so a link can't be used to read the household's
 own services. On IPv6 a home network's addresses are public ones, so the server
@@ -500,8 +500,13 @@ keeps going if the page is closed, so reopening the kit picks it up again. Once
 the application is sent, **Mark Applied** is the same status change as dragging
 the card, and Push sends it to the cloud tracker.
 
-A board runs one AI task at a time (an evaluation, a Setup save or an apply kit)
-and refuses a second with a sentence. Each of those tasks logs a line for each
+The sixth is **🎤 Interview prep** in a role's report: interview notes written on
+the board, with its AI key, from the role's evaluation, the person's profile and
+whatever they paste about the interview, with no web research, and a list of
+searches to do themselves (see **Interview prep without an agent**, below).
+
+A board runs one AI task at a time (an evaluation, a Setup save, an apply kit or
+interview prep) and refuses a second with a sentence. Each of those tasks logs a line for each
 AI caller it paid, counting the requests it sent, such as
 `[spend] mode=owner feature=add_job provider=gemini model=… calls=1` — an apply
 kit can log two, one for the résumé and one for the letter, which may use
@@ -546,20 +551,22 @@ After the cloud pipeline has scraped and scored, open a role's report in the sid
 |--------|--------------|----------|
 | **Tailor résumé (Markdown)** | JD-matched résumé as `.md` you can drop into your own format | API **or** CLI |
 | **Tailor résumé (PDF)** | ATS-optimized PDF (rendered with Playwright) | CLI only |
-| **Interview prep** | company/role interview intel with live web research | CLI only |
+| **Interview prep** | interview notes for the role; the CLI's agent also researches the company live | API (no web research) **or** CLI (with web research) |
 | **Apply assistant** | reads the application form in your browser and drafts answers | CLI only |
 
 Each skill runs one of two ways, and you choose per action:
 
-- **API** — a bounded, synchronous provider call (uses the LLM keys you already configured). Zero install, finishes in place, returns a downloadable file. No live web research or back-and-forth — so only the résumé-markdown skill offers it.
+- **API** — a bounded provider call (uses the LLM keys you already configured). Zero install, finishes in place, returns a downloadable file. No live web research or back-and-forth — so only the résumé-markdown skill offers it among these actions, and interview prep has a button of its own (below).
 - **CLI** — hands you a ready-to-run command for your agent (`BATCH_CLI`, default `opencode` — see [Choosing an agent CLI](#choosing-an-agent-cli)). Interactive, can pull the live JD, search the web, and drive a browser. The result panel shows the command with **Copy command** and **▶ Run in terminal**, which opens a new console window with the command pre-loaded (Windows → `cmd`, macOS → `Terminal.app`, Linux → the first emulator on PATH from a known list, or whatever `$TERMINAL` names). The agent always runs in *your* terminal, where its tools and cost are visible — we never run it inside the UI process. Every skill supports this path.
 
 The UI shows whichever paths each skill can use (an agent CLI on your PATH, an API key, or both). Set **`SKILL_PATH_DEFAULT=api|cli`** in `.env` to skip the chooser; leave it `ask` (default) to pick each time — handy if you'd rather spend an agent-CLI membership than API credits, or use the API for batch scoring and the CLI for tailoring.
 
 **Which should I use?**
-- *API* — fast, no install, good for tailoring résumés at volume; pick this if you don't want to install an agent. (Résumé-markdown only.)
-- *CLI* — interactive, with live web research and a real browser. Required for **PDF**, **interview-prep**, and the live **apply** assistant (they need tools the API path can't provide), and best when you want to iterate or pull the freshest JD.
+- *API* — fast, no install, good for tailoring résumés at volume; pick this if you don't want to install an agent. (Résumé-markdown, and interview prep without web research.)
+- *CLI* — interactive, with live web research and a real browser. Required for **PDF**, **interview-prep** with company research, and the live **apply** assistant (they need tools the API path can't provide), and best when you want to iterate or pull the freshest JD.
 - *Both* — API for quick tailoring, CLI for depth and the browser-driven skills. Recommended for an active search.
+
+**Interview prep without an agent.** The **🎤 Interview prep** button beside **📋 Apply kit** writes the role's prep on the server, with your AI key, in a minute or two: a box first asks for anything you know about the interview (the invite, who you're meeting, the format; up to 4,000 characters, optional). Those notes are sent to your AI provider with the request, so leave out meeting links, passcodes and phone numbers; a link found only in them is never copied into the prep, which says it left one out. It works from the role's evaluation report, your profile and the job description an apply kit saved, and looks nothing up: it says so in a banner at the top, asks the AI to tag every likely question `[inferred from JD]`, and ends with **Research to do yourself**, a list of searches (interview reviews, pay, the people, the news) built from the company and role. It is saved where career-ops' own mode saves it, `career-ops/interview-prep/<company>-<role>.md`, so your agent and career-ops see the same file (two openings with the same title at one company therefore share it, and the page says when the prep there was written for the other one), and it is shown in the report pane with a Download link. **Prepare again** replaces it (your notes aren't kept, so paste them again); a prep your agent wrote there, with web research, is shown and never replaced. Locally the launchpad's **Interview prep (agent + web research)** is still the CLI one.
 
 **One-time setup for the browser-driven skills** (Apply assistant + PDF résumé). `setup.sh` does both of these for you now; the steps below are the manual fallback if setup couldn't (no agent CLI on PATH yet, install failure, etc.) — the UI also surfaces them inline when you run the affected skill, and the Setup wizard has a **Register browser bridge** button beside the CLI picker.
 

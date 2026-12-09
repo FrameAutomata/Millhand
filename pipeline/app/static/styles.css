@@ -339,15 +339,16 @@ tbody tr.selected { background: #233047; }
   word-break: break-all;
 }
 
-/* ── Apply kit (app.js): its button in the report header, the line saying why
-   it can't be built, and the panel under the header. */
-#kit-btn {
+/* ── Apply kit (app.js): its button in the report header (interview prep's
+   beside it), the line saying why it can't be built, and the panel under the
+   header. */
+#kit-btn, #prep-btn {
   background: var(--panel); border: 1px solid var(--border); color: var(--text);
   border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer; margin-left: 8px;
   white-space: nowrap; flex-shrink: 0;
 }
-#kit-btn:hover:not(:disabled) { border-color: var(--accent); }
-#kit-btn:disabled { opacity: 0.5; cursor: default; }
+#kit-btn:hover:not(:disabled), #prep-btn:hover:not(:disabled) { border-color: var(--accent); }
+#kit-btn:disabled, #prep-btn:disabled { opacity: 0.5; cursor: default; }
 .kit-unavailable { margin: 8px 16px 0; font-size: 13px; color: var(--warn); }
 .kit-setup-link { color: var(--accent); margin-left: 6px; text-decoration: none; }
 .kit-panel {
@@ -402,6 +403,28 @@ tbody tr.selected { background: #233047; }
 .kit-answer button { flex-shrink: 0; }
 .kit-self-id { color: var(--muted); font-style: italic; }
 
+/* ── Interview prep (app.js): the bar saying a prep exists, and the form that
+   asks for notes and shows a prep being written. Its rows, progress and
+   message reuse the kit's classes. */
+.prep-bar, .prep-panel {
+  margin: 8px 16px 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg); display: flex; flex-direction: column; gap: 6px; font-size: 13px;
+}
+.prep-bar p, .prep-panel p { margin: 0; }
+.prep-bar .hint, .prep-panel .hint { margin: 0; font-size: 12px; }
+.prep-bar a { color: var(--accent); text-decoration: none; }
+.prep-panel textarea {
+  width: 100%; box-sizing: border-box; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font: inherit;
+}
+.prep-bar button, .prep-panel button {
+  background: var(--panel); color: var(--text); border: 1px solid var(--border);
+  padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 13px;
+}
+.prep-bar button:hover:not(:disabled), .prep-panel button:hover:not(:disabled) { border-color: var(--accent); }
+.prep-bar button:disabled, .prep-panel button:disabled { opacity: 0.5; cursor: default; }
+.prep-panel button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+
 #report-body { padding: 8px 20px 40px; }
 #report-body table { width: auto; margin: 12px 0; }
 #report-body th, #report-body td { white-space: normal; max-width: none; border: 1px solid var(--border); }
@@ -412,6 +435,11 @@ tbody tr.selected { background: #233047; }
   padding: 12px;
   overflow: auto;
 }
+/* Links in a report or an interview prep, visited or not: the browser's own
+   blue is close to unreadable on this pane, and a prep's closing "Research to
+   do yourself" list is nothing but links. Left underlined, so colour is not
+   the only thing marking a link in running text. */
+#report-body a, #report-body a:visited { color: var(--accent); }
 #report-body h1 { font-size: 20px; }
 #report-body h2 { font-size: 16px; margin-top: 24px; border-top: 1px solid var(--border); padding-top: 16px; }
 #report-body code { background: var(--bg); padding: 1px 4px; border-radius: 4px; }

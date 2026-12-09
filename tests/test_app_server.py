@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import threading
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -2274,8 +2275,10 @@ class TestLocalOnlyReads:
         monkeypatch.setattr(server.gh, "repo_visibility", lambda: "PRIVATE")
         monkeypatch.setattr(server.gh, "list_variables", lambda: {})
         c = owner.client()
-        # The wizard's: the kit's reads take a row or a kit (TestApplyKit).
-        for url in sorted(server._OWNER_READS - server._KIT_READS):
+        # The wizard's: the kit's and prep's reads take a row or a kit, and the
+        # task poll a task (TestApplyKit, TestInterviewPrep).
+        for url in sorted(server._OWNER_READS - server._KIT_READS - server._PREP_READS
+                          - server._TASK_READS):
             assert c.get(url).status_code == 200, url
 
     @pytest.mark.parametrize("login", [None, "someone-else"], ids=["a-viewer", "another-login"])
@@ -2392,7 +2395,7 @@ class TestCapabilitiesMode:
     cannot use. `hide` is derived from the gate's own predicate, so the page
     cannot offer what the gate refuses: a local page and the admin hide
     nothing, a LAN viewer keeps Push and Refresh, and the owner adds Add-Job,
-    ⚙ Setup, ▶ Run now, the re-check and the apply kit."""
+    ⚙ Setup, ▶ Run now, the re-check, the apply kit and interview prep."""
 
     @staticmethod
     def _mode(c):
@@ -2413,12 +2416,12 @@ class TestCapabilitiesMode:
         assert mode["kind"] == "lan"
         assert set(mode["hide"]) == set(lan.module._CONTROL_ROUTES) - {"push-btn", "refresh-btn"}
 
-    def test_the_owner_also_keeps_add_job_setup_run_recheck_and_the_kit(self, owner):
+    def test_the_owner_also_keeps_add_job_setup_run_recheck_the_kit_and_prep(self, owner):
         mode = self._mode(owner.client())
         assert mode["kind"] == "owner"
         assert set(mode["hide"]) == (set(owner.module._CONTROL_ROUTES)
                                      - {"add-job-btn", "setup-link", "run-btn", "recheck-btn",
-                                        "kit-btn", "push-btn", "refresh-btn"})
+                                        "kit-btn", "prep-btn", "push-btn", "refresh-btn"})
 
     def test_the_owner_is_told_the_settings_they_cannot_set(self, owner):
         """The route refuses them (TestOwnerLocalConfig), so the page hides
@@ -4529,7 +4532,7 @@ class TestWorkSlot:
 
     def test_every_kind_has_a_sentence(self):
         from pipeline.app import server
-        assert set(server._WORK_BUSY) == {"add_job", "setup", "kit"}
+        assert set(server._WORK_BUSY) == {"add_job", "setup", "kit", "prep"}
         assert all(s.endswith("try again when it finishes.") for s in server._WORK_BUSY.values())
 
 
@@ -5271,3 +5274,456 @@ class TestRolePromptFromTheKit:
         assert r.status_code == 409
         assert kitting.client.get(
             "/api/handoff/role-prompt/1?company=Acme&role=Eng").status_code == 200
+
+
+# ── Interview prep ──────────────────────────────────────────────────────────
+
+PREP_ROW = KIT_ROW
+PREP_REPORT_TEXT = ("# Evaluacion: Acme - Eng\n\n**Legitimacy:** High Confidence\n\n"
+                    "## A) Resumen del Rol\nBuilds APIs.\n\n## F) Plan de Entrevistas\nSTAR: billing.\n")
+PREP_ANSWER = ("## Process Overview\n- **Role:** Builds APIs <script>alert(1)</script>.\n\n"
+               "## Likely Questions\n- Why Acme? [inferred from JD]\n")
+
+
+def _prep_query(row=None, tail=""):
+    from urllib.parse import urlencode
+    row = dict(PREP_ROW if row is None else row)
+    return f"/api/skills/prep/{row.pop('num')}{tail}?{urlencode(row)}"
+
+
+@pytest.fixture
+def prepping(kitting, monkeypatch):
+    """The kit's copy (its tracker, CV, profile, PROFILE.md and key), with the
+    reports its rows link written, and the provider's client stood in: the real
+    caller builder runs, so the spend line counts what was sent. `h.answer` is
+    what the model answers (or raises), `h.sent` each user message, `h.gate`
+    holds a call until opened; `h.start` posts a prep and `h.run` waits for it
+    as the page does."""
+    from types import SimpleNamespace
+    from pipeline import batch_evaluate
+    co = kitting.co
+    for name in ("001-acme.md", "002-acme.md"):
+        (co / "reports" / name).write_text(PREP_REPORT_TEXT, encoding="utf-8")
+    h = SimpleNamespace(server=kitting.server, co=co, client=kitting.client, kitting=kitting,
+                        answer=PREP_ANSWER, sent=[], gate=None)
+
+    def single(provider, model, **_):
+        def call(system, user):
+            h.sent.append(user)
+            if h.gate is not None:
+                assert h.gate.wait(10), "the test never opened the gate"
+            if isinstance(h.answer, BaseException):
+                raise h.answer
+            return h.answer
+        return call
+    monkeypatch.setattr(batch_evaluate, "_build_single_caller", single)
+
+    def start(c=None, **body):
+        return (c or kitting.client).post("/api/skills/start",
+                                          json={"skill": "interview-prep", **PREP_ROW, **body})
+
+    def run(c=None, **body):
+        r = start(c, **body)
+        assert r.status_code == 200, r.text
+        return kitting.wait(c, r.json()["task_id"])
+
+    def prep_here():
+        """Row 1's prep on disk without a request (LAN mode refuses an
+        unsigned local client)."""
+        from pipeline.app import skills
+        skills.interview_prep_markdown(co, company="Acme", role="Eng", report_num="001",
+                                       report_file=co / "reports" / "001-acme.md",
+                                       caller=lambda system, user: PREP_ANSWER)
+
+    h.start, h.run, h.wait, h.prep_here = start, run, kitting.wait, prep_here
+    h.path = co / "interview-prep" / "acme-eng.md"
+    return h
+
+
+class TestInterviewPrep:
+    """One role's interview prep, written on the server: a POST that starts it
+    and answers its task id, the shared task poll, and the prep's two reads by
+    row. Everything the person reads is the owner's and the machine's only."""
+
+    def test_a_prep_runs_and_reads_back(self, prepping, capsys):
+        from pipeline.app import skills
+        task = prepping.run(notes="Zoom with Dana, 30 minutes")
+        assert task["status"] == "done" and task["kind"] == "prep"
+        assert task["steps"] == [skills.PREP_STEP_READ, skills.PREP_STEP_WRITE,
+                                 skills.PREP_STEP_SAVE]
+        assert task["result"] == {"report_num": "001"}
+        assert "Zoom with Dana, 30 minutes" in prepping.sent[0]
+        r = prepping.client.get(_prep_query())
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        view = r.json()
+        assert view["exists"] and view["ours"] and not view["stale"]
+        assert view["from_report"] == view["current_report"] == "001"
+        assert view["prepared_at"] == __import__("datetime").date.today().isoformat()
+        assert view["building"] is None
+        assert "Process Overview" in view["html"] and "Prepared without live web research" in view["html"]
+        lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("[spend]")]
+        assert lines == [f"[spend] mode=local feature=prep provider=gemini "
+                         f"model={prepping.server.PROVIDER_DEFAULTS['gemini']} calls=1"]
+
+    def test_model_markup_is_rendered_as_text(self, prepping):
+        prepping.run()
+        html = prepping.client.get(_prep_query()).json()["html"]
+        assert "<script>" not in html and "&lt;script&gt;" in html
+
+    def test_the_poll_says_nothing_personal(self, prepping):
+        task = prepping.run(notes="Pat Doe meets Dana")
+        assert set(task) == {"kind", "status", "steps", "elapsed", "result"}
+        assert "Pat Doe" not in json.dumps(task) and "Dana" not in json.dumps(task)
+
+    def test_no_prep_yet(self, prepping):
+        view = prepping.client.get(_prep_query()).json()
+        assert view["exists"] is False and view["html"] == "" and view["building"] is None
+        r = prepping.client.get(_prep_query(tail="/file"))
+        assert r.status_code == 404 and r.json()["detail"] == prepping.server._PREP_NONE
+
+    def test_the_file_downloads_as_markdown(self, prepping):
+        prepping.run()
+        r = prepping.client.get(_prep_query(tail="/file"))
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "text/markdown; charset=utf-8"
+        assert r.headers["cache-control"] == "no-store"
+        assert 'attachment; filename="acme-eng.md"' in r.headers["content-disposition"]
+        assert r.text == prepping.path.read_text(encoding="utf-8")
+
+    def test_a_tab_open_across_a_refresh_is_told_to_reload(self, prepping):
+        r = prepping.start(company="Initech")
+        assert r.status_code == 409 and "has been reloaded" in r.json()["detail"]
+        for tail in ("", "/file"):
+            r = prepping.client.get(_prep_query({**PREP_ROW, "role": "Director"}, tail))
+            assert r.status_code == 409 and "open the interview prep again" in r.json()["detail"]
+        assert prepping.sent == []
+
+    def test_an_unknown_skill_is_a_404(self, prepping):
+        r = prepping.client.post("/api/skills/start", json={"skill": "apply", **PREP_ROW})
+        assert r.status_code == 404 and prepping.sent == []
+
+    def test_notes_over_the_cap_are_refused(self, prepping):
+        from pipeline.app import skills
+        r = prepping.start(notes="n" * (skills.PREP_NOTES_MAX + 1))
+        assert r.status_code == 400 and r.json()["detail"] == prepping.server._PREP_NOTES_TOO_LONG
+        assert prepping.run(notes="n" * skills.PREP_NOTES_MAX)["status"] == "done"
+
+    def test_a_role_without_its_report_here(self, prepping, monkeypatch):
+        row = {"num": "3", "company": "Globex", "role": "Dev", "url": ""}
+        r = prepping.client.post("/api/skills/start", json={"skill": "interview-prep", **row})
+        assert r.status_code == 409 and r.json()["detail"] == prepping.server._PREP_NO_REPORT
+        monkeypatch.setattr(state_sync, "cloud_links_report", lambda num: num == "003")
+        r = prepping.client.post("/api/skills/start", json={"skill": "interview-prep", **row})
+        assert r.status_code == 409 and r.json()["detail"] == state_sync.REPORT_NOT_HERE_YET
+        assert prepping.sent == []
+
+    def test_readiness_is_features_answer(self, prepping, monkeypatch):
+        from pipeline.app import features
+        monkeypatch.delenv("GEMINI_API_KEY")
+        r = prepping.start()
+        assert r.status_code == 503
+        assert r.json()["detail"] == features.first_blocker(
+            features.interview_prep_gaps(prepping.co, hosted=False)).message
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        (prepping.co / "cv.md").unlink()
+        (prepping.co / "config" / "profile.yml").unlink()
+        assert prepping.start().status_code == 409
+        assert prepping.sent == []
+
+    def test_a_prep_there_is_replaced_only_when_asked(self, prepping):
+        from pipeline.app import skills
+        prepping.run()
+        r = prepping.start()
+        assert r.status_code == 409 and r.json()["detail"] == skills.PREP_EXISTS
+        prepping.answer = "## Process Overview\nthe second one\n"
+        assert prepping.run(force=True)["status"] == "done"
+        assert "the second one" in prepping.path.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _agents(prepping):
+        prepping.path.parent.mkdir(parents=True)
+        prepping.path.write_text("# Interview Intel: Acme — Eng\n\n**Sources:** 14 Glassdoor "
+                                 "reviews\n\n## Process Overview\nresearched\n", encoding="utf-8")
+
+    def test_an_agents_prep_is_shown_and_never_replaced(self, prepping):
+        self._agents(prepping)
+        for force in (False, True):
+            r = prepping.start(force=force)
+            assert r.status_code == 409 and "isn't replaced" in r.json()["detail"]
+            assert "career-ops/interview-prep/acme-eng.md" in r.json()["detail"]
+        view = prepping.client.get(_prep_query()).json()
+        assert view["exists"] and not view["ours"] and "researched" in view["html"]
+        assert view["from_report"] == "" and view["stale"] is False
+        assert prepping.sent == []
+
+    def test_an_owner_is_told_who_can_move_it(self, prepping, owner):
+        self._agents(prepping)
+        r = prepping.start(owner.client(), force=True)
+        assert r.status_code == 409 and "career-ops" not in r.json()["detail"]
+        assert r.json()["detail"].endswith("Ask whoever runs this server.")
+
+    def test_a_prep_from_an_earlier_evaluation_is_stale(self, prepping):
+        prepping.run()
+        apps = prepping.co / "data" / "applications.md"
+        apps.write_text(apps.read_text(encoding="utf-8").replace(
+            "[001](reports/001-acme.md)", "[004](reports/004-acme.md)"), encoding="utf-8")
+        view = prepping.client.get(_prep_query()).json()
+        assert view["stale"] is True and view["from_report"] == "001"
+        assert view["current_report"] == "004" and view["other_opening"] is False
+
+    @staticmethod
+    def _two_openings(prepping):
+        """Row 4: a second opening at Acme titled Eng (another req), so its prep
+        has row 1's file name."""
+        apps = prepping.co / "data" / "applications.md"
+        apps.write_text(KIT_TRACKER + (
+            "| 4 | 2026-12-02 | Acme | Eng | 3.9/5 | Evaluated | ❌ | [005](reports/005-acme.md) "
+            "| https://www.linkedin.com/jobs/view/105 — req 8812 |\n"), encoding="utf-8")
+        (prepping.co / "reports" / "005-acme.md").write_text(PREP_REPORT_TEXT, encoding="utf-8")
+        return {"num": "4", "company": "Acme", "role": "Eng",
+                "url": "https://www.linkedin.com/jobs/view/105"}
+
+    def test_another_openings_prep_is_said_to_be_its(self, prepping):
+        """Two openings with one title share a file (career-ops' naming). The
+        other one's prep is not this role "evaluated again since", and its
+        Prepare is not "Prepare again"."""
+        row4 = self._two_openings(prepping)
+        assert prepping.run()["status"] == "done"
+        view = prepping.client.get(_prep_query(row4)).json()
+        assert view["exists"] and view["ours"] and view["other_opening"] is True
+        assert view["stale"] is False
+        assert view["from_report"] == "001" and view["current_report"] == "005"
+        r = prepping.start(**row4)
+        assert r.status_code == 409
+        assert r.json()["detail"] == prepping.server._PREP_OTHER_OPENING.format(num="001")
+        assert prepping.run(**row4, force=True)["status"] == "done"
+        assert prepping.client.get(_prep_query()).json()["other_opening"] is True
+        assert prepping.client.get(_prep_query(row4)).json()["other_opening"] is False
+
+    def test_a_second_opening_is_not_handed_the_first_ones_task(self, prepping):
+        """Asked while the other opening's prep is being written, a request is
+        refused by the work slot — not answered with that prep's task, which
+        dropped its notes and showed the other posting's prep as its own."""
+        row4 = self._two_openings(prepping)
+        prepping.gate = threading.Event()
+        first = prepping.start(notes="Interview A")
+        try:
+            r = prepping.start(**row4, notes="Interview B on Teams")
+            assert r.status_code == 409
+            assert r.json()["detail"] == prepping.server._WORK_BUSY["prep"]
+            assert prepping.client.get(_prep_query(row4)).json()["building"] is None
+            assert prepping.client.get(_prep_query()).json()["building"] == first.json()["task_id"]
+        finally:
+            prepping.gate.set()
+        assert prepping.wait(None, first.json()["task_id"])["status"] == "done"
+        assert all("Interview B" not in sent for sent in prepping.sent)
+
+    def test_a_re_evaluation_keeps_a_non_latin_roles_prep(self, prepping):
+        """A title career-ops has no slug for is named by its posting, so the
+        prep is still found, and said to be from the earlier evaluation, once
+        the role has a new report number."""
+        apps = prepping.co / "data" / "applications.md"
+        row = ("| 5 | 2026-12-02 | Sony | ソフトウェアエンジニア | 4.1/5 | Evaluated | ❌ | "
+               "[006](reports/006-sony.md) | https://www.linkedin.com/jobs/view/106 — ok |\n")
+        apps.write_text(KIT_TRACKER + row, encoding="utf-8")
+        for num in ("006", "007"):
+            (prepping.co / "reports" / f"{num}-sony.md").write_text(PREP_REPORT_TEXT,
+                                                                    encoding="utf-8")
+        target = {"num": "5", "company": "Sony", "role": "ソフトウェアエンジニア",
+                  "url": "https://www.linkedin.com/jobs/view/106"}
+        assert prepping.run(**target)["status"] == "done"
+        assert [p.name for p in (prepping.co / "interview-prep").iterdir()][0].startswith(
+            "posting-")
+        apps.write_text(KIT_TRACKER + row.replace("[006](reports/006-sony.md)",
+                                                  "[007](reports/007-sony.md)"),
+                        encoding="utf-8")
+        view = prepping.client.get(_prep_query(target)).json()
+        assert view["exists"] and view["stale"] is True and view["from_report"] == "006"
+        assert view["current_report"] == "007"
+
+    def test_a_fully_non_latin_row_opens_but_its_prep_is_refused(self, prepping):
+        """A row whose company and role both have no Latin letter or digit
+        reads as the empty identity, which row_locator places nowhere, so its
+        prep's read and start answer 409 while its report opens. The page
+        tells that refusal apart from a board that changed (loadPrep's
+        `unplaced`). Pinned, so the change that gives such names an identity
+        of their own flips it on purpose."""
+        apps = prepping.co / "data" / "applications.md"
+        url = "https://www.linkedin.com/jobs/view/105"
+        apps.write_text(KIT_TRACKER + (
+            "| 5 | 2026-12-02 | 株式会社テスト | データアナリスト | 4.1/5 | Evaluated | ❌ | "
+            f"[005](reports/005-test.md) | {url} — ok |\n"), encoding="utf-8")
+        (prepping.co / "reports" / "005-test.md").write_text(PREP_REPORT_TEXT, encoding="utf-8")
+        target = {"num": "5", "company": "株式会社テスト", "role": "データアナリスト", "url": url}
+        assert prepping.client.get("/api/reports/005").status_code == 200
+        r = prepping.client.get(_prep_query(target))
+        assert r.status_code == 409 and r.json()["detail"].startswith("The board changed")
+        assert prepping.start(**target).status_code == 409
+        assert prepping.sent == [] and not (prepping.co / "interview-prep").exists()
+
+    def test_answers_nested_two_or_three_spaces_render_under_their_question(self, prepping):
+        """Models nest the CommonMark way; Python-Markdown nests only at four
+        spaces, and rendered as written every answer read as another
+        question. The view widens the nesting; the file keeps the model's."""
+        prepping.answer = (
+            "## Likely Questions\n\n"
+            '1. "Walk me through your current role." [inferred from JD]\n'
+            "   - Lead with the no-show model.\n"
+            "2. Why Acme? [inferred from JD]\n"
+            "  - Tie it to the billing migration.\n")
+        prepping.run()
+        html = prepping.client.get(_prep_query()).json()["html"]
+        ol = html[html.index("<ol>"):html.index("</ol>") + 5]
+        assert ol.count("<li>") == 4 and ol.count("<ul>") == 2
+        assert re.search(r"<li>\"Walk me through your current role\.\" \[inferred from JD\]"
+                         r"<ul>\s*<li>Lead with the no-show model\.</li>\s*</ul>\s*</li>", ol)
+        assert re.search(r"<li>Why Acme\? \[inferred from JD\]<ul>\s*"
+                         r"<li>Tie it to the billing migration\.</li>", ol)
+        text = prepping.path.read_text(encoding="utf-8")
+        assert "\n   - Lead with the no-show model." in text
+        assert "\n  - Tie it to the billing migration." in text
+
+    def test_the_same_role_preparing_is_that_task(self, prepping):
+        prepping.gate = threading.Event()
+        first = prepping.start()
+        try:
+            second = prepping.start(force=True)
+            assert second.status_code == 200
+            assert second.json()["task_id"] == first.json()["task_id"]
+            assert prepping.client.get(_prep_query()).json()["building"] == first.json()["task_id"]
+            other = prepping.start(**{"num": "2", "role": "Data Eng",
+                                      "url": "https://www.linkedin.com/jobs/view/102"})
+            assert other.status_code == 409
+            assert other.json()["detail"] == prepping.server._WORK_BUSY["prep"]
+        finally:
+            prepping.gate.set()
+        assert prepping.wait(None, first.json()["task_id"])["status"] == "done"
+        assert prepping.server._work_running is None
+
+    def test_a_kit_and_a_prep_refuse_each_other(self, prepping):
+        server, kitting = prepping.server, prepping.kitting
+        prepping.gate = threading.Event()
+        started = prepping.start()
+        try:
+            r = kitting.start()
+            assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["prep"]
+        finally:
+            prepping.gate.set()
+        prepping.wait(None, started.json()["task_id"])
+        kitting.gate = kitting.Event()
+        built = kitting.start()
+        try:
+            r = prepping.start(force=True)
+            assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["kit"]
+        finally:
+            kitting.gate.set()
+        kitting.wait(None, built.json()["task_id"])
+
+    @pytest.mark.parametrize("holder", ["add_job", "setup"])
+    def test_an_add_job_or_a_save_holds_it_off(self, prepping, monkeypatch, holder):
+        server = prepping.server
+        monkeypatch.setattr(server, "_work_running", (holder, "running"))
+        r = prepping.start()
+        assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY[holder]
+        assert prepping.sent == []
+
+    def test_a_prep_holds_off_an_add_job_and_a_save(self, adding, saving, monkeypatch):
+        """The kit above holds the slot for real; an Add-Job and a Save ask the
+        same slot (_refuse_while_working), held here by a prep."""
+        server = adding.server
+        monkeypatch.setattr(server, "_work_running", ("prep", "writing"))
+        r = adding.start()
+        assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["prep"]
+        assert adding.calls == []
+        r = saving.post()
+        assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["prep"]
+        assert saving.nothing_written()
+
+    def test_a_failed_call_says_so_and_frees_the_slot(self, prepping):
+        prepping.answer = RuntimeError("401 invalid api key for gemini")
+        task = prepping.run()
+        assert task["status"] == "error" and "invalid api key" in task["error"]
+        assert prepping.server._work_running is None and not prepping.path.exists()
+
+    def test_a_crash_is_said_locally_and_frees_the_slot(self, prepping, monkeypatch):
+        def boom(*a, **k):
+            raise KeyError("unexpected")
+        monkeypatch.setattr(prepping.server.skills, "interview_prep_markdown", boom)
+        task = prepping.run()
+        assert task["status"] == "error" and "KeyError" in task["error"]
+        assert prepping.server._work_running is None
+
+    def test_the_owner_prepares_and_reads_theirs(self, prepping, owner, capsys):
+        c = owner.client()
+        assert prepping.run(c)["status"] == "done"
+        assert c.get(_prep_query()).json()["ours"] is True
+        assert c.get(_prep_query(tail="/file")).status_code == 200
+        assert "[spend] mode=owner feature=prep" in capsys.readouterr().out
+
+    def test_an_owners_failure_is_a_sentence(self, prepping, owner, capsys):
+        prepping.answer = RuntimeError("401 invalid api key: /var/lib/millhand/secret path")
+        task = prepping.run(owner.client())
+        assert task["error"] == prepping.server._OWNER_PREP_FAILED
+        assert "secret path" in capsys.readouterr().out
+
+    def test_an_owners_crash_is_a_sentence(self, prepping, owner, monkeypatch, capsys):
+        def boom(*a, **k):
+            raise KeyError("/var/lib/millhand/secret")
+        monkeypatch.setattr(prepping.server.skills, "interview_prep_markdown", boom)
+        task = prepping.run(owner.client())
+        assert task["error"] == prepping.server._OWNER_PREP_CRASHED
+        assert "secret" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("login", [None, "someone-else"], ids=["a-viewer", "another-login"])
+    def test_anyone_else_on_an_owner_board_is_refused_everything(self, prepping, owner, login):
+        prepping.prep_here()
+        assert owner.client().get(_prep_query()).status_code == 200  # the control
+        c = owner.client(login=login)
+        sentence = ("Only this board's owner can do that, and this sign-in isn't theirs. If "
+                    "it should be, ask whoever runs this server.")
+        r = prepping.start(c)
+        assert r.status_code == 403 and r.json()["detail"] == sentence
+        for url in (_prep_query(), _prep_query(tail="/file"), "/api/tasks/anything"):
+            r = c.get(url)
+            assert r.status_code == 403 and r.json()["detail"] == sentence, url
+            assert "Process Overview" not in r.text
+
+    def test_a_lan_viewer_is_refused_everything(self, prepping, lan):
+        prepping.prep_here()
+        c = lan.peer(LAN_PEER)
+        assert prepping.start(c).status_code == 403
+        for url in (_prep_query(), _prep_query(tail="/file"), "/api/tasks/anything"):
+            r = c.get(url)
+            assert r.status_code == 403 and "loopback-only" in r.json()["detail"], url
+
+    def test_the_launchpads_prep_stays_the_machines(self, prepping, owner, monkeypatch):
+        """The board's prep is the owner's; the launchpad's — a CLI agent's
+        command, or a terminal opened on this server — is not, whatever the
+        skill: the gate refuses both routes before any of their code runs."""
+        server = prepping.server
+        ran = []
+        monkeypatch.setattr(server.skills, "skill_command", lambda *a, **k: ran.append("cmd"))
+        monkeypatch.setattr(server.skills, "launch_in_terminal",
+                            lambda *a, **k: ran.append("launch"))
+        monkeypatch.setattr(server, "scrub_profile_yml_files", lambda co: ran.append("scrub"))
+        c = owner.client()
+        for path, body in (("/api/skills/run", {"skill": "interview-prep", "num": "1",
+                                                 "path": "cli"}),
+                           ("/api/skills/run", {"skill": "interview-prep", "num": "1",
+                                                 "path": "api"}),
+                           ("/api/skills/launch", {"skill": "interview-prep", "num": "1"})):
+            r = c.post(path, json=body)
+            assert r.status_code == 403, path
+            assert r.json()["detail"] == "That isn't available on the hosted board."
+        assert ran == []
+        assert ("POST", "/api/skills/run") not in server._OWNER_MUTABLE
+        assert ("POST", "/api/skills/launch") not in server._OWNER_MUTABLE
+        assert _past_the_gate(c, "/api/skills/start").status_code != 403
+
+    def test_the_prep_reads_are_the_owners_and_the_machines(self, client):
+        from pipeline.app import server
+        reads = {"/api/skills/prep/{num}", "/api/skills/prep/{num}/file", "/api/tasks/{task_id}"}
+        assert reads <= server._LOCAL_ONLY_READS and reads <= server._OWNER_READS
+        assert ("POST", "/api/skills/start") in server._OWNER_MUTABLE
+        assert server._CONTROL_ROUTES["prep-btn"] == ("POST", "/api/skills/start")
+        assert server.skills.SKILLS["interview-prep"]["api"] is False

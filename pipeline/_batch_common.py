@@ -4279,32 +4279,58 @@ def _target_roles_block(target_roles) -> str:
             + "If the candidate profile above names different target roles, it is newer: use those.\n")
 
 
-def build_system_prompt(cv: str, profile_yml: str, profile_md: str = "", article_digest: str = "", *,
-                        profile_master: str = "", target_roles: list[dict] | None = None) -> str:
+def candidate_profile_section(cv: str, profile_yml: str, profile_md: str = "",
+                              article_digest: str = "", *, profile_master: str = "") -> str:
+    """The CANDIDATE PROFILE block of the evaluation prompt (build_system_prompt),
+    redacted on the way in: the living PROFILE.md when there is one, else the
+    four seed files. Its own function so another prompt about the same
+    candidate (interview prep, pipeline/app/skills.py) sends exactly the block
+    the evaluator does, through the same redaction."""
     # PROFILE.md (Commit 4), when present, is the candidate's living master and
     # supersedes the 4 seed fragments: it already folds in the CV, profile,
     # positioning, and proof points, and the browser agent grows it as it learns.
     # Only the candidate-profile *content* swaps; the evaluation framework below is
     # unchanged. A blank/whitespace master → the original seed-fragment assembly.
     if (profile_master or "").strip():
-        candidate_profile = (
+        return (
             "### Candidate Profile (PROFILE.md — the living master)\n"
             "_Folds in the CV/experience, structured profile, positioning, and "
             'proof points. Where the framework below says "CV" or "_profile.md", '
             "read this profile._\n\n"
             f"{redact_profile_master(profile_master)}\n"
         )
-    else:
-        extra = ""
-        if profile_md:
-            extra += f"\n### User Customizations (_profile.md)\n{_drop_location_scores(profile_md)}\n"
-        if article_digest:
-            extra += f"\n### Proof Points (article-digest.md)\n{article_digest}\n"
-        candidate_profile = (
-            f"### CV (read-only)\n{cv}\n\n"
-            f"### Profile (profile.yml)\n"
-            f"{profile_yml_text_for_prompt(profile_yml)}\n{extra}"
-        )
+    extra = ""
+    if profile_md:
+        extra += f"\n### User Customizations (_profile.md)\n{_drop_location_scores(profile_md)}\n"
+    if article_digest:
+        extra += f"\n### Proof Points (article-digest.md)\n{article_digest}\n"
+    return (
+        f"### CV (read-only)\n{cv}\n\n"
+        f"### Profile (profile.yml)\n"
+        f"{profile_yml_text_for_prompt(profile_yml)}\n{extra}"
+    )
+
+
+def candidate_profile_for_prompt(career_ops) -> str:
+    """The candidate block eval_system_prompt sends, read from a career-ops
+    install for a prompt other than the evaluation's: the same files, the same
+    PROFILE.md resolution (handoff.resolve_profile_md, lazily, as there), and
+    only the redacted reads (profile_yml_for_prompt, redact_profile_master)."""
+    from pipeline.handoff import resolve_profile_md
+    career_ops = Path(career_ops)
+    return candidate_profile_section(
+        read_text(career_ops / "cv.md"),
+        profile_yml_for_prompt(career_ops),
+        read_text(career_ops / "modes" / "_profile.md"),
+        read_text(career_ops / "article-digest.md"),
+        profile_master=redact_profile_master(resolve_profile_md(career_ops)),
+    )
+
+
+def build_system_prompt(cv: str, profile_yml: str, profile_md: str = "", article_digest: str = "", *,
+                        profile_master: str = "", target_roles: list[dict] | None = None) -> str:
+    candidate_profile = candidate_profile_section(cv, profile_yml, profile_md, article_digest,
+                                                  profile_master=profile_master)
 
     return f"""You are a job evaluation expert running in headless batch mode. \
 Evaluate job postings for the candidate described below. \
