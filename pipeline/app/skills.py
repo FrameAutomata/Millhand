@@ -1233,5 +1233,8 @@ def interview_prep_markdown(local: Path, *, company: str, role: str, report_num:
                          sources=", ".join(sources[:-1]) + " and " + sources[-1])
     if refusal := prep_refusal(path, force=True, hosted=hosted):
         raise SkillError(refusal)
-    atomic_write_text(path, f"{header}\n\n{body}\n\n{research_section(company, role)}\n")
+    # "\n" on every machine, as career-ops writes its own prep files: the
+    # download is the same file whichever system the board runs on.
+    atomic_write_text(path, f"{header}\n\n{body}\n\n{research_section(company, role)}\n",
+                      newline="")
     return path
