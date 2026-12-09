@@ -19,6 +19,7 @@ disabled (or `screen:` is absent) the stage is a no-op.
 """
 
 import html
+import importlib.util
 import re
 import sys
 import threading
@@ -405,8 +406,36 @@ def is_liveness_verifiable(url: str | None) -> bool:
     uses). Glassdoor still serves a JS / anti-bot interstitial to a plain HTTP
     fetch — no JD, no apply control, no closed-marker — so liveness can't be
     determined and the re-check skips it rather than burning a fetch on a page
-    it can't classify."""
+    it can't classify. An Indeed URL is verifiable, but this process can check
+    it only when `indeed_liveness_available()`; the re-check counts the rest
+    rather than fetching them.
+
+    The re-check fetches every URL this admits at a host the code builds —
+    www.linkedin.com's guest endpoint or apis.indeed.com — never the URL's own,
+    which is why a hosted board runs it without net_guard
+    (tests/test_screen.py holds that, for the URL shapes in its corpus: a
+    posting link of every board handoff tags, so a new site's URLs are there
+    to be admitted — one outside it adds its own). A site added here that
+    fetches the posting's own URL would make the re-check fetch a host a
+    person chose, and must then pass `public_only` on a hosted board, as
+    Add-Job does."""
     return linkedin_guest_jd_url(url) is not None or indeed_job_key(url) is not None
+
+
+def indeed_liveness_available() -> bool:
+    """Whether this process can check an Indeed posting: fetch_indeed_expiry
+    takes the jobData API's headers from jobspy, which a hosted board never
+    installs (it never scrapes), and posts with requests. Answered by
+    find_spec on the top-level names, so nothing is imported to ask — jobspy
+    pulls in pandas. The one answer the re-check (what it skips) and
+    features (what the page says) both read."""
+    for name in ("jobspy", "requests"):
+        try:
+            if importlib.util.find_spec(name) is None:
+                return False
+        except (ImportError, ValueError):
+            return False
+    return True
 
 
 def _strip_script_style(s: str) -> str:
@@ -1056,7 +1085,9 @@ def classify_liveness_each(items, url_of, *, timeout: int = 8, max_workers: int 
     site themselves; the routing lives here, beside is_liveness_verifiable, and
     the two must agree — a new verifiable site means extending BOTH the gate
     and this dispatch. `max_workers` paces only the page-fetch pool; the Indeed
-    batches are already few (~items/25 requests)."""
+    batches are already few (~items/25 requests). An Indeed item needs
+    `indeed_liveness_available()`: without it classify_indeed_each raises
+    ImportError, so a caller leaves those items out (recheck._select does)."""
     # One materializing pass: url_of/indeed_job_key run once per item, and a
     # one-shot iterable (generator) is safe — a second scan of `items` would
     # find it exhausted and silently drop whichever partition is built second.

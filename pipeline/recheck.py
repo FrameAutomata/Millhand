@@ -13,8 +13,10 @@ queue; those land in the `unconfirmed` count so an outage (everything
 uncertain) is visible rather than silently reported as "all still open".
 Site routing is `screen.classify_liveness_each`: LinkedIn roles ride the
 parallel page fetch (guest-endpoint mapping), Indeed roles the batched jobData
-API (the posting page is Cloudflare-walled but the scraper's API isn't); the
-Discards are one batched dual-write.
+API (the posting page is Cloudflare-walled but the scraper's API isn't) where
+jobspy is installed — a hosted board has none, and counts its Indeed roles as
+`indeed_unchecked` for the daily cloud run to check. The Discards are one
+batched dual-write, made under the merge lock after reading the tracker again.
 
 A Discard made here is PROVISIONAL, and says so with a `Closed <date>
 (liveness re-check: …)` mark in the row's Notes: the posting died, the opening
@@ -32,9 +34,15 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 from pipeline import screen
-from pipeline._batch_common import atomic_write_text, env_float, liveness_closed_mark
+from pipeline._batch_common import (
+    _merge_lock,
+    atomic_write_text,
+    env_float,
+    liveness_closed_mark,
+)
 from pipeline.app import data
 
 # Per-run defaults (env-overridable). A once-daily run re-checking the entire
@@ -61,15 +69,38 @@ class RecheckJob:
     url: str
 
 
-def _select(applications_md: Path) -> tuple[list[RecheckJob], int, int]:
-    """(jobs, skipped, unverifiable): the Evaluated roles we can actually
-    liveness-check, plus counts of Evaluated rows with no URL (`skipped`) and
-    with a URL on a site we have no liveness path for (`unverifiable` — e.g.
-    Glassdoor's anti-bot wall, which a plain fetch can't classify and which has
-    no API fallback). The unverifiable ones are never fetched."""
+class _Selection(NamedTuple):
+    jobs: list[RecheckJob]
+    skipped: int
+    unverifiable: int
+    indeed_unchecked: int
+
+
+def _board_rows(applications_md: Path, overlay) -> list[dict]:
+    """The tracker's rows as the board shows them: `overlay(rows)`, when given,
+    puts on each the status a person set and has not seen land in the tracker
+    yet (the UI passes its pending and pushed overrides). The tracker cell
+    alone is the last-synced mirror, and Discarding by it replaced a pending
+    Applied with Discarded, which Push then sent to the cloud."""
+    rows = data.parse_applications(applications_md)
+    if overlay is not None:
+        overlay(rows)
+    return rows
+
+
+def _select(applications_md: Path, overlay=None) -> _Selection:
+    """The Evaluated roles we can actually liveness-check, plus counts of
+    Evaluated rows with no URL (`skipped`), with a URL on a site we have no
+    liveness path for (`unverifiable` — e.g. Glassdoor's anti-bot wall, which a
+    plain fetch can't classify and which has no API fallback), and with an
+    Indeed URL this process cannot check (`indeed_unchecked`: no jobspy, as on
+    a hosted board, where the daily run in the cloud checks them). None of the
+    counted ones is fetched — an Indeed batch here would raise ImportError and
+    take the LinkedIn verdicts already fetched down with it."""
     jobs: list[RecheckJob] = []
-    skipped = unverifiable = 0
-    for row in data.parse_applications(applications_md):
+    skipped = unverifiable = indeed_unchecked = 0
+    indeed_ok = screen.indeed_liveness_available()
+    for row in _board_rows(applications_md, overlay):
         if row.get("status_canonical") != "Evaluated":
             continue
         url = data.extract_url(row.get("notes", ""))
@@ -79,20 +110,24 @@ def _select(applications_md: Path) -> tuple[list[RecheckJob], int, int]:
         if not screen.is_liveness_verifiable(url):
             unverifiable += 1
             continue
+        # classify_liveness_each's own routing: a jk-bearing URL goes to Indeed.
+        if not indeed_ok and screen.indeed_job_key(url):
+            indeed_unchecked += 1
+            continue
         jobs.append(RecheckJob(
             num=row.get("num", ""), company=row.get("company", ""),
             role=row.get("role", ""), url=url,
         ))
-    return jobs, skipped, unverifiable
+    return _Selection(jobs, skipped, unverifiable, indeed_unchecked)
 
 
 def select_evaluated(applications_md: Path) -> list[RecheckJob]:
     """Every Evaluated tracker role we can liveness-check (has a posting URL on a
     verifiable site). Not score-gated — liveness applies at every score — but it
     IS site-gated: only sites with a working unauthenticated liveness path
-    (LinkedIn via the guest endpoint, Indeed via the jobData API) are returned."""
-    jobs, _, _ = _select(Path(applications_md))
-    return jobs
+    (LinkedIn via the guest endpoint, Indeed via the jobData API, where this
+    process can reach it) are returned."""
+    return _select(Path(applications_md)).jobs
 
 
 # ── per-role last-checked state ───────────────────────────────────────────────
@@ -157,9 +192,33 @@ def select_for_recheck(applications_md, *, state, now, min_age_hours, budget):
     """Every Evaluated+URL role, narrowed to this run's budget of the stalest
     (the selection `run()` actually fetches). Separated out so the budget/age
     logic is unit-testable without the HTTP layer."""
-    jobs, _, _ = _select(Path(applications_md))
-    return _filter_by_state(jobs, state=state, now=now,
+    return _filter_by_state(_select(Path(applications_md)).jobs, state=state, now=now,
                             min_age_hours=min_age_hours, budget=budget)
+
+
+def _still_dead(apps: Path, dead: list[dict], overlay) -> tuple[list[dict], list[dict]]:
+    """(to Discard, changed): `dead` split by the tracker as it reads NOW. A
+    sweep takes minutes and the tracker does not stand still meanwhile — an
+    Add-Job's merge can re-evaluate a row onto a new posting, which
+    `extract_url` then reads off its Notes (the old posting's death says
+    nothing about the new one), a Refresh in another process (the UI's guards
+    hold only within the UI) renumbers the rows only this board has, and a
+    person can set a status (`overlay`). So each entry must still
+    be the row at its number, with the company and role it was fetched under,
+    still Evaluated, and still naming the URL that was fetched; any other is
+    left as it is, for the next sweep to check as it then reads."""
+    rows = _board_rows(apps, overlay) if apps.exists() else []
+    by_num: dict[str, dict] = {}
+    for row in rows:
+        by_num.setdefault(str(row.get("num", "")).strip(), row)
+    keep, changed = [], []
+    for d in dead:
+        row = by_num.get(str(d["num"]).strip())
+        same = (row is not None and row.get("status_canonical") == "Evaluated"
+                and (row.get("company", ""), row.get("role", "")) == (d["company"], d["role"])
+                and data.extract_url(row.get("notes", "")) == d["url"])
+        (keep if same else changed).append(d)
+    return keep, changed
 
 
 def _resolve_budget(budget) -> int:
@@ -183,14 +242,18 @@ def run(
     state_path=None,
     budget=None,
     min_age_hours=None,
+    overlay=None,
 ) -> dict:
     """Re-check a budget of the stalest Evaluated roles; mark `expired` ones
     Discarded.
 
     Returns {checked, discarded, dead, skipped, unconfirmed, throttled,
-    deferred, unverifiable}: `unverifiable` counts Evaluated roles on sites with
-    no liveness path (Glassdoor's anti-bot wall) — never fetched, just
-    reported; `dead` is a list of {num, company, role, url, reason};
+    deferred, unverifiable, indeed_unchecked}: `unverifiable` counts Evaluated
+    roles on sites with no liveness path (Glassdoor's anti-bot wall) — never
+    fetched, just reported; `indeed_unchecked` counts the Indeed ones this
+    process cannot check (no jobspy — `screen.indeed_liveness_available`);
+    `dead` is a list of {num, company, role, url, reason} — under a real run
+    the roles Discarded, which are re-read before the write (`_still_dead`);
     `unconfirmed` counts roles we read but couldn't call live-or-dead (ambiguous
     page / fetch error); `throttled` counts roles with no real read — LinkedIn
     rate-limiting or an Indeed jobData batch failure (retried next run, NEVER
@@ -205,6 +268,10 @@ def run(
     stays stale and bubbles back to the front of the next run instead of being
     recorded as freshly checked. Lowered concurrency (vs. the scrape-time screen)
     keeps the re-check burst under the rate limiter too.
+
+    `overlay(rows)`, when given, shows each tracker row's status as the board
+    does (`_board_rows`), so a status a person set and has not seen land in
+    the tracker yet is never Discarded over.
     """
     apps = Path(applications_md) if applications_md else Path(career_ops) / "data" / "applications.md"
     sp = Path(state_path) if state_path else Path(career_ops) / "data" / "recheck-state.tsv"
@@ -214,7 +281,7 @@ def run(
 
     now = datetime.now(timezone.utc)
     state = _load_state(sp)
-    all_jobs, skipped, unverifiable = _select(apps)
+    all_jobs, skipped, unverifiable, indeed_unchecked = _select(apps, overlay)
     due = _eligible(all_jobs, state=state, now=now, min_age_hours=min_age_hours)
     jobs = due[:budget]
     # Deferred = roles DUE a re-check but cut by the budget (the genuine backlog
@@ -263,9 +330,21 @@ def run(
     discarded = 0
     if dead and not dry_run:
         today = now.date().isoformat()
-        data.record_status_changes(
-            apps, [(d["num"], "Discarded", d["company"], d["role"]) for d in dead],
-            notes={d["num"]: liveness_closed_mark(today, d["reason"]) for d in dead})
+        # Under the merge lock, which every merge this repo runs holds (an
+        # Add-Job's among them, which can land while a sweep runs — neither
+        # refuses the other, since a drain lasts up to an hour): the tracker is
+        # read again and the write made with nothing merging in between.
+        with _merge_lock(Path(career_ops)):
+            dead, changed = _still_dead(apps, dead, overlay)
+            if dead:
+                data.record_status_changes(
+                    apps, [(d["num"], "Discarded", d["company"], d["role"]) for d in dead],
+                    notes={d["num"]: liveness_closed_mark(today, d["reason"]) for d in dead})
+        if changed:
+            print(f"[recheck] left {len(changed)} closed posting(s) as they are — their row "
+                  "changed while the sweep ran: "
+                  + "; ".join(f"#{d['num']} {d['company']} — {d['role']}" for d in changed[:5])
+                  + ("; …" if len(changed) > 5 else ""))
         discarded = len(dead)
 
     if not dry_run:
@@ -281,10 +360,12 @@ def run(
     summary = {"checked": checked, "discarded": discarded, "dead": dead,
                "skipped": skipped, "unconfirmed": unconfirmed,
                "throttled": throttled, "deferred": deferred,
-               "unverifiable": unverifiable}
+               "unverifiable": unverifiable, "indeed_unchecked": indeed_unchecked}
     print(f"[recheck] checked {checked}, discarded {discarded}, "
           f"{unconfirmed} unconfirmed, {throttled} throttled, "
           f"{deferred} deferred, {unverifiable} unverifiable, {skipped} without URL"
+          + (f", {indeed_unchecked} on Indeed not checked (no jobspy here)"
+             if indeed_unchecked else "")
           + (" [dry-run]" if dry_run else ""))
     return summary
 
@@ -323,7 +404,7 @@ def drain(career_ops, *, budget=None, cooldown=None, max_cycles=None,
 
     agg = {"cycles": 0, "checked": 0, "discarded": 0, "dead": [],
            "unconfirmed": 0, "throttled": 0, "deferred": 0, "skipped": 0,
-           "unverifiable": 0}
+           "unverifiable": 0, "indeed_unchecked": 0}
 
     def cycle_progress(checked, _total, cycle_dead):
         # Cumulative across cycles; total is left open (the backlog shrinks each
@@ -356,7 +437,7 @@ def drain(career_ops, *, budget=None, cooldown=None, max_cycles=None,
         # throttled/deferred are the FINAL cycle's still-unresolved state: a
         # throttled role bubbles and is retried in later cycles, and deferred is
         # the genuine remainder after the last sweep (0 once fully drained).
-        for k in ("throttled", "deferred", "skipped", "unverifiable"):
+        for k in ("throttled", "deferred", "skipped", "unverifiable", "indeed_unchecked"):
             agg[k] = last.get(k, 0)
     print(f"[recheck:drain] {agg['cycles']} cycle(s): checked {agg['checked']}, "
           f"discarded {agg['discarded']}; last cycle {agg['throttled']} throttled, "

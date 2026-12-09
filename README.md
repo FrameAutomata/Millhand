@@ -317,8 +317,8 @@ Point it at either your local `career-ops/` directory (if you run the pipeline l
 
 **Cloud buttons** (require the [`gh` CLI](https://cli.github.com) installed + `gh auth login`):
 - **↻ Refresh** — downloads the most recent *successful* `daily-pipeline` artifact via `gh run download` and **merges it into your local tracker** (offline-first): cloud wins for shared roles, and rows only this board has — from a local `Run local`, an Add-Job, or a second opening for a title the cloud has (when its row and the cloud's both carry a req id, the two differ, and they are not the same job posting) — are preserved. Each artifact carries that run's new reports, so local `career-ops/` accumulates the history as you refresh. On a fresh machine, a board attached to a copy that has been running a while, or after a gap longer than the 7-day artifact retention, the tracker rows still arrive in full but the report files behind them don't — run the **Export Reports** workflow once (Actions tab). The next Refresh applies the newest export by itself: it copies in only the reports the cloud's rows link that this install is missing — never over a file it already has, and never the export's tracker (the board's tracker comes only from the daily, through Refresh's merge) — and says how many it added. Each export is applied once, and only while its 7-day artifact lasts; Refresh never starts one, since that spends your Actions minutes. Until then, the report pane says the role's report hasn't reached this board yet. The merged tracker lives durably in `career-ops/`, so it survives restarts and is still there when you're offline or out of CI/CD credits. If GitHub is unreachable, your last-synced local data is left untouched.
-- **▶ Run now** — triggers a `daily-pipeline` run in the cloud (`gh workflow run`). It executes on GitHub; click Refresh once it finishes.
-- **⇧ Push N changes** — appears once you've made status edits on the board. Pushes them to the cloud tracker via the `edit-tracker` workflow. It first refreshes the latest tracker and applies your changes on top, so roles the pipeline added since your last refresh aren't clobbered. A change to a role only this board has (added here, from a local run, or a second opening for a title the cloud has) is saved on this board instead, since the cloud tracker has no row for it; until the board has pulled the cloud tracker once (a Refresh after the daily has run), Push sends nothing and keeps your changes. Push and Refresh are refused — try again shortly; the message says what is running — while another Push or Refresh, a local run, a liveness re-check, a work-order build or an Add-Job evaluation is writing the tracker, and a local run, a work-order build or an Add-Job asked for during a Push or Refresh is refused in turn, since each rewrites the same tracker. `edit-tracker` shares a concurrency group with the daily pipeline, so a Push during a run **queues** behind it instead of racing it — but GitHub keeps only one queued run per group, so pressing Push twice while a daily is still going cancels the first one. If a queued **Edit Tracker** run shows up cancelled in the Actions tab, re-drag those cards and Push again.
+- **▶ Run now** — starts a `daily-pipeline` run on GitHub (`gh workflow run`), the same search the daily runs. Before anything starts it asks GitHub what is running and says when your last run finished and roughly how many of your account's 2,000 free Actions minutes it took; it refuses, saying what is in the way and since when, while the daily, a Push's **Edit Tracker** or a **Seed Reports** run is queued or running: GitHub would cancel one already waiting, and behind one that is running a second search would only wait, run straight after it and spend the minutes again. It executes on GitHub; click Refresh once it finishes.
+- **⇧ Push N changes** — appears once you've made status edits on the board. Pushes them to the cloud tracker via the `edit-tracker` workflow. It first refreshes the latest tracker and applies your changes on top, so roles the pipeline added since your last refresh aren't clobbered. A change to a role only this board has (added here, from a local run, or a second opening for a title the cloud has) is saved on this board instead, since the cloud tracker has no row for it; until the board has pulled the cloud tracker once (a Refresh after the daily has run), Push sends nothing and keeps your changes. Push and Refresh are refused — try again shortly; the message says what is running — while another Push or Refresh, a local run, a liveness re-check, a work-order build or an Add-Job evaluation is writing the tracker, and a local run, a work-order build or an Add-Job asked for during a Push or Refresh is refused in turn, since each rewrites the same tracker. `edit-tracker` shares a concurrency group with the daily pipeline, so a Push during a run **queues** behind it instead of racing it — but GitHub keeps only one queued run per group and cancels it for the next, so Push refuses, and keeps your changes, while a run of the group is already waiting to start; press it again once that run has started. A Push sent while a run is going waits behind it for as long as that run lasts (up to a couple of hours for the daily), and Push says so: a run started from outside the board before then — the scheduled daily, or one from the Actions tab — cancels it. The board goes on showing those statuses either way, so if a queued **Edit Tracker** run shows up cancelled in the Actions tab, re-drag those cards and Push again.
 - **⚙ Setup** — opens the guided onboarding wizard (see below).
 - **⬆ Update available** — appears only when the maintainer's template has changes your copy doesn't have yet. Clicking merges the template's latest `main` into your local clone and pushes to your copy — updating both the local UI and the cloud copy in one step (restart `run-ui` afterward to load the new code). On a merge conflict it leaves your tree clean and tells you to resolve it manually. Cloud-only users can instead run the **Update from Template** workflow from the Actions tab. Neither one touches `career-ops/`, which is a separate clone — if yours was cloned from the maintainer's fork, it keeps tracking the fork until you re-point it, and re-running `./setup.sh` prints the commands.
 
@@ -388,7 +388,7 @@ board's owner do more from the page:
 - The server refuses to start with `UI_REMOTE_OWNER` unless `UI_LAN` is set,
   alongside `UI_TRUST_LOOPBACK_PEER`, or when it isn't a GitHub login.
 
-In this version owner mode unlocks two things. The first is **+ Add job**,
+In this version owner mode unlocks four things. The first is **+ Add job**,
 evaluating a job by its link. The server opens a link only at a public address on port 80 or 443,
 and re-checks every redirect, so a link can't be used to read the household's
 own services. On IPv6 a home network's addresses are public ones, so the server
@@ -434,6 +434,31 @@ keys, `BATCH_PROVIDER`, `BATCH_MODEL`, `TAILOR_PROVIDER`, `TAILOR_MODEL`,
 `COVER_MODEL`, `GEMINI_FREE_TIER` and `ANTHROPIC_EFFORT`). The server ignores
 every other name there and logs which ones, and `hosted check` reads `.env` the
 same way.
+
+The third is **▶ Run now**, which starts the person's daily search on GitHub
+when they want it rather than at the scheduled hour. It spends their account's
+Actions minutes, not the server's, and nothing caps it: before it starts, the
+page says when the last run finished and roughly how many of the account's
+2,000 free monthly minutes it took. It refuses while the copy's daily, an Edit
+Tracker or a Seed Reports run is queued or running, and says what is in the way
+and since when: GitHub would cancel one already waiting, and behind one that is
+running a second search would only wait, run straight after it and spend the
+minutes again. Starting a run takes
+the board's token **Actions** read and write on the copy, which Push already
+needs; a token without it is named in the refusal. The page doesn't watch the
+run: its new roles arrive with the board's next Refresh.
+
+The fourth is **🩺 Re-check liveness**, which checks the postings of the
+person's evaluated roles and marks the closed ones Discarded, for Push to send
+to their copy. Every request goes to LinkedIn's public job endpoint or Indeed's
+API, never to an address taken from the tracker, so it needs none of Add-Job's
+link checks. Indeed's check needs `python-jobspy`, which a board never has (it
+never scrapes), so a board leaves Indeed roles to the daily run, which checks
+them on GitHub, and says how many it left; `hosted check` says so too, as a
+limit rather than a fault. A role the person has given a status that hasn't
+reached the tracker yet is never Discarded over, and a re-check runs beside an
+evaluation rather than refusing it. Pressed during the hourly Refresh, it is
+refused at once rather than left waiting.
 
 A board runs one AI task at a time (an evaluation or a Setup save) and refuses
 a second with a sentence. Each of those tasks logs one line counting the
@@ -543,7 +568,7 @@ already saved", never "unset it".
 It **refuses to write to a public repo** (same privacy guard as the workflows),
 and the status line up top shows the target repo, its visibility, and whether
 it's already configured. After onboarding, click **▶ Run now** to kick off your
-first cloud run (on a hosted board, the next daily run picks it up by itself).
+first cloud run, or let the next daily run pick it up by itself.
 
 It needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`:
 it checks the repo's visibility before it writes anything, so without `gh` Submit

@@ -454,6 +454,21 @@ class TestCheck:
         features.result = self.PASTE_ONLY
         assert hosted.check(tmp_path, strict=True) == 0
 
+    NO_INDEED = {"recheck": {"available": True, "missing": [], "limits": ["indeed"],
+                             "who": "admin", "message": ""}}
+
+    def test_a_board_without_jobspy_says_indeed_is_left_to_the_daily(self, features, tmp_path,
+                                                                    capsys):
+        """No board has jobspy — it never scrapes — so this is every board's
+        line, and a by-design one: --strict stays green on it."""
+        features.result = self.NO_INDEED
+        assert hosted.check(tmp_path, strict=True) == 0
+        assert capsys.readouterr().out.splitlines() == [
+            "recheck: ready",
+            "  - Indeed roles are not checked here (python-jobspy is not installed, as on "
+            "every board); the daily run on GitHub checks them",
+        ]
+
     def test_any_other_gap_on_a_ready_feature_is_named(self, features, tmp_path, capsys):
         merge = {"code": "node", "who": "admin", "blocks": False,
                  "message": "Evaluations wait until Node.js is installed."}

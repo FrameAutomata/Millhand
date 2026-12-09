@@ -106,6 +106,12 @@ def _resolve_gh() -> str | None:
     return None
 
 
+def available() -> bool:
+    """Whether there is a gh to run, found the way every call finds it
+    (_resolve_gh). No process is started, so a readiness check can ask."""
+    return _resolve_gh() is not None
+
+
 # Common Windows error codes we hit when a launch is blocked, with a one-line
 # explanation of what each typically means in this context. Helps the user
 # pinpoint the real cause (AV/EDR vs missing file vs policy) instead of guessing.
@@ -220,24 +226,27 @@ def denied(err: BaseException) -> bool:
 
 
 def access_problem(err: BaseException, *, hosted: bool = False,
-                   about: str = "secrets and variables") -> str | None:
+                   about: str = "secrets and variables",
+                   permission: str = "Secrets and Variables") -> str | None:
     """The sentence for a gh failure that is the token's, or None for any other
     (a network blip, a repo that is not there, no gh at all — GhNotFound, whose
     own text says how to install it). Hosted, the reader is a signed-in person
     with no terminal, so the remedy is whoever runs the server; locally it is
     gh's own sign-in. The secrets and variables are what the Setup wizard reads
     and writes, and what an older board token lacks; `about` names the one the
-    refused call was on, since a token can be allowed one and not the other."""
+    refused call was on, since a token can be allowed one and not the other,
+    and `permission` the token permission that grants it (Actions, for the
+    runs ▶ Run now lists and starts)."""
     if isinstance(err, GhNotFound):
         return None
     text = str(err)
     if denied(err):
         if hosted:
             return (f"The GitHub token this board uses can't read or write your copy's "
-                    f"{about}. Ask whoever runs this server to give it Secrets and Variables "
+                    f"{about}. Ask whoever runs this server to give it {permission} "
                     "read and write.")
         return (f"gh can reach this repository but isn't allowed to read or write its {about}. "
-                "Give your token Secrets and Variables (read and write), or run "
+                f"Give your token {permission} (read and write), or run "
                 "`gh auth login` again.")
     if _UNAUTHENTICATED_RE.search(text):
         if hosted:
@@ -287,6 +296,51 @@ def latest_successful_run(workflows: list[str], per_workflow: int = 10) -> dict 
         if ok and (best is None or ok["createdAt"] > best["createdAt"]):
             best = ok
     return best
+
+
+# What recent_runs keeps of each run of GET /repos/{owner}/{repo}/actions/runs
+# ("List workflow runs for a repository"): fields of GitHub's Workflow Run
+# object, which gh's own run commands read from the same endpoint. `path` is
+# the workflow file the run came from — `.github/workflows/<file>.yml`, with an
+# `@<ref>` after it on some runs — and is what tells the workflows apart
+# without one `gh run list --workflow` per file (which fails outright on a copy
+# that lacks one of them). `run_started_at` is the documented one the schema
+# does not mark required; a missing key comes back null from the projection.
+_RUNS_JQ = ("[.workflow_runs[] | {id, path, status, conclusion, event, created_at, "
+            "run_started_at, updated_at, html_url}]")
+# The endpoint's own ceiling for per_page.
+_RUNS_PAGE_MAX = 100
+
+
+def workflow_of(path) -> str:
+    """The workflow file a run's `path` names (`daily-pipeline.yml`), or ""
+    when it names none. The `@ref` is cut first, since a ref holds slashes
+    (`@refs/heads/main`) and a basename taken first would be the branch."""
+    if not isinstance(path, str):
+        return ""
+    return path.split("@", 1)[0].rstrip("/").rsplit("/", 1)[-1].strip()
+
+
+def recent_runs(limit: int = 50) -> list[dict]:
+    """The copy's newest workflow runs, every workflow at once, newest first:
+    one `gh api` call (Actions read). Each is the fields _RUNS_JQ keeps plus
+    `workflow`, the file its `path` names ("" for a run that names none, which
+    a caller must not read as some other workflow's). Raises GhError, including
+    for output that is not the list asked for: a caller deciding whether a run
+    is in flight must not take an unread answer for "nothing is"."""
+    per_page = max(1, min(int(limit), _RUNS_PAGE_MAX))
+    # gh fills {owner}/{repo} from the current directory's remote when no
+    # repository is named, as `-R` left off does for its other commands.
+    repo = _target_repo() or "{owner}/{repo}"
+    out = _run(["api", f"repos/{repo}/actions/runs?per_page={per_page}"
+                       "&exclude_pull_requests=true", "--jq", _RUNS_JQ], timeout=60)
+    try:
+        runs = json.loads(out or "[]")
+    except json.JSONDecodeError as e:
+        raise GhError(f"gh api …/actions/runs returned unreadable JSON: {e}")
+    if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
+        raise GhError("gh api …/actions/runs returned something other than a list of runs")
+    return [{**r, "workflow": workflow_of(r.get("path"))} for r in runs]
 
 
 def download_artifact(run_id: int, dest: Path, name_pattern: str = "pipeline-output-*") -> Path:

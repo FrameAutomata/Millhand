@@ -436,6 +436,10 @@ def _isolate_state_sync(monkeypatch, tmp_path):
     monkeypatch.setattr(state_sync, "REPORT_EXPORT_CACHE", tmp_path / ".ui-cache" / "report-export")
     monkeypatch.setattr(state_sync, "REPORT_EXPORT_FILE",
                         tmp_path / ".ui-cache" / "report-export.json")
+    # This process's record of its own dispatches into the pipeline-state
+    # group, which counts each as in flight for two minutes: one test's Run or
+    # Push must not refuse the next test's.
+    monkeypatch.setattr(state_sync, "_dispatches", {})
 
 
 @pytest.fixture(autouse=True)
@@ -535,12 +539,12 @@ def _keep_sidecar_rewrites_in_tmp(monkeypatch, tmp_path_factory):
 def _no_real_gh(monkeypatch):
     """No test runs the real gh, which would read or write the developer's
     own repo. Every gh call goes through gh._run, so that refuses as if gh
-    were not installed (as it is not on CI), and the two reads the Setup
-    wizard makes on its way to what a test asserts on — the secret names
-    (the Save's cloud-overwrite guard) and the variables (the status) — answer
-    as a repo with none. A test that needs more patches its own, and
-    tests/test_app_gh.py, which drives the real functions against a mocked
-    subprocess, puts all three back."""
+    were not installed (as it is not on CI), and the reads made on the way to
+    what a test asserts on — the Setup wizard's secret names (the Save's
+    cloud-overwrite guard) and variables (the status), and the runs ▶ Run now
+    and Push look at before they dispatch — answer as a repo with none. A test
+    that needs more patches its own, and tests/test_app_gh.py, which drives
+    the real functions against a mocked subprocess, puts all four back."""
     from pipeline.app import gh
 
     def refuse(args, *_a, **_k):
@@ -548,6 +552,7 @@ def _no_real_gh(monkeypatch):
     monkeypatch.setattr(gh, "_run", refuse)
     monkeypatch.setattr(gh, "list_secret_names", lambda: [])
     monkeypatch.setattr(gh, "list_variables", lambda: {})
+    monkeypatch.setattr(gh, "recent_runs", lambda *a, **k: [])
 
 
 @pytest.fixture(autouse=True)

@@ -611,6 +611,24 @@ class TestEveryCacheWriterSharesOneConcurrencyGroup:
             "cancel-in-progress must be false (or absent) for this group."
         )
 
+    def test_the_ui_knows_the_group_by_its_workflows(self):
+        """▶ Run now refuses while a run of the group is not finished, and Push
+        while one is pending (pipeline/state_sync.py), because GitHub cancels a
+        group's pending run for the next — both judged by the workflow file
+        each run came from. A writer joining the group unnamed there could be
+        cancelled by either button; export-reports.yml, outside the group on
+        purpose, must never block them."""
+        from pipeline import state_sync
+        in_group = set()
+        for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]):
+            doc = _doc(path.name)
+            jobs = (doc.get("jobs") or {}).values()
+            blocks = [doc.get("concurrency"), *((job or {}).get("concurrency") for job in jobs)]
+            if STATE_GROUP in {_concurrency_group(b) for b in blocks if b is not None}:
+                in_group.add(path.name)
+        assert set(state_sync.STATE_GROUP_WORKFLOWS) == in_group
+        assert state_sync.EXPORT_WORKFLOW not in in_group
+
 
 class TestTheGuardsCatchWhatTheyForbid:
     """A guard is only worth having if it fails on the thing it forbids."""

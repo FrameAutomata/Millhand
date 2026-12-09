@@ -10,7 +10,9 @@ edit-tracker.yml, after the same pull, so they resolve against current cloud
 row numbers; a change to a row the cloud tracker does not have (an Add-Job, a
 local run) is written into the local tracker instead, since edit-tracker.yml
 applies a payload by row number alone and a local-only row's number names
-someone else's row there, or none (#254).
+someone else's row there, or none (#254). ▶ Run now (run_daily) dispatches
+the daily itself, unless a run of the pipeline-state group is in the way
+(group_activity), since GitHub cancels a queued run of the group for the next.
 
 Both were route bodies in the FastAPI module, so nothing but the UI could sync.
 They live here, FastAPI-free on purpose (`tests/test_state_sync.py` imports
@@ -24,9 +26,11 @@ HTTPException with the same status and detail.
 
 import contextlib
 import json
+import math
 import re
 import shutil
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
@@ -54,6 +58,20 @@ UI_CACHE = ROOT / ".ui-cache" / "latest"
 # Cloud workflow filenames (must match .github/workflows/*.yml).
 DAILY_WORKFLOW = "daily-pipeline.yml"
 EDIT_WORKFLOW = "edit-tracker.yml"
+SEED_WORKFLOW = "seed-reports.yml"
+
+# The workflows that write the pipeline-state cache, which run one at a time in
+# the `pipeline-state` concurrency group (#135). GitHub keeps ONE pending run
+# per group and cancels it when another is queued, so a dispatch of any of
+# them while another waits is a silent eviction: a Run cancels a Push's queued
+# Edit Tracker, whose changes Push has already cleared here, and a Push cancels
+# a queued daily. Push therefore refuses while one is pending (group_activity).
+# ▶ Run now refuses while one is not completed at all: behind a running one a
+# second search would only queue, run straight after it and spend the minutes
+# again, and while it waited every Push would be refused. export-reports.yml restores and never saves, so it is outside the group on
+# purpose and never blocks either. tests/test_workflow_artifacts.py holds this
+# to the files whose concurrency group is `pipeline-state`.
+STATE_GROUP_WORKFLOWS = (DAILY_WORKFLOW, EDIT_WORKFLOW, SEED_WORKFLOW)
 
 # The daily uploads the `pipeline-output-*` artifact; Refresh and Push pull its
 # newest successful run. A list because latest_successful_run takes several.
@@ -148,17 +166,19 @@ SYNC_BUSY = "A Refresh or Push is already running — try again in a minute."
 
 
 class SyncError(Exception):
-    """A Push or Refresh that could not do what was asked. `status` is the
+    """A Push, Refresh or Run that could not do what was asked. `status` is the
     HTTP-style code the UI route answers with — 400 nothing to push, 404 no
     successful run yet, 409 no tracker to update (or none pulled from the
-    cloud yet, or another sync running), 500 the pending changes could not be
-    saved, 502 gh failed — so another caller can tell the cases apart; `detail`
-    is the message for the person."""
+    cloud yet, another sync running, or a run in the pipeline-state group in
+    the way), 500 the pending changes could not be saved, 502 gh failed — so
+    another caller can tell the cases apart; `detail` is the message for the
+    person. `busy` is the runs in the way of a Run (run_status' shape)."""
 
-    def __init__(self, status: int, detail: str):
+    def __init__(self, status: int, detail: str, busy: list | None = None):
         super().__init__(detail)
         self.status = status
         self.detail = detail
+        self.busy = busy or []
 
 
 def load_pushed_overrides() -> dict:
@@ -632,6 +652,232 @@ def cloud_links_report(report_num: str) -> bool:
                for row in data.parse_applications_text(text))
 
 
+# ── The pipeline-state group on GitHub (▶ Run now, and Push's dispatch) ─────
+
+# What a run of the group in the way of a Run is said as, by its workflow, in
+# the order they are said: a Run is a search, so the daily first, then a
+# Push's, then the maintenance job's. A run whose workflow cannot be read (no
+# `path`) is counted as in the way — failing closed, since a missing field
+# would otherwise reopen the eviction STATE_GROUP_WORKFLOWS describes — and
+# comes last.
+_BUSY_SENTENCES = {
+    DAILY_WORKFLOW: ("A search is already running on GitHub — its new roles arrive here after "
+                     "the next Refresh."),
+    EDIT_WORKFLOW: ("Your status changes are being saved to GitHub right now — try again in a "
+                    "minute or two."),
+    SEED_WORKFLOW: "A maintenance job is running on your GitHub copy — try again later.",
+}
+_BUSY_OTHER = "Something is already running on your GitHub copy — try again in a few minutes."
+_SAID_ORDER = tuple(_BUSY_SENTENCES)
+# What Push says while a run of the group waits to start: dispatching Edit
+# Tracker then would cancel it. A waiting run starts only when the one ahead
+# of it finishes, which for a search can be two hours, so the person is told
+# what to wait for rather than a time.
+_WAITING = {DAILY_WORKFLOW: "A search", EDIT_WORKFLOW: "Your last Push",
+            SEED_WORKFLOW: "A maintenance job"}
+PUSH_WOULD_CANCEL = ("{what} is waiting on GitHub for the run ahead of it to finish, and "
+                     "pushing now would cancel it. Your changes are kept — press Push again "
+                     "once it has started, which can take as long as that run does.")
+# What a Push sent while a run of the group is going is told: its Edit Tracker
+# waits behind that run as the group's one pending run, and any dispatch from
+# outside this board's checks before it starts — the schedule, the Actions
+# tab — cancels it, after its changes have left the pending list here. The
+# board keeps showing them (the pushed overlay), so only the Actions tab says.
+_AHEAD = {DAILY_WORKFLOW: "the search running there now",
+          EDIT_WORKFLOW: "the save from your last Push",
+          SEED_WORKFLOW: "a maintenance job running there"}
+QUEUED_BEHIND = ("Your changes wait on GitHub until {what} finishes, and a run started there "
+                 "before then (the scheduled daily, or one from the Actions tab) would cancel "
+                 "them: if an Edit Tracker run shows up cancelled in your copy's Actions tab, "
+                 "move those cards again and press Push.")
+
+# GitHub lists a dispatched run only seconds after the dispatch, so a check in
+# that window finds nothing in the way: a second Run would start a second
+# search, and a Push after a Push sent while a run was going would cancel the
+# first one's waiting Edit Tracker. So each of this process's dispatches into
+# the group counts as in flight until GitHub lists a run of its workflow newer
+# than every run listed before it (run ids only grow), for at most this long —
+# and a Push dispatched when the runs could not be listed, for all of it.
+# Another dispatcher — the schedule, the Actions tab, a laptop on the same copy
+# — is seen only once GitHub lists its run: the check and the dispatch are two
+# calls, and nothing makes them one.
+RUN_SETTLE_SECONDS = 120
+RUN_STARTING = "A search is already being started — wait a moment."
+_run_lock = threading.Lock()
+# This process's newest dispatch of each group workflow: {workflow: {at:
+# time.monotonic(), iso: its ISO time, after: the newest run id listed before it,
+# inf when nothing could be listed}}.
+_dispatches: dict[str, dict] = {}
+
+
+def _in_group(run: dict) -> bool:
+    return run.get("workflow") in STATE_GROUP_WORKFLOWS or not run.get("workflow")
+
+
+def _when(value) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def run_minutes(run: dict) -> int | None:
+    """Roughly how many minutes `run` took: from its start (else its creation)
+    to its last update, rounded up, as Actions bills. None when the times
+    cannot be read."""
+    start = _when(run.get("run_started_at")) or _when(run.get("created_at"))
+    end = _when(run.get("updated_at"))
+    if start is None or end is None or end < start:
+        return None
+    return max(1, math.ceil((end - start).total_seconds() / 60))
+
+
+def group_activity(runs: list[dict] | None = None) -> dict:
+    """What the pipeline-state group is doing on GitHub: {busy: the runs of
+    STATE_GROUP_WORKFLOWS (and any whose workflow cannot be read) whose status
+    is not `completed`, newest first; last_daily: the newest completed daily
+    run with its `minutes`, or None}. `runs` is gh.recent_runs()'s answer,
+    asked for when not given. Raises gh.GhError."""
+    runs = gh.recent_runs() if runs is None else runs
+    busy = [r for r in runs if _in_group(r) and r.get("status") != "completed"]
+    dailies = [r for r in runs
+               if r.get("workflow") == DAILY_WORKFLOW and r.get("status") == "completed"]
+    last = max(dailies, key=lambda r: str(r.get("created_at") or ""), default=None)
+    return {"busy": busy,
+            "last_daily": {**last, "minutes": run_minutes(last)} if last else None}
+
+
+def _run_id(run: dict) -> int:
+    rid = run.get("id")
+    return rid if isinstance(rid, int) and not isinstance(rid, bool) else 0
+
+
+def _note_dispatch(workflow: str, runs: list[dict] | None) -> None:
+    """Remember a dispatch of `workflow` this process just made, after a
+    listing of `runs`, or None when the listing failed. With no listing there
+    is no newest id to wait past, and 0 would read every old run of the
+    workflow as this dispatch, retiring it at once: so nothing listed retires
+    it, and it counts as in flight for the whole RUN_SETTLE_SECONDS."""
+    _dispatches[workflow] = {
+        "at": time.monotonic(),
+        "iso": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "after": (math.inf if runs is None
+                  else max((_run_id(r) for r in runs), default=0))}
+
+
+def _unlisted(runs: list[dict]) -> list[dict]:
+    """This process's dispatches into the group that `runs` does not list yet
+    and are younger than RUN_SETTLE_SECONDS, oldest first, each as a `busy`
+    entry with the status `requested`."""
+    now = time.monotonic()
+    fresh = sorted(((wf, d) for wf, d in list(_dispatches.items())
+                    if now - d["at"] < RUN_SETTLE_SECONDS), key=lambda item: item[1]["at"])
+    return [{"workflow": wf, "status": "requested", "created_at": d["iso"], "url": ""}
+            for wf, d in fresh
+            if not any(r.get("workflow") == wf and _run_id(r) > d["after"] for r in runs)]
+
+
+def _named_first(entry: dict) -> tuple:
+    """Sort key for `busy`: the run the sentence names first — by workflow in
+    _BUSY_SENTENCES' order, and of one workflow's a running one before one
+    waiting — so the time the page shows beside the sentence is that run's.
+    GitHub lists newest first, which put a Push's Edit Tracker waiting behind a
+    running daily ahead of it: the search's sentence, with the Push's time and
+    "queued"."""
+    wf = entry.get("workflow")
+    return (_SAID_ORDER.index(wf) if wf in _SAID_ORDER else len(_SAID_ORDER),
+            entry.get("status") != "in_progress")
+
+
+def run_status() -> dict:
+    """What ▶ Run now would find: {busy: [{workflow, status, created_at, url}],
+    detail: the sentence a Run is refused with, "" when nothing is in the way,
+    last: {created_at, started_at, updated_at, conclusion, minutes, url} of
+    the newest completed daily, or None}. `busy` is in the order it is said
+    (`detail` names its first), and holds this process's own dispatches that
+    GitHub does not list yet as `requested`. Raises gh.GhError."""
+    return _run_status(gh.recent_runs())
+
+
+def _run_status(runs: list[dict]) -> dict:
+    activity = group_activity(runs)
+    busy = [{"workflow": r.get("workflow") or "", "status": r.get("status") or "",
+             "created_at": r.get("created_at") or "", "url": r.get("html_url") or ""}
+            for r in activity["busy"]] + _unlisted(runs)
+    busy.sort(key=_named_first)
+    last = activity["last_daily"]
+    return {
+        "busy": busy,
+        "detail": _BUSY_SENTENCES.get(busy[0]["workflow"], _BUSY_OTHER) if busy else "",
+        "last": {"created_at": last.get("created_at"), "started_at": last.get("run_started_at"),
+                 "updated_at": last.get("updated_at"), "conclusion": last.get("conclusion"),
+                 "minutes": last["minutes"], "url": last.get("html_url")} if last else None,
+    }
+
+
+def run_daily() -> dict:
+    """Start the copy's daily on GitHub (▶ Run now) — refused, with nothing
+    dispatched: 409 (with `busy`) while a run of the pipeline-state group is
+    not completed, or this process dispatched one too recently for GitHub to
+    list it (RUN_SETTLE_SECONDS), or another start is in flight here; and 502
+    when the runs cannot be listed, since a dispatch made blind could cancel
+    a queued Push. No cap on how often: what a run costs is the person's to
+    weigh, and the page states it before asking."""
+    if not _run_lock.acquire(blocking=False):
+        raise SyncError(409, RUN_STARTING)
+    try:
+        try:
+            runs = gh.recent_runs()
+        except gh.GhError as e:
+            raise SyncError(502, f"Couldn't check what is running on GitHub, so nothing was "
+                                 f"started: {e}") from e
+        status = _run_status(runs)
+        if status["busy"]:
+            raise SyncError(409, status["detail"], busy=status["busy"])
+        try:
+            gh.trigger_workflow(DAILY_WORKFLOW)
+        except gh.GhError as e:
+            raise SyncError(502, str(e)) from e
+        _note_dispatch(DAILY_WORKFLOW, runs)
+        return {"workflow": DAILY_WORKFLOW}
+    finally:
+        _run_lock.release()
+
+
+def _ahead_of_a_push() -> tuple[dict | None, list[dict], list[dict] | None]:
+    """(waiting, ahead, runs) for an Edit Tracker about to be dispatched.
+    `waiting` is the run of the group a dispatch now would cancel, or None:
+    one GitHub lists as `pending`, else — since one run of the group runs at a
+    time, so of two not finished one waits — the newest of this process's own
+    dispatches GitHub does not list yet, when another run is not finished
+    either. A run in progress alone is not: the dispatch queues behind it.
+    `ahead` is every run not finished, listed or this process's own, which the
+    dispatch would wait behind; `runs` is the listing. A listing that fails is
+    (None, [], None), with one line: Push working matters more than this rare
+    race, and refusing every Push while GitHub's API is unreachable would
+    leave a person's changes stuck here. `runs` None, not [], is what tells
+    _note_dispatch that the dispatch was made blind."""
+    try:
+        runs = gh.recent_runs()
+    except gh.GhError as e:
+        print(f"[sync] couldn't list this copy's runs ({e}) — pushing without checking "
+              "for one waiting to start")
+        return None, [], None
+    busy = group_activity(runs)["busy"]
+    unlisted = _unlisted(runs)
+    waiting = next((r for r in busy if r.get("status") == "pending"), None)
+    if waiting is None and unlisted and len(busy) + len(unlisted) > 1:
+        waiting = unlisted[-1]
+    return waiting, busy + unlisted, runs
+
+
+def _saved_here(saved: list) -> str:
+    one = len(saved) == 1
+    return (f"{len(saved)} change{'' if one else 's'} to roles the cloud doesn't have yet "
+            f"{'was' if one else 'were'} saved on this board")
+
+
 def refresh(career_ops: Path) -> dict:
     """Merge the newest successful pipeline artifact into `career_ops`
     (offline-first: the merged tracker lives durably in local, so it survives
@@ -692,7 +938,11 @@ def push_pending(career_ops: Path) -> dict:
     dispatched, with a receipt until the next pull (SAVED_OVERRIDES_FILE).
     Offline (no runs / gh error) → the last pulled cloud tracker
     (CLOUD_TRACKER_FILE); none at all → nothing is sent and everything is
-    kept, since nothing can be told to be a cloud row.
+    kept, since nothing can be told to be a cloud row. While a run of the
+    pipeline-state group waits to start, the dispatch would cancel it, so
+    nothing is sent and the changes stay pending (409, _ahead_of_a_push);
+    one sent while a run is going waits behind it, and says so
+    (`queued_behind`).
 
     The pull rewrites applications.md and renames reports exactly as refresh()
     does, and the local saves write it too, so a caller owes it the same
@@ -776,16 +1026,26 @@ def _push(career_ops: Path) -> dict:
     # workflow_dispatch input size limit that the full base64 tracker can exceed.
     # Nothing resolved → nothing to push (don't fire an empty workflow run).
     cloud_payload = plan["payload"]
+    ahead: list[dict] = []
     if cloud_payload:
+        # GitHub keeps one pending run per concurrency group and cancels it for
+        # the next, so a dispatch now would cancel a queued daily, or the Edit
+        # Tracker of a Push before this one, whose changes are cleared here.
+        # Refused instead, with this Push's changes still pending; the local
+        # saves above are done, and say so.
+        waiting, ahead, runs = _ahead_of_a_push()
+        if waiting is not None:
+            raise SyncError(409, PUSH_WOULD_CANCEL.format(
+                what=_WAITING.get(waiting.get("workflow"), "Something"))
+                + (f" ({_saved_here(saved)}.)" if saved else ""))
         try:
             gh.trigger_workflow(EDIT_WORKFLOW, {"status_overrides_json": json.dumps(cloud_payload)})
         except gh.GhError as e:
             detail = str(e)
             if saved:
-                one = len(saved) == 1
-                detail += (f" — {len(saved)} change{'' if one else 's'} to roles the cloud "
-                           f"doesn't have yet {'was' if one else 'were'} saved on this board.")
+                detail += f" — {_saved_here(saved)}."
             raise SyncError(502, detail) from e
+        _note_dispatch(EDIT_WORKFLOW, runs)
         # Clear the keys we pushed (re-reading under the lock, and only while
         # each still holds the value read here), leaving the genuinely-pending
         # unresolved ones and anything recorded or rewritten during the gh
@@ -799,8 +1059,12 @@ def _push(career_ops: Path) -> dict:
             pushed.update({num: data.pushed_overlay_value(v) for num, v in cloud_payload.items()})
     # `unresolved` matched no row the board can tell is theirs; `save_failed`
     # did, and could not be written (a file another program holds open) —
-    # told apart because the person's remedy differs.
+    # told apart because the person's remedy differs. `queued_behind` says
+    # the dispatch waits behind a run already going (QUEUED_BEHIND).
     return {"pushed": len(cloud_payload), "saved_locally": len(saved),
             "unresolved": len(plan["unresolved"]),
             "save_failed": len(plan["local"]) - len(saved), "base": base_source,
+            **({"queued_behind": QUEUED_BEHIND.format(what=_AHEAD.get(
+                min(ahead, key=_named_first).get("workflow"), "the run going there now"))}
+               if ahead else {}),
             **({"warning": pulled["warning"]} if pulled.get("warning") else {})}

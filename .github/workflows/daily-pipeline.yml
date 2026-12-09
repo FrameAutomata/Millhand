@@ -81,11 +81,13 @@ permissions:
 #
 # The cost, stated plainly: GitHub keeps at most ONE pending run per group, so
 # dispatching a second writer while one is already queued cancels the queued
-# one. Two UI Push presses during one long daily therefore lose the first one's
-# status overrides, and a scheduled daily that queues behind a manual writer can
-# itself be evicted by a second dispatch. Both are visible as a cancelled run in
-# the Actions tab; a clobbered cache is visible nowhere and takes a whole day's
-# evaluations, reports, scan-history rows and batch state with it.
+# one. The UI's Push and Run now ask GitHub first and refuse while a run of the
+# group waits (state_sync.group_activity), but this schedule and the Actions tab
+# ask nothing: a Push made during a long run waits behind it as the pending run,
+# and a scheduled daily queued meanwhile cancels it, losing its status
+# overrides. That is visible as a cancelled run in the Actions tab; a clobbered
+# cache is visible nowhere and takes a whole day's evaluations, reports,
+# scan-history rows and batch state with it.
 concurrency:
   group: pipeline-state
   cancel-in-progress: false
