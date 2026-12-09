@@ -3,14 +3,14 @@
 A task is started by a fixed-path POST that answers its id at once, runs on a
 thread, and is read back by the one poll route (`GET /api/tasks/{task_id}`):
 its kind, whether it is still running, the named steps it has reached, how long
-it has run, and then its result or the sentence saying why it failed. The
-apply kit is the first kind; interview prep will be the next. Add-Job keeps its
-own store, because it shares a lock with the tracker slot and the sync count.
+it has run, and then its result or the sentence saying why it failed. Two
+kinds: an apply kit's build and interview prep. Add-Job keeps its own store,
+because it shares a lock with the tracker slot and the sync count.
 
 `key` is the feature's own name for what the task is about — the kit key of a
-posting, not a tracker number, since a Refresh renumbers the rows only this
-board has — so a second request for the same thing finds the task already
-running for it (`pending_for`).
+posting, the file a prep is written to; never a tracker number, since a
+Refresh renumbers the rows only this board has — so a second request for the
+same thing finds the task already running for it (`pending_for`).
 
 Bounded: the page stops polling a task once it finishes, so the newest KEPT
 finished tasks are kept and older ones dropped, while a running task is never

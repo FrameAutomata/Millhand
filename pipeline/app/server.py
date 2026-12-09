@@ -59,6 +59,7 @@ from pipeline._batch_common import (
     BATCH_API_STATE,
     SKIP_BELOW,
     IncompleteResponse,
+    _report_int,
     addition_row,
     build_user_message,
     load_state,
@@ -249,11 +250,12 @@ def _is_loopback_origin(origin: str) -> bool:
 #    address (nginx `recommendedProxySettings`, uvicorn `--forwarded-allow-ips
 #    127.0.0.1`) so the rules apply per real client.
 #  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE (Add-Job,
-#    an apply kit's build, the Setup wizard's Save, its two upload probes and
-#    its local settings, ▶ Run now — a search on GitHub, on their own copy's
-#    minutes — and the liveness re-check, whose every fetch goes to a host the
-#    code builds) and the reads in _OWNER_READS (the wizard's prefill and
-#    probes, and an apply kit's state, files and progress). Opt-in
+#    an apply kit's build, interview prep, the Setup wizard's Save, its two
+#    upload probes and its local settings, ▶ Run now — a search on GitHub, on
+#    their own copy's minutes — and the liveness re-check, whose every fetch
+#    goes to a host the code builds) and the reads in _OWNER_READS (the
+#    wizard's prefill and probes, an apply kit's state and files, interview
+#    prep's, and the progress of either). Opt-in
 #    (UI_REMOTE_OWNER=<GitHub login>), for a deployment that signs each person
 #    in before the board: its nginx maps the login to a board, swaps in that
 #    board's UI_PASSWORD and sets X-Millhand-Login over anything the client
@@ -281,11 +283,13 @@ def _is_loopback_origin(origin: str) -> bool:
 # editor's seed (the person's location and target roles; it sits inside the
 # Run local panel), the Setup wizard's prefill (the candidate's name, email and
 # location) and its two probes, the template check (those last three run `gh`
-# on the server's credentials), a CLI skill's output (a tailored résumé), and
-# an apply kit's state, files and progress (the résumé, the letter and the
-# standing answers: pay, work authorization). Of those, _OWNER_READS are the
-# owner's too: the wizard and the kits are theirs. The search editor, the
-# skills' output and the hand-off prompt stay the machine's, as their controls do.
+# on the server's credentials), a CLI skill's output (a tailored résumé), an
+# apply kit's state and files (the résumé, the letter and the standing answers:
+# pay, work authorization), interview prep's (the person's stories, pay target
+# and notes about the interview) and the progress of a kit or a prep. Of
+# those, _OWNER_READS are the owner's too: the wizard, the kits and the prep
+# are theirs. The search editor, the skills' output and the hand-off prompt
+# stay the machine's, as their controls do.
 # Hiding the control hid nothing a URL could not fetch, so they are judged by
 # caller too, by route template, since one carries a path parameter. Every GET route is in exactly one of
 # _OPEN_READS and _LOCAL_ONLY_READS (a test holds it), so a new read is
@@ -317,14 +321,21 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/run"),
     ("POST", "/api/recheck-liveness"),
     ("POST", "/api/kit/build"),
+    ("POST", "/api/skills/start"),
 })
-# The apply kit's reads: its state, its files, and the progress of a build
-# (pipeline/app/tasks.py's poll route, which only kits use yet).
+# The apply kit's reads: its state and its files.
 _KIT_READS = frozenset({
     "/api/kit/{num}",
     "/api/kit/file/{key}/{kind}",
-    "/api/tasks/{task_id}",
 })
+# Interview prep's: the prep as it stands, rendered, and its file.
+_PREP_READS = frozenset({
+    "/api/skills/prep/{num}",
+    "/api/skills/prep/{num}/file",
+})
+# A background task's progress (pipeline/app/tasks.py's poll route): a kit
+# build's or a prep's.
+_TASK_READS = frozenset({"/api/tasks/{task_id}"})
 # Route templates, as the router matches them (_route_template).
 _LOCAL_ONLY_READS = frozenset({
     "/api/handoff/role-prompt/{num}",
@@ -335,14 +346,18 @@ _LOCAL_ONLY_READS = frozenset({
     "/api/template/status",
     "/api/skills/output/{filename}",
     *_KIT_READS,
+    *_PREP_READS,
+    *_TASK_READS,
 })
-# The local-only reads the remote owner may make too: the Setup wizard's and
-# the apply kit's.
+# The local-only reads the remote owner may make too: the Setup wizard's, the
+# apply kit's and interview prep's.
 _OWNER_READS = frozenset({
     "/api/onboard/status",
     "/api/onboard/load-config",
     "/api/onboard/providers",
     *_KIT_READS,
+    *_PREP_READS,
+    *_TASK_READS,
 })
 # Every other GET route: open to whoever has the password.
 _OPEN_READS = frozenset({
@@ -1467,9 +1482,11 @@ _CONTROL_ROUTES = {
     "push-btn": ("POST", "/api/push-status"),
     "refresh-btn": ("POST", "/api/refresh"),
     "skill-actions": ("POST", "/api/skills/run"),
-    # The apply kit's button sits in the report pane outside skill-actions,
-    # which every non-local caller loses: the kit is the owner's too.
+    # The apply kit's and interview prep's buttons sit in the report pane
+    # outside skill-actions, which every non-local caller loses: both are the
+    # owner's too.
     "kit-btn": ("POST", "/api/kit/build"),
+    "prep-btn": ("POST", "/api/skills/start"),
 }
 
 
@@ -2944,8 +2961,8 @@ _add_job_lock = threading.Lock()   # guards both slots, the sync count and the t
 
 # The board's one AI WORK slot, in every mode: (kind, id) of the task holding
 # it. The AI tasks a remote owner can start take it — Add-Job (in
-# _claim_add_job, beside the evaluation slot above), the Setup Save and an
-# apply kit's build (_claim_kit) — and the local-only spenders (the API résumé
+# _claim_add_job, beside the evaluation slot above), the Setup Save, an apply
+# kit's build and interview prep (_claim_task) — and the local-only spenders (the API résumé
 # tailor, a tailored work-order build, Run local) do not yet. A second holder
 # is refused with a sentence naming the first (_WORK_BUSY) rather than queued,
 # as the evaluation slot refuses. One person on one key, often a free row of 20
@@ -2962,6 +2979,7 @@ _WORK_BUSY = {
     "add_job": "A job is still being evaluated — try again when it finishes.",
     "setup": "Your Setup save is still running — try again when it finishes.",
     "kit": "An apply kit is still being built — try again when it finishes.",
+    "prep": "Interview prep is still being written — try again when it finishes.",
 }
 
 
@@ -3591,25 +3609,50 @@ class KitBuildRequest(BaseModel):
     tailor_below_line: bool = False
 
 
-def _claim_kit(key: str) -> tuple[str, bool]:
-    """(task id, whether this call started it). A build already running for
-    this kit (`key`, kit_files.kit_key: the opening, so two openings a careers
-    page shares are two kits) is that build — answered with its id, so a
-    second click or a second tab watches the first rather than being refused.
-    Otherwise the work slot, or 409 naming what holds it.
+def _claim_task(kind: str, key: str) -> tuple[str, bool]:
+    """(task id, whether this call started it) for a background task of
+    `kind` about `key` — a kit build about its kit (kit_files.kit_key: the
+    opening, so two openings a careers page shares are two kits), a prep about
+    its file and evaluation (_prep_key). One already running for it is that
+    task — answered with its id, so a second click or a second tab watches the
+    first rather than being refused. Otherwise the work slot, or 409 naming
+    what holds it.
 
-    A local run is not asked about: unlike Add-Job, a kit mints no report or
+    A local run is not asked about: unlike Add-Job, neither mints a report or
     tracker number, and the UI's Run local renders nothing (it never passes
-    --handoff), so the two share nothing a build could collide on."""
+    --handoff), so they share nothing a task could collide on."""
     global _work_running
     with _add_job_lock:
-        running = _tasks.pending_for(_KIT, key)
+        running = _tasks.pending_for(kind, key)
         if running is not None:
             return running, False
         _refuse_while_working()
-        task_id = _tasks.create(_KIT, key)
-        _work_running = (_KIT, task_id)
+        task_id = _tasks.create(kind, key)
+        _work_running = (kind, task_id)
     return task_id, True
+
+
+def _start_worker(task_id: str, target, *args, **kwargs) -> None:
+    """Run `target(*args, **kwargs)` on a daemon thread for a task that holds
+    the work slot. A thread that cannot start has no worker to free the slot,
+    so it is freed here, and the task forgotten."""
+    try:
+        threading.Thread(target=target, args=args, kwargs=kwargs, daemon=True).start()
+    except BaseException:
+        _release_work(task_id)
+        _tasks.discard(task_id)
+        raise
+
+
+def _end_task(task_id: str, outcome: tuple[str, object]) -> None:
+    """Free the work slot, then publish ("done", result) or ("error",
+    sentence): freed first, as Add-Job's is, so a page that sees one task end
+    can start the next at once."""
+    _release_work(task_id)
+    if outcome[0] == "done":
+        _tasks.finish(task_id, outcome[1])
+    else:
+        _tasks.fail(task_id, str(outcome[1]))
 
 
 def _run_kit_build(task_id: str, row: dict, *, force_resume: bool, force_cover: bool,
@@ -3632,11 +3675,7 @@ def _run_kit_build(task_id: str, row: dict, *, force_resume: bool, force_cover: 
         if not owner:
             outcome = ("error", f"The kit could not be built ({type(exc).__name__}: {exc}).")
     finally:
-        _release_work(task_id)
-        if outcome[0] == "done":
-            _tasks.finish(task_id, outcome[1])
-        else:
-            _tasks.fail(task_id, str(outcome[1]))
+        _end_task(task_id, outcome)
 
 
 @app.post("/api/kit/build")
@@ -3665,20 +3704,11 @@ def kit_build(req: KitBuildRequest, request: Request) -> JSONResponse:
                                          tailor_below_line=req.tailor_below_line):
         raise HTTPException(status_code=_GAP_STATUS.get(blocker.code, 503),
                             detail=blocker.message)
-    task_id, started = _claim_kit(kit_files.kit_key(job.url, job.role))
-    if not started:
-        return JSONResponse({"task_id": task_id})
-    try:
-        threading.Thread(
-            target=_run_kit_build, args=(task_id, row), daemon=True,
-            kwargs={"force_resume": req.force_resume, "force_cover": req.force_cover,
-                    "tailor_below_line": req.tailor_below_line, "owner": owner},
-        ).start()
-    except BaseException:
-        # No worker to free the slot, so free it here.
-        _release_work(task_id)
-        _tasks.discard(task_id)
-        raise
+    task_id, started = _claim_task(_KIT, kit_files.kit_key(job.url, job.role))
+    if started:
+        _start_worker(task_id, _run_kit_build, task_id, row, force_resume=req.force_resume,
+                      force_cover=req.force_cover, tailor_below_line=req.tailor_below_line,
+                      owner=owner)
     return JSONResponse({"task_id": task_id})
 
 
@@ -3687,8 +3717,9 @@ def task_status(task_id: str) -> JSONResponse:
     """A background task's progress: its kind, `pending`/`done`/`error`, the
     steps it has reached, the seconds it has run, and then its result or the
     sentence saying why it failed. Nothing personal: a kit build's result is
-    what the kit now holds and why, and the kit itself is read from
-    /api/kit/{num}. An unknown or long-finished id is 404."""
+    what the kit now holds and why, a prep's the report it was written from,
+    and each is read from its own route. An unknown or long-finished id is
+    404."""
     task = _tasks.get(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Unknown task")
@@ -3742,6 +3773,216 @@ def kit_file(key: str, kind: str, request: Request) -> FileResponse:
     path, media_type, name = found
     return FileResponse(str(path), media_type=media_type, filename=name,
                         headers={"Cache-Control": "no-store"})
+
+
+# ── Interview prep ───────────────────────────────────────────────────────────
+# One role's interview notes, written on this server with the board's own AI
+# key and no web research (skills.interview_prep_markdown says what goes in
+# and what code writes around the model's text), for the local page and a
+# hosted board's owner. The owner-route recipe again: a fixed-path POST that
+# starts it and answers its task id at once, the one task poll, and two reads
+# by the row's number and identity — the prep as it stands, rendered inert,
+# and its file. Both reads are the owner's and the machine's only
+# (_PREP_READS): a prep holds the person's stories, pay target and notes about
+# the interview. The launchpad's /api/skills/run and /api/skills/launch stay
+# the machine's: their prep is a CLI agent's, with web research, on this
+# server's terminal.
+
+_PREP = "prep"
+_PREP_SKILL = "interview-prep"
+_PREP_AGAIN = "open the interview prep again"
+_PREP_NO_REPORT = ("There's no evaluation report for this role on the board yet, so there's "
+                   "nothing to prepare from.")
+_PREP_NOTES_TOO_LONG = (f"Your notes are longer than {skills.PREP_NOTES_MAX:,} characters — "
+                        "shorten them and try again.")
+_PREP_NONE = "There's no interview prep for this role yet."
+_PREP_OTHER_OPENING = ("The interview prep saved for this title was written for another opening "
+                       "with the same title (evaluation #{num}) — Prepare again to replace it "
+                       "with one for this role.")
+_OWNER_PREP_FAILED = ("The AI couldn't finish your interview prep, so nothing was saved — try "
+                      "again in a few minutes, and if it keeps happening, ask whoever runs this "
+                      "server.")
+_OWNER_PREP_CRASHED = ("Something went wrong while writing your interview prep — try again, "
+                       "and if it keeps happening, ask whoever runs this server.")
+
+
+class SkillStartRequest(BaseModel):
+    skill: str
+    num: str
+    # The row's identity as the board showed it (StatusChange): a tab left open
+    # across a Refresh would otherwise prepare, and pay for, a stranger's role.
+    company: str | None = None
+    role: str | None = None
+    url: str | None = None
+    req: str | None = None
+    # What the person knows about the interview: the invite, who they are
+    # meeting, the format. Data for the prompt, never instructions.
+    notes: str = ""
+    force: bool = False
+
+
+def _prep_target(num, company, role, url, req) -> tuple[dict, Path | None, list[dict]]:
+    """The row a prep request means (_resolve_row: 409 when the board changed
+    under the tab), where its prep lives (skills.prep_path, from the row's own
+    company, role, report number and posting — never a name from the browser)
+    and the tracker's rows it was found among."""
+    rows = data.load_jobs(_career_ops())["rows"]
+    row = _resolve_row(num, company, role, url, req, rows=rows, again=_PREP_AGAIN)
+    return row, skills.prep_path(_career_ops_local(), row.get("company", ""),
+                                 row.get("role", ""), row.get("report_num", ""),
+                                 row.get("posting_url", "")), rows
+
+
+def _prep_key(path: Path, row: dict) -> str:
+    """The task key of a prep: its file AND the evaluation it is written from,
+    since two openings with one title share a file (skills.prep_path). Keyed on
+    the file alone, a second opening asking while the first was being prepared
+    was handed the first one's task — its notes dropped, and the other posting's
+    prep shown as its own; keyed so, it meets the work slot's 409 instead, and
+    the slot still lets only one prep write the file at a time."""
+    return f"{path.name}#{_report_int(row.get('report_num'))}"
+
+
+def _other_opening(row: dict, from_report: str, rows: list[dict]) -> bool:
+    """Whether a prep of ours written from evaluation `from_report` was written
+    for ANOTHER row — one whose current evaluation that is, a second opening
+    whose company and title make the same file name — rather than for this row
+    before it was evaluated again."""
+    n = _report_int(from_report)
+    return (n is not None and n != _report_int(row.get("report_num"))
+            and any(r is not row and _report_int(r.get("report_num")) == n for r in rows))
+
+
+def _run_prep(task_id: str, row: dict, report_file: Path, *, notes: str, force: bool,
+              owner: bool) -> None:
+    """The background prep. The work slot is freed whatever happens
+    (_end_task). A failure is a sentence: the prep's own refusals already are,
+    and the provider's error — or a crash — is the developer's text, which a
+    local user sees and a hosted owner does not (it goes to the log)."""
+    def spent(provider: str, model: str, calls: int) -> None:
+        _spend(_PREP, provider, model, calls, owner=owner)
+
+    outcome: tuple[str, object] = ("error", _OWNER_PREP_CRASHED)
+    try:
+        skills.interview_prep_markdown(
+            _career_ops_local(), company=row.get("company", ""), role=row.get("role", ""),
+            report_num=row.get("report_num", ""), report_file=report_file,
+            posting_url=row.get("posting_url", ""), notes=notes, force=force, hosted=owner,
+            on_step=lambda label: _tasks.step(task_id, label), spend=spent)
+        outcome = ("done", {"report_num": row.get("report_num", "")})
+    except skills.PrepCallFailed as exc:
+        cause = exc.__cause__
+        print(f"[prep] the AI call failed: {type(cause).__name__}: {cause}")
+        outcome = ("error", _OWNER_PREP_FAILED if owner else
+                   f"The AI couldn't write the interview prep ({type(cause).__name__}: {cause}).")
+    except skills.SkillError as exc:
+        outcome = ("error", str(exc))
+    except Exception as exc:
+        print(f"[prep] failed: {type(exc).__name__}: {exc}")
+        if not owner:
+            outcome = ("error",
+                       f"The interview prep could not be written ({type(exc).__name__}: {exc}).")
+    finally:
+        _end_task(task_id, outcome)
+
+
+@app.post("/api/skills/start")
+def skill_start(req: SkillStartRequest, request: Request) -> JSONResponse:
+    """Start writing one role's interview prep; answers {"task_id"} at once,
+    and the page polls /api/tasks/{task_id}. Everything that can refuse does so
+    first, before anything is spent: the skill (404: interview-prep is the one
+    this route runs), the row as the board showed it (409), notes over
+    PREP_NOTES_MAX (400), the evaluation report it is written from (409, or
+    the sentence saying the cloud's report has not reached this board yet),
+    readiness (features.interview_prep_gaps, the sentence the page shows), a
+    prep already there (409: never one an agent wrote, one of ours only with
+    `force`), the work slot (409). The same role already preparing answers
+    that task's id."""
+    if req.skill != _PREP_SKILL:
+        raise HTTPException(status_code=404, detail=f"Unknown skill {req.skill!r}.")
+    owner = _caller_kind(request) == "owner"
+    row, path, rows = _prep_target(req.num, req.company, req.role, req.url, req.req)
+    if len(req.notes) > skills.PREP_NOTES_MAX:
+        raise HTTPException(status_code=400, detail=_PREP_NOTES_TOO_LONG)
+    co = _career_ops_local()
+    report_num = row.get("report_num", "")
+    report_file = data.find_report_file(co / "reports", report_num) if report_num else None
+    if report_file is None or path is None:
+        cloud = bool(report_num) and state_sync.cloud_links_report(report_num)
+        raise HTTPException(status_code=409, detail=(state_sync.REPORT_NOT_HERE_YET if cloud
+                                                     else _PREP_NO_REPORT))
+    blocker = features.first_blocker(features.interview_prep_gaps(co, hosted=owner))
+    if blocker:
+        raise HTTPException(status_code=_GAP_STATUS.get(blocker.code, 503),
+                            detail=blocker.message)
+    key = _prep_key(path, row)
+    if (running := _tasks.pending_for(_PREP, key)) is not None:
+        return JSONResponse({"task_id": running})
+    if refusal := skills.prep_refusal(path, force=req.force, hosted=owner):
+        if refusal == skills.PREP_EXISTS:
+            written_from = skills.prep_report_num(skills.read_prep(path) or "")
+            if _other_opening(row, written_from, rows):
+                refusal = _PREP_OTHER_OPENING.format(num=written_from)
+        raise HTTPException(status_code=409, detail=refusal)
+    task_id, started = _claim_task(_PREP, key)
+    if started:
+        _start_worker(task_id, _run_prep, task_id, row, report_file, notes=req.notes,
+                      force=req.force, owner=owner)
+    return JSONResponse({"task_id": task_id})
+
+
+@app.get("/api/skills/prep/{num}")
+def prep_view(num: str, company: str | None = None, role: str | None = None,
+              url: str | None = None, req: str | None = None) -> JSONResponse:
+    """One row's interview prep as it stands: whether there is one, the date
+    it was prepared, the report it was written from beside the row's current
+    one — `other_opening` when that is another row's current evaluation (two
+    openings with one title share a file), else `stale` when it differs from
+    this row's (evaluated again since) — whether this server wrote it (`ours`:
+    one it did not, an agent's with web research or the person's, is shown and
+    never replaced), the prep rendered inert (data.render_markdown_html, as a
+    report is), and the id of a prep still being written for it (`building`,
+    so a page reloaded mid-prep finds it again). The row by its number and the
+    identity the board showed (409 when they no longer name one row). Never
+    cached: it holds the person's stories and pay target."""
+    row, path, rows = _prep_target(num, company, role, url, req)
+    current = row.get("report_num", "")
+    body: dict = {"exists": False, "ours": False, "prepared_at": "", "from_report": "",
+                  "current_report": current, "stale": False, "other_opening": False,
+                  "html": "",
+                  "building": _tasks.pending_for(_PREP, _prep_key(path, row)) if path else None}
+    if path is not None and path.is_file():
+        # Unreadable (not UTF-8) is still a prep, and not ours: it is offered
+        # as its file, and never written over.
+        text = skills.read_prep(path)
+        ours = skills.prep_is_ours(text)
+        from_report = skills.prep_report_num(text) if ours else ""
+        prepared = (skills.prep_prepared_on(text) if ours else "") or \
+            datetime.date.fromtimestamp(path.stat().st_mtime).isoformat()
+        other = _other_opening(row, from_report, rows)
+        # Its lists widened to Python-Markdown's four-space nesting first: a
+        # prep's questions carry their answers as lists nested the CommonMark
+        # way, which renders flat, each answer read as another question.
+        body.update(exists=True, ours=ours, prepared_at=prepared, from_report=from_report,
+                    other_opening=other,
+                    stale=bool(not other and from_report and current
+                               and _report_int(from_report) != _report_int(current)),
+                    html=(data.render_markdown_html(data.widen_list_nesting(text))
+                          if text is not None else ""))
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/skills/prep/{num}/file")
+def prep_file(num: str, company: str | None = None, role: str | None = None,
+              url: str | None = None, req: str | None = None) -> FileResponse:
+    """One row's interview prep as its markdown file, by the row's number and
+    identity — the server derives the path and the name it is saved under,
+    never the browser. Sent as an attachment and never cached."""
+    _, path, _ = _prep_target(num, company, role, url, req)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail=_PREP_NONE)
+    return FileResponse(str(path), media_type="text/markdown; charset=utf-8",
+                        filename=path.name, headers={"Cache-Control": "no-store"})
 
 
 # ── browser-agent handoff ────────────────────────────────────────────────────

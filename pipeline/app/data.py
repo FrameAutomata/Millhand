@@ -1832,10 +1832,129 @@ def render_report_html(report_path: Path) -> str:
     says why). Falls back to an escaped <pre> block if the `markdown` package
     isn't installed (keeps the UI usable without the optional dependency, just
     unstyled), or if it can no longer be made to escape raw HTML."""
-    text = report_path.read_text(encoding="utf-8")
+    return render_markdown_html(report_path.read_text(encoding="utf-8"))
+
+
+def render_markdown_html(text: str) -> str:
+    """render_report_html over markdown already read: the same inert render,
+    and the same escaped <pre> fallback."""
     try:
         md = _report_markdown()
     except (ImportError, LookupError):
         import html as _html
         return f"<pre>{_html.escape(text)}</pre>"
     return md.convert(text)
+
+
+# Python-Markdown's list markers, and only those: `1)` is text to it.
+_LIST_ITEM_LINE_RE = re.compile(r"^([ \t]*)([-*+]|\d{1,9}\.)([ \t]+)")
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+# A quote or table row at the margin, which ends the lists above it here.
+_ENDS_A_LIST_RE = re.compile(r"^[>|]")
+# How deep a list is widened: past it an item is put beside the deepest level,
+# so no line gains more than four spaces a level of it however deep the text
+# nests, and the copy stays within a constant of the file's size.
+_MAX_LIST_DEPTH = 8
+
+
+def _breaks_the_block(indent: int, rest: str) -> bool:
+    """A line Python-Markdown splits a block at, wherever it sits in one, so
+    it ends any list above it and an item may follow it straight away: a `#`
+    heading at the margin, or a rule (`---`, `* * *`) indented under four."""
+    if indent == 0 and rest.startswith("#"):
+        return True
+    marks = rest.replace(" ", "").replace("\t", "")
+    return indent < 4 and len(marks) >= 3 and marks[0] in "-*_" and marks == marks[0] * len(marks)
+
+
+def widen_list_nesting(text: str) -> str:
+    """`text` with its nested lists four spaces a level, the one nesting
+    Python-Markdown reads: models write CommonMark's two or three spaces under
+    a list item ("1. A question" over "   - its answer"), which renders as a
+    flat list where every answer reads as another question. A copy for
+    rendering only — the file keeps what the model wrote, which career-ops'
+    viewer and a download read as written.
+
+    A list item indented past the marker of the item above it is that item's
+    child, and is put four spaces past where its parent now is; after a blank
+    line, an indented paragraph is the item's own and is put at its content.
+    A list opens only where Python-Markdown opens one — after a blank line, a
+    heading, a rule or a fence, never straight under a paragraph, quote or
+    table row, where an item line is that text's next line — so nothing is
+    moved four spaces in under text Python-Markdown never read as a list,
+    which made it a code block. A line straight after another (a lazy
+    continuation) is left where it is; an indented code block at the margin
+    is left as written; a fence moves with the line it opens on and its
+    contents are never read, closing on its own marker as Python-Markdown
+    closes one at the margin; and a heading, rule or fence at the margin, or a
+    quote or table row there, ends the lists. Lists deeper than
+    _MAX_LIST_DEPTH are flattened to it."""
+    out: list[str] = []
+    stack: list[tuple[int, int, int]] = []   # (marker indent, content column, new content column)
+    fence = None             # (the open fence's marker, whether it opened at the margin, its move)
+    code = False             # inside an indented code block at the margin
+    after_blank = True
+    prev_text = False        # outside any list, the last line was text an item would continue
+
+    def moved(line: str, indent: int, rest: str, shift: int) -> str:
+        return " " * max(0, indent + shift) + rest if rest and shift else line
+
+    for line in (text or "").split("\n"):
+        lead = len(line) - len(line.lstrip(" \t"))
+        indent = len(line[:lead].expandtabs(4))
+        rest = line[lead:]
+        if fence is not None:
+            marker, margin, shift = fence
+            out.append(moved(line, indent, rest, shift))
+            if (line.rstrip(" ") if margin else line.strip(" \t")) == marker:
+                fence = None
+                prev_text = not margin and not stack
+                after_blank = False
+            continue
+        if code:
+            if not rest or indent >= 4:
+                out.append(line)
+                after_blank = not rest
+                continue
+            code, prev_text = False, False         # the code block ended its block
+        if not rest:
+            out.append(line)
+            after_blank, prev_text = True, False
+            continue
+        breaks = _breaks_the_block(indent, rest)
+        fenced = _FENCE_RE.match(line)
+        if not stack and indent >= 4 and (after_blank or not prev_text) and not fenced:
+            out.append(line)                     # an indented code block, as written
+            code, after_blank, prev_text = True, False, False
+            continue
+        item = None if breaks or fenced else _LIST_ITEM_LINE_RE.match(line)
+        if item and not stack and prev_text:
+            item = None                          # the text above's next line, not a list
+        new = indent
+        if item:
+            while stack and indent <= stack[-1][0]:
+                stack.pop()
+            if len(stack) >= _MAX_LIST_DEPTH:
+                new = stack.pop()[2] - 4         # no deeper: beside the deepest level
+            else:
+                new = stack[-1][2] if stack else 0
+            content = len(item.group(0).expandtabs(4)) - indent
+            stack.append((indent, indent + content, new + 4))
+        elif not after_blank:
+            pass                                 # a lazy continuation: where it is
+        elif indent == 0 or not stack:
+            stack.clear()
+        else:
+            while stack and indent <= stack[-1][0]:
+                stack.pop()
+            if stack:
+                new = stack[-1][2] + max(0, indent - stack[-1][1])
+        margin_fence = bool(fenced) and indent == 0
+        if breaks or margin_fence or (indent == 0 and _ENDS_A_LIST_RE.match(rest)):
+            stack.clear()
+        if fenced:
+            fence = (fenced.group(1), margin_fence, new - indent)
+        out.append(" " * new + rest if new != indent else line)
+        after_blank = False
+        prev_text = not stack and not breaks and not margin_fence
+    return "\n".join(out)

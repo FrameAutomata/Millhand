@@ -547,6 +547,8 @@ def test_hosted_check_reads_the_real_report(ready, checkout, monkeypatch, capsys
         "board); the daily run on GitHub checks them",
         "kit: not ready — Your profile isn't on this board yet. Finish ⚙ Setup to add "
         "it. [theirs to fix, in ⚙ Setup]",
+        "interview_prep: not ready — Your profile isn't on this board yet. Finish ⚙ Setup "
+        "to add it. [theirs to fix, in ⚙ Setup]",
     ]
     (checkout / "setup-profile.mjs").unlink()
     assert hosted.check(checkout, strict=True) == 1
@@ -651,6 +653,50 @@ class TestKit:
         monkeypatch.setenv("TAILOR_PROVIDER", "nonesuch")
         k = self.kit(ready, hosted)
         assert codes(k) == [features.TAILOR_PROVIDER] and k["who"] == who
+
+
+class TestInterviewPrep:
+    """Interview prep: the provider its one call goes to and the profile it
+    reads, and nothing else — no merge (it never reaches the tracker), no
+    link (it fetches nothing), no PDF tools."""
+
+    @staticmethod
+    def prep(co, hosted):
+        return features.report(co, hosted=hosted)["interview_prep"]
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_a_ready_board(self, ready, hosted):
+        assert self.prep(ready, hosted) == {
+            "available": True, "missing": [], "limits": [],
+            "who": "admin" if hosted else "you", "message": ""}
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_its_gaps_are_the_provider_and_the_profile(self, co, monkeypatch, hosted):
+        monkeypatch.setattr(features, "_importable", lambda module: False)
+        monkeypatch.setattr(soffice, "find_soffice", lambda: None)
+        monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)
+        gaps = features.interview_prep_gaps(co, hosted=hosted)
+        assert [g.code for g in gaps] == [features.PROVIDER_KEY, features.CANDIDATE_PROFILE]
+        assert gaps == features.provider_gaps(hosted=hosted) + [
+            features.profile_gap(co, hosted=hosted)]
+        p = self.prep(co, hosted)
+        assert p["available"] is False and p["limits"] == []
+        assert p["message"] == features.first_blocker(gaps).message
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_no_profile_is_setups_sentence(self, ready, hosted):
+        (ready / "cv.md").unlink()
+        p = self.prep(ready, hosted)
+        assert p["available"] is False and codes(p) == [features.CANDIDATE_PROFILE]
+        assert p["who"] == "you" and p["message"] == features.profile_gap(
+            ready, hosted=hosted).message
+
+    def test_what_a_kit_needs_beyond_that_does_not_touch_it(self, ready, monkeypatch):
+        monkeypatch.setattr(soffice, "find_soffice", lambda: None)
+        monkeypatch.setenv("TAILOR_PROVIDER", "anthropic")
+        monkeypatch.setattr(features.shutil, "which", lambda *a, **k: None)   # no node
+        assert self.prep(ready, True)["available"] is True
+        assert self.prep(ready, True)["missing"] == []
 
 
 def test_a_gap_the_admin_can_close_fails_strict_where_a_limit_does_not(ready, checkout,

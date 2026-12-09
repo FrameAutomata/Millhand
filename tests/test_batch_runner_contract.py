@@ -42,6 +42,14 @@ checkout, on `test_merge_tracker_contract.py`'s terms (locally, and in the
 contract gate; `tests.yml` has none). So the skip sits on the probe class, not the module: the
 derivation is pure text and runs everywhere, which makes a flag added to run.sh
 fail CI straight away rather than on someone's next local run.
+
+One more thing here reads the checkout rather than the runner, for the same
+reason it lives in a contract module: the board's own interview prep quotes
+career-ops' `modes/interview-prep.md` Rules, and keeps a copy of them at the pin
+for a checkout with no mode file (`skills._FALLBACK_PREP_RULES`).
+`TestInterviewPrepRulesAtThePin` holds that copy to the checkout's, where the
+gate's skip-is-a-failure switch makes it run: against the pin on every pull
+request, and against the branch on Monday, which is upstream changing them.
 """
 
 import os
@@ -275,3 +283,20 @@ class TestRunnerRunsTheBatchClis:
                 f"pipeline/agent_cli.py marks it apply-only, so --check-batch refuses a "
                 f"CLI --batch can run. Set batch=True, and drop its \"apply only\" "
                 f"labels (the wizard, README/QUICKSTART, .env.example).")
+
+
+_PREP_MODE = career_ops_dir() / "modes" / "interview-prep.md"
+
+
+@pytest.mark.skipif(not _PREP_MODE.is_file(),
+                    reason=f"no career-ops checkout with {_PREP_MODE} (CAREER_OPS_PATH names one)")
+class TestInterviewPrepRulesAtThePin:
+    def test_the_fallback_is_the_modes_rules(self):
+        """The board's prep sends the checkout's Rules verbatim, and its copy
+        (_FALLBACK_PREP_RULES) only where the checkout has no mode file; the
+        copy says it is the Rules at career-ops.ref's pin. A bump that changes
+        them is a bump that updates the copy."""
+        from pipeline.app import skills
+        assert skills.prep_rules(career_ops_dir()) == skills._FALLBACK_PREP_RULES, (
+            f"{_PREP_MODE}'s ## Rules no longer match pipeline/app/skills.py's "
+            "_FALLBACK_PREP_RULES: copy them over, verbatim, with the commit they are at.")

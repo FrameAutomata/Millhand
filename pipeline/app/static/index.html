@@ -113,10 +113,23 @@
         <a id="report-link" href="#" target="_blank" rel="noopener">Open posting ↗</a>
         <select id="report-status" title="Set status for this role"></select>
         <button id="kit-btn" type="button" title="Everything you need to apply to this role yourself: the posting, a résumé, a cover letter and your standing answers">📋 Apply kit</button>
+        <button id="prep-btn" type="button" title="Interview notes for this role, written from its evaluation and your profile (no web research)">🎤 Interview prep</button>
         <span class="spacer"></span>
         <span id="skill-actions" class="skill-actions"></span>
       </div>
       <p id="kit-unavailable" class="kit-unavailable" hidden></p>
+      <div id="prep-bar" class="prep-bar" hidden></div>
+      <div id="prep-panel" class="prep-panel" hidden>
+        <label for="prep-notes">Anything you know about the interview — the invite, who you're meeting, the format <span class="field-optional">(optional, up to 4,000 characters)</span></label>
+        <textarea id="prep-notes" rows="4" maxlength="4000" placeholder="Paste the invite, or note who you're meeting and how"></textarea>
+        <p id="prep-hint" class="hint"></p>
+        <div class="kit-row">
+          <button id="prep-start" type="button" class="primary">Prepare</button>
+          <button id="prep-cancel" type="button">Close</button>
+        </div>
+        <div id="prep-progress" class="kit-progress" hidden></div>
+        <p id="prep-msg" class="kit-msg" hidden></p>
+      </div>
       <div id="kit-panel" class="kit-panel" hidden></div>
       <div id="skill-panel" class="skill-panel" hidden></div>
       <article id="report-body"></article>
