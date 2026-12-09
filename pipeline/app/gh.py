@@ -24,6 +24,13 @@ class GhError(RuntimeError):
     """A gh CLI call failed in a way worth surfacing to the user."""
 
 
+class GhNotFound(GhError):
+    """There is no gh this process can run: not found, or found and refused a
+    launch. A type rather than a phrase, because its message ends with the
+    sign-in step that comes after installing, and read as prose it was taken
+    for a sign-in failure (access_problem), hiding the install advice."""
+
+
 def _parse_owner_name(remote_url: str) -> str | None:
     """Extract owner/name from a git remote URL (https or ssh form).
     https://github.com/owner/name(.git) | git@github.com:owner/name(.git)"""
@@ -136,6 +143,22 @@ def _explain_launch_failure(gh_bin: str, direct_err: OSError,
     )
 
 
+# What gh says when its token reaches the repository but is not allowed what
+# was asked: "HTTP 403: Resource not accessible by personal access token (…)"
+# from a fine-grained token without Secrets or Variables, "… by integration"
+# from an app token, or a classic token's admin-rights refusal. GitHub answers
+# a rate limit with a 403 too, which is no permission's fault (_RATE_LIMITED_RE).
+_DENIED_RE = re.compile(r"HTTP 403|Resource not accessible by|Must have admin rights",
+                        re.IGNORECASE)
+_RATE_LIMITED_RE = re.compile(r"rate limit", re.IGNORECASE)
+NOT_AUTHENTICATED = "gh is not authenticated. Run `gh auth login`."
+# Spelled out by gh when its token is missing, expired or revoked (_run says
+# NOT_AUTHENTICATED for gh's own "not logged into" text). Not "gh auth login":
+# that is advice, which other messages give too.
+_UNAUTHENTICATED_RE = re.compile(r"HTTP 401|Bad credentials|not authenticated|"
+                                 r"not logged into", re.IGNORECASE)
+
+
 def _run(args: list[str], timeout: int = 120, stdin: str | None = None) -> str:
     """Run `gh <args>`, returning stdout. Raises GhError on any failure.
 
@@ -144,7 +167,7 @@ def _run(args: list[str], timeout: int = 120, stdin: str | None = None) -> str:
     listings) or hit the OS argument-length limit."""
     gh_bin = _resolve_gh()
     if gh_bin is None:
-        raise GhError(
+        raise GhNotFound(
             "gh CLI not found. If it's installed, the UI process can't see it "
             "(common on Windows when gh is a Microsoft Store alias, or the "
             "terminal that launched the UI doesn't have it on PATH). Fixes: "
@@ -170,16 +193,58 @@ def _run(args: list[str], timeout: int = 120, stdin: str | None = None) -> str:
                 shell=True,
             )
         except OSError as shell_err:
-            raise GhError(_explain_launch_failure(gh_bin, direct_err, shell_err))
+            raise GhNotFound(_explain_launch_failure(gh_bin, direct_err, shell_err))
     except subprocess.TimeoutExpired:
         raise GhError(f"gh {' '.join(args)} timed out after {timeout}s")
     if r.returncode != 0:
         msg = (r.stderr or r.stdout or "").strip()
+        # A token that reaches the repo but lacks a permission is not one that
+        # is missing, and the remedy differs (access_problem): kept verbatim,
+        # ahead of the rewrite below, which any "auth" in a URL would trip.
+        if _denied_text(msg):
+            raise GhError(msg)
         # Surface the most common actionable cause clearly.
         if "auth" in msg.lower() or "not logged" in msg.lower():
-            raise GhError("gh is not authenticated. Run `gh auth login`.")
+            raise GhError(NOT_AUTHENTICATED)
         raise GhError(msg or f"gh {' '.join(args)} failed (exit {r.returncode})")
     return r.stdout
+
+
+def _denied_text(text: str) -> bool:
+    return bool(_DENIED_RE.search(text)) and not _RATE_LIMITED_RE.search(text)
+
+
+def denied(err: BaseException) -> bool:
+    """Whether gh refused for want of a permission rather than a sign-in."""
+    return _denied_text(str(err))
+
+
+def access_problem(err: BaseException, *, hosted: bool = False,
+                   about: str = "secrets and variables") -> str | None:
+    """The sentence for a gh failure that is the token's, or None for any other
+    (a network blip, a repo that is not there, no gh at all — GhNotFound, whose
+    own text says how to install it). Hosted, the reader is a signed-in person
+    with no terminal, so the remedy is whoever runs the server; locally it is
+    gh's own sign-in. The secrets and variables are what the Setup wizard reads
+    and writes, and what an older board token lacks; `about` names the one the
+    refused call was on, since a token can be allowed one and not the other."""
+    if isinstance(err, GhNotFound):
+        return None
+    text = str(err)
+    if denied(err):
+        if hosted:
+            return (f"The GitHub token this board uses can't read or write your copy's "
+                    f"{about}. Ask whoever runs this server to give it Secrets and Variables "
+                    "read and write.")
+        return (f"gh can reach this repository but isn't allowed to read or write its {about}. "
+                "Give your token Secrets and Variables (read and write), or run "
+                "`gh auth login` again.")
+    if _UNAUTHENTICATED_RE.search(text):
+        if hosted:
+            return ("This board's GitHub sign-in isn't working. Ask whoever runs this server "
+                    "to check its GitHub token.")
+        return NOT_AUTHENTICATED
+    return None
 
 
 def current_repo() -> str:

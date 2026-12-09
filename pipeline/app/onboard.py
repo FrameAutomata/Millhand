@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from pipeline._batch_common import atomic_write_text
+from pipeline._batch_common import atomic_write_text, node_env
 from pipeline.batch_evaluate import _PROVIDER_KEYS
 from pipeline.daily_digest import SECRET_VARS as _DIGEST_SECRET_VARS
 # Borrowed from handoff, which reads the same career-ops/config/profile.yml for
@@ -119,6 +119,20 @@ SECRET_FILES = {
     "ARTICLE_DIGEST_B64": "career-ops/article-digest.md",
 }
 REQUIRED_SECRETS = ["SEARCH_CONFIG_B64", "RESUME_TXT_B64", "CV_MD_B64", "PROFILE_YML_B64"]
+# What each required secret holds, in the words a person reads: what a Save
+# would replace in their copy's cloud setup (cloud_setup_at_risk), and what it
+# saved on this machine before GitHub refused the rest.
+SETUP_WORDS = {
+    "SEARCH_CONFIG_B64": "your job search settings",
+    "RESUME_TXT_B64": "your résumé",
+    "CV_MD_B64": "your CV",
+    "PROFILE_YML_B64": "your profile",
+}
+assert list(SETUP_WORDS) == REQUIRED_SECRETS
+# The example setup.sh copies to config/search.yml before anyone answers a
+# question: a search.yml still byte-identical to it says nothing about this
+# person (the reason is_configured does not count it either).
+SEARCH_EXAMPLE = "config/search.example.yml"
 
 # GitHub caps a repository secret at 48 KB. PROFILE.md is the one append-only,
 # agent-grown secret source, so we bound the base64 blob and skip it (the cloud
@@ -527,6 +541,40 @@ def resume_on_file(root: Path) -> bool:
     )
 
 
+def _setup_source_on_file(root: Path, secret: str, *, uploading_resume: bool) -> bool:
+    """Whether this machine has what a Save turns into `secret`, so a Save
+    replaces the cloud's copy with the person's own rather than with one made
+    from nothing. The résumé's text is extracted BY the Save, from an upload or
+    a résumé on disk; a search.yml still equal to the example is no answer."""
+    if secret == "RESUME_TXT_B64":
+        return uploading_resume or resume_on_file(root)
+    source = root / SECRET_FILES[secret]
+    if not source.is_file():
+        return False
+    if secret == "SEARCH_CONFIG_B64":
+        example = root / SEARCH_EXAMPLE
+        try:
+            return not (example.is_file() and example.read_bytes() == source.read_bytes())
+        except OSError:
+            return True
+    return True
+
+
+def cloud_setup_at_risk(root: Path, present, *, uploading_resume: bool = False) -> list[dict]:
+    """The required secrets the copy's repo already has (`present`, the
+    secret NAMES gh lists) whose source this machine lacks, each as
+    {"secret", "what"}. A Save there would replace the cloud's setup — a CV,
+    a profile, a search the daily has been running on — with what the wizard
+    generates from this form alone: a hosted board attached to a copy set up
+    on a laptop has none of its files, and neither has a fresh clone. Empty
+    when nothing would be lost, which is every first Save (no secrets yet)
+    and every Save where the files are here."""
+    present = set(present)
+    return [{"secret": s, "what": SETUP_WORDS[s]} for s in REQUIRED_SECRETS
+            if s in present
+            and not _setup_source_on_file(root, s, uploading_resume=uploading_resume)]
+
+
 class OnboardError(RuntimeError):
     """Onboarding failed in a way worth surfacing to the user."""
 
@@ -765,6 +813,11 @@ def extract_resume_text(data: bytes, filename: str) -> str:
 # extraction runs.
 GUIDANCE_IMPORT_MAX_CHARS = 8_000
 GUIDANCE_IMPORT_MAX_BYTES = 5 * 1024 * 1024
+# A résumé upload, to the wizard's parse (which reads it as it arrives and
+# refuses past this) and to the Save. Below the hosted proxy's 10 MB body
+# limit on purpose, so the person meets this sentence rather than its HTML
+# page; served to the page in /api/onboard/load-config.
+RESUME_UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 
 
 def import_guidance_text(data: bytes, filename: str) -> dict:
@@ -816,9 +869,14 @@ def run_generation(root: Path, payload: dict, timeout: int = 120) -> dict:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f)
         try:
+            # On node_env, as every node child of the server is: setup-profile.mjs
+            # --from-json starts no AI CLI and calls no provider, so it needs no
+            # key, and on a hosted board this runs for the person's own request
+            # beside the board's GitHub token.
             r = subprocess.run(
                 ["node", str(_SCRIPT), "--from-json", tmp],
                 cwd=str(root), capture_output=True, text=True, timeout=timeout,
+                env=node_env(),
             )
         except FileNotFoundError:
             raise OnboardError(

@@ -684,6 +684,9 @@ function renderLocalSearchStatus() {
 async function loadLocalSearch() {
   try {
     const resp = await fetch("/api/local-search");
+    // A refusal (a hosted board's viewer: the read is the machine's) is
+    // "unknown", not "no override".
+    if (!resp.ok) throw new Error(`local-search ${resp.status}`);
     const body = await resp.json();
     localSearch.active = !!body.active;
     localSearch.text.value = body.content || "";
@@ -1247,6 +1250,12 @@ const evalStatus   = document.getElementById("eval-status");
 // The optional wording is index.html's; read once so a paste-only open can be undone.
 const ADD_JOB_JD_OPTIONAL = addJobJdNote.textContent;
 const ADD_JOB_JD_PASTE_ONLY = "(this server can't open links, so paste the description here)";
+// What the page says when a request never reached the board. Behind the
+// sign-in proxy an expired session is sent to sign in: a redirect the fetch
+// follows (the response is `redirected`) or one it cannot (it throws). The
+// Setup wizard says the same words (tests/test_app_static_mode.py holds the
+// two equal).
+const SIGNED_OUT = "You may have been signed out — reload this page.";
 
 // Add-Job's readiness as the server reports it (features.add_job), or null from
 // a server too old to report it, which answers a submit with its own sentence.
@@ -1255,13 +1264,24 @@ function addJobFeature() {
   return f && typeof f === "object" ? f : null;
 }
 
-// Whether ⚙ Setup can close a gap: not when the gap is the server's own
-// (who: "admin"), and not where the page hides Setup — a link to a wizard that
-// cannot save there is a dead end for someone who cannot fix the server either.
-function setupCanFix(feature) {
-  if (feature && feature.who === "admin") return false;
+// Whether ⚙ Setup can close a gap — a feature's first blocker (its `who`), or
+// one gap from its `missing`: not when it is the server's own (who: "admin"),
+// and not where the page hides Setup, since a link to a wizard that cannot
+// save there is a dead end for someone who cannot fix the server either. On a
+// hosted board the person's own profile and AI key are theirs (who: "you"),
+// and the owner's page shows Setup, so those gaps get the link.
+function setupCanFix(gap) {
+  if (gap && gap.who === "admin") return false;
   const link = document.getElementById("setup-link");
   return !(link && link.classList.contains(MODE_OFF));
+}
+
+// The gap a refusal names: the route answers a readiness refusal with that
+// gap's own sentence (features), so it is found by it. Null for any other
+// refusal, or a server whose `missing` carries bare codes.
+function refusedGap(feature, detail) {
+  const missing = feature && Array.isArray(feature.missing) ? feature.missing : [];
+  return missing.find((g) => g && typeof g === "object" && g.message === detail) || null;
 }
 
 function appendSetupLink() {
@@ -1374,18 +1394,38 @@ function showEvalStatus(text, kind) {
 // and one that never will ends in a sentence rather than a dot pulsing forever.
 const ADD_JOB_POLL_MS = 3000;
 const ADD_JOB_WATCH_MS = 15 * 60 * 1000;
+// Polls in a row that got no answer at all before the page stops and says why,
+// rather than watching to its deadline: past a blip (12 s), it is a server that
+// stopped or, behind the sign-in proxy, a session that expired, whose redirect
+// to sign in a fetch cannot follow. A gateway's 502 while the board restarts is
+// an answer, and keeps the watch going.
+const ADD_JOB_POLL_MISSES = 4;
 
 // A chain of timeouts rather than an interval, so a slow answer cannot overlap
 // the next request and a terminal answer is acted on exactly once.
 function pollAddJobStatus(jobId) {
   const deadline = Date.now() + ADD_JOB_WATCH_MS;
+  let misses = 0;
   const tick = async () => {
     let resp = null;
     let body = {};
     try {
       resp = await fetch(`/api/jobs/add-status/${encodeURIComponent(jobId)}`);
       body = await resp.json().catch(() => ({}));
-    } catch (_) { /* network blip — keep polling */ }
+    } catch (_) { /* no answer — counted below */ }
+    // A redirect is the sign-in proxy's, whose page is no answer about the job.
+    if (resp && resp.redirected) {
+      showEvalStatus(`${SIGNED_OUT} If the job was added, it will be on the board.`, "warn");
+      return;
+    }
+    misses = resp ? 0 : misses + 1;
+    if (misses >= ADD_JOB_POLL_MISSES) {
+      showEvalStatus(hostedMode()
+        ? `${SIGNED_OUT} If the job was added, it will be on the board.`
+        : "Lost contact with the server — check that it's still running, then reload the page "
+          + "to see whether the job was added.", "warn");
+      return;
+    }
     // An unknown id stays unknown (the server restarted, or forgot the task),
     // so retrying it would show "evaluating" for good.
     if (resp && resp.status === 404) {
@@ -1481,10 +1521,21 @@ addJobForm.addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url, company, role, jd_text }),
     });
+    // The sign-in proxy sent an expired session to sign in, and the page it
+    // answered with is no answer from the board: nothing was started.
+    if (resp.redirected) {
+      setAddJobStatus(SIGNED_OUT, "error");
+      addJobSubmit.disabled = false;
+      return;
+    }
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       setAddJobStatus(addJobRefusal(resp, body), "error");
-      if (resp.status === 503 && setupCanFix(feature)) appendSetupLink();
+      // Setup's link when the gap refused is one it closes (the profile's 409
+      // as well as a key's 503); else, as before, a readiness 503 the
+      // feature's own `who` says Setup can fix.
+      const gap = refusedGap(feature, body.detail);
+      if (gap ? setupCanFix(gap) : resp.status === 503 && setupCanFix(feature)) appendSetupLink();
       addJobSubmit.disabled = false;
       return;
     }

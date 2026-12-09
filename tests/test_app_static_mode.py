@@ -1,10 +1,13 @@
 """The page's half of a hosted board's mode: what /api/capabilities says to hide
 must reach the element meant, stay hidden whatever else the page re-renders, and
-the Add-Job form must send what the server reads. Most of these read app.js,
-index.html and styles.css as text — each guard holds a name that two files must
-agree on and nothing else checks. The Add-Job readiness rules are behaviour,
-not names, so `TestAddJobReadiness` runs app.js's own functions under node
-against a stub DOM, and skips where node is absent."""
+the Add-Job form must send what the server reads. The Setup wizard
+(onboard.html/onboard.js) reads the same `mode`: a board's owner gets it without
+what is the server's own. Most of these read the pages, the scripts and
+styles.css as text — each guard holds a name that two files must agree on and
+nothing else checks. The rules that are behaviour, not names (Add-Job's
+readiness and its poll, the wizard's navigation, Danger zone and Save), run the
+scripts' own functions under node against a stub DOM, and skip where node is
+absent."""
 
 import json
 import re
@@ -281,8 +284,9 @@ def test_the_phone_rule_reaches_every_add_job_field():
 # ── Add-Job readiness, run under node ───────────────────────────────────────
 
 NODE = shutil.which("node")
-_READINESS_FUNCTIONS = ("addJobFeature", "setupCanFix", "appendSetupLink", "setAddJobStatus",
-                        "applyAddJobFeature", "refreshAddJobFeature", "openAddJobModal")
+_READINESS_FUNCTIONS = ("addJobFeature", "setupCanFix", "refusedGap", "appendSetupLink",
+                        "setAddJobStatus", "applyAddJobFeature", "refreshAddJobFeature",
+                        "openAddJobModal")
 _READINESS_DECLS = re.compile(r"^(?:const|let) (?:MODE_OFF|addJob\w*|ADD_JOB_JD_\w+)\b")
 
 _STUB_DOM = """
@@ -316,30 +320,47 @@ function __state() {
     status_hidden: s.hidden, status_class: s.className, status_text: s.textContent,
     jd_hidden: j.hidden, label_hidden: __els["add-job-jd-label"].hidden,
     jd_required: j.required, mark_hidden: __els["add-job-jd-required"].hidden,
+    setup_links: s.children.length,
   };
 }
 """
 
 
+def _run_node(program: str, scenario: str) -> list:
+    """Run `program` (stubs, then a script's own code), then `scenario` in an
+    async body that pushes what it observed to __out, and return __out."""
+    if not NODE:
+        pytest.skip("node is not installed")
+    program += ("\nconst __out = [];\n(async () => {\n" + scenario
+                + "\nconsole.log(JSON.stringify(__out));\n})()"
+                + ".catch((e) => { console.error(e); process.exit(1); });\n")
+    # On stdin and as UTF-8 both ways: the scripts carry non-ASCII text, which
+    # an argv or the locale's code page would mangle on Windows.
+    proc = subprocess.run([NODE, "-"], input=program, capture_output=True,
+                          text=True, encoding="utf-8", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _declarations(js: str, names) -> str:
+    """The one-line top-level `const`/`let`/`class` declarations of `names`,
+    each found, so a renamed one fails here rather than as a ReferenceError."""
+    pattern = re.compile(rf"^(?:const|let|class) ({'|'.join(map(re.escape, names))})\b")
+    lines = [ln for ln in js.splitlines() if pattern.match(ln)]
+    missing = set(names) - {pattern.match(ln).group(1) for ln in lines}
+    assert not missing, f"no one-line top-level declaration of {sorted(missing)}"
+    return "\n".join(lines)
+
+
 def _readiness(scenario: str) -> list[dict]:
     """Run app.js's Add-Job readiness code — its own declarations and functions,
     not a copy — then `scenario`, which pushes __state() snapshots to __out."""
-    if not NODE:
-        pytest.skip("node is not installed")
     js = _js()
     page = _page()
     hidden = {i: "hidden" in a for i, a in page.attrs.items()}
     decls = "\n".join(ln for ln in js.splitlines() if _READINESS_DECLS.match(ln))
     funcs = "\n".join(_js_function(n, js) for n in _READINESS_FUNCTIONS)
-    program = (_STUB_DOM % {"hidden": json.dumps(hidden)} + decls + "\n" + funcs
-               + "\nconst __out = [];\n(async () => {\n" + scenario
-               + "\nconsole.log(JSON.stringify(__out));\n})().catch((e) => { console.error(e); process.exit(1); });\n")
-    # On stdin and as UTF-8 both ways: app.js carries non-ASCII text, which an
-    # argv or the locale's code page would mangle on Windows.
-    proc = subprocess.run([NODE, "-"], input=program, capture_output=True,
-                          text=True, encoding="utf-8", timeout=30)
-    assert proc.returncode == 0, proc.stderr
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    return _run_node(_STUB_DOM % {"hidden": json.dumps(hidden)} + decls + "\n" + funcs, scenario)
 
 
 _BLOCKED = '{features: {add_job: {available: false, who: "user", message: "No LLM provider configured."}}}'
@@ -424,3 +445,798 @@ class TestAddJobReadiness:
         m = re.search(r'addEventListener\("pageshow",[^\n]*\n([^\n]*)', js)
         assert m and "refreshAddJobFeature()" in m.group(0), \
             "no pageshow handler re-asks the server for Add-Job's readiness"
+
+    def test_a_hosted_gap_the_person_closes_in_setup_offers_setup(self):
+        """On a board the person's own AI key and profile are theirs to add in
+        ⚙ Setup (who: "you"), and the owner's page shows Setup, so Evaluate's
+        reason comes with the link. A gap only the server's admin can fix does
+        not, and nor does any gap where the page hides Setup (a LAN viewer)."""
+        yours, theirs, hidden = _readiness("""
+          __answer = null;
+          CAPS = {features: {add_job: {available: false, who: "you",
+                  message: "This board has no AI key yet."}}};
+          openAddJobModal();
+          __out.push(__state());
+          __els["add-job-status"].children.length = 0;
+          CAPS = {features: {add_job: {available: false, who: "admin",
+                  message: "This server can't evaluate jobs yet."}}};
+          openAddJobModal();
+          __out.push(__state());
+          __els["add-job-status"].children.length = 0;
+          document.getElementById("setup-link").classList.add(MODE_OFF);
+          CAPS = {features: {add_job: {available: false, who: "you", message: "x"}}};
+          openAddJobModal();
+          __out.push(__state());
+        """)
+        assert yours["setup_links"] == 1 and yours["status_text"] == "This board has no AI key yet."
+        assert theirs["setup_links"] == 0
+        assert hidden["setup_links"] == 0
+
+    def test_a_refusal_finds_its_gap_by_its_sentence(self):
+        """The route answers a readiness refusal with the gap's own message, so
+        the profile's 409 gets Setup's link as a key's 503 does, and a refusal
+        that is no gap (the work slot's) gets none."""
+        (found,) = _readiness("""
+          const f = {who: "admin", missing: [
+            {code: "candidate_profile", who: "you", message: "Your profile isn't on this board yet."},
+            {code: "node", who: "admin", message: "Ask whoever runs this server."}]};
+          __out.push({
+            profile: setupCanFix(refusedGap(f, "Your profile isn't on this board yet.")),
+            node: setupCanFix(refusedGap(f, "Ask whoever runs this server.")),
+            busy: refusedGap(f, "Your Setup save is still running — try again when it finishes."),
+            bare: refusedGap({missing: ["provider_key"]}, "provider_key"),
+          });
+        """)
+        assert found == {"profile": True, "node": False, "busy": None, "bare": None}
+
+
+# ── Add-Job's poll, run under node ───────────────────────────────────────────
+
+_POLL_STUB = """
+const __timers = [];
+function setTimeout(fn) { __timers.push(fn); }
+const __kids = [];
+const evalStatus = {
+  className: "", hidden: true,
+  set innerHTML(v) { __kids.length = 0; },
+  appendChild(c) { __kids.push(c); },
+};
+const document = { createElement: () => ({ className: "", textContent: "" }) };
+let CAPS = {};
+let __answer = () => { throw new TypeError("Failed to fetch"); };
+let __asked = 0;
+async function fetch(url) { __asked += 1; return __answer(); }
+async function finishAddJob() {}
+async function __drain(n) { for (let k = 0; k < n && __timers.length; k++) await __timers.shift()(); }
+const __said = () => ({ text: __kids.map((k) => k.textContent).join(""), cls: evalStatus.className,
+                        polling: __timers.length > 0, asked: __asked });
+"""
+
+
+def _poll(scenario: str) -> list[dict]:
+    js = _js()
+    decls = _declarations(js, ("ADD_JOB_POLL_MS", "ADD_JOB_WATCH_MS", "ADD_JOB_POLL_MISSES",
+                               "SIGNED_OUT"))
+    funcs = "\n".join(_js_function(n, js) for n in ("pollAddJobStatus", "showEvalStatus",
+                                                     "hostedMode"))
+    return _run_node(_POLL_STUB + decls + "\n" + funcs, scenario)
+
+
+class TestAddJobPollLosesContact:
+    """Behind the sign-in proxy an expired session's poll never gets an answer,
+    and the page used to watch it for fifteen minutes before saying anything."""
+
+    def test_polls_that_get_no_answer_stop_and_say_why(self):
+        hosted, local = _poll("""
+          CAPS = {mode: {kind: "owner"}};
+          pollAddJobStatus("j1");
+          await __drain(10);
+          __out.push(__said());
+          CAPS = {};
+          __asked = 0;
+          pollAddJobStatus("j2");
+          await __drain(10);
+          __out.push(__said());
+        """)
+        assert hosted["text"].startswith("You may have been signed out — reload this page.")
+        assert not hosted["polling"] and hosted["asked"] == 4
+        assert local["text"].startswith("Lost contact with the server")
+        assert not local["polling"]
+
+    def test_a_redirect_is_the_sign_in_page_and_stops_at_once(self):
+        (said,) = _poll("""
+          __answer = () => ({ok: true, status: 200, redirected: true,
+                             json: async () => { throw new SyntaxError("html"); }});
+          pollAddJobStatus("j1");
+          await __drain(10);
+          __out.push(__said());
+        """)
+        assert said["asked"] == 1 and not said["polling"]
+        assert said["text"].startswith("You may have been signed out")
+
+    def test_a_gateway_answer_while_the_board_restarts_keeps_watching(self):
+        (said,) = _poll("""
+          __answer = () => ({ok: false, status: 502, redirected: false, json: async () => ({})});
+          pollAddJobStatus("j1");
+          await __drain(10);
+          __out.push(__said());
+        """)
+        assert said["polling"] and said["asked"] == 10 and said["text"] == ""
+
+
+# ── the Setup wizard (onboard.html / onboard.js) ────────────────────────────
+
+def _onboard_js() -> str:
+    return (STATIC / "onboard.js").read_text(encoding="utf-8")
+
+
+def _onboard_html() -> str:
+    return (STATIC / "onboard.html").read_text(encoding="utf-8")
+
+
+class _Tags(HTMLParser):
+    """Every start tag in a page: (tag, attrs, the attrs of each open ancestor)."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack: list[tuple[str, dict]] = []
+        self.tags: list[tuple[str, dict, list[dict]]] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        self.tags.append((tag, a, [x for _, x in self.stack]))
+        if tag not in _Elements.VOID:
+            self.stack.append((tag, a))
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                return
+
+
+def _wizard_tags() -> _Tags:
+    parser = _Tags()
+    parser.feed(_onboard_html())
+    return parser
+
+
+def _wizard_ids() -> set[str]:
+    return {a["id"] for _, a, _ in _wizard_tags().tags if a.get("id")}
+
+
+def _wizard_steps() -> list[dict]:
+    """Each step section's data attributes, in page order, as `dataset` has them."""
+    return [{"name": a.get("data-name"), "title": a.get("data-title"),
+             **({"localOnly": ""} if "data-local-only" in a else {})}
+            for tag, a, _ in _wizard_tags().tags
+            if tag == "section" and "step" in (a.get("class") or "").split()]
+
+
+def _local_only(element_id: str) -> bool:
+    """Whether the element, or anything around it, is marked data-local-only."""
+    for _, attrs, ancestors in _wizard_tags().tags:
+        if attrs.get("id") == element_id:
+            return any("data-local-only" in a for a in [attrs, *ancestors])
+    raise AssertionError(f"onboard.html has no #{element_id}")
+
+
+class TestTheWizardPage:
+    def test_it_hides_with_the_class_app_js_hides_with(self):
+        """One class, which styles.css makes win over any display rule, and
+        which onboard.html loads: a second spelling would hide nothing."""
+        line = next(ln for ln in _onboard_js().splitlines() if ln.startswith("const MODE_OFF "))
+        assert line == _js_const("MODE_OFF")
+        assert 'href="styles.css"' in _onboard_html()
+
+    def test_nothing_takes_it_off(self):
+        """showStep and revealDangerZone set `hidden` on the same elements, so
+        only a class nothing removes keeps a hosted board's hidden parts hidden."""
+        js = _onboard_js()
+        uses = re.findall(r"[^\n]{0,40}\bMODE_OFF\b[^\n]{0,2}", js)
+        allowed = re.compile(r"const MODE_OFF =|classList\.(add|contains)\(MODE_OFF\)")
+        stray = [u.strip() for u in uses if not allowed.search(u)]
+        assert not stray, f"MODE_OFF used other than to add it: {stray}"
+        assert js.count('"mode-off"') == 1, "spell the class through MODE_OFF only"
+        assert "classList.remove" not in js and "classList.toggle(MODE_OFF" not in js
+
+    def test_every_element_onboard_js_looks_up_exists(self):
+        looked_up = set(re.findall(r'getElementById\("([^"]+)"\)', _onboard_js()))
+        missing = looked_up - _wizard_ids()
+        assert not missing, f"onboard.js looks up ids onboard.html lacks: {sorted(missing)}"
+
+    def test_every_step_is_named_and_titled_once(self):
+        """Steps are addressed by name, so a renamed step or a name onboard.js
+        asks for that no step carries would land the wizard on step one."""
+        steps = _wizard_steps()
+        names = [s["name"] for s in steps]
+        assert all(names) and all(s["title"] for s in steps), steps
+        assert len(names) == len(set(names)), names
+        asked = set(re.findall(r'stepNamed\("([^"]+)"\)', _onboard_js()))
+        assert asked and asked <= set(names), sorted(asked - set(names))
+        assert not re.search(r"current === \d|showStep\(\d|STEP_TITLES", _onboard_js()), \
+            "a step addressed by its position again"
+
+    def test_what_is_the_servers_own_is_marked_local_only(self):
+        """A board's owner is refused the reset, the folder picker and the MCP
+        registration, and every Local settings field (mode.refused_fields), so
+        each is on no hosted page. The review is the last step on every page."""
+        for element_id in ("danger-zone", "local-handoff-browse", "register-bridge-btn"):
+            assert _local_only(element_id), element_id
+        for cid, _ in server._OWNER_REFUSED_FIELDS.values():
+            assert _local_only(cid), f"#{cid} (a refused field) is on the owner's page"
+        steps = _wizard_steps()
+        assert [s["name"] for s in steps if "localOnly" in s] == ["local"]
+        assert "localOnly" not in steps[-1]
+
+    def test_every_companion_names_a_control_on_the_page(self):
+        named = {a["data-goes-with"] for _, a, _ in _wizard_tags().tags if "data-goes-with" in a}
+        assert named and named <= _wizard_ids(), sorted(named - _wizard_ids())
+        refused = {cid for cid, _ in server._OWNER_REFUSED_FIELDS.values()}
+        assert named <= refused, f"data-goes-with names controls nothing refuses: {sorted(named - refused)}"
+
+    def test_the_two_pages_say_signed_out_the_same_way(self):
+        line = next(ln for ln in _onboard_js().splitlines() if ln.startswith("const SIGNED_OUT "))
+        assert line == _js_const("SIGNED_OUT")
+
+    def test_the_upload_caps_are_the_servers(self):
+        """The page checks a file's size before sending it, because past the
+        hosted proxy's limit the refusal is an HTML page, never a sentence;
+        until load-config answers with the server's numbers, these are used."""
+        from pipeline.app import onboard
+        line = next(ln for ln in _onboard_js().splitlines() if ln.startswith("const uploadMaxBytes "))
+        caps = {k: eval(v, {}) for k, v in re.findall(r"(\w+): ([\d *]+)", line)}  # noqa: S307
+        assert caps == {"resume": onboard.RESUME_UPLOAD_MAX_BYTES,
+                        "guidance": onboard.GUIDANCE_IMPORT_MAX_BYTES}
+
+    def test_the_resume_is_sent_as_the_body_parse_resume_reads(self):
+        """parse-resume takes the file itself with its name in ?filename=, so it
+        can be refused at the cap as it arrives; FormData would be a 400."""
+        js = _onboard_js()
+        call = js[js.index("/api/onboard/parse-resume"):][:200]
+        assert "?filename=${encodeURIComponent(file.name)}" in call and "body: file" in call
+        params = server.app.url_path_for  # the route exists under that path
+        assert params("onboard_parse_resume") == "/api/onboard/parse-resume"
+
+    def test_the_replace_button_is_the_one_the_refusal_names(self):
+        """The cloud-overwrite refusal tells the person which button goes ahead,
+        and that button resends with the flag the server reads."""
+        sentence = server._cloud_setup_sentence([{"secret": "CV_MD_B64", "what": "your CV"}],
+                                                owner=True)
+        label = re.search(r"“([^”]+)”", sentence).group(1)
+        button = re.search(r'<button[^>]*id="replace-cloud-btn"[^>]*>([^<]+)</button>',
+                           _onboard_html())
+        assert button and button.group(1) == label
+        assert "f.replace_cloud_setup = true" in _onboard_js()
+
+
+# ── the wizard's behaviour, run under node ───────────────────────────────────
+
+_WIZARD_DOM = """
+function __el(id, extra) {
+  const classes = new Set();
+  return Object.assign({
+    id, hidden: true, disabled: false, textContent: "", className: "", dataset: {},
+    children: [], files: [], value: "",
+    classList: { add: (c) => classes.add(c), contains: (c) => classes.has(c),
+                 toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) },
+    closest: () => null, appendChild(c) { this.children.push(c); },
+  }, extra || {});
+}
+const __labels = {};
+const __els = {};
+const steps = %(steps)s.map((d) => __el(null, { dataset: d }));
+const document = {
+  getElementById: (id) => (__els[id] ||= __el(id, {
+    closest: () => (__labels[id] ||= __el("label of " + id)),
+  })),
+  createElement: () => __el(null),
+  querySelectorAll: (sel) => {
+    if (sel === "[data-local-only]") {
+      return [...steps.filter((s) => "localOnly" in s.dataset), document.getElementById("danger-zone")];
+    }
+    if (sel === "[data-hosted]" || sel.startsWith("[data-goes-with=")) return [];
+    throw new Error("unexpected selector " + sel);
+  },
+};
+const stepper = { children: [], set innerHTML(v) { this.children = []; },
+                  appendChild(c) { this.children.push(c); } };
+const backBtn = __el("back-btn"), nextBtn = __el("next-btn");
+const submitBtn = __el("submit-btn"), cancelBtn = __el("cancel-btn");
+const replaceCloudBtn = __el("replace-cloud-btn");
+let current = 0;
+function renderReview() {}
+function loadLocalProviders() {}
+const __hidden = (id) => document.getElementById(id).classList.contains(MODE_OFF);
+const __walk = () => {
+  showStep(stepNamed("resume"));
+  const seen = [current];
+  for (let n = stepAfter(current, 1); n !== current; n = stepAfter(current, 1)) {
+    showStep(n);
+    seen.push(current);
+  }
+  return seen.map((i) => steps[i].dataset.name);
+};
+"""
+
+
+def _wizard(scenario: str, more: tuple[str, ...] = ()) -> list:
+    js = _onboard_js()
+    decls = _declarations(js, ("MODE_OFF", "pageMode", "ownerPage", "hostedPage", "skippedSteps"))
+    funcs = "\n".join(_js_function(n, js) for n in (
+        "stepNamed", "stepAfter", "renderStepper", "showStep", "hideControl", "applyPageMode",
+        *more))
+    return _run_node(_WIZARD_DOM % {"steps": json.dumps(_wizard_steps())} + decls + "\n" + funcs,
+                     scenario)
+
+
+class TestTheWizardSkipsWhatIsTheServers:
+    """Steps used to be addressed by position (`current === 5`), so hiding one
+    meant renumbering every check. A board's owner skips the Local settings
+    step: it is not in the stepper, and nothing — Next, Back, or a jump to it —
+    lands on it."""
+
+    NAMES = [s["name"] for s in _wizard_steps()]
+
+    def test_a_local_page_walks_every_step(self):
+        (seen,) = _wizard("""
+          renderStepper();
+          __out.push({walk: __walk(), stepper: stepper.children.map((li) => li.textContent)});
+        """)
+        assert seen["walk"] == self.NAMES
+        assert seen["stepper"] == [f"{i + 1}. {s['title']}" for i, s in enumerate(_wizard_steps())]
+
+    def test_the_owner_never_lands_on_the_local_step(self):
+        (seen,) = _wizard("""
+          pageMode = {kind: "owner", refused_fields: {batch_cli: "local-cli-select"}};
+          renderStepper();
+          showStep(stepNamed("provider"));
+          applyPageMode();
+          const fromProvider = steps[stepAfter(current, 1)].dataset.name;
+          showStep(stepNamed("review"));
+          const back = steps[stepAfter(current, -1)].dataset.name;
+          showStep(stepNamed("local"));
+          const jumped = steps[current].dataset.name;
+          __out.push({
+            walk: __walk(), stepper: stepper.children.map((li) => li.textContent),
+            fromProvider, back, jumped, submit: !submitBtn.hidden, next: !nextBtn.hidden,
+            danger: __hidden("danger-zone"), cli: __labels["local-cli-select"].classList.contains(MODE_OFF),
+          });
+        """)
+        shown = [n for n in self.NAMES if n != "local"]
+        assert seen["walk"] == shown
+        titles = [s["title"] for s in _wizard_steps() if s["name"] != "local"]
+        assert seen["stepper"] == [f"{i + 1}. {t}" for i, t in enumerate(titles)]
+        assert seen["fromProvider"] == "review" and seen["back"] == "provider"
+        assert seen["jumped"] == "review", "a jump to a skipped step stayed on it"
+        assert seen["submit"] and not seen["next"]
+        assert seen["danger"] and seen["cli"]
+
+    def test_a_viewer_is_shown_nothing_of_the_servers_either(self):
+        (seen,) = _wizard("""
+          pageMode = {kind: "lan", hide: []};
+          applyPageMode();
+          __out.push({danger: __hidden("danger-zone"), walk: __walk()});
+        """)
+        assert seen["danger"] and "local" not in seen["walk"]
+
+
+class TestEnterSavesOnlyFromTheLastStep:
+    """Enter in any field submits the form, and the hidden Save button is
+    still its default button: Enter on the Provider step used to run the
+    whole Save from there, skipping the step's own post of the key to the
+    board's .env (the key the page says the board keeps) and Review with it.
+    Before the last step Enter is Next; the replace-the-cloud go-ahead, a Save
+    itself, goes whenever the person steps back."""
+
+    STUBS = """
+      const __posts = [];
+      // Global, as the page's own are: goNext and onWizardSubmit call them.
+      globalThis.validateStep = () => true;
+      globalThis.saveProviderStep = async () => { __posts.push("/api/onboard/local-config"); return true; };
+      globalThis.saveSetup = async () => { __posts.push("/api/onboard"); };
+      let __pending = null;
+      nextBtn.click = () => { __pending = goNext(); };
+      const __enter = async () => {
+        __pending = null;
+        onWizardSubmit({ preventDefault() {} });
+        await __pending;
+        return { posts: __posts.splice(0), step: steps[current].dataset.name };
+      };
+      renderStepper();
+    """
+
+    def _run(self, scenario):
+        return _wizard(self.STUBS + scenario, more=("goNext", "onWizardSubmit"))
+
+    @pytest.mark.parametrize("kind", ["local", "owner"])
+    def test_enter_on_the_provider_step_is_next(self, kind):
+        (seen,) = self._run(f"""
+          pageMode = {{kind: "{kind}", refused_fields: {{}}}};
+          applyPageMode();
+          showStep(stepNamed("provider"));
+          __out.push(await __enter());
+        """)
+        assert seen["posts"] == ["/api/onboard/local-config"]
+        names = [s["name"] for s in _wizard_steps()]
+        after = names[names.index("provider") + 1:]
+        expected = after[0] if kind == "local" else next(n for n in after if n != "local")
+        assert seen["step"] == expected
+
+    def test_enter_before_the_last_step_never_saves(self):
+        (about, busy, last) = self._run("""
+          showStep(stepNamed("about"));
+          __out.push(await __enter());
+          nextBtn.disabled = true;               // the Provider step's post is out
+          showStep(stepNamed("provider"));
+          __out.push(await __enter());
+          nextBtn.disabled = false;
+          showStep(stepNamed("review"));
+          __out.push(await __enter());
+        """)
+        assert about["posts"] == [] and about["step"] != "about"
+        assert busy == {"posts": [], "step": "provider"}
+        assert last == {"posts": ["/api/onboard"], "step": "review"}
+
+    def test_the_replace_go_ahead_goes_when_the_person_steps_back(self):
+        (seen,) = self._run("""
+          showStep(stepNamed("review"));
+          replaceCloudBtn.hidden = false;        // a 409 asked for it
+          const onReview = !replaceCloudBtn.hidden;
+          showStep(stepNamed("provider"));
+          const back = !replaceCloudBtn.hidden;
+          showStep(stepNamed("review"));
+          __out.push({onReview, back, again: !replaceCloudBtn.hidden});
+        """)
+        assert seen == {"onReview": True, "back": False, "again": False}
+
+
+_SAVED_CONFIG_DOM = """
+const __danger = { hidden: true, classList: { add() {} } };
+const document = { getElementById: (id) => (id === "danger-zone" ? __danger : null) };
+let __answer = null;
+async function fetch() { return __answer(); }
+let __editing = false;
+function allowExistingResume() {}
+function prefillForm() {}
+function showSearchDetailWarning() {}
+function enterEditMode() { __editing = true; }
+function refreshApiKeyHint() {}
+function showBanner() {}
+const __json = (status, body) => () => ({ok: status < 400, status, redirected: false,
+                                         json: async () => body});
+"""
+
+
+def _saved_config(scenario: str) -> list:
+    js = _onboard_js()
+    decls = _declarations(js, ("pageMode", "ownerPage", "hostedPage", "SIGNED_OUT",
+                               "Unreachable", "uploadMaxBytes"))
+    funcs = "\n".join(_js_function(n, js) for n in ("boardFetch", "revealDangerZone",
+                                                     "loadSavedConfig"))
+    return _run_node(_SAVED_CONFIG_DOM + decls + "\n" + funcs, scenario)
+
+
+class TestTheDangerZoneNeedsAnAnswer:
+    """The reset panel used to appear whenever load-config failed — on a hosted
+    board, where the server refuses that read, a reset button the same server
+    refuses too. It now needs the server to say there is something to wipe."""
+
+    @pytest.mark.parametrize("answer", [
+        "() => { throw new TypeError('Failed to fetch'); }",
+        "__json(500, {detail: 'boom'})",
+        "__json(403, {detail: 'That isn\\'t available on the hosted board.'})",
+        "() => ({ok: true, status: 200, redirected: true, json: async () => { throw new Error(); }})",
+        "__json(200, {has_state: false, configured: false})",
+        "__json(200, {configured: false})",          # an answer that does not say
+    ])
+    def test_no_answer_or_nothing_to_wipe_reveals_nothing(self, answer):
+        (seen,) = _saved_config(f"""
+          __answer = {answer};
+          await loadSavedConfig();
+          __out.push({{hidden: __danger.hidden}});
+        """)
+        assert seen["hidden"]
+
+    def test_results_to_wipe_reveal_it_and_the_caps_are_taken(self):
+        (seen,) = _saved_config("""
+          __answer = __json(200, {has_state: true, configured: true, form: {},
+                                  upload_max_bytes: {resume: 1000, guidance: "x"}});
+          await loadSavedConfig();
+          __out.push({hidden: __danger.hidden, caps: uploadMaxBytes, editing: __editing});
+        """)
+        assert not seen["hidden"] and seen["editing"]
+        assert seen["caps"]["resume"] == 1000
+        assert seen["caps"]["guidance"] == 5 * 1024 * 1024, "a value that is no number was taken"
+
+
+_SAVE_DOM = """
+function __el(id) { return { id, hidden: true, disabled: false, textContent: "", files: [] }; }
+const __els = {};
+const document = { getElementById: (id) => (__els[id] ||= __el(id)) };
+const submitBtn = __el("submit-btn"), nextBtn = __el("next-btn"), resumeInput = __el("resume");
+let resumeOnFile = true;
+let __said = { text: "", kind: "" };
+function showAction(text, kind) { __said = { text, kind }; }
+function collectForm() { return { name: "Pat", api_key: "" }; }
+function apiKeyRequired() { return false; }
+function readGeminiLimits() { return {}; }
+function showStep() {}
+function stepNamed() { return 0; }
+let __statusReads = 0;
+async function loadStatus() { __statusReads += 1; return true; }
+function showCloudSetupNotHere() {}
+const __sent = [];
+let __answers = [];
+let __reachable = true;     // whether the board answers anything after the Save
+async function fetch(url, opts) {
+  if (url === "/api/capabilities") {
+    if (!__reachable) throw new TypeError("Failed to fetch");
+    return {ok: true, status: 200, redirected: false, json: async () => ({})};
+  }
+  __sent.push(JSON.parse(opts.body.get("form")));
+  return __answers.shift()();
+}
+const __json = (status, body) => () => ({ok: status < 400, status, redirected: false,
+                                         json: async () => body});
+const __state = () => ({ ...__said, replace: !replaceCloudBtn.hidden, statusReads: __statusReads,
+                         sent: __sent });
+"""
+
+_CLOUD_409 = ("__json(409, {detail: \"Your copy already has your CV saved on GitHub, and this "
+              "board doesn't have it. … Choose “Replace what's saved on GitHub” to go ahead.\", "
+              "cloud_setup: [{secret: \"CV_MD_B64\", what: \"your CV\"}]})")
+_SAVED = "__json(200, {ok: true, repo: \"pat/job-search\", secrets_written: [\"CV_MD_B64\"], warnings: []})"
+
+
+def _save(scenario: str) -> list:
+    js = _onboard_js()
+    decls = _declarations(js, ("pageMode", "ownerPage", "hostedPage", "SIGNED_OUT",
+                               "Unreachable", "uploadMaxBytes", "megabytes", "cloudSetupNotHere",
+                               "replaceCloudBtn"))
+    funcs = "\n".join(_js_function(n, js) for n in ("boardFetch", "boardAnswers",
+                                                     "saveRefusal", "saveSetup"))
+    return _run_node(_SAVE_DOM + decls + "\n" + funcs, scenario)
+
+
+class TestTheSave:
+    def test_a_save_that_would_replace_the_cloud_setup_asks_then_resends(self):
+        """The server refuses a Save that would replace a setup the copy has on
+        GitHub and this server lacks (409 with `cloud_setup`); the person's
+        go-ahead is the button, and only that resend carries the flag."""
+        refused, saved = _save(f"""
+          pageMode = {{kind: "owner"}};
+          __answers = [{_CLOUD_409}, {_SAVED}];
+          await saveSetup(false);
+          __out.push(__state());
+          await saveSetup(true);
+          __out.push(__state());
+        """)
+        assert refused["replace"] and "Replace what's saved on GitHub" in refused["text"]
+        assert refused["kind"] == "error"
+        assert "replace_cloud_setup" not in refused["sent"][0]
+        assert saved["sent"][1]["replace_cloud_setup"] is True
+        assert not saved["replace"] and saved["kind"] == "ok"
+
+    def test_the_owner_is_not_sent_to_run_now(self):
+        """/api/run is not the owner's, so the hosted success line says where
+        the setup went and that the daily picks it up, with no secret names."""
+        owner, local = _save(f"""
+          pageMode = {{kind: "owner"}};
+          __answers = [{_SAVED}];
+          await saveSetup(false);
+          __out.push(__state());
+          pageMode = {{kind: "local"}};
+          __answers = [{_SAVED}];
+          await saveSetup(false);
+          __out.push(__state());
+        """)
+        assert "Run now" not in owner["text"] and "CV_MD_B64" not in owner["text"]
+        assert "saved on this board and in pat/job-search" in owner["text"]
+        assert "Run now" in local["text"]
+
+    THROWN = "() => { throw new TypeError('Failed to fetch'); }"
+
+    @pytest.mark.parametrize("kind, answer, reachable, said", [
+        ("owner", "__json(504, {})", True,
+         "This may still be finishing — reload this page in a minute."),
+        ("local", "__json(504, {})", True,
+         "This may still be finishing — reload this page in a minute."),
+        ("owner", THROWN, True, "This may still be finishing — reload this page in a minute."),
+        ("owner", THROWN, False,
+         "You may have been signed out — reload this page. Your changes may not have been "
+         "saved — sign in again and check them."),
+        ("local", THROWN, False,
+         "Lost contact with the server while saving — check that it's still running, then reload "
+         "this page."),
+        ("owner", "() => ({ok: true, status: 200, redirected: true, json: async () => ({})})", True,
+         "You may have been signed out — reload this page. Nothing was saved."),
+    ])
+    def test_no_answer_says_what_may_have_happened_and_reads_the_status_again(
+            self, kind, answer, reachable, said):
+        """The Save runs to its end whether or not anyone waits, so a gateway
+        that gave up (nginx's 504 at 300 s) or a dropped answer may still be
+        finishing; a redirect is the sign-in proxy's, and the board never saw
+        it. Behind that proxy an expired session's redirect goes on to GitHub,
+        which fetch cannot follow, so it throws like a dropped answer: a board
+        that then answers nothing at all is read as a signed-out one."""
+        (seen,) = _save(f"""
+          pageMode = {{kind: "{kind}"}};
+          __answers = [{answer}];
+          __reachable = {json.dumps(reachable)};
+          await saveSetup(false);
+          __out.push(__state());
+        """)
+        assert seen["text"] == said and seen["kind"] == "error"
+        assert seen["statusReads"] == 1 and not seen["replace"]
+
+    def test_the_owner_is_told_what_is_being_saved_where(self):
+        """The progress line, like the success line, says nothing of secrets
+        to a hosted owner."""
+        (seen,) = _save("""
+          pageMode = {kind: "owner"};
+          __answers = [() => { __out.push(__said.text); return __json(200, {ok: true})(); }];
+          await saveSetup(false);
+        """)
+        assert seen == "Saving your setup on this board and on GitHub… this can take a few minutes."
+
+    def test_a_proxy_refusal_of_the_upload_is_said_in_words(self):
+        (seen,) = _save("""
+          pageMode = {kind: "owner"};
+          __answers = [__json(413, {})];
+          await saveSetup(false);
+          __out.push(__state());
+        """)
+        assert seen["text"] == "That résumé is over 5 MB — upload a smaller one."
+
+
+_PROVIDER_STEP_DOM = """
+const __fields = { provider: "gemini", batch_model: "", api_key: "" };
+const form = { querySelector: (sel) => {
+  const name = /name="(\\w+)"/.exec(sel)[1];
+  return { get value() { return __fields[name]; } };
+} };
+const document = { getElementById: () => ({ hidden: true }) };
+function apiKeyRequired() { return false; }
+function readGeminiLimits() { return {}; }
+function geminiFreeTierOn() { return true; }
+let __said = null;
+function showAction(text, kind) { __said = { text, kind }; }
+let __answers = [];
+let __posts = 0;
+async function fetch() { __posts += 1; return __answers.shift()(); }
+const __json = (status, body) => () => ({ok: status < 400, status, redirected: false,
+                                         json: async () => body});
+"""
+
+_SKIPPED = ("__json(200, {ok: true, updated: [], kept: [], skipped: [\"BATCH_PROVIDER\", \"BATCH_MODEL\"], "
+            "warning: \"This board has no Gemini key, so its AI provider wasn't changed. Type your "
+            "Gemini key on this step to use Gemini on the board too.\"})")
+
+
+def _provider_step(scenario: str) -> list:
+    js = _onboard_js()
+    decls = _declarations(js, ("pageMode", "ownerPage", "hostedPage", "SIGNED_OUT",
+                               "Unreachable", "here", "providerSkipSaidFor"))
+    funcs = "\n".join(_js_function(n, js) for n in ("boardFetch", "saveProviderStep"))
+    return _run_node(_PROVIDER_STEP_DOM + decls + "\n" + funcs, scenario)
+
+
+class TestLeavingTheProviderStep:
+    """Leaving the step saves its answers on the server and says what the
+    server answered. On a board with no key for the chosen provider, the
+    answer asks for the key on this step, so the step stays — once."""
+
+    def test_a_provider_the_board_cannot_take_stops_once(self):
+        first, second = _provider_step(f"""
+          pageMode = {{kind: "owner"}};
+          __answers = [{_SKIPPED}, {_SKIPPED}];
+          __out.push({{go: await saveProviderStep(), said: __said}});
+          __out.push({{go: await saveProviderStep(), said: __said}});
+        """)
+        assert first["go"] is False and first["said"]["kind"] == "warn"
+        assert "Type your Gemini key on this step" in first["said"]["text"]
+        assert second["go"] is True, "Next again must go on"
+
+    def test_a_refusal_stays_and_another_failure_is_said_and_passed(self):
+        refused, broken, unreached = _provider_step("""
+          __answers = [__json(400, {detail: "That key has a line break in it."}),
+                       __json(500, {}),
+                       () => { throw new TypeError("Failed to fetch"); }];
+          __out.push({go: await saveProviderStep(), said: __said});
+          __out.push({go: await saveProviderStep(), said: __said});
+          pageMode = {kind: "owner"};
+          __out.push({go: await saveProviderStep(), said: __said});
+        """)
+        assert refused == {"go": False, "said": {"text": "That key has a line break in it.",
+                                                 "kind": "error"}}
+        assert broken["go"] is True and broken["said"]["kind"] == "error"
+        assert unreached["go"] is False
+        assert unreached["said"]["text"] == "You may have been signed out — reload this page."
+
+    def test_nothing_to_save_posts_nothing(self):
+        (seen,) = _provider_step("""
+          __fields.provider = "";
+          __out.push({go: await saveProviderStep(), posts: __posts});
+        """)
+        assert seen == {"go": True, "posts": 0}
+
+
+_BOARD_KEY_DOM = """
+const __hint = { hidden: true, textContent: "" };
+const document = { getElementById: (id) => (id === "board-key-hint" ? __hint : null) };
+const form = { querySelector: (sel) => (sel.startsWith("select")
+  ? { textContent: "Gemini (free tier)" } : { value: "gemini" }) };
+let providerKeyOnFile = null;
+"""
+
+
+def _board_key(scenario: str) -> list:
+    js = _onboard_js()
+    decls = _declarations(js, ("pageMode", "ownerPage", "boardProviders"))
+    funcs = "\n".join(_js_function(n, js) for n in ("providerLabel", "showBoardKey"))
+    return _run_node(_BOARD_KEY_DOM + decls + "\n" + funcs, scenario)
+
+
+class TestWhichKeyTheBoardUses:
+    """The hint under the Provider step's key field says which key the board
+    uses — and must not say the cloud has one because the board does. Leaving
+    that step writes the typed key to the board's .env before the Save, so a
+    Save refused or abandoned after it left the board keyed and the repo not:
+    the hint said "already has the key you saved before" and the Save then
+    refused for want of one."""
+
+    @staticmethod
+    def _hints(board: dict) -> dict:
+        seen = _board_key(f"""
+          pageMode = {{kind: "owner"}};
+          boardProviders = [Object.assign({{name: "gemini"}}, {json.dumps(board)})];
+          for (const onFile of [true, null, false]) {{
+            providerKeyOnFile = onFile;
+            showBoardKey();
+            __out.push({{onFile, hidden: __hint.hidden, text: __hint.textContent}});
+          }}
+        """)
+        assert not any(s["hidden"] for s in seen)
+        return {s["onFile"]: s["text"] for s in seen}
+
+    def test_a_board_key_with_none_on_github_asks_for_it_again(self):
+        hints = self._hints({"configured": True, "admin_key": False})
+        assert "already has the Gemini key you saved before" in hints[True]
+        assert hints[None] == hints[True], "a repo we could not read is not 'none'"
+        assert "saved before" not in hints[False]
+        assert "your copy's GitHub doesn't have one yet" in hints[False]
+        assert "type it again" in hints[False]
+
+    def test_the_admins_key_with_none_on_github_says_one_is_needed(self):
+        hints = self._hints({"configured": True, "admin_key": True})
+        for text in hints.values():
+            assert text.startswith("This board uses the Gemini key whoever runs this server set")
+        assert "has no AI key yet, so type yours" in hints[False]
+        assert "has no AI key yet" not in hints[True] and hints[None] == hints[True]
+
+    def test_no_key_on_the_board_is_unchanged(self):
+        hints = self._hints({"configured": False, "admin_key": False})
+        assert hints[False] == ("This board has no Gemini key yet, so the one you type here "
+                                "is what the board uses.")
+        assert "can't be read back" in hints[True]
+
+    def test_only_the_owners_page_says_it(self):
+        (seen,) = _board_key("""
+          pageMode = {kind: "local"};
+          boardProviders = [{name: "gemini", configured: true}];
+          providerKeyOnFile = false;
+          showBoardKey();
+          __out.push({hidden: __hint.hidden, text: __hint.textContent});
+        """)
+        assert seen == {"hidden": True, "text": ""}
+
+    def test_the_hosted_key_sentence_leaves_which_key_to_this_hint(self):
+        """Where the person's key is saved is true in every case; what the
+        board uses it for is not, since the admin's key stays in charge where
+        there is one — which only #board-key-hint can say."""
+        m = re.search(r'id="provider-key-hint">.*?<span data-hosted="([^"]+)"', _onboard_html(),
+                      re.S)
+        assert m, "the Provider step's hosted key sentence moved"
+        assert "saved on this board" in m.group(1) and "GitHub secret" in m.group(1)
+        assert "AI features" not in m.group(1) and "uses" not in m.group(1)

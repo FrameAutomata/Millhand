@@ -310,3 +310,171 @@ class TestControlCharactersAreRefused:
         text = (root / ".env").read_text(encoding="utf-8")
         assert "GEMINI_API_KEY=sk-abc\n" in text
         assert dotenv_values(root / ".env")["GEMINI_API_KEY"] == "sk-abc"
+
+
+# ── a hosted board's owner ───────────────────────────────────────────────────
+
+OWNER_LOGIN = "octo-cat"
+
+
+@pytest.fixture
+def owner_env(env, monkeypatch):
+    """`env`, posted to as a hosted board's owner: LAN mode with the board's
+    password, owner mode, and the login the signing-in proxy sets. The
+    deployment's own environment is stood in (`_ENV_BEFORE_DOTENV`) so a test
+    says which names whoever runs the server set."""
+    import base64
+    client, root, server = env
+    monkeypatch.setenv(server.UI_LAN_ENV, "1")
+    monkeypatch.setenv(server.UI_PASSWORD_ENV, "pw")
+    monkeypatch.setenv(server.UI_ALLOWED_HOSTS_ENV, "testserver")
+    monkeypatch.setenv(server.UI_REMOTE_OWNER_ENV, OWNER_LOGIN)
+    monkeypatch.setattr(server, "_ENV_BEFORE_DOTENV", frozenset())
+    for name in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "BATCH_PROVIDER", "BATCH_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    auth = "Basic " + base64.b64encode(b"x:pw").decode()
+    owner = TestClient(server.app, client=("192.168.1.20", 5000),
+                       headers={"Authorization": auth, server.OWNER_LOGIN_HEADER: OWNER_LOGIN})
+    return owner, root, server
+
+
+def _dotenv(root):
+    path = root / ".env"
+    return dotenv_values(path) if path.exists() else {}
+
+
+class TestOwnerLocalConfig:
+    """What a hosted owner's wizard may set on the board: the keys and the
+    model choices. Where the server runs or writes something is its admin's,
+    and the admin's own key stays in charge on the board."""
+
+    # The sentence's opening is spelled out rather than derived from
+    # _OWNER_REFUSED_FIELDS: deriving it with str.capitalize() agreed with a
+    # builder that lowercased "CLI" and "Submit".
+    @pytest.mark.parametrize("field, value, opening", [
+        ("batch_cli", "claude", "The agent CLI can't be changed"),
+        ("handoff_out_dir", "/srv/elsewhere",
+         "The browser-agent handoff folder can't be changed"),
+        ("handoff_submit_policy", "submit-all",
+         "What the agent does at Submit can't be changed")])
+    def test_a_servers_setting_is_refused_with_nothing_written(self, owner_env, field, value,
+                                                               opening):
+        client, root, server = owner_env
+        r = _post(client, batch_provider="gemini", api_key="persons-key", **{field: value})
+        assert r.status_code == 400
+        assert r.json()["detail"].startswith(opening)
+        assert "Nothing was saved" in r.json()["detail"]
+        assert _dotenv(root) == {} and "GEMINI_API_KEY" not in os.environ
+
+    def test_two_refused_fields_keep_their_own_case(self, owner_env):
+        client, root, server = owner_env
+        r = _post(client, batch_cli="opencode", handoff_submit_policy="submit-all")
+        assert r.status_code == 400
+        assert r.json()["detail"].startswith(
+            "The agent CLI and what the agent does at Submit can't be changed")
+        assert "sets them" in r.json()["detail"]
+        assert _dotenv(root) == {}
+
+    @pytest.mark.parametrize("field", ["batch_provider", "tailor_provider"])
+    def test_ollama_is_refused(self, owner_env, field):
+        client, root, server = owner_env
+        r = _post(client, **{field: "ollama"})
+        assert r.status_code == 400 and "Ollama" in r.json()["detail"]
+        assert _dotenv(root) == {}
+
+    def test_the_provider_steps_own_post_is_accepted(self, owner_env):
+        """It sends `batch_cli: ""` on the way past, which asks for nothing."""
+        client, root, server = owner_env
+        r = _post(client, batch_provider="gemini", batch_model="gemini-x", batch_cli="",
+                  api_key="persons-key")
+        assert r.status_code == 200, r.text
+        assert _dotenv(root) == {"GEMINI_API_KEY": "persons-key", "BATCH_PROVIDER": "gemini",
+                                 "BATCH_MODEL": "gemini-x"}
+        assert os.environ["GEMINI_API_KEY"] == "persons-key"
+        assert r.json()["kept"] == [] and r.json()["skipped"] == [] and not r.json()["warning"]
+
+    def test_the_admins_key_stays_in_charge(self, owner_env, monkeypatch):
+        """Written to .env, so it takes over if the admin ever removes theirs
+        (millhand-key --remove restarts the board), but not into this process,
+        where it would replace the admin's until the next restart quietly put
+        it back."""
+        client, root, server = owner_env
+        monkeypatch.setenv("GEMINI_API_KEY", "admins-key")
+        monkeypatch.setattr(server, "_ENV_BEFORE_DOTENV", frozenset({"GEMINI_API_KEY"}))
+        r = _post(client, batch_provider="gemini", batch_model="gemini-x",
+                  api_key="persons-key")
+        assert r.status_code == 200, r.text
+        assert os.environ["GEMINI_API_KEY"] == "admins-key"
+        assert _dotenv(root)["GEMINI_API_KEY"] == "persons-key"
+        body = r.json()
+        assert body["kept"] == ["GEMINI_API_KEY"]
+        assert body["warning"].startswith("This board keeps using the Gemini key whoever runs "
+                                          "this server set")
+        assert "persons-key" not in body["warning"] and "admins-key" not in body["warning"]
+        # The board has a Gemini key, so the choice is the person's to make.
+        assert os.environ["BATCH_PROVIDER"] == "gemini"
+
+    def test_another_setting_the_admin_set_is_kept_too(self, owner_env, monkeypatch):
+        client, root, server = owner_env
+        monkeypatch.setenv("GEMINI_API_KEY", "admins-key")
+        monkeypatch.setenv("BATCH_MODEL", "admins-model")
+        monkeypatch.setattr(server, "_ENV_BEFORE_DOTENV",
+                            frozenset({"GEMINI_API_KEY", "BATCH_MODEL"}))
+        r = _post(client, batch_provider="gemini", batch_model="persons-model")
+        assert os.environ["BATCH_MODEL"] == "admins-model"
+        assert r.json()["kept"] == ["BATCH_MODEL"]
+        assert "keeps the model whoever runs this server set" in r.json()["warning"]
+
+    def test_no_key_for_the_provider_keeps_the_boards_choice(self, owner_env, monkeypatch):
+        """The Provider step posts the cloud's provider on the way past, with
+        no key when the repo already has one. A board that runs on the admin's
+        Anthropic key must not be pointed at Gemini, which it has no key for."""
+        client, root, server = owner_env
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "admins-key")
+        monkeypatch.setenv("BATCH_PROVIDER", "anthropic")
+        r = _post(client, batch_provider="gemini", batch_model="gemini-x")
+        assert r.status_code == 200, r.text
+        assert os.environ["BATCH_PROVIDER"] == "anthropic"
+        assert "BATCH_PROVIDER" not in _dotenv(root) and "BATCH_MODEL" not in _dotenv(root)
+        assert r.json()["skipped"] == ["BATCH_PROVIDER", "BATCH_MODEL"]
+        assert r.json()["warning"] == ("This board has no Gemini key, so its AI provider "
+                                       "wasn't changed. Type your Gemini key on this step to "
+                                       "use Gemini on the board too.")
+
+    def test_a_key_typed_now_is_a_key_the_board_has(self, owner_env):
+        client, root, server = owner_env
+        r = _post(client, batch_provider="anthropic", api_key="persons-key")
+        assert r.json()["skipped"] == [] and os.environ["BATCH_PROVIDER"] == "anthropic"
+
+    def test_a_tailoring_provider_without_a_key_is_skipped_too(self, owner_env, monkeypatch):
+        client, root, server = owner_env
+        monkeypatch.setenv("GEMINI_API_KEY", "admins-key")
+        r = _post(client, batch_provider="gemini", tailor_provider="anthropic",
+                  tailor_model="claude-x")
+        assert r.json()["skipped"] == ["TAILOR_PROVIDER", "TAILOR_MODEL"]
+        assert "TAILOR_PROVIDER" not in _dotenv(root)
+
+    def test_a_blank_gemini_model_is_the_free_tiers_recommendation(self, owner_env):
+        """As the cloud's is (onboard_submit): the provider default is a model
+        with ~20 requests a day on a free key, which every AI feature on the
+        board would share."""
+        from pipeline import gemini_limits
+        client, root, server = owner_env
+        r = _post(client, batch_provider="gemini", batch_model="", api_key="persons-key")
+        assert r.status_code == 200
+        recommended = gemini_limits.batch_recommendation()
+        assert recommended and _dotenv(root)["BATCH_MODEL"] == recommended
+        assert os.environ["BATCH_MODEL"] == recommended
+
+    def test_locally_nothing_changes(self, env, monkeypatch):
+        """Outside owner mode a typed key replaces whatever the process had —
+        the same provider's key, from the shell this server started in — a
+        blank Gemini model stays blank, and every setting is the person's."""
+        client, root, server = env
+        monkeypatch.setenv("GEMINI_API_KEY", "shell-key")
+        monkeypatch.setattr(server, "_ENV_BEFORE_DOTENV", frozenset({"GEMINI_API_KEY"}))
+        r = _post(client, batch_provider="gemini", batch_cli="claude", api_key="typed-key")
+        assert r.status_code == 200 and r.json()["kept"] == [] and r.json()["skipped"] == []
+        assert os.environ["GEMINI_API_KEY"] == "typed-key"
+        assert _dotenv(root)["GEMINI_API_KEY"] == "typed-key"
+        assert os.environ["BATCH_CLI"] == "claude" and "BATCH_MODEL" not in os.environ

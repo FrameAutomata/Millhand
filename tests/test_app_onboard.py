@@ -545,6 +545,75 @@ class TestRunGenerationErrors:
             onboard.run_generation(tmp_path, {"info": {}})
 
 
+class TestRunGenerationEnv:
+    def test_node_gets_no_credentials(self, tmp_path, mocker, monkeypatch):
+        """setup-profile.mjs --from-json calls no provider and no gh; on a
+        hosted board it runs for the person's request beside the board's own
+        GitHub token, so it is started on node_env like every node child."""
+        for name, value in {"GH_TOKEN": "gho_x", "GITHUB_TOKEN": "ghs_x",
+                            "GEMINI_API_KEY": "g", "ANTHROPIC_API_KEY": "a",
+                            "UI_PASSWORD": "pw", "RESUME_PATH": "resumes/resume.md"}.items():
+            monkeypatch.setenv(name, value)
+        cp = subprocess.CompletedProcess(args=["node"], returncode=0, stdout='{"ok": true}\n',
+                                         stderr="")
+        run = mocker.patch("pipeline.app.onboard.subprocess.run", return_value=cp)
+        onboard.run_generation(tmp_path, {"info": {}})
+        env = run.call_args.kwargs["env"]
+        assert not {"GH_TOKEN", "GITHUB_TOKEN", "UI_PASSWORD"} & set(env)
+        assert not any(n.endswith("_API_KEY") for n in env)
+        # What the generator does read stays.
+        assert env["RESUME_PATH"] == "resumes/resume.md" and "PATH" in env
+
+
+class TestCloudSetupAtRisk:
+    """What a Save would replace in the copy's cloud setup with what the
+    wizard generates from the form alone: a required secret the repo has,
+    whose source this machine lacks."""
+
+    ALL = list(onboard.REQUIRED_SECRETS)
+
+    @pytest.fixture
+    def root(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("RESUME_PATH", raising=False)
+        return tmp_path
+
+    @staticmethod
+    def _secrets(at_risk):
+        return [item["secret"] for item in at_risk]
+
+    def test_nothing_on_the_repo_is_nothing_at_risk(self, root):
+        assert onboard.cloud_setup_at_risk(root, []) == []
+
+    def test_every_source_missing(self, root):
+        assert onboard.cloud_setup_at_risk(root, self.ALL + ["GEMINI_API_KEY"]) == [
+            {"secret": s, "what": onboard.SETUP_WORDS[s]} for s in onboard.REQUIRED_SECRETS]
+
+    def test_a_source_on_disk_is_safe(self, root):
+        for rel in ("career-ops/cv.md", "career-ops/config/profile.yml", "config/search.yml"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("x", encoding="utf-8")
+        assert self._secrets(onboard.cloud_setup_at_risk(root, self.ALL)) == ["RESUME_TXT_B64"]
+
+    def test_the_resume_is_an_upload_or_one_on_file(self, root):
+        assert onboard.cloud_setup_at_risk(root, ["RESUME_TXT_B64"], uploading_resume=True) == []
+        (root / "resumes").mkdir()
+        (root / "resumes" / "resume.docx").write_bytes(b"PK")
+        assert onboard.cloud_setup_at_risk(root, ["RESUME_TXT_B64"]) == []
+
+    def test_the_example_search_config_is_not_the_persons(self, root):
+        (root / "config").mkdir()
+        (root / onboard.SEARCH_EXAMPLE).write_text("searches: []\n", encoding="utf-8")
+        (root / "config" / "search.yml").write_text("searches: []\n", encoding="utf-8")
+        assert self._secrets(onboard.cloud_setup_at_risk(root, ["SEARCH_CONFIG_B64"])) == [
+            "SEARCH_CONFIG_B64"]
+        (root / "config" / "search.yml").write_text("searches: [x]\n", encoding="utf-8")
+        assert onboard.cloud_setup_at_risk(root, ["SEARCH_CONFIG_B64"]) == []
+
+    def test_the_words_cover_the_required_secrets(self):
+        assert list(onboard.SETUP_WORDS) == onboard.REQUIRED_SECRETS
+        assert (Path(onboard._SCRIPT).parent / onboard.SEARCH_EXAMPLE).is_file()
+
+
 class TestSidecar:
     """The sidecar lets the wizard prefill every field on a revisit so the user
     only touches the knob they want to change. api_key must never land in it —

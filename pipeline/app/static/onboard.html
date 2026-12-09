@@ -11,25 +11,41 @@
     <h1>Job Search — Setup</h1>
     <div id="repo-line" class="count">Checking your repository…</div>
     <div id="status-banner" class="banner" hidden></div>
+    <!-- What GitHub would not let this page read (the token's problem, in the
+         server's words), and what a Save from here would replace in the copy's
+         cloud setup: both said before the steps, not at the end of them. -->
+    <div id="access-banner" class="banner" hidden></div>
+    <div id="cloud-setup-banner" class="banner" hidden></div>
+    <!-- What this server lacks to save a setup at all (features.setup: Node.js,
+         the setup generator, gh), in the words the Save is refused with. -->
+    <div id="setup-banner" class="banner" hidden></div>
   </header>
 
   <main class="onboard-main">
     <form id="wizard" autocomplete="off">
-      <!-- Step indicator -->
+      <!-- Step indicator, built by onboard.js from each step's data-title.
+           onboard.js addresses a step by its data-name, never its position, and
+           steps over one marked data-local-only on a hosted board. -->
       <ol id="steps" class="stepper"></ol>
 
+      <!-- data-local-only: what is this server's rather than the person's, so
+           a hosted board hides it (onboard.js, with a class nothing removes).
+           data-hosted: the words a hosted board's owner reads instead. -->
+
       <!-- 1. Resume -->
-      <section class="step" data-step="0">
+      <section class="step" data-name="resume" data-title="Resume">
         <h2>Your resume</h2>
-        <p class="hint">Upload your resume as <strong>Markdown</strong> (.md),
+        <p class="hint" id="resume-hint">Upload your resume as <strong>Markdown</strong> (.md),
           <strong>DOCX</strong>, <strong>ODT</strong>, or PDF — the first three extract
-          more cleanly than a PDF. A Markdown resume becomes your career-ops CV as
-          written, and a PDF of it is rendered to <code>resumes/rendered/resume.pdf</code> for
-          application uploads (needs LibreOffice). We extract the text for keyword
-          scoring and evaluation. It is kept on this machine and, for cloud runs, as
-          an encrypted GitHub secret; every evaluation, tailored resume and cover
-          letter sends it to the AI provider you choose (on a free tier, the provider
-          may keep it). We'll also auto-fill the About step from it.</p>
+          more cleanly than a PDF. A Markdown resume becomes your CV as
+          written<span data-local-only>, and a PDF of it is rendered to
+          <code>resumes/rendered/resume.pdf</code> for application uploads (needs
+          LibreOffice)</span>. We extract the text for keyword
+          scoring and evaluation. It is kept on <span data-hosted="this board">this machine</span>
+          and, for cloud runs, as an encrypted GitHub secret; every evaluation,
+          tailored resume and cover letter sends it to the AI provider you choose
+          (on a free tier, the provider may keep it). We'll also auto-fill the About
+          step from it.</p>
         <label>Resume (Markdown, DOCX, ODT, or PDF)
           <input id="resume" type="file"
             accept=".md,.markdown,.pdf,.docx,.odt,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.oasis.opendocument.text"
@@ -45,11 +61,11 @@
             accept=".md,.markdown,.txt,.docx,.odt,.pdf" />
           <span class="muted">Markdown, text, DOCX, ODT or PDF — its text fills the box above for you to review and edit; nothing is saved until you Save.</span>
         </span>
-        <p class="hint">Free-text guidance the AI follows when tailoring your resume for each job — applied within the honesty rules (it can reorder and re-emphasize, never invent experience). Saved on this machine to <code>career-ops/config/tailoring.md</code>, which every resume tailor reads; job evaluation never sees it.</p>
+        <p class="hint">Free-text guidance the AI follows when tailoring your resume for each job — applied within the honesty rules (it can reorder and re-emphasize, never invent experience). Saved on <span data-hosted="this board">this machine</span><span data-local-only> (to <code>career-ops/config/tailoring.md</code>)</span> for every resume tailor to read; job evaluation never sees it.</p>
       </section>
 
       <!-- 2. About -->
-      <section class="step" data-step="1" hidden>
+      <section class="step" data-name="about" data-title="About" hidden>
         <h2>About you</h2>
         <div class="grid2">
           <label>Full name<input name="name" placeholder="Jane Dev" /></label>
@@ -93,7 +109,7 @@
       </section>
 
       <!-- 3. Roles & comp -->
-      <section class="step" data-step="2" hidden>
+      <section class="step" data-name="roles" data-title="Roles" hidden>
         <h2>Roles &amp; compensation</h2>
         <label>Target roles (comma-separated; "A / B" and "A or B" count as two)
           <input name="target_roles" placeholder="Senior Full-Stack Engineer, Backend Engineer" />
@@ -111,7 +127,7 @@
       </section>
 
       <!-- 4. Search settings -->
-      <section class="step" data-step="3" hidden>
+      <section class="step" data-name="search" data-title="Search" hidden>
         <h2>Search settings</h2>
         <!-- Saving rewrites config/search.yml's `searches:` wholesale from the
              fields below, which costs nothing for a config this wizard wrote but
@@ -148,8 +164,8 @@
       </section>
 
       <!-- 5. Narrative (optional) -->
-      <section class="step" data-step="4" hidden>
-        <h2>Career narrative <span class="muted">(optional — the evaluator and your browser agent read this)</span></h2>
+      <section class="step" data-name="narrative" data-title="Narrative" hidden>
+        <h2>Career narrative <span class="muted" data-hosted="(optional — the evaluator reads this)">(optional — the evaluator and your browser agent read this)</span></h2>
         <p class="muted">Left blank, the headline and story are derived from your résumé's summary and your first target role — and stay blank here, so a new résumé re-derives them.</p>
         <label>One-line headline
           <input name="headline" placeholder="Patient-focused registration professional with 5 years in hospital front-desk operations" />
@@ -169,10 +185,16 @@
       </section>
 
       <!-- 6. Provider -->
-      <section class="step" data-step="5" hidden>
+      <section class="step" data-name="provider" data-title="Provider" hidden>
         <h2>AI evaluation provider</h2>
-        <p class="hint">Pick a provider and paste its API key. The key is written
-          straight to a GitHub secret (via stdin) and never logged or stored locally.</p>
+        <!-- Where the key goes, which is two places in every mode: leaving this
+             step writes it to the server's .env (/api/onboard/local-config), so
+             the server's own AI features can use it, and Save writes it as a
+             repository secret for the cloud run. #board-key-hint says, on a
+             hosted board, which key the board itself then uses — so the hosted
+             sentence above does not, since the admin's key may stay in charge. -->
+        <p class="hint" id="provider-key-hint">Pick a provider and paste its API key.
+          <span data-hosted="It's saved on this board and, as an encrypted GitHub secret, for your copy's daily cloud run.">It's saved in this machine's .env file, for + Add Job and the career skills here, and as an encrypted GitHub secret for your daily cloud run.</span></p>
         <div class="grid2">
           <label>Provider
             <select name="provider">
@@ -193,6 +215,7 @@
         <label>API key
           <input name="api_key" type="password" placeholder="paste your key" autocomplete="off" />
         </label>
+        <p class="hint" id="board-key-hint" hidden></p>
 
         <!-- Gemini only (onboard.js shows it for that provider). Checked by
              default: a free key that is not paced 429s on its first busy run.
@@ -215,7 +238,7 @@
               numbers are only a fallback. Read your project's real values at
               <a href="https://aistudio.google.com/rate-limit" target="_blank"
                  rel="noopener">aistudio.google.com/rate-limit</a> and enter them here; they
-              override the built-in table for this model, locally and in the cloud. Worth
+              override the built-in table for this model, <span data-hosted="on this board and in the cloud">locally and in the cloud</span>. Worth
               copying TPM too: on a low-TPM model it is the limit that actually paces a run,
               and a blank box leaves the built-in number in charge.</p>
             <span style="display:flex; gap:6px; align-items:flex-end; flex-wrap:wrap">
@@ -286,8 +309,12 @@
         </label>
       </section>
 
-      <!-- 7. Local settings (.env) -->
-      <section class="step" data-step="6" hidden>
+      <!-- 7. Local settings (.env). This server's own settings — the agent CLI
+           it launches, folders on its disk — so a hosted board skips the step
+           (data-local-only). Each control a remote owner may not set is also
+           named in /api/capabilities' mode.refused_fields, and goes with the
+           elements marked data-goes-with its id (onboard.js hideControl). -->
+      <section class="step" data-name="local" data-title="Local settings" data-local-only hidden>
         <h2>Local settings (.env)</h2>
         <p class="hint">Local settings saved to your <code>.env</code> — separate from the
           GitHub secrets above: the provider the UI uses for <strong>+ Add Job</strong>
@@ -342,8 +369,9 @@
             <option value="qwen">Qwen Code — paid</option>
           </select>
         </label>
-        <p id="local-cli-hint" class="hint"></p>
-        <span style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+        <p id="local-cli-hint" class="hint" data-goes-with="local-cli-select"></p>
+        <span style="display:flex; gap:8px; align-items:center; flex-wrap:wrap"
+              data-goes-with="local-cli-select" data-local-only>
           <button type="button" id="register-bridge-btn">Register browser bridge</button>
           <span class="hint" id="register-bridge-msg">Connects the Playwright browser to this CLI (once per CLI); needs the CLI installed.</span>
         </span>
@@ -357,15 +385,15 @@
             <option value="submit-all">Submit everything it prepares</option>
           </select>
         </label>
-        <p id="local-submit-policy-hint" class="hint"></p>
+        <p id="local-submit-policy-hint" class="hint" data-goes-with="local-submit-policy"></p>
 
         <label style="margin-top:10px">Browser-agent handoff folder <span class="muted">(optional)</span>
           <span style="display:flex; gap:6px; align-items:stretch">
             <input id="local-handoff-dir" placeholder="a folder your browser agent can reach; blank = output/handoff" style="flex:1" />
-            <button type="button" id="local-handoff-browse">Browse…</button>
+            <button type="button" id="local-handoff-browse" data-local-only>Browse…</button>
           </span>
         </label>
-        <p class="hint">Where <strong>🤝 Hand off</strong> writes the per-site work-orders
+        <p class="hint" data-goes-with="local-handoff-dir">Where <strong>🤝 Hand off</strong> writes the per-site work-orders
           (<code>next-roles-&lt;site&gt;.jsonl</code>) for your browser agent. Point it at a folder the agent
           can read — saving creates the folder and seeds a <code>HANDOFF-README.md</code> it follows.
           Blank uses <code>output/handoff</code>.</p>
@@ -375,22 +403,27 @@
       </section>
 
       <!-- 8. Review -->
-      <section class="step" data-step="7" hidden>
+      <section class="step" data-name="review" data-title="Review" hidden>
         <h2>Review &amp; submit</h2>
-        <p class="hint">This generates your profile, CV, and search config, then
+        <p class="hint">This builds your profile, CV and search settings from your
+          answers, keeps them on <span data-hosted="this board">this machine</span>, and
           writes them — plus your API key — as encrypted GitHub secrets on
-          <strong id="review-repo">your repo</strong>. We refuse to write to a public repo.</p>
+          <strong id="review-repo">your repo</strong>. It refuses to write to a public repo.</p>
         <pre id="review"></pre>
       </section>
 
       <div id="action-msg" class="action-msg" hidden></div>
+      <!-- Shown only when a Save was refused because it would replace the setup
+           the copy already has on GitHub (a 409 carrying `cloud_setup`): the
+           person's explicit go-ahead, which resends with replace_cloud_setup. -->
+      <button type="button" id="replace-cloud-btn" class="danger-btn" hidden>Replace what's saved on GitHub</button>
 
       <div class="wizard-nav">
         <button type="button" id="back-btn" disabled>← Back</button>
         <span class="spacer"></span>
         <a href="/" class="linkbtn" id="cancel-btn">Cancel</a>
         <button type="button" id="next-btn">Next →</button>
-        <button type="submit" id="submit-btn" hidden>Write secrets</button>
+        <button type="submit" id="submit-btn" data-hosted="Save my setup" hidden>Write secrets</button>
       </div>
     </form>
 
@@ -398,8 +431,9 @@
          step, so it would otherwise sit on screen through a FIRST-time setup —
          a "Reset my job search" button beside someone uploading their resume,
          with nothing yet to reset. onboard.js reveals it for anyone who has
-         used this copy before (see loadSavedConfig). -->
-    <section id="danger-zone" class="danger-zone" hidden>
+         used this copy before (see loadSavedConfig). Never on a hosted board,
+         whose server refuses the reset to every caller but its admin. -->
+    <section id="danger-zone" class="danger-zone" data-local-only hidden>
       <h2>Danger zone</h2>
       <p class="hint">Start over — wipe your job-search results (tracker, scan history, reports,
         evaluation queue, generated PDFs) and begin a fresh search. Your setup (profile, CV,

@@ -388,8 +388,8 @@ board's owner do more from the page:
 - The server refuses to start with `UI_REMOTE_OWNER` unless `UI_LAN` is set,
   alongside `UI_TRUST_LOOPBACK_PEER`, or when it isn't a GitHub login.
 
-In this version owner mode unlocks one thing: **+ Add job**, evaluating a job by
-its link. The server opens a link only at a public address on port 80 or 443,
+In this version owner mode unlocks two things. The first is **+ Add job**,
+evaluating a job by its link. The server opens a link only at a public address on port 80 or 443,
 and re-checks every redirect, so a link can't be used to read the household's
 own services. On IPv6 a home network's addresses are public ones, so the server
 also refuses its own IPv6 networks, and any network listed in
@@ -405,24 +405,59 @@ instead (on a server without the `requests` package the form asks for it up
 front); a paste has to be the description itself, not the link again. Before
 anything is spent it checks the AI provider's key and software, the person's
 profile on the board, that career-ops can merge the result, and that the job
-isn't already on the board. One evaluation runs at a time, and Refresh and Push are refused
-until it finishes. Each refusal or failure is explained in a plain sentence, and
-the ones only the server's admin can fix say "Ask whoever runs this server".
-Everything else stays refused, and the page hides its buttons.
+isn't already on the board. Refresh and Push are refused while an evaluation runs.
+
+The second is **⚙ Setup**, so a person can set up their copy from the board
+without a laptop: upload a résumé, answer the steps, add an AI key and the
+daily digest, and Save. The Local settings step and the Danger zone aren't
+shown on a board. The server refuses what in them is its own (the agent CLI it
+would start, its handoff folder and submit policy, Ollama, a reset of its
+files), and the board's AI provider and key are set on the Provider step;
+choosing a separate tailoring model isn't offered on a board yet. A Save
+writes the setup on the board and sends it to the person's copy on GitHub as
+secrets and variables, using the board's GitHub token, so that token needs
+**Secrets** and **Variables** read and write on the copy as well. A token
+without them is named when the wizard opens, and a Save that can't even list
+the copy's secrets stops before it writes anything; one that can read them but
+not write them is found out only at the end, when the Save says what it saved
+on the board and what GitHub refused. A Save that would replace a setup the copy
+already has on GitHub with one the board lacks (a copy set up on a laptop and
+never seeded, say) stops until the person chooses **Replace what's saved on
+GitHub**.
+
+An AI key typed in Setup is always saved as the copy's own secret, for its
+daily cloud run. On the board itself, a key the admin set for that provider in
+the service's environment stays in charge, and the page says so: the person's
+key waits in the board's `.env` and takes over only if the admin's is removed.
+On an owner board, `.env` may set only AI keys and model choices (the provider
+keys, `BATCH_PROVIDER`, `BATCH_MODEL`, `TAILOR_PROVIDER`, `TAILOR_MODEL`,
+`COVER_MODEL`, `GEMINI_FREE_TIER` and `ANTHROPIC_EFFORT`). The server ignores
+every other name there and logs which ones, and `hosted check` reads `.env` the
+same way.
+
+A board runs one AI task at a time (an evaluation or a Setup save) and refuses
+a second with a sentence. Each of those tasks logs one line counting the
+requests it sent the AI provider, such as
+`[spend] mode=owner feature=add_job provider=gemini model=… calls=1`, so
+whoever runs the server can see what was spent on whose key. Each refusal or
+failure is explained in a plain sentence, and the ones only the server's admin
+can fix say "Ask whoever runs this server". Everything else stays refused, and
+the page hides its buttons.
 
 `packages.<system>.board` in [flake.nix](flake.nix) is that board: the UI plus
 [`requirements-board.txt`](requirements-board.txt) (the provider SDKs,
 `requests`, the résumé readers and writer), `gh`, `git`, Node.js, LibreOffice
 and fonts metric-compatible with Arial and Calibri, plus `millhand-hosted`,
 which is `python -m pipeline.hosted`, run from inside a board's checkout. Its
-`pack` and `seed` are how a person's setup reaches their board, since a board's
-checkout has none of it and the GitHub secrets can't be read back.
+`pack` and `seed` are how a setup made on a laptop reaches its board, since a
+board's checkout has none of it and the GitHub secrets can't be read back (the
+other way is to set it up again in ⚙ Setup on the board).
 `packages.<system>.ui` stays the lighter, triage-only package.
 
 ```bash
 nix run .#board -- --host 127.0.0.1 --port 8801 --forwarded-allow-ips 127.0.0.1   # the server: uvicorn's own flags
 python -m pipeline.hosted provision   # career-ops at the career-ops.ref pin, plus the npm packages; repeats only what changed
-python -m pipeline.hosted check       # which AI features this board can offer, and why not (--json, --strict)
+python -m pipeline.hosted check       # which AI features this board can offer, why not, and who fixes it (--json; --strict fails only on what the admin must fix)
 python -m pipeline.hosted pack > seed.tgz   # on your laptop: the setup files, never .env or search.local.yml
 python -m pipeline.hosted seed < seed.tgz   # on the board: writes only those files; --replace to overwrite
 ```
@@ -508,7 +543,7 @@ already saved", never "unset it".
 It **refuses to write to a public repo** (same privacy guard as the workflows),
 and the status line up top shows the target repo, its visibility, and whether
 it's already configured. After onboarding, click **▶ Run now** to kick off your
-first cloud run.
+first cloud run (on a hosted board, the next daily run picks it up by itself).
 
 It needs the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`:
 it checks the repo's visibility before it writes anything, so without `gh` Submit

@@ -16,7 +16,9 @@ them would go with them.
              lockfile change re-provisions on its own; a start with nothing
              changed costs one `git rev-parse`.
   check      which AI features this board can offer, and for each one it
-             cannot, why and who can fix it (pipeline/app/features.py).
+             cannot, why and who can fix it (pipeline/app/features.py), read
+             against the .env the board takes (load_board_dotenv); --strict
+             fails only on what the admin has to fix.
   pack       a candidate's setup files from a laptop clone, as a gzip tar on
              stdout. A board's checkout has none of them, and the GitHub
              secrets the cloud gets them from cannot be read back. The
@@ -127,21 +129,97 @@ class HostedError(Exception):
     """A refusal, worded for whoever runs the server."""
 
 
+# ── What a board takes from its .env ─────────────────────────────────────────
+# The checkout's .env is the person's file: the Setup wizard writes it, and on
+# an owner board (UI_REMOTE_OWNER) that wizard is reachable from the hosted
+# page. So under owner mode .env may set only what that page may: the AI
+# provider keys and the model choices. Nothing that changes what the server
+# runs, fetches or writes — GH_BIN, SOFFICE_PATH, CAREER_OPS_PATH, RESUME_PATH,
+# HANDOFF_OUT_DIR, GEMINI_LIMITS_FILE, every *_BASE_URL, SEARCH_CONFIG,
+# NODE_OPTIONS, BATCH_CLI, AGENT_MODEL, OLLAMA_* — and nothing not listed. That
+# is defence in depth, not the boundary: the board runs its checkout's own code,
+# which the person controls through their repo; the route gate and the unit's
+# sandbox are the boundary. Without owner mode .env loads whole, as it always
+# has. One rule, read here by the server at import, by `check` and by
+# `_setting`, so `millhand-check` reports what the board actually uses. The
+# provision unit carries no registry environment, so it never sees owner mode
+# and reads a whole .env; the page cannot write the names it reads.
+OWNER_ENV = "UI_REMOTE_OWNER"         # server.UI_REMOTE_OWNER_ENV, held to it by a test
+# Beside the provider keys (batch_evaluate._PROVIDER_KEYS, read at call time):
+# what save_local_config writes that the hosted page may set, and what the
+# AI features read to pick a model.
+OWNER_DOTENV_SETTINGS = (
+    "BATCH_PROVIDER", "BATCH_MODEL", "TAILOR_PROVIDER", "TAILOR_MODEL", "COVER_MODEL",
+    "GEMINI_FREE_TIER", "ANTHROPIC_EFFORT",
+)
+
+
+def owner_mode(env=None) -> bool:
+    """Whether `env` (the process environment) names a remote owner. Asked
+    before .env is loaded, so the answer is the deployment's: .env never sets
+    the owner (server._undo_dotenv)."""
+    env = os.environ if env is None else env
+    return bool((env.get(OWNER_ENV) or "").strip())
+
+
+def owner_dotenv_names() -> frozenset[str]:
+    """Every name an owner board takes from its .env. The provider keys are
+    the evaluator's own table, so a provider added there is a key a board can
+    hold; imported here, not at module import, as nothing else in this module
+    needs it."""
+    from pipeline.batch_evaluate import _PROVIDER_KEYS
+    return frozenset({*_PROVIDER_KEYS.values(), *OWNER_DOTENV_SETTINGS})
+
+
+def board_dotenv(root: Path, env=None) -> tuple[dict[str, str], list[str]]:
+    """(the .env values this board takes, the names it passes over), by the
+    rule above. Under owner mode a value is read literally (no `${...}`), so
+    a name it passes over cannot reach the process through one it takes.
+    python-dotenv is optional, as it is to agent_cli: without it, nothing."""
+    try:
+        from dotenv import dotenv_values
+    except ImportError:
+        return {}, []
+    path = root / ".env"
+    if not owner_mode(env):
+        return {k: v for k, v in dotenv_values(path).items() if v is not None}, []
+    allowed = owner_dotenv_names()
+    values = dotenv_values(path, interpolate=False)
+    return ({k: v for k, v in values.items() if k in allowed and v is not None},
+            sorted(k for k in values if k not in allowed))
+
+
+def load_board_dotenv(root: Path) -> list[str]:
+    """Load the checkout's .env into the process environment by the rule
+    above, never over a name the environment already has; returns the names
+    passed over, for ONE log line that names them and never their values.
+    Without owner mode this is the load_dotenv(override=False) every entry
+    point made before the rule existed, byte for byte."""
+    if not owner_mode():
+        try:
+            from dotenv import load_dotenv
+        except ImportError:
+            return []
+        load_dotenv(root / ".env", override=False)
+        return []
+    values, ignored = board_dotenv(root)
+    for name, value in values.items():
+        os.environ.setdefault(name, value)
+    return ignored
+
+
 # ── Where things are ─────────────────────────────────────────────────────────
 
 def _setting(root: Path, name: str) -> str:
     """`name` as the board's own processes see it: the process environment,
-    else the checkout's `.env`. The server loads `.env` at import without
-    overriding, so a CAREER_OPS_PATH or HANDOFF_OUT_DIR written there is the one
-    the UI acts on, and a provision or a pack that ignored it would work on a
-    different folder. python-dotenv is optional, as it is to agent_cli."""
+    else the checkout's `.env` as the board takes it (board_dotenv). The
+    server loads `.env` at import without overriding, so a CAREER_OPS_PATH or
+    HANDOFF_OUT_DIR written there is the one the UI acts on — except on an
+    owner board, which ignores both — and a provision or a pack that read it
+    otherwise would work on a different folder."""
     if name in os.environ:
         return os.environ[name]
-    try:
-        from dotenv import dotenv_values
-    except ImportError:
-        return ""
-    return dotenv_values(root / ".env").get(name) or ""
+    return board_dotenv(root)[0].get(name) or ""
 
 
 def career_ops_dir(root: Path) -> Path:
@@ -366,15 +444,38 @@ def provision(root: Path) -> int:
 
 # ── check ────────────────────────────────────────────────────────────────────
 
+# Who fixes a gap, said to the admin, who is the one reading `check`: a gap the
+# board's owner closes in the hosted ⚙ Setup is theirs, every other one yours.
+_CHECK_WHO = {"you": "theirs to fix, in ⚙ Setup", "admin": "yours to fix"}
+
+
+def _gap_fields(gap) -> tuple[str, str, str, str]:
+    """(code, who, message, fix) of one `missing` entry: a dict in features'
+    current shape, or a bare code as it once was."""
+    if isinstance(gap, dict):
+        return (str(gap.get("code", "")), str(gap.get("who", "admin")),
+                str(gap.get("message", "")), str(gap.get("fix") or ""))
+    return str(gap), "admin", "", ""
+
+
+def _said(who: str, message: str, fix: str) -> str:
+    """One gap as the admin reads it: an admin gap's own remedy, since its
+    `message` is the person's and ends by telling them to ask the admin."""
+    return fix if who == "admin" and fix else message
+
+
 def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
     # The server loads .env at import, provider keys included, so the readiness
-    # the admin is shown has to be read against the same environment.
-    try:
-        from dotenv import load_dotenv
-    except ImportError:
-        pass
-    else:
-        load_dotenv(root / ".env", override=False)
+    # the admin is shown has to be read against the same environment — loaded by
+    # the same rule (load_board_dotenv). .env never names the owner, as the
+    # server never lets it (server._undo_dotenv).
+    owner = owner_mode()
+    ignored = load_board_dotenv(root)
+    if not owner and owner_mode():
+        del os.environ[OWNER_ENV]
+    if ignored:
+        print(f"Owner mode: this board ignores {', '.join(ignored)} in its .env (it takes "
+              "only AI keys and model choices from it).", file=sys.stderr)
     # import_module rather than `from pipeline.app import features`: the latter
     # prefers an attribute already set on the package to sys.modules.
     try:
@@ -383,28 +484,41 @@ def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
         print(f"Could not check this board: pipeline/app/features.py would not load ({exc}).",
               file=sys.stderr)
         return 1
-    report = features.report(career_ops_dir(root), hosted=True)
+    report = features.report(career_ops_dir(root), hosted=True, root=root, for_admin=True)
     if as_json:
         print(json.dumps(report, indent=2))
     else:
         for name, feature in report.items():
-            missing = ", ".join(feature.get("missing") or [])
+            gaps = [_gap_fields(g) for g in feature.get("missing") or []]
+            told = feature.get("message") or ""
             if not feature.get("available"):
-                why = feature.get("message") or f"missing: {missing or 'unknown'}"
-                print(f"{name}: not ready — {why}")
-            elif feature.get("paste_only"):
-                # The person's page already says links cannot be opened; the
-                # remedy is the admin's, so the admin is told too.
-                print(f"{name}: ready, paste only — this server cannot open links, so "
-                      f"a job description has to be pasted (missing: {missing})")
-            elif missing:
-                print(f"{name}: ready, with gaps (missing: {missing})")
+                why = (_said(str(feature.get("who", "admin")), told,
+                             str(feature.get("fix") or ""))
+                       or f"missing: {', '.join(c for c, _, _, _ in gaps) or 'unknown'}")
+                who = _CHECK_WHO.get(feature.get("who"), _CHECK_WHO["admin"])
+                print(f"{name}: not ready — {why} [{who}]")
+            elif gaps:
+                print(f"{name}: ready, with gaps")
             else:
                 print(f"{name}: ready")
-    # Read hosted, every gap is the admin's to fix, so --strict counts a gap a
-    # feature works around (paste-only) as well as one that stops it.
-    if strict and not all(feature.get("available") and not feature.get("missing")
-                          for feature in report.values()):
+            if "paste_only" in (feature.get("limits") or []) or feature.get("paste_only"):
+                # The person's page already says links cannot be opened. A
+                # limit, not a failure: the feature works without them.
+                print("  - this server cannot open links, so a job description has to be "
+                      "pasted (requests is not installed)")
+            # Every gap on a line of its own, tagged, but the one the line above
+            # already said, or any it already named by code.
+            named = not feature.get("available") and not told
+            for code, who, message, fix in gaps:
+                if (message and message == told) or (named and not message):
+                    continue
+                print(f"  - {_said(who, message, fix) or code} "
+                      f"[{_CHECK_WHO.get(who, _CHECK_WHO['admin'])}]")
+    # Only the admin's gaps fail --strict: a gap the board's owner closes in
+    # ⚙ Setup (their profile, their AI key) is theirs and no fault of the
+    # server, and a limit (paste only) is a feature working as designed.
+    if strict and any(who == "admin" for feature in report.values()
+                      for _, who, _, _ in map(_gap_fields, feature.get("missing") or [])):
         return 1
     return 0
 
@@ -903,8 +1017,9 @@ def main(argv=None) -> int:
     c = command("check", "say which AI features this board can offer")
     c.add_argument("--json", action="store_true", help="print the readiness as JSON")
     c.add_argument("--strict", action="store_true",
-                   help="exit 1 when any feature is not ready, or ready only in part "
-                        "(paste only)")
+                   help="exit 1 when the server lacks something only its admin can fix "
+                        "(not for what the board's owner adds in Setup, nor a limit "
+                        "such as paste only)")
     p = command("pack", "write this clone's setup files as a gzip tar, to stdout "
                         "(profile.yml's self-identification section is removed first)")
     p.add_argument("--out", type=Path, help="write the archive here instead")

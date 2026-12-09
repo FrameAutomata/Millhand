@@ -4,6 +4,8 @@ Skips entirely if FastAPI isn't installed (it's an optional UI dependency in
 requirements-ui.txt, not part of the core pipeline deps)."""
 
 import importlib
+import json
+import os
 import re
 import shutil
 from html.parser import HTMLParser
@@ -15,6 +17,9 @@ from pipeline import agent_cli, state_sync
 # Taken before any test stands one in: the Add-Job owner tests replace
 # net_guard.check_url, and one of them wants the real check back.
 from pipeline.net_guard import check_url as REAL_CHECK_URL
+# And before conftest refuses every real gh call: the no-gh tests want the
+# real refusal of a gh that is not there.
+from pipeline.app.gh import _run as REAL_GH_RUN
 from tests.test_agent_cli import _which
 
 pytest.importorskip("fastapi")
@@ -919,7 +924,7 @@ def test_onboard_rejects_unreadable_pdf(client, tmp_path, mocker):
                         side_effect=Exception("not a pdf"))
     r = _onboard_post(client, {"provider": "gemini", "api_key": "k"})
     assert r.status_code == 400
-    assert "could not read resume" in r.json()["detail"]
+    assert r.json()["detail"].startswith("Couldn't read that résumé")
 
 
 def test_onboard_parse_resume_autofills_from_text(client, mocker):
@@ -929,10 +934,7 @@ def test_onboard_parse_resume_autofills_from_text(client, mocker):
         server.onboard, "extract_resume_text",
         return_value="Jane Dev\njane@example.com | Dallas, TX | github.com/janedev\n",
     )
-    r = client.post(
-        "/api/onboard/parse-resume",
-        files={"resume": ("resume.pdf", b"%PDF-1.4 fake", "application/pdf")},
-    )
+    r = client.post("/api/onboard/parse-resume?filename=resume.pdf", content=b"%PDF-1.4 fake")
     assert r.status_code == 200
     info = r.json()
     assert info["name"] == "Jane Dev"
@@ -945,12 +947,9 @@ def test_onboard_parse_resume_rejects_unreadable_pdf(client, mocker):
     from pipeline.app import server
     mocker.patch.object(server.onboard, "extract_resume_text",
                         side_effect=Exception("not a pdf"))
-    r = client.post(
-        "/api/onboard/parse-resume",
-        files={"resume": ("resume.pdf", b"%PDF junk", "application/pdf")},
-    )
+    r = client.post("/api/onboard/parse-resume?filename=resume.pdf", content=b"%PDF junk")
     assert r.status_code == 400
-    assert "could not read resume" in r.json()["detail"]
+    assert r.json()["detail"].startswith("Couldn't read that résumé")
 
 
 def test_onboard_load_config_returns_null_when_no_sidecar(client, tmp_path, mocker):
@@ -1967,19 +1966,19 @@ class TestRemoteOwner:
             # the port, neither of which is true on an owner board.
             assert r.json()["detail"] == "That isn't available on the hosted board.", path
             checked += 1
-        assert checked > 15, "the matrix stopped covering anything"
+        assert checked > 10, "the matrix stopped covering anything"
 
     def test_the_admin_routes_stay_refused(self, owner):
-        """The line _OWNER_MUTABLE draws in this change, stated route by route
-        so widening it is a deliberate act — several of these are meant to
-        open later, each in its own change."""
+        """The line _OWNER_MUTABLE draws, stated route by route so widening it
+        is a deliberate act — several of these are meant to open later, each in
+        its own change. The Setup wizard's Save, its two upload probes and its
+        local settings are the owner's; its folder picker and the browser-bridge
+        registration act on this server's own disk, so they are not."""
         registered = set(_mutating_routes(owner.module.app))
         c = owner.client()
         for method, path in [
             ("POST", "/api/reset"), ("POST", "/api/template/update"),
             ("POST", "/api/skills/launch"), ("POST", "/api/skills/run"),
-            ("POST", "/api/onboard"), ("POST", "/api/onboard/parse-resume"),
-            ("POST", "/api/onboard/extract-text"), ("POST", "/api/onboard/local-config"),
             ("POST", "/api/onboard/pick-folder"), ("POST", "/api/agent-cli/register"),
             ("POST", "/api/run-local"), ("POST", "/api/run-local/cancel"),
             ("POST", "/api/local-search"), ("DELETE", "/api/local-search"),
@@ -2247,14 +2246,58 @@ class TestLocalOnlyReads:
             assert r.status_code == 403, f"{url} -> {r.status_code}"
             assert "loopback-only" in r.json()["detail"], url
 
-    @pytest.mark.parametrize("login", [OWNER_LOGIN, None], ids=["the-owner", "a-viewer"])
-    def test_on_a_hosted_board_everyone_is_refused_each(self, owner, monkeypatch, login):
-        self._no_gh(owner.module, monkeypatch)
+    def test_on_a_hosted_board_the_owner_reads_the_wizards(self, owner, monkeypatch):
+        """The Setup wizard is the owner's on their board, and so is what it
+        prefills; the hand-off prompt and the template check stay the
+        machine's."""
+        server = owner.module
+        self._no_gh(server, monkeypatch)
+        c = owner.client()
+        for url in self._urls(server):
+            r = c.get(url)
+            if url in server._OWNER_READS:
+                assert r.status_code not in (401, 403), f"{url} -> {r.status_code}"
+            else:
+                assert r.status_code == 403, f"{url} -> {r.status_code}"
+                assert r.json()["detail"] == "That isn't available on the hosted board.", url
+
+    def test_the_wizards_reads_answer_the_owner(self, owner, monkeypatch):
+        """Not just past the gate: each answers 200 with gh standing in."""
+        server = owner.module
+        monkeypatch.setattr(server.gh, "current_repo", lambda: "octo-cat/job-search")
+        monkeypatch.setattr(server.gh, "repo_visibility", lambda: "PRIVATE")
+        monkeypatch.setattr(server.gh, "list_variables", lambda: {})
+        c = owner.client()
+        for url in sorted(server._OWNER_READS):
+            assert c.get(url).status_code == 200, url
+
+    @pytest.mark.parametrize("login", [None, "someone-else"], ids=["a-viewer", "another-login"])
+    def test_on_a_hosted_board_anyone_else_is_refused_each(self, owner, monkeypatch, login):
+        """Another sign-in is told the owner could, as for the owner's
+        changes, rather than that the route does not exist."""
+        server = owner.module
+        self._no_gh(server, monkeypatch)
         c = owner.client(login=login)
-        for url in self._urls(owner.module):
+        for url in self._urls(server):
             r = c.get(url)
             assert r.status_code == 403, f"{url} -> {r.status_code}"
-            assert r.json()["detail"] == "That isn't available on the hosted board.", url
+            template = next(t for t in server._LOCAL_ONLY_READS
+                            if re.sub(r"\{[^}]*\}", "1", t) == url)
+            assert r.json()["detail"] == (
+                ("Only this board's owner can do that, and this sign-in isn't theirs. If "
+                 "it should be, ask whoever runs this server.")
+                if template in server._OWNER_READS
+                else "That isn't available on the hosted board."), url
+
+    def test_a_templated_read_is_judged_by_its_template_in_the_refusal_too(self, owner):
+        """The guard hands _peer_refusal the template it judged by, so a read
+        with a path parameter gets the sentence its template earns."""
+        server = owner.module
+        assert server._peer_refusal("GET", "/api/handoff/role-prompt/7",
+                                    "/api/handoff/role-prompt/{num}") == (
+            "That isn't available on the hosted board.")
+        for template in server._OWNER_READS:
+            assert "owner" in server._peer_refusal("GET", template, template)
 
     def test_the_admin_and_a_local_page_still_get_them(self, lan, monkeypatch):
         server = lan.module
@@ -2268,6 +2311,44 @@ class TestLocalOnlyReads:
         for url in self._urls(server):
             assert local.get(url).status_code not in (401, 403), url
 
+    @pytest.mark.parametrize("who", ["a-viewer", "another-login", "the-owner", "a-lan-viewer"])
+    def test_the_search_config_is_the_machines(self, owner, monkeypatch, tmp_path, who):
+        """The local search editor's seed is the person's search — its
+        location and target roles — and the editor sits in the Run local
+        panel, which only the person at the machine is shown. It was an open
+        read while the wizard's prefill of the same location was refused."""
+        server = owner.module
+        (tmp_path / "config").mkdir()
+        (tmp_path / "config" / "search.yml").write_text(
+            "searches:\n  - name: Dallas, TX\n    location: Dallas, TX\n", encoding="utf-8")
+        monkeypatch.setattr(server, "ROOT", tmp_path)
+        assert "/api/local-search" in server._LOCAL_ONLY_READS
+        assert "/api/local-search" not in server._OWNER_READS
+        if who == "a-lan-viewer":
+            monkeypatch.delenv(server.UI_REMOTE_OWNER_ENV)
+            c = TestClient(server.app, client=LAN_PEER, headers=dict(owner.auth))
+        else:
+            c = owner.client(login={"a-viewer": None, "another-login": "someone-else",
+                                    "the-owner": OWNER_LOGIN}[who])
+        r = c.get("/api/local-search")
+        assert r.status_code == 403, r.text
+        assert "Dallas" not in r.text
+        monkeypatch.setenv(server.UI_LAN_ENV, "")                       # the machine itself
+        assert "Dallas" in TestClient(server.app).get("/api/local-search").json()["content"]
+
+    @pytest.mark.parametrize("login", [OWNER_LOGIN, None], ids=["the-owner", "a-viewer"])
+    def test_health_names_no_server_path_off_the_machine(self, owner, monkeypatch, login):
+        """An open read, so it says the board is up to everyone with the
+        password, but where career-ops lives is a path on this server's disk."""
+        server = owner.module
+        body = owner.client(login=login).get("/api/health").json()
+        assert body["status"] == "ok" and "applications_md_exists" in body
+        assert "career_ops" not in body
+        assert str(server._career_ops()) not in json.dumps(body)
+        monkeypatch.setenv(server.UI_LAN_ENV, "")                       # the machine itself
+        assert TestClient(server.app).get("/api/health").json()["career_ops"] == str(
+            server._career_ops())
+
     def test_the_board_itself_stays_open(self, owner):
         c = owner.client(login=None)
         for url in ("/", "/api/jobs", "/api/reports/001", "/api/capabilities",
@@ -2280,6 +2361,23 @@ class TestLocalOnlyReads:
         reads = {r.path for r in server.app.routes
                  if isinstance(r, Route) and "GET" in (r.methods or ())}
         assert server._LOCAL_ONLY_READS <= reads
+        assert server._OWNER_READS <= server._LOCAL_ONLY_READS
+
+    def test_every_read_route_is_classified_on_purpose(self, client):
+        """Reads are open by default, so a new GET that returns a person's
+        résumé, answers or prep would reach every password holder unless
+        someone remembered. Each GET or HEAD route is in exactly one of the
+        two sets, so a new one fails here until it is put in one."""
+        from starlette.routing import Route
+        from pipeline.app import server
+        reads = {r.path for r in server.app.routes
+                 if isinstance(r, Route) and set(r.methods or ()) & server._SAFE_METHODS}
+        both = server._OPEN_READS & server._LOCAL_ONLY_READS
+        assert not both, f"in both sets: {sorted(both)}"
+        unclassified = reads - server._OPEN_READS - server._LOCAL_ONLY_READS
+        assert not unclassified, f"classify these GET routes: {sorted(unclassified)}"
+        stale = (server._OPEN_READS | server._LOCAL_ONLY_READS) - reads
+        assert not stale, f"not GET routes: {sorted(stale)}"
 
 
 class TestCapabilitiesMode:
@@ -2295,22 +2393,31 @@ class TestCapabilitiesMode:
         return r.json()["mode"]
 
     def test_a_local_page_hides_nothing(self, client):
-        assert self._mode(client) == {"kind": "local", "hide": []}
+        assert self._mode(client) == {"kind": "local", "hide": [], "refused_fields": {}}
 
     def test_the_admin_hides_nothing(self, lan, monkeypatch):
         monkeypatch.setenv(lan.module.UI_TRUST_LOOPBACK_PEER_ENV, "1")
-        assert self._mode(lan.peer(LOOPBACK_PEER)) == {"kind": "admin", "hide": []}
+        assert self._mode(lan.peer(LOOPBACK_PEER)) == {"kind": "admin", "hide": [],
+                                                      "refused_fields": {}}
 
     def test_a_lan_viewer_keeps_push_and_refresh(self, lan):
         mode = self._mode(lan.peer(LAN_PEER))
         assert mode["kind"] == "lan"
         assert set(mode["hide"]) == set(lan.module._CONTROL_ROUTES) - {"push-btn", "refresh-btn"}
 
-    def test_the_owner_also_keeps_add_job(self, owner):
+    def test_the_owner_also_keeps_add_job_and_setup(self, owner):
         mode = self._mode(owner.client())
         assert mode["kind"] == "owner"
         assert set(mode["hide"]) == (set(owner.module._CONTROL_ROUTES)
-                                     - {"add-job-btn", "push-btn", "refresh-btn"})
+                                     - {"add-job-btn", "setup-link", "push-btn", "refresh-btn"})
+
+    def test_the_owner_is_told_the_settings_they_cannot_set(self, owner):
+        """The route refuses them (TestOwnerLocalConfig), so the page hides
+        their controls: each field with its control's id on the wizard."""
+        server = owner.module
+        assert self._mode(owner.client())["refused_fields"] == {
+            field: cid for field, (cid, _) in server._OWNER_REFUSED_FIELDS.items()}
+        assert self._mode(owner.client(login="someone-else"))["refused_fields"] == {}
 
     def test_another_sign_in_on_an_owner_board_is_a_viewer(self, owner):
         mode = self._mode(owner.client(login="someone-else"))
@@ -2525,7 +2632,7 @@ class TestAddJobIncompleteEvaluation:
         monkeypatch.setattr(server, "_detect_provider", lambda: "anthropic")
         monkeypatch.setattr(server, "_fetch_jd", lambda url, **kw: "JD text")
         monkeypatch.setattr(server, "_load_eval_system_prompt", lambda **kw: "SYSTEM")
-        monkeypatch.setattr(server, "_build_caller", lambda provider, model: None)
+        monkeypatch.setattr(server, "_build_caller", lambda provider, model, **_: None)
         monkeypatch.setattr(server, "_call_with_retry", lambda caller, system, user: self.TAGLESS)
         merges = []
         monkeypatch.setattr(server, "run_merge_tracker", lambda co: merges.append(co) or True)
@@ -2634,7 +2741,7 @@ def adding(client, monkeypatch):
         return h.answer
 
     monkeypatch.setattr(server, "fetch_and_classify", fetch)
-    monkeypatch.setattr(server, "_build_caller", lambda provider, model: None)
+    monkeypatch.setattr(server, "_build_caller", lambda provider, model, **_: None)
     monkeypatch.setattr(server, "_call_with_retry", call)
     monkeypatch.setattr(server, "run_merge_tracker", lambda co: h.merged)
     monkeypatch.setattr(server.gh, "latest_successful_run", lambda *a, **k: None)
@@ -2691,7 +2798,7 @@ class TestAddJobOneAtATime:
         assert adding.client.post("/api/push-status").status_code == 400
 
     def test_a_crashed_evaluation_frees_the_board(self, adding, monkeypatch):
-        def explode(provider, model):
+        def explode(provider, model, **_):
             raise RuntimeError("caller would not build")
         monkeypatch.setattr(adding.server, "_build_caller", explode)
         done = adding.run()
@@ -3073,12 +3180,12 @@ class TestAddJobOwner:
         assert detail.endswith("Ask whoever runs this server.")
         assert hosted.fetches == [] and hosted.calls == []
 
-    def test_a_missing_profile_asks_for_the_admin(self, hosted):
+    def test_a_missing_profile_points_at_setup(self, hosted):
         (hosted.co / "cv.md").unlink()
         r = hosted.start(hosted.c)
         assert r.status_code == 409
-        assert r.json()["detail"] == ("Your profile isn't on this server yet. Ask whoever "
-                                      "runs this server to set it up.")
+        assert r.json()["detail"] == ("Your profile isn't on this board yet. Finish ⚙ Setup "
+                                      "to add it.")
 
     def test_a_job_already_on_the_board_is_refused(self, hosted):
         _put_on_board(hosted.co, "https://www.linkedin.com/jobs/view/4419521927/")
@@ -3250,7 +3357,7 @@ class TestAddJobOwner:
         assert "the model reported a failed evaluation" in capsys.readouterr().out
 
     def test_a_crash_is_a_sentence(self, hosted, monkeypatch, capsys):
-        def explode(provider, model):
+        def explode(provider, model, **_):
             raise RuntimeError("caller would not build")
         monkeypatch.setattr(hosted.server, "_build_caller", explode)
         done = hosted.run(hosted.c)
@@ -3317,7 +3424,8 @@ class TestCapabilitiesFeatures:
 
     def test_a_local_page_gets_the_local_view(self, client):
         add_job = client.get("/api/capabilities").json()["features"]["add_job"]
-        assert set(add_job) == {"available", "missing", "who", "message", "paste_only"}
+        assert set(add_job) == {"available", "missing", "limits", "who", "message",
+                                "paste_only"}
         assert add_job["available"] is False and add_job["who"] == "you"
         assert add_job["message"].startswith("No LLM provider configured")
 
@@ -3574,3 +3682,825 @@ class TestSaveSeedsTheLivingProfile:
         r = _post_md(md_wizard["client"])
         assert r.status_code == 200, r.text
         assert "Jane Q. Example" in seen["profile"] and "Cut waits 32%" in seen["profile"]
+
+
+# ── The Setup wizard on a hosted board, and what it shares with Add-Job ─────
+
+OWNER_ROUTES = [("POST", "/api/onboard"), ("POST", "/api/onboard/parse-resume"),
+                ("POST", "/api/onboard/extract-text"), ("POST", "/api/onboard/local-config")]
+OWNER_SENTENCE = ("Only this board's owner can do that, and this sign-in isn't theirs. If "
+                  "it should be, ask whoever runs this server.")
+DENIED = ("HTTP 403: Resource not accessible by personal access token "
+          "(https://api.github.com/repos/pat/job-search/actions/secrets?per_page=100)")
+
+
+class TestOwnerReachesTheWizard:
+    """The wizard's Save, its two upload probes and its local settings are the
+    owner's on their board; a viewer, automation and another login are told
+    the owner could."""
+
+    @pytest.mark.parametrize("method, path", OWNER_ROUTES)
+    def test_the_owner_gets_past_the_gate(self, owner, method, path):
+        assert (method, path) in owner.module._OWNER_MUTABLE
+        r = _past_the_gate(owner.client(), path)
+        assert r.status_code != 403, f"{path}: {r.text}"
+
+    @pytest.mark.parametrize("method, path", OWNER_ROUTES)
+    @pytest.mark.parametrize("login", [None, "someone-else"], ids=["no-login", "another-login"])
+    def test_anyone_else_is_told_the_owner_could(self, owner, method, path, login):
+        r = _past_the_gate(owner.client(login=login), path)
+        assert r.status_code == 403 and r.json()["detail"] == OWNER_SENTENCE
+
+    def test_a_lan_viewer_on_a_board_without_an_owner_is_still_refused(self, lan):
+        for _, path in OWNER_ROUTES:
+            r = _past_the_gate(lan.peer(LAN_PEER), path)
+            assert r.status_code == 403 and "loopback-only" in r.json()["detail"], path
+
+    def test_the_startup_line_names_the_reads_too(self, monkeypatch, capsys):
+        from pipeline.app import server
+        env = TestRemoteOwnerStartupRefusal._env(server, "valid")
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        try:
+            importlib.reload(server)
+            out = capsys.readouterr().out
+            assert "POST /api/onboard/local-config" in out
+            assert "/api/onboard/load-config" in out
+        finally:
+            TestRemoteOwnerStartupRefusal._reload_clean(server, monkeypatch, env)
+
+
+class TestRefusedFieldsAreOnThePage:
+    def test_each_refused_field_is_a_settings_field_with_a_control_on_the_wizard(self):
+        """mode.refused_fields hands the page a control id per field; a field
+        renamed, or a control id gone from onboard.html, would leave a control
+        the route refuses on screen."""
+        from pipeline.app import server
+        html = (server.STATIC_DIR / "onboard.html").read_text(encoding="utf-8")
+        assert server._OWNER_REFUSED_FIELDS
+        for field, (cid, words) in server._OWNER_REFUSED_FIELDS.items():
+            assert field in server.LocalConfigRequest.model_fields, field
+            assert f'id="{cid}"' in html, cid
+            assert words
+
+
+class TestProvidersForTheOwner:
+    """The providers payload is the wizard's probe of this server: an owner is
+    told only what is about them."""
+
+    SERVER_ONLY = ("batch_cli", "handoff_submit_policy", "handoff_out_dir",
+                   "gemini_limits_path")
+
+    def test_the_owner_gets_no_server_detail(self, owner, monkeypatch):
+        server = owner.module
+        monkeypatch.setenv("GEMINI_API_KEY", "admins-key")
+        monkeypatch.setattr(server, "_ENV_BEFORE_DOTENV", frozenset({"GEMINI_API_KEY"}))
+        body = owner.client().get("/api/onboard/providers").json()
+        assert "cli_tools" not in body and "submit_policies" not in body
+        assert "ollama" not in {p["name"] for p in body["api_providers"]}
+        assert "ollama" not in body["provider_defaults"]
+        for key in self.SERVER_ONLY:
+            assert key not in body["current"], key
+        gemini = next(p for p in body["api_providers"] if p["name"] == "gemini")
+        assert gemini == {"name": "gemini", "configured": True, "key_var": "GEMINI_API_KEY",
+                          "default_model": server.PROVIDER_DEFAULTS["gemini"],
+                          "admin_key": True}
+        assert all(p["admin_key"] is False for p in body["api_providers"] if p is not gemini)
+        assert "admins-key" not in json.dumps(body)
+
+    def test_a_local_page_keeps_everything(self, client):
+        body = client.get("/api/onboard/providers").json()
+        assert body["cli_tools"] and body["submit_policies"]
+        assert "ollama" in {p["name"] for p in body["api_providers"]}
+        for key in self.SERVER_ONLY:
+            assert key in body["current"], key
+        assert all("admin_key" not in p for p in body["api_providers"])
+
+
+def _status(c):
+    r = c.get("/api/onboard/status")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+class TestOnboardStatusAccess:
+    """A board token from before the wizard opened has no Secrets or Variables
+    permission. The status says so in a sentence, and still hands the page
+    what it could read, instead of a 502 carrying gh's text."""
+
+    @pytest.fixture
+    def reads(self, client, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+        from pipeline.app import server
+        root = tmp_path / "root"
+        root.mkdir()
+        monkeypatch.setattr(server, "ROOT", root)
+        monkeypatch.delenv("RESUME_PATH", raising=False)
+        h = SimpleNamespace(server=server, root=root, secrets=["CV_MD_B64"],
+                            variables={"DIGEST_MIN_SCORE": "4.5"}, failing={})
+
+        def answer(name, value):
+            def call():
+                if name in h.failing:
+                    raise server.gh.GhError(h.failing[name])
+                return value() if callable(value) else value
+            monkeypatch.setattr(server.gh, name, call)
+        answer("current_repo", "pat/job-search")
+        answer("repo_visibility", "PRIVATE")
+        answer("list_secret_names", lambda: list(h.secrets))
+        answer("list_variables", lambda: dict(h.variables))
+        return h
+
+    def test_everything_readable(self, reads, client):
+        body = _status(client)
+        assert body["secrets_readable"] is True and body["variables_readable"] is True
+        assert body["token_problem"] is None
+        assert body["has_provider"] is False and body["ready"] is False
+
+    def test_secrets_the_token_cannot_read(self, reads, client):
+        reads.failing["list_secret_names"] = DENIED
+        body = _status(client)
+        assert body["repo"] == "pat/job-search" and body["visibility"] == "PRIVATE"
+        assert body["secrets_readable"] is False and body["secrets_present"] == []
+        assert body["variables"] == {"DIGEST_MIN_SCORE": "4.5"}    # what was readable
+        for unknown in ("has_provider", "ready", "has_digest_discord", "has_digest_email"):
+            assert body[unknown] is None, unknown
+        assert body["token_problem"] == reads.server.gh.access_problem(DENIED, about="secrets")
+        assert "resource not accessible" not in body["token_problem"].lower()
+
+    def test_the_owner_is_told_who_can_fix_it(self, reads, owner):
+        reads.failing["list_secret_names"] = DENIED
+        body = _status(owner.client())
+        assert body["token_problem"] == reads.server.gh.access_problem(DENIED, hosted=True,
+                                                                        about="secrets")
+        assert "Ask whoever runs this server" in body["token_problem"]
+
+    def test_variables_the_token_cannot_read(self, reads, client):
+        reads.failing["list_variables"] = DENIED
+        body = _status(client)
+        assert body["variables_readable"] is False and body["variables"] == {}
+        assert body["secrets_readable"] is True
+        assert body["token_problem"] == reads.server.gh.access_problem(DENIED, about="variables")
+
+    def test_no_repo_is_still_a_502_locally_with_ghs_text(self, reads, client):
+        reads.failing["repo_visibility"] = "could not resolve host"
+        r = client.get("/api/onboard/status")
+        assert r.status_code == 502 and r.json()["detail"] == "could not resolve host"
+
+    @pytest.mark.parametrize("error, sentence", [
+        ("could not resolve host", "This board can't reach your GitHub copy right now"),
+        ("HTTP 401: Bad credentials", "This board's GitHub sign-in isn't working"),
+        ("HTTP 403: Resource not accessible by personal access token",
+         "This board can't reach your GitHub copy right now"),
+    ])
+    def test_no_repo_is_a_sentence_for_the_owner(self, reads, owner, error, sentence):
+        reads.failing["current_repo"] = error
+        r = owner.client().get("/api/onboard/status")
+        assert r.status_code == 502 and r.json()["detail"].startswith(sentence)
+        assert error not in r.json()["detail"]
+
+    @pytest.fixture
+    def no_gh(self, monkeypatch, tmp_path):
+        """A machine with no gh at all, met through the real gh._run."""
+        from pipeline.app import gh
+        monkeypatch.setattr(gh, "_run", REAL_GH_RUN)
+        monkeypatch.delenv("GH_BIN", raising=False)
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+        monkeypatch.setattr(gh, "_WIN_GH_FALLBACKS", ())
+        monkeypatch.setenv("JOB_SEARCH_REPO", "pat/job-search")
+
+    def test_no_gh_is_said_as_that_locally(self, no_gh, client):
+        """Not as a sign-in failure: the not-found text ends with `gh auth
+        login`, the step after installing, and read as prose it was one."""
+        r = client.get("/api/onboard/status")
+        assert r.status_code == 502
+        assert r.json()["detail"].startswith("gh CLI not found")
+        assert "GH_BIN" in r.json()["detail"]
+
+    def test_no_gh_is_the_admins_on_a_board(self, no_gh, owner):
+        from pipeline.app import server
+        r = owner.client().get("/api/onboard/status")
+        assert r.status_code == 502 and r.json()["detail"] == server._OWNER_NO_GH
+        assert "sign-in" not in r.json()["detail"]
+
+    def test_no_gh_is_said_as_that_by_the_save(self, no_gh, client):
+        r = _onboard_post(client, {"name": "Pat"})
+        assert r.status_code == 502 and r.json()["detail"].startswith("gh CLI not found")
+
+    def test_says_what_a_save_from_here_would_replace(self, reads, client):
+        reads.secrets = ["CV_MD_B64", "PROFILE_YML_B64", "SEARCH_CONFIG_B64"]
+        (reads.root / "career-ops").mkdir()
+        (reads.root / "career-ops" / "cv.md").write_text("# Pat", encoding="utf-8")
+        body = _status(client)
+        assert body["cloud_setup_not_here"] == [
+            {"secret": "SEARCH_CONFIG_B64", "what": "your job search settings"},
+            {"secret": "PROFILE_YML_B64", "what": "your profile"}]
+
+    def test_nothing_to_replace_when_the_secrets_are_unreadable(self, reads, client):
+        reads.failing["list_secret_names"] = DENIED
+        assert _status(client)["cloud_setup_not_here"] == []
+
+
+_BLOBS = {"SEARCH_CONFIG_B64": "AA", "RESUME_TXT_B64": "BB", "CV_MD_B64": "CC",
+          "PROFILE_YML_B64": "DD"}
+_EVERY_SETUP_SECRET = ["SEARCH_CONFIG_B64", "RESUME_TXT_B64", "CV_MD_B64", "PROFILE_YML_B64",
+                       "GEMINI_API_KEY"]
+
+
+@pytest.fixture
+def saving(client, tmp_path, monkeypatch):
+    """The wizard's Save with every outside call stood in and ROOT on a tmp
+    dir. `h.secrets` is what the repo already has; `h.written` records each
+    secret and variable set, `h.generated` each generator run, `h.pdfs` each
+    base-PDF render and `h.digests` each digest; `h.post(c, form, resume)`."""
+    import json as _json
+    from types import SimpleNamespace
+    from pipeline import resume_markdown
+    from pipeline.app import server
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setattr(server, "ROOT", root)
+    monkeypatch.delenv("RESUME_PATH", raising=False)
+    h = SimpleNamespace(server=server, root=root, secrets=[], written=[], generated=[],
+                        pdfs=[], digests=[], gate=None, fail_on=None, generate_error=None)
+
+    def write(name, value):
+        if h.fail_on == name:
+            raise server.gh.GhError(DENIED)
+        h.written.append(name)
+
+    def generate(root_, payload, timeout=120):
+        h.generated.append(payload)
+        if h.gate is not None:
+            assert h.gate.wait(10), "the test never opened the gate"
+        if h.generate_error:
+            raise server.onboard.OnboardError(h.generate_error)
+        return {"ok": True}
+
+    monkeypatch.setattr(server.gh, "repo_visibility", lambda: "PRIVATE")
+    monkeypatch.setattr(server.gh, "current_repo", lambda: "pat/job-search")
+    monkeypatch.setattr(server.gh, "list_secret_names", lambda: list(h.secrets))
+    monkeypatch.setattr(server.gh, "set_secret", write)
+    monkeypatch.setattr(server.gh, "set_variable", write)
+    monkeypatch.setattr(server.onboard, "extract_resume_text", lambda data, name: "resume text")
+    monkeypatch.setattr(server.onboard, "run_generation", generate)
+    monkeypatch.setattr(server.onboard, "collect_secret_blobs", lambda r: dict(_BLOBS))
+    monkeypatch.setattr(server, "_maybe_generate_article_digest",
+                        lambda *a, **k: h.digests.append(a))
+    monkeypatch.setattr(resume_markdown, "ensure_base_pdf",
+                        lambda r, path, **k: h.pdfs.append(path) or "")
+
+    def post(c=None, form=None, resume=("resume.pdf", b"%PDF-1.4 fake")):
+        files = {"resume": (resume[0], resume[1], "application/octet-stream")} if resume else None
+        return (c or client).post("/api/onboard", files=files,
+                                  data={"form": _json.dumps(form or {"name": "Pat"})})
+
+    def nothing_written():
+        return (not any(h.root.iterdir()) and h.generated == [] and h.pdfs == []
+                and h.written == [] and h.digests == [])
+
+    h.post, h.nothing_written = post, nothing_written
+    return h
+
+
+class TestCloudSetupGuard:
+    """A Save where the copy's repo already has a required secret this machine
+    has no source for would replace the cloud's CV, profile or search with what
+    the wizard generates from the form alone — a hosted board attached to a
+    copy set up on a laptop has none of its files. Refused, before anything is
+    written, until the request says to; in every mode."""
+
+    def test_refused_before_anything_is_written(self, saving):
+        saving.secrets = list(_EVERY_SETUP_SECRET)
+        r = saving.post(resume=None)
+        assert r.status_code == 409, r.text
+        body = r.json()
+        assert [i["secret"] for i in body["cloud_setup"]] == [
+            "SEARCH_CONFIG_B64", "RESUME_TXT_B64", "CV_MD_B64", "PROFILE_YML_B64"]
+        assert ("your job search settings, your résumé, your CV and your profile"
+                in body["detail"])
+        assert "this machine" in body["detail"]
+        assert saving.nothing_written()
+
+    def test_an_upload_supplies_the_resume(self, saving):
+        saving.secrets = ["RESUME_TXT_B64", "CV_MD_B64"]
+        r = saving.post()
+        assert r.status_code == 409
+        assert [i["secret"] for i in r.json()["cloud_setup"]] == ["CV_MD_B64"]
+        assert saving.nothing_written()       # the upload is not stored either
+
+    def test_a_resume_on_file_supplies_it(self, saving):
+        saving.secrets = ["RESUME_TXT_B64"]
+        (saving.root / "resumes").mkdir()
+        (saving.root / "resumes" / "resume.txt").write_text("resume text", encoding="utf-8")
+        assert saving.post(resume=None).status_code == 200
+
+    def test_the_example_search_config_is_no_answer(self, saving):
+        """setup.sh copies the example to config/search.yml before anyone
+        answers a question; that copy is not the person's search."""
+        saving.secrets = ["SEARCH_CONFIG_B64"]
+        config = saving.root / "config"
+        config.mkdir()
+        (config / "search.example.yml").write_text("searches: []\n", encoding="utf-8")
+        (config / "search.yml").write_text("searches: []\n", encoding="utf-8")
+        r = saving.post()
+        assert r.status_code == 409
+        assert [i["secret"] for i in r.json()["cloud_setup"]] == ["SEARCH_CONFIG_B64"]
+        (config / "search.yml").write_text("searches: [{name: mine}]\n", encoding="utf-8")
+        assert saving.post().status_code == 200
+
+    def test_the_person_can_say_replace_it(self, saving):
+        saving.secrets = list(_EVERY_SETUP_SECRET)
+        r = saving.post(form={"name": "Pat", "replace_cloud_setup": True})
+        assert r.status_code == 200, r.text
+        assert "CV_MD_B64" in saving.written
+        # It answers this request; the next visit's prefill must not carry it.
+        sidecar = json.loads((saving.root / ".ui-cache" / "onboarding.json").read_text())
+        assert "replace_cloud_setup" not in sidecar and sidecar["name"] == "Pat"
+        assert "replace_cloud_setup" not in saving.generated[0]
+
+    def test_a_first_save_is_never_asked(self, saving):
+        assert saving.post().status_code == 200
+
+    def test_the_owner_is_asked_too(self, saving, owner, monkeypatch):
+        saving.secrets = list(_EVERY_SETUP_SECRET)
+        monkeypatch.setattr(saving.server.features, "setup_gaps", lambda root, hosted: [])
+        r = saving.post(owner.client(), resume=None)
+        assert r.status_code == 409 and "this board" in r.json()["detail"]
+        assert saving.nothing_written()
+
+    def test_a_token_that_cannot_list_secrets_writes_nothing(self, saving, monkeypatch):
+        def denied():
+            raise saving.server.gh.GhError(DENIED)
+        monkeypatch.setattr(saving.server.gh, "list_secret_names", denied)
+        r = saving.post()
+        assert r.status_code == 502
+        assert r.json()["detail"] == (saving.server.gh.access_problem(DENIED, about="secrets")
+                                      + " Nothing was saved.")
+        assert saving.nothing_written()
+
+    def test_the_owner_is_told_whose_token_it_is(self, saving, owner, monkeypatch):
+        def denied():
+            raise saving.server.gh.GhError(DENIED)
+        monkeypatch.setattr(saving.server.gh, "list_secret_names", denied)
+        monkeypatch.setattr(saving.server.features, "setup_gaps", lambda root, hosted: [])
+        r = saving.post(owner.client())
+        assert r.status_code == 502
+        detail = r.json()["detail"]
+        assert detail.startswith("The GitHub token this board uses can't read or write")
+        assert detail.endswith("Nothing was saved.") and "personal access token" not in detail
+        assert saving.nothing_written()
+
+
+class TestOwnerSave:
+    """The Save from a hosted board's owner: what the server lacks is refused
+    before anything is touched, and every failure is a sentence."""
+
+    @pytest.fixture
+    def hosted_save(self, saving, owner, monkeypatch):
+        monkeypatch.setattr(saving.server.features, "setup_gaps", lambda root, hosted: [])
+        saving.c = owner.client()
+        return saving
+
+    def test_the_owner_saves(self, hosted_save):
+        r = hosted_save.post(hosted_save.c, form={"name": "Pat", "provider": "gemini",
+                                                  "api_key": "persons-key"})
+        assert r.status_code == 200, r.text
+        # A key typed in the wizard is always the copy's own repository secret.
+        assert "GEMINI_API_KEY" in hosted_save.written
+        assert r.json()["repo"] == "pat/job-search"
+
+    def test_what_the_server_lacks_is_refused_first(self, hosted_save, monkeypatch):
+        from pipeline.app import features
+        gap = features.Gap(features.NODE, features.ADMIN,
+                           "This server can't save your setup yet (Node.js isn't installed). "
+                           "Ask whoever runs this server.")
+        monkeypatch.setattr(hosted_save.server.features, "setup_gaps",
+                            lambda root, hosted: [gap] if hosted else [])
+        r = hosted_save.post(hosted_save.c)
+        assert r.status_code == 503 and r.json()["detail"] == gap.message
+        assert hosted_save.nothing_written()
+
+    SAVED_HERE = ("Saved on this board: your job search settings, your résumé, your CV and "
+                  "your profile. ")
+
+    def _refused(self, save, fail_on, form=None):
+        save.fail_on = fail_on
+        r = save.post(save.c, form=form or {"name": "Pat", "provider": "gemini",
+                                            "api_key": "persons-key"})
+        assert r.status_code == 502
+        detail = r.json()["detail"]
+        # Never a secret's name, the key, or gh's own text, to the owner.
+        assert not re.search(r"[A-Z_]{2,}_(?:B64|KEY|PROVIDER|MODEL|TIER)\b", detail), detail
+        assert "persons-key" not in detail and "personal access token" not in detail
+        return detail
+
+    def test_a_refusal_of_the_first_secret_keeps_the_old_setup(self, hosted_save):
+        detail = self._refused(hosted_save, "SEARCH_CONFIG_B64")
+        assert detail == (self.SAVED_HERE + "GitHub refused the update, so your copy's daily "
+                          "cloud run keeps its old setup until a Save succeeds. "
+                          + hosted_save.server.gh.access_problem(DENIED, hosted=True,
+                                                                 about="secrets"))
+        assert hosted_save.written == []
+
+    def test_a_refusal_after_the_setup_says_the_cloud_has_it(self, hosted_save):
+        """GitHub took every setup secret and then refused the key: the daily
+        runs on the new setup, which the sentence says rather than "keeps its
+        old setup"."""
+        detail = self._refused(hosted_save, "GEMINI_API_KEY")
+        assert detail.startswith(
+            self.SAVED_HERE + "GitHub took your job search settings, your résumé, your CV and "
+            "your profile but refused your AI key, and nothing after that was sent, so your "
+            "copy's daily cloud run uses what GitHub took, with the rest of its old setup, "
+            "until a Save succeeds. ")
+        assert "keeps its old setup" not in detail
+        assert detail.endswith(hosted_save.server.gh.access_problem(DENIED, hosted=True,
+                                                                    about="secrets"))
+
+    def test_a_token_without_variables_is_said_as_that(self, hosted_save):
+        """A token allowed Secrets but not Variables writes every secret and is
+        refused at the first variable: the sentence names the variables."""
+        detail = self._refused(hosted_save, "BATCH_PROVIDER")
+        assert "GitHub took your job search settings, your résumé, your CV, your profile and " \
+               "your AI key but refused your AI provider and model" in detail
+        assert detail.endswith(hosted_save.server.gh.access_problem(DENIED, hosted=True,
+                                                                    about="variables"))
+        assert "secrets and variables" not in detail
+
+    def test_a_group_partly_taken_is_said_as_refused(self, hosted_save):
+        detail = self._refused(hosted_save, "BATCH_MODEL",
+                               form={"name": "Pat", "provider": "gemini",
+                                     "api_key": "persons-key", "batch_model": "gemini-x"})
+        assert "your AI key but refused your AI provider and model," in detail
+        assert detail.count("your AI provider and model") == 1
+
+    def test_the_names_go_to_the_log(self, hosted_save, capsys):
+        self._refused(hosted_save, "GEMINI_API_KEY")
+        out = capsys.readouterr().out
+        assert ("[onboard] GitHub refused GEMINI_API_KEY after taking SEARCH_CONFIG_B64, "
+                "RESUME_TXT_B64, CV_MD_B64, PROFILE_YML_B64") in out
+
+    def test_locally_the_same_sentence_names_this_machine(self, saving):
+        saving.fail_on = "BATCH_PROVIDER"
+        r = saving.post(form={"name": "Pat", "provider": "gemini", "api_key": "persons-key"})
+        assert r.status_code == 502
+        detail = r.json()["detail"]
+        assert detail.startswith("Saved on this machine: ")
+        assert detail.endswith(saving.server.gh.access_problem(DENIED, about="variables"))
+
+    PDF_FAILED = ("No upload PDF could be rendered from your Markdown résumé (LibreOffice "
+                  "was not found), so the browser agent has no résumé file to attach to an "
+                  "application. Install LibreOffice (the next Save or handoff renders it), or "
+                  "put a PDF or DOCX of your résumé beside it as resumes/resume.pdf.")
+
+    def test_what_the_owner_cannot_act_on_is_the_admins(self, hosted_save, monkeypatch,
+                                                         capsys):
+        """A Save that worked can carry a warning written for whoever is at
+        the machine: install LibreOffice, put a file under resumes/, the
+        browser agent, a path on the server. The owner has none of those, so
+        each is a sentence that ends with who can, and the log keeps the
+        original."""
+        from pipeline import handoff, resume_markdown
+
+        def unwritable(*a, **k):
+            raise PermissionError(13, "Permission denied", "/srv/boards/pat/output/handoff")
+        monkeypatch.setattr(resume_markdown, "ensure_base_pdf",
+                            lambda root, path, **k: self.PDF_FAILED)
+        monkeypatch.setattr(handoff, "bootstrap_handoff_dir", unwritable)
+        r = hosted_save.post(hosted_save.c, resume=("resume.md", b"# Pat\n"))
+        assert r.status_code == 200, r.text
+        warnings = r.json()["warnings"]
+        assert warnings == [
+            "Your résumé is saved, but this board couldn't make a PDF copy of it. Ask whoever "
+            "runs this server.",
+            "Your setup is saved, but this board couldn't refresh the profile it keeps for its "
+            "AI features. Ask whoever runs this server."]
+        out = capsys.readouterr().out
+        assert self.PDF_FAILED in out and "/srv/boards/pat/output/handoff" in out
+
+    def test_locally_the_warnings_are_the_machines(self, saving, monkeypatch):
+        from pipeline import resume_markdown
+        monkeypatch.setattr(resume_markdown, "ensure_base_pdf",
+                            lambda root, path, **k: self.PDF_FAILED)
+        r = saving.post(resume=("resume.md", b"# Pat\n"))
+        assert r.status_code == 200 and r.json()["warnings"] == [self.PDF_FAILED]
+
+    def test_a_generator_failure_is_a_sentence(self, hosted_save, capsys):
+        hosted_save.generate_error = "profile generation failed: TypeError at /srv/x.mjs:12"
+        r = hosted_save.post(hosted_save.c)
+        assert r.status_code == 500
+        assert "/srv/x.mjs" not in r.json()["detail"]
+        assert "ask whoever runs this server" in r.json()["detail"]
+        assert "/srv/x.mjs" in capsys.readouterr().out          # for the admin
+
+    def test_a_locally_failed_generator_keeps_its_own_text(self, saving):
+        saving.generate_error = "node not found."
+        r = saving.post()
+        assert r.status_code == 500 and r.json()["detail"] == "node not found."
+
+    def test_a_save_that_worked_is_never_a_500_for_the_repos_name(self, saving, monkeypatch):
+        def offline():
+            raise saving.server.gh.GhError("offline")
+        monkeypatch.setattr(saving.server.gh, "current_repo", offline)
+        r = saving.post()
+        assert r.status_code == 200 and r.json()["repo"] == ""
+
+
+class TestUploadCaps:
+    """A résumé upload is capped below the hosted proxy's own limit, so the
+    person meets a sentence rather than the proxy's HTML page."""
+
+    def test_parse_resume_refuses_an_oversized_upload(self, client, monkeypatch):
+        from pipeline.app import server
+        monkeypatch.setattr(server.onboard, "RESUME_UPLOAD_MAX_BYTES", 64)
+        monkeypatch.setattr(server.onboard, "extract_resume_text",
+                            lambda *a: pytest.fail("extracted an oversized upload"))
+        r = client.post("/api/onboard/parse-resume?filename=resume.pdf", content=b"x" * 65)
+        assert r.status_code == 413 and r.json()["detail"].startswith("That file is over")
+
+    def test_a_declared_length_past_the_cap_is_refused_before_a_byte_is_read(self):
+        """The counter in the read loop would refuse the same body after reading
+        it; the declared length refuses it without reading any."""
+        import asyncio
+        from fastapi import HTTPException
+        from pipeline.app import server
+
+        class Request:
+            headers = {"content-length": "65"}
+
+            async def stream(self):
+                raise AssertionError("read the body of an upload declared too big")
+                yield b""                         # pragma: no cover
+
+        too_big = HTTPException(status_code=413, detail="too big")
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(server._read_capped_body(Request(), 64, too_big))
+        assert e.value is too_big
+
+    def test_parse_resume_refuses_as_it_arrives(self, client, monkeypatch):
+        """With no declared length (a chunked body), counted as it streams."""
+        from pipeline.app import server
+        monkeypatch.setattr(server.onboard, "RESUME_UPLOAD_MAX_BYTES", 64)
+        monkeypatch.setattr(server.onboard, "extract_resume_text",
+                            lambda *a: pytest.fail("extracted an oversized upload"))
+        r = client.post("/api/onboard/parse-resume?filename=resume.pdf",
+                        content=iter([b"x" * 40, b"x" * 40]))
+        assert r.status_code == 413
+
+    def test_parse_resume_refuses_an_unknown_format_before_reading(self, client, monkeypatch):
+        from pipeline.app import server
+        monkeypatch.setattr(server, "_read_capped_body",
+                            lambda *a: pytest.fail("read the body of an unsupported file"))
+        r = client.post("/api/onboard/parse-resume?filename=resume.exe", content=b"MZ")
+        assert r.status_code == 400 and "Unsupported" in r.json()["detail"]
+
+    def test_the_save_refuses_an_oversized_resume_writing_nothing(self, saving, monkeypatch):
+        monkeypatch.setattr(saving.server.onboard, "RESUME_UPLOAD_MAX_BYTES", 64)
+        r = saving.post(resume=("resume.pdf", b"x" * 65))
+        assert r.status_code == 413 and saving.nothing_written()
+
+    @pytest.mark.parametrize("route, filename, body", [
+        ("parse-resume", "bad.docx", b"not a zip at all"),
+        ("parse-resume", "bad.pdf", b"%PDF-1.4 but nothing after it"),
+        ("extract-text", "bad.docx", b"not a zip at all"),
+        ("extract-text", "bad.odt", b"not a zip at all"),
+    ])
+    def test_a_file_that_cannot_be_read_is_a_sentence(self, owner, route, filename, body,
+                                                      capsys):
+        """A damaged or password-protected document is an ordinary upload, and
+        the libraries' own errors name the temp file it was opened from on the
+        server's disk: the person is told the likely causes, the log the rest."""
+        pytest.importorskip({".docx": "docx", ".pdf": "pdfplumber", ".odt": "odf"}[
+            Path(filename).suffix])
+        r = owner.client().post(f"/api/onboard/{route}?filename={filename}", content=body)
+        assert r.status_code == 400, r.text
+        detail = r.json()["detail"]
+        assert detail.startswith("Couldn't read ") and "damaged or password-protected" in detail
+        assert "/" not in detail and "tmp" not in detail
+        assert "[onboard] could not read" in capsys.readouterr().out
+
+    def test_the_page_is_told_the_caps(self, client):
+        from pipeline.app import server
+        caps = client.get("/api/onboard/load-config").json()["upload_max_bytes"]
+        assert caps == {"resume": server.onboard.RESUME_UPLOAD_MAX_BYTES,
+                        "guidance": server.onboard.GUIDANCE_IMPORT_MAX_BYTES}
+
+
+class TestWorkSlot:
+    """One AI task at a time per board, in every mode: an Add-Job and a Setup
+    Save refuse each other with a sentence naming the one running, and
+    neither stops a Refresh or a Push."""
+
+    def test_a_save_is_refused_while_a_job_is_evaluated(self, saving):
+        server = saving.server
+        server._claim_add_job("job-1")
+        try:
+            r = saving.post()
+            assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["add_job"]
+            assert saving.nothing_written()
+        finally:
+            server._release_add_job("job-1")
+        assert server._work_running is None
+
+    def test_an_add_job_is_refused_while_a_save_runs(self, saving, adding):
+        """A Save really in flight, held at the generator; an Add-Job asked
+        for meanwhile is refused, a Refresh is not, and once it ends both
+        slots are free."""
+        import threading
+        import time
+        server = saving.server
+        saving.gate = threading.Event()
+        answers = []
+        saver = threading.Thread(target=lambda: answers.append(saving.post()))
+        saver.start()
+        try:
+            deadline = time.monotonic() + 10
+            while server._work_running is None or not saving.generated:
+                assert time.monotonic() < deadline, "the Save never took the slot"
+                time.sleep(0.01)
+            assert server._work_running[0] == "setup"
+            r = adding.start()
+            assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["setup"]
+            assert adding.calls == []
+        finally:
+            saving.gate.set()
+            saver.join(10)
+        assert answers and answers[0].status_code == 200, answers
+        assert server._work_running is None and server._add_job_running is None
+        assert adding.run()["status"] == "done"
+
+    def test_a_failed_save_frees_the_slot(self, saving):
+        saving.generate_error = "boom"
+        assert saving.post().status_code == 500
+        assert saving.server._work_running is None
+
+    def test_refresh_and_push_do_not_ask(self, client, monkeypatch):
+        from pipeline.app import server
+        monkeypatch.setattr(server, "_work_running", ("setup", "running-save"))
+        monkeypatch.setattr(state_sync, "refresh", lambda co: {"pulled": True})
+        monkeypatch.setattr(state_sync, "push_pending", lambda co: {"pushed": 0})
+        assert client.post("/api/refresh").status_code == 200
+        assert client.post("/api/push-status").status_code == 200
+
+    def test_every_kind_has_a_sentence(self):
+        from pipeline.app import server
+        assert set(server._WORK_BUSY) == {"add_job", "setup"}
+        assert all(s.endswith("try again when it finishes.") for s in server._WORK_BUSY.values())
+
+
+class TestSpendLine:
+    """One journal line per spending task — mode, feature, provider, model and
+    the requests sent — and never a key, a name or the candidate's text. The
+    real caller builder runs, with only the provider's own client stood in,
+    so the count is of requests sent, wherever they go out."""
+
+    @pytest.fixture
+    def provider(self, adding, monkeypatch):
+        """The models the provider answers as (`h.answers[model]`: a reply, or
+        an exception raised), and every request sent (`h.sent`)."""
+        from types import SimpleNamespace
+        from pipeline import batch_evaluate
+        h = SimpleNamespace(answers={}, sent=[])
+
+        def single(provider_name, model, **_):
+            def call(system, user):
+                h.sent.append(model)
+                answer = h.answers.get(model, ADD_JOB_ANSWER)
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+            return call
+        monkeypatch.setattr(batch_evaluate, "_build_single_caller", single)
+        monkeypatch.setattr(adding.server, "_build_caller", batch_evaluate._build_caller)
+        monkeypatch.setattr(adding.server, "_call_with_retry",
+                            lambda caller, system, user: caller(system, user))
+        return h
+
+    @staticmethod
+    def _lines(capsys):
+        return [l for l in capsys.readouterr().out.splitlines() if l.startswith("[spend]")]
+
+    def test_an_evaluation_prints_one(self, adding, provider, capsys):
+        assert adding.run()["status"] == "done"
+        lines = self._lines(capsys)
+        assert lines == [f"[spend] mode=local feature=add_job provider=anthropic "
+                         f"model={adding.server.PROVIDER_DEFAULTS['anthropic']} calls=1"]
+        assert "test-key" not in lines[0]
+
+    def test_retries_are_counted(self, adding, provider, monkeypatch, capsys):
+        def twice(caller, system, user):
+            caller(system, user)
+            return caller(system, user)
+        monkeypatch.setattr(adding.server, "_call_with_retry", twice)
+        adding.run()
+        assert "calls=2" in capsys.readouterr().out
+
+    def test_a_failover_chain_counts_each_request(self, adding, provider, monkeypatch, capsys):
+        """A cut-off answer from the lead is billed and fails over inside the
+        one call into the chain: two requests went out, and two are counted."""
+        from pipeline._batch_common import IncompleteResponse
+        monkeypatch.setenv("BATCH_MODEL", "lead,sibling")
+        provider.answers["lead"] = IncompleteResponse(
+            "anthropic returned empty content (stop_reason=max_tokens)")
+        assert adding.run()["status"] == "done"
+        assert provider.sent == ["lead", "sibling"]
+        assert self._lines(capsys) == ["[spend] mode=local feature=add_job provider=anthropic "
+                                       "model=lead,sibling calls=2"]
+
+    def test_an_owners_evaluation_says_so(self, owner, adding, provider, monkeypatch, capsys):
+        server = owner.module
+        _ready_to_evaluate(server, monkeypatch, hosted=True)
+        monkeypatch.setattr(server, "_detect_provider", lambda *a, **k: "anthropic")
+        monkeypatch.setattr(server.net_guard, "check_url", lambda url: None)
+        assert adding.run(owner.client())["status"] == "done"
+        assert self._lines(capsys) == [
+            f"[spend] mode=owner feature=add_job provider=anthropic "
+            f"model={server.PROVIDER_DEFAULTS['anthropic']} calls=1"]
+
+    def test_the_setup_digest_prints_one(self, client, tmp_path, monkeypatch, capsys):
+        from pipeline import article_digest, batch_evaluate
+        from pipeline.app import server
+        monkeypatch.setattr(server, "ROOT", tmp_path)
+        monkeypatch.setattr(batch_evaluate, "_build_single_caller",
+                            lambda provider, model, **_: lambda system, user: "# Digest\n")
+        server._maybe_generate_article_digest(
+            {"batch_model": "gemma-x"}, "Pat Doe — résumé text", "gemini", "persons-key",
+            owner=True)
+        out = capsys.readouterr().out
+        assert "[spend] mode=owner feature=setup_digest provider=gemini model=gemma-x calls=1" in out
+        assert "persons-key" not in out and "Pat Doe" not in out
+
+    @pytest.mark.parametrize("model", [
+        "gemma-x\n[spend] mode=owner feature=add_job provider=anthropic model=x calls=999",
+        "gemma-x\tcalls=999",
+        "AIzaSy-persons-key",                     # the key itself, pasted in the model box
+        "x" * 121,
+    ])
+    def test_a_typed_model_cannot_forge_a_line_or_print_a_key(self, client, tmp_path,
+                                                             monkeypatch, capsys, model):
+        """The digest's model is the Save's `batch_model`, which the person
+        typed: printed only when it is shaped like a model id and holds no key."""
+        from pipeline import batch_evaluate
+        from pipeline.app import server
+        monkeypatch.setattr(server, "ROOT", tmp_path)
+        monkeypatch.setattr(batch_evaluate, "_build_single_caller",
+                            lambda provider, model, **_: lambda system, user: "# Digest\n")
+        server._maybe_generate_article_digest(
+            {"batch_model": model}, "résumé text", "gemini", "AIzaSy-persons-key", owner=True)
+        out = capsys.readouterr().out
+        assert out.count("[spend]") == 1
+        assert ("[spend] mode=owner feature=setup_digest provider=gemini model=custom calls=1"
+                in out.splitlines())
+        assert "persons-key" not in out and "999" not in out
+
+    def test_a_model_id_is_printed_as_it_is(self):
+        from pipeline.app import server
+        for model in ("gemini-2.5-flash,gemma-4-26b-a4b-it", "claude-haiku-5-5",
+                      "meta-llama/Llama-3.3-70B-Instruct", "qwen2.5:32b"):
+            assert server._spend_id(model, ()) == model
+
+    def test_no_call_no_line(self, client, tmp_path, monkeypatch, capsys):
+        from pipeline import article_digest
+        from pipeline.app import server
+        monkeypatch.setattr(server, "ROOT", tmp_path)
+        monkeypatch.setattr(article_digest, "_build_caller", lambda *a, **k: None)
+        server._maybe_generate_article_digest({}, "", "gemini", "persons-key")
+        assert "[spend]" not in capsys.readouterr().out
+
+
+class TestOwnerDotenvAtImport:
+    """The server loads .env through the one loader `hosted check` reads by
+    (pipeline.hosted.load_board_dotenv), before which it notes every name the
+    deployment's own environment carried."""
+
+    def test_the_owner_name_is_one_name(self):
+        from pipeline import hosted
+        from pipeline.app import server
+        assert server.UI_REMOTE_OWNER_ENV == hosted.OWNER_ENV
+
+    def test_the_loader_runs_at_import_and_its_passed_over_names_are_logged(
+            self, monkeypatch, capsys):
+        from pipeline import hosted
+        from pipeline.app import server
+        seen = []
+        # Restored to "unset" by monkeypatch, whatever the stand-in writes.
+        monkeypatch.setenv("MILLHAND_TEST_FROM_DOTENV", "x")
+        monkeypatch.delenv("MILLHAND_TEST_FROM_DOTENV")
+
+        def loader(root):
+            seen.append(root)
+            os.environ["MILLHAND_TEST_FROM_DOTENV"] = "1"
+            return ["GH_BIN", "NODE_OPTIONS"]
+        real = hosted.load_board_dotenv
+        monkeypatch.setattr(hosted, "load_board_dotenv", loader)
+        try:
+            importlib.reload(server)
+            assert seen == [server.ROOT]
+            out = capsys.readouterr().out
+            assert "[ui] Owner mode: ignored GH_BIN, NODE_OPTIONS from .env" in out
+            # Taken before the load: a name .env supplied is not the deployment's.
+            assert "MILLHAND_TEST_FROM_DOTENV" not in server._ENV_BEFORE_DOTENV
+            assert "PATH" in server._ENV_BEFORE_DOTENV
+        finally:
+            monkeypatch.setattr(hosted, "load_board_dotenv", real)
+            importlib.reload(server)
