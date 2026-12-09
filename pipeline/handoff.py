@@ -1266,21 +1266,27 @@ def enrich_with_resumes(items: list[WorkOrderItem], tailor_fn, *, min_score: flo
     runs them through a bounded thread pool — same shape as batch_evaluate's
     worker pool. Default 1 keeps library callers/tests deterministic.
 
-    ONE row per company: the tailor cache is company-keyed
-    (career-ops/output/<Company> - resume.*), so tailoring two roles at the
-    same company would alias one file — both rows pointing at a resume tailored
-    for whichever role generated last (and racing its work files under the
-    pool). Only the best-ranked row per company gets a pre-tailored file; the
-    agent tailors any sibling rows itself."""
+    Every row at or above the line is tailored, two roles at one company
+    included: each opening's résumé has a file of its own (its apply kit,
+    pipeline/kit_files.py — two openings a careers page shares included). One
+    row per KIT: two rows naming one kit (a job board's posting listed twice)
+    would build into one folder, at once under the pool, and both point at
+    whichever finished last — so only the best-ranked of them gets a
+    pre-tailored file, and the agent tailors the other itself."""
+    from pipeline.kit_files import kit_key
+
     eligible: list[WorkOrderItem] = []
-    seen_companies: set[str] = set()
+    seen: set[str] = set()
     for i in items:                      # items arrive rank-ordered (best first)
         if i.score < min_score:
             continue
-        company = norm_company(i.company)
-        if company in seen_companies:
+        try:
+            kit = kit_key(i.url, i.role)
+        except ValueError:
+            kit = ""                     # no posting: the tailor says why it has no file
+        if kit in seen:
             continue
-        seen_companies.add(company)
+        seen.add(kit)
         eligible.append(i)
 
     def _one(item: WorkOrderItem) -> None:
@@ -1323,6 +1329,10 @@ def _make_tailor_fn(career_ops: Path, out_dir=None):
     per row. Resolution is deferred to the first actual LLM invocation, so a
     fully cached run still works with no provider key configured."""
     import threading
+    # The build stack (python-docx, pdfplumber) asked for here, so a machine
+    # without it is told once that --tailor is unavailable (run's ImportError)
+    # rather than once per row: resume_content imports it only to build.
+    from pipeline import resume_build  # noqa: F401
     from pipeline import resume_content
     from pipeline import resume_tailor as rt
     from pipeline.role_select import ApplyJob
@@ -1640,8 +1650,8 @@ def render_resume_runbook(*, profile_seeded: bool = True) -> str:
         "  `./run.sh --skip-scrape --skip-filter --handoff --handoff-tailor`",
         "- **Build one yourself:** produce a content-JSON per the schema above from the",
         "  profile + the posting, render it to a one-page PDF with any docx/PDF tooling, and",
-        f"  check it fills ~{band} of one page. Cached résumés live at",
-        "  `career-ops/output/<Company> - resume.pdf`.",
+        f"  check it fills ~{band} of one page. Cached résumés live in each posting's apply",
+        "  kit, `career-ops/output/kits/<id>/resume.pdf`.",
         "",
     ])
 
@@ -1739,6 +1749,17 @@ def _as_bool(v):
         True if s in ("true", "yes", "y", "1") else None
 
 
+# The line the seed opens its Standing answers section with: instructions, not
+# an answer, so an apply kit leaves it out when it lists them (apply_kit).
+STANDING_ANSWERS_INTRO = "What applications keep asking — answer once here, reuse everywhere:"
+# What the seed writes for a standing answer profile.yml does not hold: a
+# prompt to fill it in, not an answer (an apply kit offers none of them).
+_ASK_SPONSORSHIP = "(confirm sponsorship needs)"
+_ASK_COMP = "(add a target range)"
+_ASK_LOCATION = "(add this)"
+STANDING_ANSWER_PROMPTS = frozenset({_ASK_SPONSORSHIP, _ASK_COMP, _ASK_LOCATION})
+
+
 def _profile_standing_answers(profile: dict) -> list[str]:
     """The application form-answers, drawn from profile.yml. Each is a markdown
     bullet; a missing value degrades to a fill-in prompt rather than vanishing, so
@@ -1756,7 +1777,7 @@ def _profile_standing_answers(profile: dict) -> list[str]:
     needs_sponsor = _as_bool(wa.get("requires_sponsorship"))
     sponsor = ("no sponsorship required" if needs_sponsor is False
                else "requires sponsorship" if needs_sponsor is True
-               else _ask(loc.get("visa_status"), "(confirm sponsorship needs)"))
+               else _ask(loc.get("visa_status"), _ASK_SPONSORSHIP))
     work_auth = " ".join(p for p in (citizenship, permit) if p)
     work_auth = f"{work_auth} — {sponsor}" if work_auth else sponsor
 
@@ -1765,14 +1786,14 @@ def _profile_standing_answers(profile: dict) -> list[str]:
     flex = _ask(comp.get("location_flexibility") or loc.get("location_flexibility"), "")
     place = where + (f" ({tz})" if tz else "") + (f" — {flex}" if flex else "")
 
-    comp_line = _ask(comp.get("target_range"), "(add a target range)")
+    comp_line = _ask(comp.get("target_range"), _ASK_COMP)
     if comp.get("minimum"):
         comp_line += f" (minimum {comp['minimum']})"
 
     return [
         f"- **Work authorization:** {work_auth}",
         f"- **Compensation target:** {comp_line}",
-        f"- **Location:** {place or '(add this)'}",
+        f"- **Location:** {place or _ASK_LOCATION}",
         # Gender / race / veteran / disability are deliberately NOT written here.
         # This file is the browser agent's master AND, when it exists, the
         # authoritative candidate profile for evaluation (resolve_profile_md ->
@@ -1899,7 +1920,7 @@ def render_profile_md(*, cv_md: str = "", profile: dict | None = None,
         skills or "_(seed this from your résumé's Skills section, then tier each one.)_",
         "",
         f"## {STANDING_ANSWERS_HEADING}",   # redact_profile_master value-scans this section
-        "What applications keep asking — answer once here, reuse everywhere:",
+        STANDING_ANSWERS_INTRO,
         "",
         *_profile_standing_answers(profile),
         "",
@@ -2099,21 +2120,48 @@ def bootstrap_handoff_dir(out_dir, *, career_ops=None, policy: str | None = None
 _BOOTSTRAP_LOCK = threading.Lock()
 
 
-def _seed_profile(out_dir: Path, career_ops) -> None:
-    """Write, replace or leave PROFILE.md (see bootstrap_handoff_dir)."""
+def _seed_plan(out_dir: Path, career_ops) -> tuple[bool, str, str | None]:
+    """(whether PROFILE.md exists, its text, the seed bootstrap would write over
+    it — or None to leave it), read and nothing written. The one decision
+    behind _seed_profile and profile_master_after_bootstrap."""
     profile, mark = out_dir / HANDOFF_PROFILE, out_dir / HANDOFF_PROFILE_SEED_MARK
     existed = profile.exists()
     before = _read_or_empty(profile) if existed else ""
     blank = existed and is_unfilled_seed(before)
     untouched = existed and before and _seed_digest(before) == _read_or_empty(mark)
     if existed and not (blank or untouched):
-        return
+        return existed, before, None
     seed = render_profile_md(**_load_profile_sources(career_ops))
+    if is_unfilled_seed(seed) or _seed_digest(seed) == _seed_digest(before):
+        return existed, before, None
+    return existed, before, seed
+
+
+def profile_master_after_bootstrap(out_dir=None, *, career_ops=None) -> str:
+    """What `read_profile_master` would return for the handoff folder's
+    PROFILE.md once bootstrap_handoff_dir had run, without running it: the file
+    as it is, or the seed bootstrap would write in its place (none yet, an
+    untouched blank one, or an unedited seed whose CV has changed). For a
+    reader that must not write — an apply kit's page, which shows the standing
+    answers before any build has seeded the folder. RAW, like
+    read_profile_master: anything shown goes through redact_profile_master."""
+    _, before, seed = _seed_plan(Path(out_dir or default_out_dir()), career_ops)
+    text = (before if seed is None else seed).strip()
+    return "" if is_unfilled_seed(text) else text
+
+
+def _seed_profile(out_dir: Path, career_ops) -> None:
+    """Write, replace or leave PROFILE.md (see bootstrap_handoff_dir)."""
+    profile, mark = out_dir / HANDOFF_PROFILE, out_dir / HANDOFF_PROFILE_SEED_MARK
+    existed, before, seed = _seed_plan(out_dir, career_ops)
+    if seed is None:
+        return
     # Read again just before the swap: the agent may have written to the file
     # while the new seed was rendered, and then it is theirs.
     unchanged = (_read_or_empty(profile) == before) if existed else not profile.exists()
-    if is_unfilled_seed(seed) or not unchanged or _seed_digest(seed) == _seed_digest(before):
+    if not unchanged:
         return
+    blank = existed and is_unfilled_seed(before)
     atomic_write_text(profile, seed)
     try:
         atomic_write_text(mark, _seed_digest(seed))
@@ -2311,6 +2359,7 @@ def role_prompt(company: str, role: str, url: str, *,
                 report: Path | None = None,
                 profile: Path | None = None,
                 resume: Path | None = None,
+                cover: Path | None = None,
                 default_resume: Path | None = None,
                 policy: str | None = None,
                 easy_apply: bool | None = None,
@@ -2325,7 +2374,9 @@ def role_prompt(company: str, role: str, url: str, *,
     fallback says `applied` only for a role the agent is told to submit.
 
     `default_resume` is the file to upload when `resume` (a tailored copy) is
-    None, this copy's when not given — as in the kickoff prompt.
+    None, this copy's when not given — as in the kickoff prompt. `resume` and
+    `cover` are THIS posting's tailored résumé and cover letter, from its apply
+    kit (apply_kit.current_files), when it has current ones.
 
     `area` is the #180 out-of-area label when the role needs a body somewhere the
     candidate has not said they can work. It is stated here because this is the
@@ -2371,6 +2422,8 @@ def role_prompt(company: str, role: str, url: str, *,
     else:
         lines.append("Resume: no tailored copy cached — "
                      f"{_default_resume_line(default_resume, profile_seeded=not missing)}.")
+    if cover:
+        lines.append(f"Cover letter (use it where the form asks for one): {cover}")
     fallback_row = json.dumps({
         "company": company, "role": role, "url": url, "status": fallback_status,
     })
@@ -2501,19 +2554,23 @@ def run(
         sessions = {board: sessions.get(board, [])}
 
     if tailor:
-        min_score = tailor_min_score if tailor_min_score is not None else env_float("APPLY_TAILOR_MIN_SCORE", APPLY_MIN_SCORE)
         try:
+            if tailor_min_score is not None:
+                min_score = tailor_min_score
+            else:
+                # The line an apply kit tailors by too, from the one place it is
+                # read. Inside the guard, as the tailor is: a machine without the
+                # résumé stack still gets its work-order.
+                from pipeline.apply_kit import tailor_line
+                min_score = tailor_line()
             tailor_fn = _make_tailor_fn(co.resolve(), out_dir)
         except ImportError as e:
             print(f"[handoff] --tailor unavailable ({e}) — emitting the work-order without resume files")
         else:
-            # Tailoring caches per company, so it must dedup ACROSS sessions:
-            # flatten every session's rows in global score order and let
-            # enrich_with_resumes pick the single best row per company. Rows are
-            # mutated in place, so the session lists see the attached resume.
-            # Same order the sessions use: tailoring caches per COMPANY and the
-            # first row wins that cache, so a reachable role should be the one it
-            # is tailored for when a company posts both.
+            # Every session's rows in one pass, in the order the sessions rank
+            # them (reachable first, then score), so the pool's first row warms
+            # the tailor on the best one. Rows are mutated in place, so the
+            # session lists see the attached resume.
             all_items = sorted((i for items in sessions.values() for i in items),
                                key=lambda i: (bool(i.area), -i.score))
             enrich_with_resumes(all_items, tailor_fn, min_score=min_score,

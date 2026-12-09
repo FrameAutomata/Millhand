@@ -339,6 +339,69 @@ tbody tr.selected { background: #233047; }
   word-break: break-all;
 }
 
+/* ── Apply kit (app.js): its button in the report header, the line saying why
+   it can't be built, and the panel under the header. */
+#kit-btn {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer; margin-left: 8px;
+  white-space: nowrap; flex-shrink: 0;
+}
+#kit-btn:hover:not(:disabled) { border-color: var(--accent); }
+#kit-btn:disabled { opacity: 0.5; cursor: default; }
+.kit-unavailable { margin: 8px 16px 0; font-size: 13px; color: var(--warn); }
+.kit-setup-link { color: var(--accent); margin-left: 6px; text-decoration: none; }
+.kit-panel {
+  margin: 10px 16px 0; padding: 10px 12px; font-size: 13px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.kit-panel p { margin: 0; }
+.kit-head { display: flex; align-items: baseline; gap: 10px; }
+.kit-head .hint, .kit-panel .hint { margin: 0; font-size: 12px; }
+.kit-actions { display: flex; flex-direction: column; gap: 6px; }
+.kit-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.kit-panel button {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer;
+}
+.kit-panel button:hover:not(:disabled) { border-color: var(--accent); }
+.kit-panel button:disabled { opacity: 0.5; cursor: default; }
+.kit-panel button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.kit-panel button.primary:hover:not(:disabled) { opacity: 0.85; }
+.kit-panel a { color: var(--accent); text-decoration: none; }
+.kit-download { font-weight: 600; }
+.kit-blocked { color: var(--warn); }
+.kit-warn {
+  color: var(--warn); border-left: 3px solid var(--warn);
+  background: rgba(210,153,34,0.08); padding: 6px 10px; border-radius: 4px;
+}
+.kit-msg { padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted); }
+.kit-msg.ok { color: var(--good); border-color: rgba(63,185,80,0.4); background: rgba(63,185,80,0.08); }
+.kit-msg.warn { color: var(--warn); border-color: rgba(210,153,34,0.4); background: rgba(210,153,34,0.08); }
+.kit-msg.error { color: var(--bad); border-color: rgba(248,81,73,0.4); background: rgba(248,81,73,0.08); }
+.kit-progress { display: flex; flex-direction: column; gap: 2px; }
+.kit-step.done { color: var(--good); }
+.kit-step.current { color: var(--accent); }
+.kit-section { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--border); padding-top: 8px; }
+.kit-section h4 { margin: 0; font-size: 13px; color: var(--muted); font-weight: 600; }
+.kit-section > button { align-self: flex-start; }
+.kit-good { color: var(--good); font-weight: 600; }
+.kit-tag {
+  display: inline-block; margin-left: 8px; font-size: 11px; padding: 1px 6px;
+  border-radius: 10px; color: var(--muted); border: 1px solid var(--border);
+}
+/* The letter is a model's text, set with textContent; pre-wrap keeps its
+   paragraphs without reading it as markup. */
+.kit-letter {
+  white-space: pre-wrap; color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+  max-height: 320px; overflow: auto;
+}
+.kit-answer { display: flex; gap: 8px; align-items: flex-start; justify-content: space-between; }
+.kit-answer-text { color: var(--text); white-space: pre-wrap; }
+.kit-answer button { flex-shrink: 0; }
+.kit-self-id { color: var(--muted); font-style: italic; }
+
 #report-body { padding: 8px 20px 40px; }
 #report-body table { width: auto; margin: 12px 0; }
 #report-body th, #report-body td { white-space: normal; max-width: none; border: 1px solid var(--border); }

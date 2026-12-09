@@ -321,12 +321,33 @@ class TestRolePrompt:
         assert handoff.is_unfilled_seed((home / handoff.HANDOFF_PROFILE).read_text(encoding="utf-8"))
         assert not (home / handoff.HANDOFF_README).exists()
 
-    def test_prompt_includes_cached_tailored_resume(self, client, tmp_path):
-        out = tmp_path / "career-ops" / "output"
-        out.mkdir()
-        (out / "Acme - resume.pdf").write_bytes(b"%PDF-1.4 tailored")
+    def test_prompt_includes_this_postings_tailored_resume_and_letter(self, client, tmp_path):
+        """From the posting's apply kit, current for this role — never a
+        company file, which named whichever role there was built last."""
+        import os
+        from pipeline import cover_letters, kit_files, resume_content
+        from pipeline.role_select import ApplyJob
+        co = tmp_path / "career-ops"
+        home = tmp_path / "agent-home"
+        home.mkdir()
+        (home / handoff.HANDOFF_PROFILE).write_text("# Jane Dev\n\nAnalyst.\n", encoding="utf-8")
+        os.utime(home / handoff.HANDOFF_PROFILE, (1_000_000, 1_000_000))
+        (co / "output").mkdir()
+        (co / "output" / "Acme - resume.pdf").write_bytes(b"%PDF-1.4 legacy")
+        job = ApplyJob(num="1", company="Acme", role="AI Engineer",
+                       url="https://www.linkedin.com/jobs/view/101", score=4.8,
+                       report_path="reports/001-acme.md", report_num="001")
+        pdf, marker = resume_content.resume_paths(co, job)
+        pdf.parent.mkdir(parents=True)
+        pdf.write_bytes(b"%PDF-1.4 tailored")
+        kit_files.write_marker(marker, resume_content._built_for("AI Engineer", ""))
+        cover, cover_marker = cover_letters.letter_paths(co, job)
+        cover.write_text("Dear Acme,", encoding="utf-8")
+        kit_files.write_marker(cover_marker, cover_letters._written_for(job))
         prompt = client.get("/api/handoff/role-prompt/1").json()["prompt"]
-        assert "Acme - resume.pdf" in prompt
+        assert f"Tailored resume: {pdf}" in prompt
+        assert f"Cover letter (use it where the form asks for one): {cover}" in prompt
+        assert "Acme - resume.pdf" not in prompt
 
     def test_prompt_without_cache_points_at_default_resume(self, client):
         prompt = client.get("/api/handoff/role-prompt/1").json()["prompt"]

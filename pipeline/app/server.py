@@ -50,6 +50,7 @@ from starlette.routing import Match
 from pydantic import BaseModel
 
 from pipeline.app import data, features, gh, local_run, onboard, reset, self_update, skills
+from pipeline.app import tasks
 from pipeline import agent_cli
 from pipeline import article_digest
 from pipeline import gemini_limits
@@ -58,11 +59,13 @@ from pipeline._batch_common import (
     BATCH_API_STATE,
     SKIP_BELOW,
     IncompleteResponse,
+    addition_row,
     build_user_message,
     load_state,
     eval_system_prompt,
     max_report_num,
     max_tracker_num,
+    read_addition,
     read_text,
     scrub_profile_yml_files,
     tail_text,
@@ -76,6 +79,7 @@ from pipeline.batch_evaluate import (
     PROVIDER_DEFAULTS,
 )
 from pipeline import net_guard
+from pipeline.role_select import job_for_row
 from pipeline.screen import (
     _MAX_DESCRIPTION_CHARS,
     _MIN_CONTENT_CHARS,
@@ -98,7 +102,7 @@ from pipeline.tailoring_guidance import read_guidance
 # routes here are wrappers. Read its paths through the module, never bound
 # here: a copy bound here is one a test could redirect while the core wiped
 # the real .ui-cache.
-from pipeline import handoff, hosted, recheck, state_sync
+from pipeline import apply_kit, handoff, hosted, kit_files, recheck, state_sync
 # The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
 # against: the digest's own figure.
 from pipeline.daily_digest import MONTHLY_MINUTES
@@ -245,10 +249,11 @@ def _is_loopback_origin(origin: str) -> bool:
 #    address (nginx `recommendedProxySettings`, uvicorn `--forwarded-allow-ips
 #    127.0.0.1`) so the rules apply per real client.
 #  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE (Add-Job,
-#    the Setup wizard's Save, its two upload probes and its local settings,
-#    ▶ Run now — a search on GitHub, on their own copy's minutes — and the
-#    liveness re-check, whose every fetch goes to a host the code builds) and
-#    the reads in _OWNER_READS (the wizard's prefill and probes). Opt-in
+#    an apply kit's build, the Setup wizard's Save, its two upload probes and
+#    its local settings, ▶ Run now — a search on GitHub, on their own copy's
+#    minutes — and the liveness re-check, whose every fetch goes to a host the
+#    code builds) and the reads in _OWNER_READS (the wizard's prefill and
+#    probes, and an apply kit's state, files and progress). Opt-in
 #    (UI_REMOTE_OWNER=<GitHub login>), for a deployment that signs each person
 #    in before the board: its nginx maps the login to a board, swaps in that
 #    board's UI_PASSWORD and sets X-Millhand-Login over anything the client
@@ -271,13 +276,16 @@ def _is_loopback_origin(origin: str) -> bool:
 # A read is open to every caller who has the password — the board, its
 # reports, the status polls, the page itself (_OPEN_READS) — except those in
 # _LOCAL_ONLY_READS, which answer for a control only the person at this machine
-# is shown: the per-role hand-off prompt (it names paths on this server's
-# disk), the local search-config editor's seed (the person's location and
-# target roles; it sits inside the Run local panel), the Setup wizard's prefill
-# (the candidate's name, email and location) and its two probes, and the
-# template check (those last three run `gh` on the server's credentials). Of
-# those, _OWNER_READS are the owner's too: the wizard is theirs, and so is what
-# it prefills. The search editor stays the machine's, as Run local does.
+# is shown, or carry what only the person may read: the per-role hand-off
+# prompt (it names paths on this server's disk), the local search-config
+# editor's seed (the person's location and target roles; it sits inside the
+# Run local panel), the Setup wizard's prefill (the candidate's name, email and
+# location) and its two probes, the template check (those last three run `gh`
+# on the server's credentials), a CLI skill's output (a tailored résumé), and
+# an apply kit's state, files and progress (the résumé, the letter and the
+# standing answers: pay, work authorization). Of those, _OWNER_READS are the
+# owner's too: the wizard and the kits are theirs. The search editor, the
+# skills' output and the hand-off prompt stay the machine's, as their controls do.
 # Hiding the control hid nothing a URL could not fetch, so they are judged by
 # caller too, by route template, since one carries a path parameter. Every GET route is in exactly one of
 # _OPEN_READS and _LOCAL_ONLY_READS (a test holds it), so a new read is
@@ -308,6 +316,14 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/onboard/local-config"),
     ("POST", "/api/run"),
     ("POST", "/api/recheck-liveness"),
+    ("POST", "/api/kit/build"),
+})
+# The apply kit's reads: its state, its files, and the progress of a build
+# (pipeline/app/tasks.py's poll route, which only kits use yet).
+_KIT_READS = frozenset({
+    "/api/kit/{num}",
+    "/api/kit/file/{key}/{kind}",
+    "/api/tasks/{task_id}",
 })
 # Route templates, as the router matches them (_route_template).
 _LOCAL_ONLY_READS = frozenset({
@@ -317,12 +333,16 @@ _LOCAL_ONLY_READS = frozenset({
     "/api/onboard/load-config",
     "/api/onboard/providers",
     "/api/template/status",
+    "/api/skills/output/{filename}",
+    *_KIT_READS,
 })
-# The local-only reads the remote owner may make too: the Setup wizard's.
+# The local-only reads the remote owner may make too: the Setup wizard's and
+# the apply kit's.
 _OWNER_READS = frozenset({
     "/api/onboard/status",
     "/api/onboard/load-config",
     "/api/onboard/providers",
+    *_KIT_READS,
 })
 # Every other GET route: open to whoever has the password.
 _OPEN_READS = frozenset({
@@ -335,7 +355,6 @@ _OPEN_READS = frozenset({
     # viewer's Refresh already has the server ask GitHub.
     "/api/run/status",
     "/api/capabilities",
-    "/api/skills/output/{filename}",
     "/onboard",
     "/api/jobs/add-status/{job_id}",
     "/api/handoff/build-status/{job_id}",
@@ -748,8 +767,9 @@ def _effective_statuses(rows: list[dict]) -> dict:
     outcomes not yet pushed — on the row it targets, placed by the
     company/role and posting URL it was recorded with (data.row_locator), so
     a Refresh that renumbered the row does not move the status onto whichever
-    row took the number. The board's view and the re-check's (a status a
-    person set is never Discarded over) are this one function."""
+    row took the number. The board's view, the re-check's (a status a person
+    set is never Discarded over) and an apply kit's (_resolve_row's
+    `overlaid`) are this one function."""
     state_sync.apply_pushed_overlay(rows)
     overrides = data.load_status_overrides()
     data.apply_pending_overlay(rows, overrides)
@@ -767,6 +787,35 @@ def list_jobs() -> JSONResponse:
     return JSONResponse(payload)
 
 
+def _resolve_row(num, company: str | None = None, role: str | None = None,
+                 url: str | None = None, req: str | None = None, *,
+                 rows: list[dict] | None = None, again: str = "set the status again",
+                 overlaid: bool = False) -> dict:
+    """The tracker row a request from the board means: the row numbered `num`,
+    checked against the company, role, posting URL and req id the board showed
+    for it (data.target_row), or 409. A tab left open across a Refresh holds
+    numbers the Refresh has since given to other rows, so a number alone would
+    mark, or build and pay for a kit for, a stranger's row. The sentence asks
+    the page to reload and the person to do it `again`. `rows`, when given,
+    are judged as they are; otherwise the tracker is read, and `overlaid`
+    reads it as the board shows it (_effective_statuses: the pending and
+    pushed status overlays applied, a lifted evaluator Skip with them) for a
+    reader that judges by its status (an apply kit); a status write judges
+    the tracker's own row."""
+    if rows is None:
+        rows = data.load_jobs(_career_ops())["rows"]
+        if overlaid:
+            _effective_statuses(rows)
+    row = data.target_row(rows, num, company, role, url, req)
+    if row is None:
+        raise HTTPException(
+            status_code=409,
+            detail="The board changed since this page loaded (a Refresh brought new roles) — "
+                   f"it has been reloaded; {again}.",
+        )
+    return row
+
+
 @app.post("/api/status")
 def set_status(change: StatusChange) -> JSONResponse:
     """Record a pending status change (from a kanban drag). Doesn't touch any
@@ -781,14 +830,8 @@ def set_status(change: StatusChange) -> JSONResponse:
             detail=f"Unknown status {change.status!r}. Valid: {', '.join(states)}",
         )
     rows = data.load_jobs(_career_ops())["rows"]
-    row = data.target_row(rows, change.num, change.company, change.role, change.url,
-                          change.req)
-    if row is None:
-        raise HTTPException(
-            status_code=409,
-            detail="The board changed since this page loaded (a Refresh brought new roles) — "
-                   "it has been reloaded; set the status again.",
-        )
+    row = _resolve_row(change.num, change.company, change.role, change.url, change.req,
+                       rows=rows)
     # A write on a row whose newest mark is the re-check's Closed one carries a
     # by-hand mark, so the decision reads as a person's downstream (#163) —
     # bridge keeps deduping the role and the merge does not bounce it.
@@ -1424,6 +1467,9 @@ _CONTROL_ROUTES = {
     "push-btn": ("POST", "/api/push-status"),
     "refresh-btn": ("POST", "/api/refresh"),
     "skill-actions": ("POST", "/api/skills/run"),
+    # The apply kit's button sits in the report pane outside skill-actions,
+    # which every non-local caller loses: the kit is the owner's too.
+    "kit-btn": ("POST", "/api/kit/build"),
 }
 
 
@@ -1598,14 +1644,33 @@ def launch_skill(req: SkillLaunchRequest) -> JSONResponse:
     })
 
 
+# What a skill's output may be downloaded as, by suffix: a type of its own each,
+# rather than mimetypes' platform tables (the reason .js and .css are pinned).
+_SKILL_OUTPUT_TYPES = {
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+
+
 @app.get("/api/skills/output/{filename}")
 def skill_output(filename: str) -> FileResponse:
-    """Download a generated skill artifact from the local career-ops output/."""
-    safe = Path(filename).name  # strip any path components (traversal guard)
-    f = _career_ops_local() / "output" / safe
-    if not f.exists():
+    """Download a generated skill artifact from the local career-ops output/:
+    a file directly in it, by a name that is exactly a file name (no path in
+    it, not a dotfile — the LibreOffice profile, the fit's scratch and the
+    markers are dot-named), with a suffix it may be sent as, as an
+    attachment. A local-only read (_LOCAL_ONLY_READS): it is a person's
+    résumé, and the skills that write it are the machine's."""
+    suffix = Path(filename).suffix.lower()
+    if (Path(filename).name != filename or filename.startswith(".")
+            or suffix not in _SKILL_OUTPUT_TYPES):
         raise HTTPException(status_code=404, detail="Output file not found.")
-    return FileResponse(str(f), filename=safe, media_type="text/markdown")
+    f = _career_ops_local() / "output" / filename
+    if not f.is_file():
+        raise HTTPException(status_code=404, detail="Output file not found.")
+    return FileResponse(str(f), filename=filename, media_type=_SKILL_OUTPUT_TYPES[suffix],
+                        headers={"Cache-Control": "no-store"})
 
 
 # ── Onboarding (Phase 3) ───────────────────────────────────────────────────
@@ -2878,14 +2943,15 @@ _add_job_tasks: dict[str, dict] = {}
 _add_job_lock = threading.Lock()   # guards both slots, the sync count and the tasks
 
 # The board's one AI WORK slot, in every mode: (kind, id) of the task holding
-# it. The two AI tasks a remote owner can start take it — Add-Job (in
-# _claim_add_job, beside the evaluation slot above) and the Setup Save — and
-# the local-only spenders (the API résumé tailor, a tailored work-order build,
-# Run local) do not yet. A second holder is refused with a sentence naming the
-# first (_WORK_BUSY) rather than queued, as the evaluation slot refuses. One person
-# on one key, often a free row of 20 requests a day: two at once would split
-# it, and a Save rewrites cv.md, profile.yml and PROFILE.md while an evaluation
-# reads them, and lends its typed key to the process for its article digest
+# it. The AI tasks a remote owner can start take it — Add-Job (in
+# _claim_add_job, beside the evaluation slot above), the Setup Save and an
+# apply kit's build (_claim_kit) — and the local-only spenders (the API résumé
+# tailor, a tailored work-order build, Run local) do not yet. A second holder
+# is refused with a sentence naming the first (_WORK_BUSY) rather than queued,
+# as the evaluation slot refuses. One person on one key, often a free row of 20
+# requests a day: two at once would split it, and a Save rewrites cv.md,
+# profile.yml and PROFILE.md while an evaluation or a kit reads them, and lends
+# its typed key to the process for its article digest
 # (article_digest._build_caller), which an evaluation then would spend. Refresh
 # and Push do not ask: they spend nothing and read none of it, and only
 # Add-Job keeps its tracker exclusivity (_no_add_job_in_flight). Held under
@@ -2895,6 +2961,7 @@ _work_running: tuple[str, str] | None = None
 _WORK_BUSY = {
     "add_job": "A job is still being evaluated — try again when it finishes.",
     "setup": "Your Setup save is still running — try again when it finishes.",
+    "kit": "An apply kit is still being built — try again when it finishes.",
 }
 
 
@@ -3309,6 +3376,10 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
     Reuses the batch evaluator's prompt and result writer, so a role added here
     is indistinguishable from a pipeline-sourced one."""
     jd_text, jd_note = plan.jd_text, ""
+    # Whether jd_text is the posting's own description — pasted, read whole, or
+    # read under a closure banner on the posting's page — rather than whatever
+    # another page held, which is evaluated locally with a note but not kept.
+    jd_is_posting = True
     if not jd_text:
         try:
             jd_text = _fetch_jd(plan.url, public_only=plan.owner)
@@ -3316,6 +3387,7 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
             if plan.owner:
                 raise HTTPException(status_code=exc.status, detail=exc.sentence) from None
             jd_text = exc.text
+            jd_is_posting = bool(exc.closed) and len(jd_text) >= _MIN_CONTENT_CHARS
             if exc.closed and len(jd_text) >= _MIN_CONTENT_CHARS:
                 # A banner on the posting's own page, with the description
                 # read in full under it (a closed LinkedIn posting keeps its
@@ -3369,6 +3441,14 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
     reports_dir.mkdir(parents=True, exist_ok=True)
     tracker_dir.mkdir(parents=True, exist_ok=True)
     result = write_job_result(response_text, job_meta, reports_dir, tracker_dir, today)
+    # Kept in the opening's kit, the one place a description read here is
+    # cached: an apply kit built for this role later tailors from it rather
+    # than from the report alone. Best effort. Under the role the addition
+    # carries — the title merge-tracker gives the new row, and so the one its
+    # kit is keyed by when the link is a careers page several openings share.
+    if jd_is_posting:
+        added = addition_row(read_addition(tracker_dir / result["tracker_file"])) or {}
+        kit_files.save_jd(co, plan.url, added.get("role") or plan.role, jd_text)
     # True only when the whole queue merged cleanly, so an older kept refusal
     # makes it False too (#240). Not fatal: an unmerged addition stays queued
     # in tracker-additions for the next merge, and list_jobs reads the local
@@ -3473,6 +3553,195 @@ def add_job_status(job_id: str) -> JSONResponse:
     if task is None:
         raise HTTPException(status_code=404, detail="Unknown job")
     return JSONResponse(task)
+
+
+# ── Apply kit ────────────────────────────────────────────────────────────────
+# One tracker row's kit — the posting, a tailored résumé or the person's own,
+# a cover letter, the standing answers — built on the server for the person to
+# apply by hand (pipeline/apply_kit.py decides what a kit is). Three routes
+# after the owner-route recipe: a fixed-path POST that starts a build and
+# answers its task id at once, the one task poll, and the kit's state with its
+# files by kit key. All three reads are the owner's and the machine's only
+# (_KIT_READS): a kit is a résumé, a pay target and a work authorization.
+
+# The background tasks the page polls (pipeline/app/tasks.py). One per module,
+# so a test that reloads this module starts with none.
+_tasks = tasks.Registry(kept=20)
+_KIT = "kit"
+_KIT_NO_LINK = ("This role has no posting link in its tracker notes, so there's no kit to "
+                "build for it.")
+_KIT_AGAIN = "open the kit again"
+_OWNER_KIT_CRASHED = ("Something went wrong while building the kit — try again, and if it "
+                      "keeps happening, ask whoever runs this server.")
+_KIT_FILE_GONE = "That file isn't in this kit any more — build the kit again."
+_KIT_NO_SUCH_FILE = "An apply kit has no file of that kind."
+
+
+class KitBuildRequest(BaseModel):
+    num: str
+    # The row's identity as the board showed it, as a status write sends it
+    # (StatusChange): a tab left open across a Refresh would otherwise build,
+    # and pay for, a kit for whichever row took the number.
+    company: str | None = None
+    role: str | None = None
+    url: str | None = None
+    req: str | None = None
+    force_resume: bool = False
+    force_cover: bool = False
+    tailor_below_line: bool = False
+
+
+def _claim_kit(key: str) -> tuple[str, bool]:
+    """(task id, whether this call started it). A build already running for
+    this kit (`key`, kit_files.kit_key: the opening, so two openings a careers
+    page shares are two kits) is that build — answered with its id, so a
+    second click or a second tab watches the first rather than being refused.
+    Otherwise the work slot, or 409 naming what holds it.
+
+    A local run is not asked about: unlike Add-Job, a kit mints no report or
+    tracker number, and the UI's Run local renders nothing (it never passes
+    --handoff), so the two share nothing a build could collide on."""
+    global _work_running
+    with _add_job_lock:
+        running = _tasks.pending_for(_KIT, key)
+        if running is not None:
+            return running, False
+        _refuse_while_working()
+        task_id = _tasks.create(_KIT, key)
+        _work_running = (_KIT, task_id)
+    return task_id, True
+
+
+def _run_kit_build(task_id: str, row: dict, *, force_resume: bool, force_cover: bool,
+                   tailor_below_line: bool, owner: bool) -> None:
+    """The background build. The slot is freed whatever happens, and before
+    the outcome is published, as Add-Job's is; a failure the build did not
+    turn into a sentence itself is a developer's text, which a local user sees
+    and a hosted owner does not (it goes to the log)."""
+    def spent(provider: str, model: str, calls: int) -> None:
+        _spend(_KIT, provider, model, calls, owner=owner)
+
+    outcome: tuple[str, object] = ("error", _OWNER_KIT_CRASHED)
+    try:
+        outcome = ("done", apply_kit.build(
+            _career_ops_local(), ROOT, row, force_resume=force_resume, force_cover=force_cover,
+            tailor_below_line=tailor_below_line, hosted=owner, public_only=owner,
+            on_step=lambda label: _tasks.step(task_id, label), spend=spent))
+    except Exception as exc:
+        print(f"[kit] build failed: {type(exc).__name__}: {exc}")
+        if not owner:
+            outcome = ("error", f"The kit could not be built ({type(exc).__name__}: {exc}).")
+    finally:
+        _release_work(task_id)
+        if outcome[0] == "done":
+            _tasks.finish(task_id, outcome[1])
+        else:
+            _tasks.fail(task_id, str(outcome[1]))
+
+
+@app.post("/api/kit/build")
+def kit_build(req: KitBuildRequest, request: Request) -> JSONResponse:
+    """Start building one row's apply kit; answers {"task_id"} at once, and the
+    page polls /api/tasks/{task_id}. Everything that can refuse does so first:
+    the row as the board showed it (409), a posting link (400), the kit's
+    readiness (features.kit_gaps, the sentence the page shows beside the build
+    buttons), the work slot (409). The same kit already building answers that
+    build's id.
+
+    Readiness refuses only a build that would spend (apply_kit.would_spend): a
+    missing key does not stop a kit whose parts are all current, or a
+    held-back role's own résumé and answers, which call nothing; and with no
+    profile such a build stops at its first step with the same sentence."""
+    owner = _caller_kind(request) == "owner"
+    row = _resolve_row(req.num, req.company, req.role, req.url, req.req,
+                       again=_KIT_AGAIN, overlaid=True)
+    job = job_for_row(row)
+    if job is None:
+        raise HTTPException(status_code=400, detail=_KIT_NO_LINK)
+    co = _career_ops_local()
+    blocker = features.first_blocker(features.kit_gaps(co, hosted=owner))
+    if blocker and apply_kit.would_spend(co, row, force_resume=req.force_resume,
+                                         force_cover=req.force_cover,
+                                         tailor_below_line=req.tailor_below_line):
+        raise HTTPException(status_code=_GAP_STATUS.get(blocker.code, 503),
+                            detail=blocker.message)
+    task_id, started = _claim_kit(kit_files.kit_key(job.url, job.role))
+    if not started:
+        return JSONResponse({"task_id": task_id})
+    try:
+        threading.Thread(
+            target=_run_kit_build, args=(task_id, row), daemon=True,
+            kwargs={"force_resume": req.force_resume, "force_cover": req.force_cover,
+                    "tailor_below_line": req.tailor_below_line, "owner": owner},
+        ).start()
+    except BaseException:
+        # No worker to free the slot, so free it here.
+        _release_work(task_id)
+        _tasks.discard(task_id)
+        raise
+    return JSONResponse({"task_id": task_id})
+
+
+@app.get("/api/tasks/{task_id}")
+def task_status(task_id: str) -> JSONResponse:
+    """A background task's progress: its kind, `pending`/`done`/`error`, the
+    steps it has reached, the seconds it has run, and then its result or the
+    sentence saying why it failed. Nothing personal: a kit build's result is
+    what the kit now holds and why, and the kit itself is read from
+    /api/kit/{num}. An unknown or long-finished id is 404."""
+    task = _tasks.get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Unknown task")
+    body = {"kind": task["kind"], "status": task["status"], "steps": task["steps"],
+            "elapsed": round(task["elapsed"], 1)}
+    if task["status"] == tasks.DONE:
+        body["result"] = task.get("result")
+    elif task["status"] == tasks.ERROR:
+        body["error"] = task.get("error", "")
+    return JSONResponse(body)
+
+
+@app.get("/api/kit/{num}")
+def kit_view(num: str, request: Request, company: str | None = None, role: str | None = None,
+             url: str | None = None, req: str | None = None) -> JSONResponse:
+    """One row's kit as it stands (apply_kit.kit_state — read, nothing built,
+    fetched or rendered), the id of a build running for it (`building`, so a
+    page reloaded mid-build finds it again), and the kit feature's readiness
+    (`feature`, as /api/capabilities says it). The row by its number and the
+    identity the board showed, as a status write's (409 when they no longer
+    name one row)."""
+    owner = _caller_kind(request) == "owner"
+    row = _resolve_row(num, company, role, url, req, again=_KIT_AGAIN, overlaid=True)
+    co = _career_ops_local()
+    try:
+        state = apply_kit.kit_state(co, ROOT, row, hosted=owner)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=_KIT_NO_LINK) from None
+    state["building"] = _tasks.pending_for(_KIT, state["key"])
+    state["feature"] = features.kit_feature(co, hosted=owner)
+    # Never cached, as the kit's files are not: it holds the whole letter and
+    # the pay and work-authorization answers, on what may be a shared phone.
+    return JSONResponse(state, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/kit/file/{key}/{kind}")
+def kit_file(key: str, kind: str, request: Request) -> FileResponse:
+    """One file of a kit, by its kit key (KEY_RE, and a kit folder that
+    exists) and kind (apply_kit.KINDS) — never a filename from the browser:
+    the server derives the path and the name it is saved under. Sent as an
+    attachment and never cached: a résumé on a shared phone. A hosted owner's
+    own résumé must be inside this checkout (apply_kit.kit_file). A kind that
+    is none of the three is a 404 with a sentence, as a bad key is — not a
+    validation list."""
+    if kind not in apply_kit.KINDS:
+        raise HTTPException(status_code=404, detail=_KIT_NO_SUCH_FILE)
+    owner = _caller_kind(request) == "owner"
+    found = apply_kit.kit_file(_career_ops_local(), ROOT, key, kind, owner=owner)
+    if found is None:
+        raise HTTPException(status_code=404, detail=_KIT_FILE_GONE)
+    path, media_type, name = found
+    return FileResponse(str(path), media_type=media_type, filename=name,
+                        headers={"Cache-Control": "no-store"})
 
 
 # ── browser-agent handoff ────────────────────────────────────────────────────
@@ -3610,12 +3879,19 @@ def handoff_build_status(job_id: str) -> JSONResponse:
 
 
 @app.get("/api/handoff/role-prompt/{num}")
-def handoff_role_prompt(num: str, request: Request) -> JSONResponse:
+def handoff_role_prompt(num: str, request: Request, company: str | None = None,
+                        role: str | None = None, url: str | None = None,
+                        req: str | None = None) -> JSONResponse:
     """A paste-ready, agent-agnostic prompt for handing off ONE tracker role to
     the user's browser agent. This route gathers the UI-layer facts (row,
-    report, cached resume); handoff.role_prompt renders them so the writeback
-    contract lives beside its parser."""
-    row = _find_role(num)
+    report, this posting's tailored résumé and cover letter from its apply kit);
+    handoff.role_prompt renders them so the writeback contract lives beside its
+    parser. The row by number, checked against the identity the board showed
+    when the page sends it (_resolve_row)."""
+    if any(v is not None for v in (company, role, url, req)):
+        row = _resolve_row(num, company, role, url, req, again="hand it off again")
+    else:
+        row = _find_role(num)
     if row is None:
         raise HTTPException(status_code=404, detail=f"No triaged role #{num}.")
     url = data.extract_url(row.get("notes", ""))
@@ -3624,8 +3900,6 @@ def handoff_role_prompt(num: str, request: Request) -> JSONResponse:
             status_code=400,
             detail="This role has no posting URL in its tracker notes — nothing to hand off.",
         )
-    from pipeline.resume_tailor import find_existing
-
     company = row.get("company", "")
     career_ops = _career_ops_local()
     # Number-based lookup (not the link target) — tolerant of report renames,
@@ -3644,7 +3918,10 @@ def handoff_role_prompt(num: str, request: Request) -> JSONResponse:
             handoff.bootstrap_handoff_dir(handoff.default_out_dir(), career_ops=career_ops)
         except OSError as e:
             print(f"[handoff] could not prepare the handoff folder ({e})")
-    resume = find_existing(career_ops, company)
+    # This posting's own files, current for this role (apply_kit.current_files):
+    # by company it named a résumé tailored for another role at the company.
+    kit = apply_kit.current_files(career_ops, row)
+    resume = kit["resume"]
     if resume is None and local:
         # The prompt then names the copy's default upload: bring a Markdown
         # résumé's PDF up to date first, as a handoff build does (a plain def
@@ -3660,6 +3937,7 @@ def handoff_role_prompt(num: str, request: Request) -> JSONResponse:
         area=str(row.get("area") or "").strip(),
         report=report,
         resume=resume,
+        cover=kit["cover"],
         easy_apply=row.get("easy_apply"),   # so submit-easy-apply's first line/fallback fit THIS row
         career_ops=career_ops,
     )

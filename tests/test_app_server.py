@@ -1977,8 +1977,8 @@ class TestRemoteOwner:
         """The line _OWNER_MUTABLE draws, stated route by route so widening it
         is a deliberate act — several of these are meant to open later, each in
         its own change. The Setup wizard's Save, its two upload probes and its
-        local settings are the owner's, and so are ▶ Run now and the re-check;
-        the wizard's folder picker and the browser-bridge registration act on
+        local settings are the owner's, and so are ▶ Run now, the re-check and
+        an apply kit's build; the wizard's folder picker and the browser-bridge registration act on
         this server's own disk, so they are not, and nor does a local run."""
         registered = set(_mutating_routes(owner.module.app))
         c = owner.client()
@@ -2258,9 +2258,10 @@ class TestLocalOnlyReads:
         server = owner.module
         self._no_gh(server, monkeypatch)
         c = owner.client()
-        for url in self._urls(server):
+        for template in sorted(server._LOCAL_ONLY_READS):
+            url = re.sub(r"\{[^}]*\}", "1", template)
             r = c.get(url)
-            if url in server._OWNER_READS:
+            if template in server._OWNER_READS:
                 assert r.status_code not in (401, 403), f"{url} -> {r.status_code}"
             else:
                 assert r.status_code == 403, f"{url} -> {r.status_code}"
@@ -2273,7 +2274,8 @@ class TestLocalOnlyReads:
         monkeypatch.setattr(server.gh, "repo_visibility", lambda: "PRIVATE")
         monkeypatch.setattr(server.gh, "list_variables", lambda: {})
         c = owner.client()
-        for url in sorted(server._OWNER_READS):
+        # The wizard's: the kit's reads take a row or a kit (TestApplyKit).
+        for url in sorted(server._OWNER_READS - server._KIT_READS):
             assert c.get(url).status_code == 200, url
 
     @pytest.mark.parametrize("login", [None, "someone-else"], ids=["a-viewer", "another-login"])
@@ -2390,7 +2392,7 @@ class TestCapabilitiesMode:
     cannot use. `hide` is derived from the gate's own predicate, so the page
     cannot offer what the gate refuses: a local page and the admin hide
     nothing, a LAN viewer keeps Push and Refresh, and the owner adds Add-Job,
-    ⚙ Setup, ▶ Run now and the re-check."""
+    ⚙ Setup, ▶ Run now, the re-check and the apply kit."""
 
     @staticmethod
     def _mode(c):
@@ -2411,12 +2413,12 @@ class TestCapabilitiesMode:
         assert mode["kind"] == "lan"
         assert set(mode["hide"]) == set(lan.module._CONTROL_ROUTES) - {"push-btn", "refresh-btn"}
 
-    def test_the_owner_also_keeps_add_job_setup_run_and_recheck(self, owner):
+    def test_the_owner_also_keeps_add_job_setup_run_recheck_and_the_kit(self, owner):
         mode = self._mode(owner.client())
         assert mode["kind"] == "owner"
         assert set(mode["hide"]) == (set(owner.module._CONTROL_ROUTES)
                                      - {"add-job-btn", "setup-link", "run-btn", "recheck-btn",
-                                        "push-btn", "refresh-btn"})
+                                        "kit-btn", "push-btn", "refresh-btn"})
 
     def test_the_owner_is_told_the_settings_they_cannot_set(self, owner):
         """The route refuses them (TestOwnerLocalConfig), so the page hides
@@ -4527,7 +4529,7 @@ class TestWorkSlot:
 
     def test_every_kind_has_a_sentence(self):
         from pipeline.app import server
-        assert set(server._WORK_BUSY) == {"add_job", "setup"}
+        assert set(server._WORK_BUSY) == {"add_job", "setup", "kit"}
         assert all(s.endswith("try again when it finishes.") for s in server._WORK_BUSY.values())
 
 
@@ -4687,3 +4689,584 @@ class TestOwnerDotenvAtImport:
         finally:
             monkeypatch.setattr(hosted, "load_board_dotenv", real)
             importlib.reload(server)
+
+
+# ── Apply kit ───────────────────────────────────────────────────────────────
+
+KIT_URL = "https://www.linkedin.com/jobs/view/101"
+KIT_TRACKER = (
+    "# Applications Tracker\n"
+    "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+    "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
+    f"| 1 | 2026-12-01 | Acme | Eng | 4.2/5 | Evaluated | ❌ | [001](reports/001-acme.md) | {KIT_URL} — strong |\n"
+    "| 2 | 2026-12-01 | Acme | Data Eng | 4.5/5 | Evaluated | ❌ | [002](reports/002-acme.md) | "
+    "https://www.linkedin.com/jobs/view/102 — good |\n"
+    "| 3 | 2026-12-01 | Globex | Dev | 4.0/5 | Evaluated | ❌ | [003](reports/003-globex.md) | no link |\n"
+)
+KIT_ROW = {"num": "1", "company": "Acme", "role": "Eng", "url": KIT_URL}
+KIT_PROFILE = ("# Pat Doe\n\n## Standing answers\n- **Work authorization:** US citizen\n"
+               "- **Compensation target:** $90,000\n")
+
+
+def _kit_query(row=None):
+    from urllib.parse import urlencode
+    row = dict(KIT_ROW if row is None else row)
+    return f"/api/kit/{row.pop('num')}?{urlencode(row)}"
+
+
+@pytest.fixture
+def kitting(client, tmp_path, monkeypatch):
+    """A copy whose tracker rows name postings, with every outside thing a
+    kit build reaches stood in: the résumé build, both callers and the fetch.
+    ROOT (where the person's résumé is) and the handoff folder are on tmp.
+    `h.gate`, when set, holds the résumé build until it is opened; `h.calls`
+    is each request either caller sent; `h.start` posts a build and
+    `h.run` waits for it as the page does."""
+    import threading
+    from types import SimpleNamespace
+    from pipeline import (batch_evaluate, cover_letters, resume_build, resume_content,
+                          resume_tailor)
+    from pipeline.app import server
+    co = server._career_ops_local()
+    (co / "data" / "applications.md").write_text(KIT_TRACKER, encoding="utf-8")
+    (co / "cv.md").write_text("# Pat Doe\n\nAnalyst.", encoding="utf-8")
+    (co / "config").mkdir(exist_ok=True)
+    (co / "config" / "profile.yml").write_text('candidate:\n  full_name: "Pat Doe"\n',
+                                               encoding="utf-8")
+    root = tmp_path / "root"
+    (root / "resumes").mkdir(parents=True, exist_ok=True)
+    (root / "resumes" / "resume.pdf").write_bytes(b"%PDF-1.4 base")
+    monkeypatch.setattr(server, "ROOT", root)
+    monkeypatch.delenv("RESUME_PATH", raising=False)
+    out = tmp_path / "handoff"
+    out.mkdir()
+    (out / "PROFILE.md").write_text(KIT_PROFILE, encoding="utf-8")
+    monkeypatch.setenv("HANDOFF_OUT_DIR", str(out))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(batch_evaluate, "provider_sdk_missing", lambda provider: None)
+    monkeypatch.setattr(resume_content, "render_tools_missing", lambda: "")
+    h = SimpleNamespace(server=server, co=co, root=root, client=client, calls=[], fetches=[],
+                        gate=None)
+
+    def build(profile_md, jd, out_dir, *, caller=None, **kw):
+        caller("system", "user")
+        if h.gate is not None:
+            assert h.gate.wait(10), "the test never opened the gate"
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        pdf = Path(out_dir) / ".fit-test.pdf"
+        pdf.write_bytes(b"%PDF-1.4 tailored")
+        return resume_build.BuildResult(pdf=pdf, scale=1.0, fit=None), ""
+    monkeypatch.setattr(resume_content, "_build", build)
+
+    def make(answer):
+        def resolve(provider, model, *, on_request=None):
+            def call(system, user):
+                on_request()
+                h.calls.append(user)
+                return answer
+            return call
+        return resolve
+    monkeypatch.setattr(resume_tailor, "_resolve_caller", make("{}"))
+    monkeypatch.setattr(cover_letters, "_resolve_caller", make("Dear Acme,\n\nPat Doe"))
+
+    def fetch(url, timeout=8, *, public_only=False):
+        h.fetches.append(public_only)
+        return "uncertain", "offline", ""
+    monkeypatch.setattr("pipeline.screen.fetch_and_classify", fetch)
+    h.Event = threading.Event
+
+    def start(c=None, **body):
+        return (c or client).post("/api/kit/build", json={**KIT_ROW, **body})
+
+    def wait(c, task_id, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            r = (c or client).get(f"/api/tasks/{task_id}")
+            assert r.status_code == 200, r.text
+            if r.json()["status"] != "pending":
+                return r.json()
+            time.sleep(0.01)
+        raise AssertionError(f"kit build {task_id} never finished")
+
+    def run(c=None, **body):
+        r = start(c, **body)
+        assert r.status_code == 200, r.text
+        return wait(c, r.json()["task_id"])
+
+    def build_here():
+        """Build row 1's kit without a request (LAN mode refuses an
+        unsigned local client); its kit key."""
+        from pipeline import apply_kit, kit_files
+        from pipeline.app import data
+        row = data.target_row(data.load_jobs(co)["rows"], "1", "Acme", "Eng", KIT_URL)
+        apply_kit.build(co, root, row)
+        return kit_files.kit_key(KIT_URL, "Eng")
+
+    h.start, h.wait, h.run, h.build_here = start, wait, run, build_here
+    return h
+
+
+class TestApplyKit:
+    """One row's apply kit, built on the server: a POST that starts it and
+    answers its task id, the task poll, the kit's state, and its files by kit
+    key. Everything the person reads is the owner's and the machine's only."""
+
+    def test_a_build_runs_and_the_kit_reads_back(self, kitting, capsys):
+        task = kitting.run()
+        assert task["status"] == "done" and task["kind"] == "kit"
+        assert task["steps"][0] == "Reading your profile" and task["steps"][-1] == "Saving the kit"
+        assert task["result"]["resume"] == "tailored" and task["result"]["cover"] == "ready"
+        assert isinstance(task["elapsed"], float)
+        state = kitting.client.get(_kit_query()).json()
+        assert state["resume"]["state"] == "tailored" and state["cover"]["state"] == "ready"
+        assert state["answers"][0] == {"label": "Work authorization", "value": "US citizen"}
+        assert state["building"] is None and state["feature"]["available"] is True
+        lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("[spend]")]
+        assert lines == [f"[spend] mode=local feature=kit provider=gemini "
+                         f"model={kitting.server.PROVIDER_DEFAULTS['gemini']} calls=1"] * 2
+
+    def test_the_poll_says_nothing_personal(self, kitting):
+        task = kitting.run()
+        assert set(task) == {"kind", "status", "steps", "elapsed", "result"}
+        assert "Pat Doe" not in json.dumps(task) and "90,000" not in json.dumps(task)
+
+    def test_a_tab_open_across_a_refresh_is_told_to_reload(self, kitting):
+        r = kitting.start(company="Initech")
+        assert r.status_code == 409 and "has been reloaded" in r.json()["detail"]
+        r = kitting.client.get(_kit_query({**KIT_ROW, "role": "Director"}))
+        assert r.status_code == 409 and "open the kit again" in r.json()["detail"]
+        assert kitting.calls == []
+
+    def test_a_row_with_no_posting_link_is_a_400(self, kitting):
+        row = {"num": "3", "company": "Globex", "role": "Dev", "url": ""}
+        assert kitting.client.post("/api/kit/build", json=row).status_code == 400
+        assert kitting.client.get(_kit_query(row)).status_code == 400
+
+    def test_readiness_is_features_answer(self, kitting, monkeypatch):
+        monkeypatch.delenv("GEMINI_API_KEY")
+        from pipeline.app import features
+        r = kitting.start()
+        assert r.status_code == 503
+        assert r.json()["detail"] == features.first_blocker(
+            features.kit_gaps(kitting.co, hosted=False)).message
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        (kitting.co / "cv.md").unlink()
+        (kitting.co / "config" / "profile.yml").unlink()
+        assert kitting.start().status_code == 409
+        assert kitting.calls == []
+
+    def test_a_gap_refuses_only_a_build_that_would_spend(self, kitting, monkeypatch, capsys):
+        """A board that lost its key could no longer reach a kit already built:
+        the build that would spend nothing was refused with "no AI key", and
+        so the page disabled the button. Now the kit reads as it stands, a
+        build with nothing to make runs, and only one that would call the AI
+        is refused."""
+        kitting.run()
+        kitting.calls.clear()
+        capsys.readouterr()
+        monkeypatch.delenv("GEMINI_API_KEY")
+        state = kitting.client.get(_kit_query()).json()
+        assert state["feature"]["available"] is False
+        assert state["resume"]["state"] == "tailored" and state["cover"]["state"] == "ready"
+        task = kitting.run()                                  # every part current
+        assert task["status"] == "done" and task["result"]["built"] is True
+        assert kitting.calls == []
+        assert "[spend]" not in capsys.readouterr().out
+        from pipeline.app import features
+        blocker = features.first_blocker(features.kit_gaps(kitting.co, hosted=False))
+        for force in ({"force_cover": True}, {"force_resume": True}):
+            r = kitting.start(**force)
+            assert r.status_code == 503 and r.json()["detail"] == blocker.message, force
+        assert kitting.calls == []
+
+    def test_a_held_back_role_builds_without_a_key(self, kitting, monkeypatch):
+        monkeypatch.delenv("GEMINI_API_KEY")
+        monkeypatch.setenv("APPLY_TAILOR_MIN_SCORE", "4.5")      # row 1 scored 4.2
+        task = kitting.run()
+        assert task["status"] == "done" and task["result"]["resume"] == "untailored"
+        assert kitting.calls == []
+        assert kitting.start(tailor_below_line=True).status_code == 503
+
+    def test_with_no_profile_a_free_build_stops_at_its_first_step(self, kitting, monkeypatch):
+        """apply_kit.build's no-profile path, which the route's refusal used to
+        make unreachable: the kit saves nothing and says Setup's sentence."""
+        from pipeline.app import features
+        monkeypatch.setenv("APPLY_TAILOR_MIN_SCORE", "4.5")
+        (kitting.co / "cv.md").unlink()
+        (kitting.co / "config" / "profile.yml").unlink()
+        task = kitting.run()
+        assert task["status"] == "done" and task["result"]["built"] is False
+        assert task["result"]["notes"] == [features.profile_gap(kitting.co, hosted=False).message]
+        assert task["steps"] == ["Reading your profile"]
+        assert kitting.client.get(_kit_query()).json()["built"] is False
+
+    def test_a_local_run_and_a_kit_do_not_refuse_each_other(self, kitting, monkeypatch):
+        """A kit mints no report or tracker number, and Run local renders
+        nothing (it never passes --handoff), so neither waits for the other.
+        The kit used to be refused for an hour-long run "because both make
+        résumé PDFs with the same LibreOffice", which Run local never does."""
+        server = kitting.server
+        monkeypatch.setattr(server.local_run, "is_running", lambda: True)
+        assert kitting.run()["status"] == "done"
+        started = []
+        monkeypatch.setattr(server.local_run, "is_running", lambda: False)
+        monkeypatch.setattr(server.local_run, "start",
+                            lambda opts: started.append(opts) or {"running": True})
+        kitting.gate = kitting.Event()
+        task = kitting.start(force_resume=True)
+        try:
+            assert kitting.client.post("/api/run-local", json={}).status_code == 200
+            assert len(started) == 1
+        finally:
+            kitting.gate.set()
+        assert kitting.wait(None, task.json()["task_id"])["status"] == "done"
+
+    def test_two_openings_on_one_careers_page_are_two_builds(self, kitting):
+        """Keyed by the link alone, the second opening's Build was answered
+        with the first one's running build, and its page then reported a kit
+        nothing had built for it. Now the second is a kit of its own, refused
+        by the one work slot like any other while the first runs."""
+        page = "https://careers.acme.example/jobs"
+        tracker = KIT_TRACKER.replace(f"{KIT_URL} — strong", f"{page} — strong").replace(
+            "https://www.linkedin.com/jobs/view/102 — good", f"{page}/ — good")
+        (kitting.co / "data" / "applications.md").write_text(tracker, encoding="utf-8")
+        a = {"num": "1", "company": "Acme", "role": "Eng", "url": page}
+        b = {"num": "2", "company": "Acme", "role": "Data Eng", "url": page + "/"}
+        kitting.gate = kitting.Event()
+        first = kitting.start(**a)
+        try:
+            second = kitting.start(**b, tailor_below_line=True)
+            assert second.status_code == 409
+            assert second.json()["detail"] == kitting.server._WORK_BUSY["kit"]
+            assert kitting.client.get(_kit_query(b)).json()["building"] is None
+            assert kitting.client.get(_kit_query(a)).json()["building"] == first.json()["task_id"]
+        finally:
+            kitting.gate.set()
+        assert kitting.wait(None, first.json()["task_id"])["status"] == "done"
+        # The first opening's record is not the second's.
+        state_b = kitting.client.get(_kit_query(b)).json()
+        assert state_b["built"] is False and state_b["key"] != kitting.client.get(
+            _kit_query(a)).json()["key"]
+        assert kitting.run(**b)["status"] == "done"
+        assert kitting.client.get(_kit_query(b)).json()["cover"]["state"] == "ready"
+
+    def test_the_kit_is_never_cached(self, kitting):
+        """It carries the whole letter and the pay and work-authorization
+        answers, as the files the file route never lets a browser cache do."""
+        kitting.run()
+        r = kitting.client.get(_kit_query())
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        assert r.json()["cover"]["text"] and r.json()["answers"]
+
+    def test_a_skip_lifted_on_the_board_is_not_held_back(self, kitting):
+        """The kit reads the row as the board shows it (`overlaid`): a Skip the
+        person has lifted with a drag, not yet Pushed, is no longer held back,
+        and a status set and not yet Pushed is the one it reports."""
+        tracker = KIT_TRACKER.replace(f"{KIT_URL} — strong", f"{KIT_URL} — strong — Decision: Skip")
+        (kitting.co / "data" / "applications.md").write_text(tracker, encoding="utf-8")
+        state = kitting.client.get(_kit_query()).json()
+        assert state["skip_decided"] is True and state["tailor_anyway"] is True   # the control
+        assert kitting.client.post("/api/status", json={**KIT_ROW, "status": "Evaluated"}
+                                   ).status_code == 200
+        state = kitting.client.get(_kit_query()).json()
+        assert state["skip_decided"] is False and state["tailor_anyway"] is False
+        assert state["line_note"] == ""
+        task = kitting.run()
+        assert task["result"]["resume"] == "tailored" and task["result"]["cover"] == "ready"
+        assert len(kitting.calls) == 2                       # both made, no Tailor anyway sent
+        assert kitting.client.post("/api/status", json={**KIT_ROW, "status": "Applied"}
+                                   ).status_code == 200
+        assert kitting.client.get(_kit_query()).json()["status"] == "Applied"
+
+    def test_the_same_kit_building_is_that_build(self, kitting):
+        kitting.gate = kitting.Event()
+        first = kitting.start()
+        try:
+            second = kitting.start(force_resume=True)
+            assert second.status_code == 200
+            assert second.json()["task_id"] == first.json()["task_id"]
+            state = kitting.client.get(_kit_query()).json()
+            assert state["building"] == first.json()["task_id"]     # a reload finds it again
+            other = kitting.start(**{"num": "2", "role": "Data Eng",
+                                     "url": "https://www.linkedin.com/jobs/view/102"})
+            assert other.status_code == 409
+            assert other.json()["detail"] == kitting.server._WORK_BUSY["kit"]
+        finally:
+            kitting.gate.set()
+        assert kitting.wait(None, first.json()["task_id"])["status"] == "done"
+        assert kitting.server._work_running is None
+
+    def test_an_add_job_is_refused_while_a_kit_builds_and_the_reverse(self, kitting, adding):
+        server = kitting.server
+        kitting.gate = kitting.Event()
+        started = kitting.start()
+        try:
+            r = adding.start()
+            assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["kit"]
+        finally:
+            kitting.gate.set()
+        kitting.wait(None, started.json()["task_id"])
+        server._claim_add_job("job-1")
+        try:
+            r = kitting.start()
+            assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["add_job"]
+        finally:
+            server._release_add_job("job-1")
+
+    def test_a_save_is_refused_while_a_kit_builds(self, saving, kitting):
+        kitting.gate = kitting.Event()
+        started = kitting.start()
+        try:
+            r = saving.post()
+            assert r.status_code == 409 and r.json()["detail"] == kitting.server._WORK_BUSY["kit"]
+        finally:
+            kitting.gate.set()
+        kitting.wait(None, started.json()["task_id"])
+
+    def test_a_kit_is_refused_while_a_save_runs(self, kitting, monkeypatch):
+        server = kitting.server
+        monkeypatch.setattr(server, "_work_running", ("setup", "running-save"))
+        r = kitting.start()
+        assert r.status_code == 409 and r.json()["detail"] == server._WORK_BUSY["setup"]
+
+    def test_refresh_and_push_do_not_wait_for_a_kit(self, kitting, monkeypatch):
+        monkeypatch.setattr(kitting.server, "_work_running", ("kit", "building"))
+        monkeypatch.setattr(state_sync, "refresh", lambda co: {"pulled": True})
+        monkeypatch.setattr(state_sync, "push_pending", lambda co: {"pushed": 0})
+        assert kitting.client.post("/api/refresh").status_code == 200
+        assert kitting.client.post("/api/push-status").status_code == 200
+
+    def test_a_crashed_build_frees_the_slot_and_says_so(self, kitting, monkeypatch):
+        def boom(*a, **k):
+            raise KeyError("unexpected")
+        monkeypatch.setattr(kitting.server.apply_kit, "build", boom)
+        task = kitting.run()
+        assert task["status"] == "error" and "KeyError" in task["error"]
+        assert kitting.server._work_running is None
+
+    def test_an_unknown_task_is_a_404(self, kitting):
+        assert kitting.client.get("/api/tasks/nope").status_code == 404
+
+    def test_the_owner_builds_and_reads_their_kit(self, owner, kitting, capsys):
+        c = owner.client()
+        task = kitting.run(c)
+        assert task["status"] == "done"
+        assert kitting.fetches == [True]                     # a hosted fetch goes through net_guard
+        state = c.get(_kit_query()).json()
+        assert state["resume"]["state"] == "tailored"
+        for url in (state["resume"]["url"], state["cover"]["url"]):
+            assert c.get(url).status_code == 200
+        assert "[spend] mode=owner feature=kit" in capsys.readouterr().out
+
+    def test_an_owners_failure_is_a_sentence(self, owner, kitting, monkeypatch, capsys):
+        def boom(*a, **k):
+            raise RuntimeError("Traceback: /var/lib/millhand/secret path")
+        monkeypatch.setattr(kitting.server.apply_kit, "build", boom)
+        task = kitting.run(owner.client())
+        assert task["error"] == kitting.server._OWNER_KIT_CRASHED
+        assert "secret path" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("login", [None, "someone-else"], ids=["a-viewer", "another-login"])
+    def test_anyone_else_on_an_owner_board_is_refused_everything(self, owner, kitting, login):
+        key = kitting.build_here()
+        assert owner.client().get(f"/api/kit/file/{key}/resume").status_code == 200   # the control
+        c = owner.client(login=login)
+        sentence = ("Only this board's owner can do that, and this sign-in isn't theirs. If "
+                    "it should be, ask whoever runs this server.")
+        r = c.post("/api/kit/build", json=KIT_ROW)
+        assert r.status_code == 403 and r.json()["detail"] == sentence
+        for url in (_kit_query(), f"/api/kit/file/{key}/resume", f"/api/kit/file/{key}/cover",
+                    f"/api/kit/file/{key}/base-resume", "/api/tasks/anything"):
+            r = c.get(url)
+            assert r.status_code == 403, url
+            assert r.json()["detail"] == sentence, url
+            assert "Pat Doe" not in r.text and "PDF" not in r.text
+
+    def test_a_lan_viewer_is_refused_everything(self, lan, kitting):
+        key = kitting.build_here()
+        c = lan.peer(LAN_PEER)
+        assert c.post("/api/kit/build", json=KIT_ROW).status_code == 403
+        for url in (_kit_query(), f"/api/kit/file/{key}/resume", f"/api/kit/file/{key}/cover",
+                    "/api/tasks/anything"):
+            r = c.get(url)
+            assert r.status_code == 403 and "loopback-only" in r.json()["detail"], url
+
+    def test_the_kit_reads_are_the_owners_and_the_machines(self, client):
+        from pipeline.app import server
+        kit_reads = {"/api/kit/{num}", "/api/kit/file/{key}/{kind}", "/api/tasks/{task_id}"}
+        assert kit_reads <= server._LOCAL_ONLY_READS and kit_reads <= server._OWNER_READS
+        assert ("POST", "/api/kit/build") in server._OWNER_MUTABLE
+        assert server._CONTROL_ROUTES["kit-btn"] == ("POST", "/api/kit/build")
+
+
+class TestKitFileRoute:
+    """A kit's file is named by its kit key and kind; the server derives the
+    path and the name it is saved under, and sends it as a download nobody
+    caches."""
+
+    @staticmethod
+    def _key():
+        from pipeline import kit_files
+        return kit_files.kit_key(KIT_URL, "Eng")
+
+    def test_each_kind_with_its_type_as_an_attachment(self, kitting):
+        kitting.run()
+        c, key = kitting.client, self._key()
+        for kind, media, name in [
+            ("resume", "application/pdf", "Pat Doe - Resume.pdf"),
+            ("cover", "text/plain; charset=utf-8", "Pat Doe - Cover letter (Acme).txt"),
+            ("base-resume", "application/pdf", "Pat Doe - Resume.pdf"),
+        ]:
+            r = c.get(f"/api/kit/file/{key}/{kind}")
+            assert r.status_code == 200, kind
+            assert r.headers["content-type"] == media, kind
+            assert r.headers["content-disposition"].startswith("attachment"), kind
+            from urllib.parse import quote
+            assert (f"filename*=utf-8''{quote(name)}" in r.headers["content-disposition"]
+                    or f'filename="{name}"' in r.headers["content-disposition"]), kind
+            assert r.headers["cache-control"] == "no-store", kind
+            assert r.headers["x-content-type-options"] == "nosniff", kind
+        assert c.get(f"/api/kit/file/{key}/cover").text.startswith("Dear Acme")
+
+    @pytest.mark.parametrize("key", ["0123456789abcdef", "0123456789ABCDEF", "abc",
+                                     "0123456789abcdef0", "%2e%2e"])
+    def test_a_key_that_is_no_kit_is_a_404(self, kitting, key):
+        kitting.run()
+        assert kitting.client.get(f"/api/kit/file/{key}/resume").status_code == 404
+
+    @pytest.mark.parametrize("kind", ["jd", "kit.json", "resume.pdf", "cover.md.role", "%2e%2e",
+                                      "foo"])
+    def test_a_kind_outside_the_three_is_refused(self, kitting, kind):
+        """A 404 with a sentence, as a bad key gets — it used to be pydantic's
+        422 validation list."""
+        kitting.run()
+        r = kitting.client.get(f"/api/kit/file/{self._key()}/{kind}")
+        assert r.status_code == 404 and r.json()["detail"] == kitting.server._KIT_NO_SUCH_FILE
+
+    def test_a_traversal_never_reaches_a_file(self, kitting):
+        """A `..` segment is resolved before routing (it is then another
+        route, or none) and an encoded slash is a segment of its own: no
+        spelling is a file outside the kit."""
+        kitting.run()
+        for url in (f"/api/kit/file/{self._key()}/..%2F..%2Fcv.md",
+                    "/api/kit/file/..%2F..%2F..%2Fcv.md/resume",
+                    f"/api/kit/file/{self._key()}/../../../cv.md",
+                    "/api/kit/file/../../cv.md"):
+            r = kitting.client.get(url)
+            assert r.status_code != 200 and "Pat Doe" not in r.text, url
+
+    def test_an_owners_own_resume_outside_the_checkout_is_not_served(self, owner, kitting,
+                                                                     tmp_path, monkeypatch):
+        key = kitting.build_here()
+        url = f"/api/kit/file/{key}/base-resume"
+        assert owner.client().get(url).status_code == 200            # the one in the checkout
+        elsewhere = tmp_path / "elsewhere.pdf"
+        elsewhere.write_bytes(b"%PDF elsewhere")
+        monkeypatch.setenv("RESUME_PATH", str(elsewhere))
+        assert owner.client().get(url).status_code == 404
+        monkeypatch.setenv(owner.module.UI_LAN_ENV, "")              # the machine itself may
+        assert TestClient(owner.module.app).get(url).status_code == 200
+
+    def test_a_missing_file_says_to_build_again(self, kitting):
+        kitting.run()
+        from pipeline import kit_files
+        (kitting.co / kit_files.KITS_DIR / self._key() / "cover.md").unlink()
+        r = kitting.client.get(f"/api/kit/file/{self._key()}/cover")
+        assert r.status_code == 404 and r.json()["detail"] == kitting.server._KIT_FILE_GONE
+
+
+class TestAddJobKeepsItsDescription:
+    def test_the_description_it_evaluated_is_kept_in_the_kit(self, adding):
+        from pipeline import kit_files
+        assert adding.run()["status"] == "done"
+        assert "Analyse claims data" in kit_files.read_jd(adding.co, "https://jobs.example.com/7", "Dev")
+
+    def test_a_pasted_description_is_kept(self, adding):
+        from pipeline import kit_files
+        pasted = "We are hiring an analyst. " * 20
+        assert adding.run(jd_text=pasted)["status"] == "done"
+        assert kit_files.read_jd(adding.co, "https://jobs.example.com/7", "Dev") == pasted.strip()
+
+    def test_it_is_kept_under_the_role_the_addition_carries(self, adding):
+        """The link is a careers page, so the kit is the opening's: the role
+        merge-tracker gives the new row (the addition's), not the summary's
+        spelling of it — kept under that one, the row's kit never found it."""
+        from pipeline import kit_files
+        adding.answer = ADD_JOB_ANSWER.replace('"role": "Dev"', '"role": "Developer II"')
+        assert adding.run()["status"] == "done"
+        assert "Analyse claims data" in kit_files.read_jd(adding.co, "https://jobs.example.com/7",
+                                                          "Dev")
+        assert kit_files.read_jd(adding.co, "https://jobs.example.com/7", "Developer II") == ""
+
+    def test_another_pages_text_is_not_kept(self, adding):
+        """A 404 or a listing page is evaluated locally with a note, but its
+        text is not the posting's and must not tailor a résumé later."""
+        from pipeline import kit_files
+        adding.fetch = ("expired", "http 404", "<html><body>" + "Page not found. " * 40 +
+                        "</body></html>")
+        assert adding.run()["status"] == "done"
+        assert kit_files.read_jd(adding.co, "https://jobs.example.com/7", "Dev") == ""
+
+
+class TestSkillOutput:
+    """/api/skills/output serves a CLI skill's file: a file in career-ops/output
+    by an exact name, typed by its suffix, as an attachment, and only to the
+    person at the machine — it is their résumé."""
+
+    @pytest.fixture
+    def output(self, client):
+        from pipeline.app import server
+        out = server._career_ops_local() / "output"
+        (out / "kits" / "0123456789abcdef").mkdir(parents=True)
+        (out / ".lo-profile").mkdir()
+        (out / "Acme - resume.pdf").write_bytes(b"%PDF")
+        (out / "Acme - resume.md").write_text("# Pat", encoding="utf-8")
+        (out / "Acme - resume.pdf.role").write_text("Eng", encoding="utf-8")
+        (out / ".fit-abc.pdf").write_bytes(b"%PDF")
+        (out / "notes.html").write_text("<script>", encoding="utf-8")
+        return out
+
+    @pytest.mark.parametrize("name, media", [
+        ("Acme - resume.pdf", "application/pdf"),
+        ("Acme - resume.md", "text/markdown; charset=utf-8"),
+    ])
+    def test_a_file_by_its_type_as_an_attachment(self, client, output, name, media):
+        r = client.get(f"/api/skills/output/{name}")
+        assert r.status_code == 200
+        assert r.headers["content-type"] == media
+        assert r.headers["content-disposition"].startswith("attachment")
+        assert r.headers["cache-control"] == "no-store"
+
+    @pytest.mark.parametrize("name", ["kits", ".lo-profile", "Acme - resume.pdf.role",
+                                      ".fit-abc.pdf", "notes.html", "missing.pdf",
+                                      "..%2fcv.md", "kits%2F0123456789abcdef"])
+    def test_anything_else_is_a_404(self, client, output, name):
+        assert client.get(f"/api/skills/output/{name}").status_code == 404
+
+    def test_it_is_the_machines_only(self, owner, output):
+        from pipeline.app import server
+        assert "/api/skills/output/{filename}" in server._LOCAL_ONLY_READS
+        assert "/api/skills/output/{filename}" not in server._OWNER_READS
+        for login in (OWNER_LOGIN, None):
+            r = owner.client(login=login).get("/api/skills/output/Acme - resume.pdf")
+            assert r.status_code == 403
+
+
+class TestRolePromptFromTheKit:
+    def test_the_prompt_names_this_rows_kit_files_not_a_siblings(self, kitting):
+        """It used to name `<Company> - resume.pdf`, tailored for whichever
+        role at the company was built last."""
+        from pipeline import kit_files
+        kitting.run()
+        key = kit_files.kit_key(KIT_URL, "Eng")
+        mine = kitting.client.get("/api/handoff/role-prompt/1").json()["prompt"]
+        assert f"{key}/resume.pdf" in mine and f"{key}/cover.md" in mine
+        sibling = kitting.client.get("/api/handoff/role-prompt/2").json()["prompt"]
+        assert key not in sibling and "no tailored copy cached" in sibling
+
+    def test_the_identity_is_checked_when_the_page_sends_it(self, kitting):
+        r = kitting.client.get("/api/handoff/role-prompt/1?company=Initech&role=Eng")
+        assert r.status_code == 409
+        assert kitting.client.get(
+            "/api/handoff/role-prompt/1?company=Acme&role=Eng").status_code == 200

@@ -337,8 +337,8 @@ def test_the_phone_rule_reaches_every_add_job_field():
 
 NODE = shutil.which("node")
 _READINESS_FUNCTIONS = ("addJobFeature", "setupCanFix", "refusedGap", "appendSetupLink",
-                        "setAddJobStatus", "applyAddJobFeature", "refreshAddJobFeature",
-                        "openAddJobModal")
+                        "setAddJobStatus", "applyAddJobFeature", "askFeatures",
+                        "refreshAddJobFeature", "openAddJobModal")
 _READINESS_DECLS = re.compile(r"^(?:const|let) (?:MODE_OFF|addJob\w*|ADD_JOB_JD_\w+)\b")
 
 _STUB_DOM = """
@@ -1499,9 +1499,19 @@ class TestRunNow:
 
     def test_the_add_job_form_says_the_same_words(self):
         """One sentence for a request that never reached the board, whichever
-        button sent it."""
+        button a hosted board shows sent it: Add-Job's, an apply kit's, a
+        status write's, Refresh's and Push's, all through the same helper —
+        and a sign-in page is never read as Refresh's or Push's answer."""
         js = _js()
-        assert "setAddJobStatus(hostedMode() ? UNREACHABLE" in js
+        assert "setAddJobStatus(requestFailedText(err)" in js
+        assert "requestFailedText(e," in _js_function("kitFetch", js)
+        assert "showAction(requestFailedText(e)" in _js_function("changeStatus", js)
+        for button in ("refreshBtn", "els.pushBtn"):
+            start = js.index(f'{button}.addEventListener("click"')
+            handler = js[start:js.index("\n});\n", start)]
+            assert "showAction(requestFailedText(e)" in handler, button
+            assert "String(e.message" not in handler, button
+        assert "throw new Error(SIGNED_OUT)" in _js_function("postAction", js)
         assert js.count("Couldn't reach the board") == 1
 
 
@@ -1637,3 +1647,951 @@ class TestPushSays:
         (said,) = _push_text('{pushed: 1, saved_locally: 0, unresolved: 0, save_failed: 0}')
         assert said["text"] == ("Pushed 1 change to the cloud tracker. They stay shown here and "
                                 "will appear in the tracker after the next pipeline run.")
+
+
+# ── the apply kit (app.js's kit section) ────────────────────────────────────
+
+def _kit_js() -> str:
+    """app.js's kit section, from its banner to the boot lines."""
+    js = _js()
+    return js[js.index("// ── Apply kit"):js.index("// Boot: populate capabilities")]
+
+
+def _js_block(start: str, js: str) -> str:
+    """A multi-line top-level declaration, from `start` to its `};` at column 0."""
+    i = js.index(start)
+    return js[i:js.index("\n};\n", i) + 3]
+
+
+def _object_pairs(literal: str) -> dict[str, str]:
+    """`{ a: x, b: y || "" }` → {"a": "x", "b": 'y || ""'}: a flat object
+    literal's keys and the expressions they are given, whitespace collapsed."""
+    pairs = {}
+    for part in re.split(r",\s*(?=\w+\s*:)", literal.strip().strip("{}")):
+        if ":" in part:
+            key, expr = part.split(":", 1)
+            pairs[key.strip()] = re.sub(r"\s+", " ", expr).strip()
+    return pairs
+
+
+class TestTheKitButtonIsTheOwners:
+    """A hosted board's owner loses #skill-actions (its route is a CLI skill
+    run) and keeps the apply kit, so the kit's button must not sit inside it:
+    hiding a container hides everything in it, whatever the server said."""
+
+    def test_it_is_in_the_report_header_outside_skill_actions(self):
+        page = _page()
+        chain = {i for _, i in page.ancestors["kit-btn"]}
+        assert "report-pane" in chain and "skill-actions" not in chain
+        for companion in ("kit-panel", "kit-unavailable"):
+            around = {i for _, i in page.ancestors[companion]}
+            assert "report-pane" in around, companion
+            assert not around & {"skill-actions", "skill-panel"}, companion
+
+    def test_no_control_sits_inside_another(self):
+        """A control inside another the server can hide is hidden with it, for
+        callers the server allows it: the general form of the rule above."""
+        page = _page()
+        for control in server._CONTROL_ROUTES:
+            nested = {i for _, i in page.ancestors[control]} & set(server._CONTROL_ROUTES)
+            assert not nested, f"#{control} sits inside {sorted(nested)}"
+
+    def test_it_is_held_to_the_request_it_makes(self):
+        assert server._CONTROL_ROUTES["kit-btn"] == ("POST", "/api/kit/build")
+        start = _js_function("startKitBuild")
+        assert 'kitFetch("/api/kit/build", {' in start and 'method: "POST"' in start
+
+    def test_its_panel_and_its_reason_go_with_it(self):
+        pairs = dict(re.findall(r'"([\w-]+)":\s*\[([^\]]*)\]', _js_const("MODE_COMPANIONS")))
+        assert set(re.findall(r'"([^"]+)"', pairs.get("kit-btn", ""))) == {"kit-panel",
+                                                                           "kit-unavailable"}
+
+    def test_the_paths_it_reads_are_routes(self):
+        paths = {r.path for r in server.app.routes}
+        kit = _kit_js()
+        assert "`/api/kit/${encodeURIComponent(String(job.num))}?${query}`" in kit
+        assert "`/api/tasks/${encodeURIComponent(taskId)}`" in kit
+        assert {"/api/kit/{num}", "/api/tasks/{task_id}", "/api/kit/build"} <= paths
+        # Downloads are the server's own URLs, never built here.
+        assert 'url.startsWith("/api/kit/file/")' in kit and "/api/kit/file/{key}/{kind}" in paths
+
+    def test_no_text_in_the_kit_goes_in_as_markup(self):
+        """The letter, the answers, the role and every note are written by a
+        model, a tracker cell or the server; the kit section sets text only.
+        (The node tests below run it on a DOM whose innerHTML throws.)"""
+        code = re.sub(r"^\s*//.*$", "", _kit_js(), flags=re.M)
+        assert "innerHTML" not in code
+
+    def test_the_watch_outlasts_what_the_server_allows_a_build(self):
+        """A kit is the résumé's AI calls — one, plus one per trim round when a
+        render spills past a page (resume_content._build's default, which the
+        kit's build uses) — and the letter's one, each given LLM_JOB_BUDGET by
+        the server plus the request in flight (LLM_TIMEOUT), before the renders.
+        A shorter watch abandons builds that finish."""
+        import inspect
+        from pipeline import batch_evaluate, resume_content
+        trims = inspect.signature(resume_content._build).parameters["trim_rounds"].default
+        calls = (1 + trims) + 1
+        assert calls == 3, "the kit's call count changed: re-check the watch's comment"
+        line = _js_const("KIT_WATCH_MS")
+        ms = eval(line.split("=", 1)[1].strip().rstrip(";"), {})  # noqa: S307
+        per_call = batch_evaluate._llm_job_budget() + batch_evaluate._llm_timeout()
+        assert ms / 1000 >= calls * per_call
+
+
+class TestTheKitSendsTheRowAsAStatusWriteDoes:
+    """A tab left open across a Refresh holds numbers the Refresh gave to
+    other rows; the identity sent beside the number is what lets the server
+    refuse to build — and pay for — a stranger's kit."""
+
+    def test_the_identity_is_the_one_a_status_write_sends(self):
+        js = _js()
+        change = js[js.index("async function changeStatus("):js.index("function updatePushButton(")]
+        sent = _object_pairs(re.search(r"JSON\.stringify\((\{[^}]*\})\)", change).group(1))
+        ident = _object_pairs(re.search(r"return (\{[^}]*\});", _js_function("rowIdentity")).group(1))
+        expected = {k: v for k, v in sent.items() if k not in ("num", "status")}
+        assert ident == expected
+
+    def test_the_build_sends_every_field_the_server_reads_and_no_other(self):
+        start = _js_function("startKitBuild")
+        body = re.search(r"JSON\.stringify\((\{.*?\})\),\n", start, re.S).group(1)
+        assert "...rowIdentity(job)" in body
+        keys = set(_object_pairs(body.replace("...rowIdentity(job),", ""))) | set(
+            _object_pairs(re.search(r"return (\{[^}]*\});", _js_function("rowIdentity")).group(1)))
+        assert keys == set(server.KitBuildRequest.model_fields)
+
+    def test_the_reads_take_the_identity_as_their_query(self):
+        import inspect
+        ident = set(_object_pairs(re.search(r"return (\{[^}]*\});",
+                                            _js_function("rowIdentity")).group(1)))
+        for route in (server.kit_view, server.handoff_role_prompt):
+            assert ident <= set(inspect.signature(route).parameters), route.__name__
+        assert "new URLSearchParams(rowIdentity(job))" in _js_function("loadKit")
+        assert "new URLSearchParams(rowIdentity(selectedJob))" in _js_function("handoffRolePrompt")
+
+
+# ── the apply kit, run under node ────────────────────────────────────────────
+
+_KIT_FUNCTIONS = (
+    "kitEl", "rowIdentity", "sameRowNow", "kitFeature", "kitBlockedSentence", "kitSetupLink",
+    "applyKitFeature", "kitFetch", "kitRefusal", "kitRefused", "showKitMessage", "kitElapsed",
+    "showKitProgress", "applyKitButtons", "resetKit", "openKit", "loadKit", "startKitBuild",
+    "watchKitBuild", "finishKitBuild", "renderKit", "kitHead", "kitActions", "httpUrl",
+    "kitDownload", "kitCopyButton", "kitSection", "kitSections", "kitMarkApplied", "markApplied",
+    "toggleKit", "setupCanFix", "hostedMode", "kitBlocked", "requestFailedText",
+)
+_KIT_DECLS = ("KIT_BTN_TITLE", "KIT_POLL_MS", "KIT_WATCH_MS", "KIT_POLL_MISSES",
+              "KIT_TAILOR_CONFIRM", "SIGNED_OUT", "UNREACHABLE", "MODE_OFF", "KitUnreached")
+
+_KIT_DOM = """
+function __el(tag) {
+  const classes = new Set();
+  const listeners = {};
+  return {
+    tagName: tag, hidden: false, disabled: false, className: "", title: "", href: "",
+    target: "", rel: "", type: "", value: "", children: [], attrs: {}, _text: "",
+    get textContent() { return this._text + this.children.map((c) => c.textContent).join(""); },
+    set textContent(v) { this._text = String(v); this.children = []; },
+    // Model text through innerHTML is the one thing the kit must never do.
+    set innerHTML(v) { throw new Error("innerHTML set to " + JSON.stringify(v)); },
+    classList: { add: (c) => classes.add(c), contains: (c) => classes.has(c) },
+    appendChild(c) { this.children.push(c); return c; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener(t, fn) { (listeners[t] ||= []).push(fn); },
+    async click() { for (const fn of listeners.click || []) await fn(); },
+  };
+}
+const __els = {};
+const document = {
+  getElementById: (id) => (__els[id] ||= Object.assign(__el("x"), { id, title: "the kit" })),
+  createElement: (tag) => __el(tag),
+};
+const __timers = [];
+function setTimeout(fn) { __timers.push(fn); }
+async function __drain(n) { for (let k = 0; k < n && __timers.length; k++) await __timers.shift()(); }
+const __settle = async () => { for (let k = 0; k < 20; k++) await new Promise((r) => setImmediate(r)); };
+const __asked = [];
+let __answer = () => { throw new TypeError("Failed to fetch"); };
+async function fetch(url, opts) {
+  __asked.push({ url, method: (opts && opts.method) || "GET",
+                 body: opts && opts.body ? JSON.parse(opts.body) : null });
+  return __answer(url, opts);
+}
+const __json = (status, body, extra) => Object.assign(
+  { ok: status < 400, status, redirected: false, json: async () => body }, extra || {});
+let CAPS = {};
+let JOBS = [];
+let STATES = ["Evaluated", "Applied", "Rejected"];
+let selectedJob = null;
+let selectedNum = null;
+let pending = 0;
+const els = { reportStatus: { value: "Evaluated" } };
+let __nextJobs = [];
+let __reloads = 0;
+async function loadJobs() { __reloads += 1; JOBS = __nextJobs; }
+let __closed = 0;
+function closeReportPane() { __closed += 1; resetKit(); }
+let __action = null;
+function showAction(text, kind) { __action = { text, kind }; }
+const __writes = [];
+let __writeOk = true;
+async function changeStatus(job, status) {
+  __writes.push(status);
+  if (!__writeOk) return false;
+  job.status_canonical = status;
+  pending = 1;
+  return true;
+}
+const __confirms = [];
+let __confirmAnswer = true;
+function confirm(text) { __confirms.push(text); return __confirmAnswer; }
+async function askFeatures() { return false; }
+const __copied = [];
+const navigator = { clipboard: { writeText: async (t) => { __copied.push(t); } } };
+let __now = 0;
+Date.now = () => __now;
+const __flat = (el) => [el, ...el.children.flatMap(__flat)];
+const __buttonNamed = (label) => __flat(kitUi.panel).find(
+  (n) => n.tagName === "button" && n.textContent === label);
+const __dump = (el) => ({
+  tag: el.tagName, cls: el.className, text: el.textContent, href: el.href, attrs: el.attrs,
+  disabled: el.disabled, hidden: el.hidden, kids: el.children.map(__dump) });
+const __job = (over) => Object.assign({ num: 7, report_num: "007", company: "Acme",
+  role: "Analyst", posting_url: "https://www.linkedin.com/jobs/view/123", req_id: "",
+  status_canonical: "Evaluated" }, over || {});
+const __said = () => ({ msg: kitUi.msg.textContent, cls: kitUi.msg.className,
+  progress: kitUi.progress.hidden ? null : kitUi.progress.textContent,
+  watching: kitUi.watching, timers: __timers.length,
+  asked: __asked.map((a) => a.method + " " + a.url) });
+"""
+
+
+def _kit_state(**over) -> str:
+    """A kit as GET /api/kit/{num} answers it, as a JS expression."""
+    from pipeline import apply_kit
+    state = {
+        "key": "0123456789abcdef", "built": True, "built_at": "2026-12-08T14:02:11",
+        "company": "Acme", "role": "Analyst",
+        "posting_url": "https://www.linkedin.com/jobs/view/123", "score": 4.4, "area": "",
+        "skip_decided": False, "easy_apply": False, "status": "Evaluated", "line": 4.0,
+        "below_line": False, "tailor_anyway": False, "line_note": "",
+        "resume": {"state": "tailored", "label": "Tailored résumé", "note": "",
+                   "url": "/api/kit/file/0123456789abcdef/resume"},
+        "cover": {"state": "ready", "text": "Dear team,\n\nI'd like to apply.", "note": "",
+                  "url": "/api/kit/file/0123456789abcdef/cover"},
+        "answers": [{"label": "Work authorization", "value": "US citizen"},
+                    {"label": "", "value": "Open to relocation"}],
+        "answers_note": "", "self_id_note": apply_kit.SELF_ID_LINE, "jd_source": "queue",
+        "jd_note": "", "report_num": "007", "building": None,
+        "feature": {"available": True, "missing": [], "limits": [], "who": "you",
+                    "message": "", "tailors": True},
+    }
+    state.update(over)
+    return json.dumps(state)
+
+
+def _kit(scenario: str) -> list:
+    js = _js()
+    funcs = "\n".join(_js_function(n, js) for n in _KIT_FUNCTIONS)
+    program = (_KIT_DOM + funcs + "\n" + _js_block("const kitUi = {", js) + "\n"
+               + _declarations(js, _KIT_DECLS))
+    return _run_node(program, scenario)
+
+
+# What the kit says when its Mark Applied was not saved.
+_NOT_MARKED = ("Not marked Applied — nothing was saved. The message at the top of the page "
+               "says why.")
+
+
+def _kit_with_the_status_write(scenario: str) -> list:
+    """The kit's harness with app.js's own changeStatus and loadJobs in place
+    of the stubs, so a write the board never saw runs as the page runs it."""
+    js = _js()
+    stubs = _KIT_DOM
+    for stub in ("async function loadJobs() { __reloads += 1; JOBS = __nextJobs; }\n",
+                 stubs[stubs.index("async function changeStatus("):stubs.index("const __confirms")]):
+        assert stub in stubs
+        stubs = stubs.replace(stub, "")
+    page = ("function render() {}\nfunction updatePushButton() {}\n"
+            "function showSourceBanner() {}\nfunction populateStatusFilter() {}\n")
+    funcs = "\n".join(_js_function(n, js) for n in (*_KIT_FUNCTIONS, "changeStatus", "loadJobs"))
+    program = (stubs + page + funcs + "\n" + _js_block("const kitUi = {", js) + "\n"
+               + _declarations(js, _KIT_DECLS))
+    return _run_node(program, scenario)
+
+
+def _walk(node: dict):
+    yield node
+    for kid in node["kids"]:
+        yield from _walk(kid)
+
+
+def _buttons(panel: dict) -> dict[str, dict]:
+    return {n["text"]: n for n in _walk(panel) if n["tag"] == "button"}
+
+
+class TestTheKitPanel:
+    def test_model_text_is_set_as_text(self):
+        """A letter (or an answer) carrying markup reaches the page as those
+        characters, on a DOM whose innerHTML throws."""
+        evil = "<img src=x onerror=alert(1)>Dear team"
+        (panel,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{
+            cover: {{state: "ready", text: {json.dumps(evil)}, note: "", url: null}},
+            answers: [{{label: "<b>Pay</b>", value: "<i>90k</i>"}}]}}));
+          __out.push(__dump(kitUi.panel));
+        """)
+        letter = next(n for n in _walk(panel) if n["cls"] == "kit-letter")
+        assert letter["text"] == evil
+        assert any(n["text"] == "<b>Pay</b>: <i>90k</i>Copy" for n in _walk(panel)
+                   if n["cls"] == "kit-answer")
+
+    def test_it_shows_what_the_kit_holds(self):
+        (panel,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{area: "On-site Chicago, IL", easy_apply: true}}));
+          __out.push(__dump(kitUi.panel));
+        """)
+        nodes = list(_walk(panel))
+        warn = next(n for n in nodes if n["cls"] == "kit-warn")
+        assert "On-site Chicago, IL" in warn["text"]
+        posting = next(n for n in nodes if n["tag"] == "a" and n["text"] == "Open the posting ↗")
+        assert posting["href"] == "https://www.linkedin.com/jobs/view/123"
+        downloads = {n["href"]: n for n in nodes if n["cls"] == "kit-download"}
+        assert set(downloads) == {"/api/kit/file/0123456789abcdef/resume",
+                                  "/api/kit/file/0123456789abcdef/cover"}
+        assert all("download" in n["attrs"] for n in downloads.values())
+        assert any(n["text"] == "Easy Apply" for n in nodes)
+        # Each answer has its Copy; the self-ID line comes last, with none.
+        answers = next(n for n in nodes if n["tag"] == "section"
+                       and n["kids"][0]["text"] == "Your standing answers")
+        from pipeline import apply_kit
+        assert [k["cls"] for k in answers["kids"][1:]] == ["kit-answer", "kit-answer", "kit-self-id"]
+        assert answers["kids"][-1]["text"] == apply_kit.SELF_ID_LINE
+        assert _buttons(panel)["✓ Mark Applied"]["disabled"] is False
+
+    def test_a_link_that_is_not_a_web_address_is_not_offered(self):
+        (panel,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{posting_url: "javascript:alert(1)",
+            resume: {{state: "untailored", label: "Your résumé (not tailored)", note: "",
+                      url: "https://elsewhere.example/r.pdf"}}}}));
+          __out.push(__dump(kitUi.panel));
+        """)
+        nodes = list(_walk(panel))
+        assert not any("javascript" in (n["href"] or "") for n in nodes)
+        assert not any(n["cls"] == "kit-download" and "elsewhere" in n["href"] for n in nodes)
+        assert any("isn't a web address" in n["text"] for n in nodes if n["cls"] == "hint")
+
+    def test_build_and_tailor_anyway_follow_the_line(self):
+        """Not built: Build kit. Built: Build again. A held-back role (below
+        the line, or Skip) has Tailor anyway and no Build again until the
+        person has asked anyway, since a forced build would make nothing."""
+        fresh, built, held, asked = _kit(f"""
+          kitUi.job = __job();
+          for (const over of [{{built: false}}, {{}},
+              {{below_line: true, tailor_anyway: true, line_note: "below the line",
+                resume: {{state: "untailored", label: "x", note: "", url: null}},
+                cover: {{state: "none", text: "", note: "", url: null}}}},
+              {{skip_decided: true}}]) {{
+            renderKit(Object.assign({_kit_state()}, over));
+            __out.push(kitUi.buttons.map((b) => b.textContent));
+          }}
+        """)
+        assert fresh[0] == "Build kit"
+        assert built[0] == "↻ Build again"
+        assert "Tailor anyway" in held and "↻ Build again" not in held
+        assert "↻ Build again" in asked and "Tailor anyway" not in asked
+
+    def test_what_each_build_asks_for(self):
+        """Build kit: what is missing. Build again: everything afresh, after a
+        confirm, and on a role the person has tailored anyway, anyway again.
+        Tailor anyway: after its confirm, unlocks both. A declined confirm
+        sends nothing."""
+        seen = _kit(f"""
+          __answer = (url) => url.startsWith("/api/kit/build") ? __json(200, {{task_id: "t1"}})
+                                                               : __json(200, {{status: "pending", steps: []}});
+          const job = __job();
+          for (const [over, label, answer] of [
+              [{{built: false}}, "Build kit", true],
+              [{{}}, "↻ Build again", false],
+              [{{}}, "↻ Build again", true],
+              [{{skip_decided: true}}, "↻ Build again", true],
+              [{{below_line: true, tailor_anyway: true,
+                 resume: {{state: "untailored", label: "x", note: "", url: null}},
+                 cover: {{state: "none", text: "", note: "", url: null}}}}, "Tailor anyway", true]]) {{
+            resetKit();
+            kitUi.job = job;
+            renderKit(Object.assign({_kit_state()}, over));
+            __confirmAnswer = answer;
+            __asked.length = 0;
+            __confirms.length = 0;
+            await __buttonNamed(label).click();
+            const post = __asked.find((a) => a.method === "POST");
+            __out.push({{body: post ? post.body : null, confirmed: __confirms.length}});
+          }}
+        """)
+        build, declined, again, again_held, anyway = seen
+        identity = {"num": "7", "company": "Acme", "role": "Analyst",
+                    "url": "https://www.linkedin.com/jobs/view/123", "req": ""}
+        assert build == {"body": {**identity, "force_resume": False, "force_cover": False,
+                                  "tailor_below_line": False}, "confirmed": 0}
+        assert declined == {"body": None, "confirmed": 1}
+        assert again["body"]["force_resume"] and again["body"]["force_cover"]
+        assert not again["body"]["tailor_below_line"]
+        assert again_held["body"]["tailor_below_line"] is True
+        assert anyway["confirmed"] == 1
+        assert anyway["body"]["tailor_below_line"] is True and not anyway["body"]["force_resume"]
+
+    def test_a_kit_missing_a_part_builds_only_that_part(self):
+        """The kit's notes say "build the kit again" when one part failed or
+        went out of date. The only button then was Build again, which forced
+        both: retrying a failed letter re-bought the résumé, and fixing a
+        stale résumé replaced a letter the person may already have copied. A
+        build without force makes exactly what is missing or stale."""
+        seen = _kit(f"""
+          __answer = (url) => url.startsWith("/api/kit/build") ? __json(200, {{task_id: "t1"}})
+                                                               : __json(200, {{status: "pending", steps: []}});
+          const job = __job();
+          const none = {{state: "none", text: "", note: "The AI couldn't write the cover letter this time.", url: null}};
+          const failed = {{state: "untailored", label: "Your résumé (not tailored)",
+                           note: "The AI couldn't tailor your résumé this time.", url: "/api/kit/file/0123456789abcdef/base-resume"}};
+          for (const over of [
+              {{cover: none}},
+              {{resume: failed}},
+              {{resume: Object.assign({{}}, failed, {{state: "stale", label: "Tailored résumé"}})}},
+              {{cover: Object.assign({{}}, none, {{state: "stale", text: "Dear team"}})}},
+              // A local copy that has since installed LibreOffice: the résumé
+              // the last build could not make is now missing.
+              {{resume: failed, feature: {{available: true, tailors: true, missing: []}}}},
+              // A server that still can't make a PDF: no shortfall a build fixes.
+              {{resume: failed, feature: {{available: true, tailors: false, missing: []}}}},
+              // A held-back role tailored anyway, its letter out of date.
+              {{below_line: true, cover: Object.assign({{}}, none, {{state: "stale", text: "Dear team"}})}}]) {{
+            resetKit();
+            kitUi.job = job;
+            renderKit(Object.assign({_kit_state()}, over));
+            const labels = kitUi.buttons.map((b) => b.textContent);
+            __asked.length = 0;
+            __confirms.length = 0;
+            await kitUi.buttons[0].click();
+            const post = __asked.find((a) => a.method === "POST");
+            __out.push({{labels, body: post ? post.body : null, confirmed: __confirms.length,
+                         hints: __flat(kitUi.panel).filter((n) => n.className === "hint").map((n) => n.textContent)}});
+          }}
+        """)
+        cover_failed, resume_failed, resume_stale, cover_stale, installed, no_pdf, held = seen
+        finish = {"force_resume": False, "force_cover": False}
+        for case, label in [(cover_failed, "↻ Build what's missing"),
+                            (resume_failed, "↻ Build what's missing"),
+                            (resume_stale, "↻ Bring it up to date"),
+                            (cover_stale, "↻ Bring it up to date"),
+                            (installed, "↻ Build what's missing")]:
+            assert case["labels"] == [label], case
+            assert {k: case["body"][k] for k in finish} == finish, case
+            assert case["body"]["tailor_below_line"] is False and case["confirmed"] == 0
+            assert any("only the parts the kit is missing or has out of date" in h
+                       for h in case["hints"]), case
+        assert no_pdf["labels"] == ["↻ Build again"] and no_pdf["body"]["force_cover"] is True
+        assert held["labels"] == ["↻ Bring it up to date"]
+        assert held["body"]["tailor_below_line"] is True and not held["body"]["force_cover"]
+
+    def test_a_blocked_kit_says_why_and_builds_nothing(self):
+        (panel,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{built: false, feature: {{available: false,
+            who: "you", message: "Your profile isn't on this board yet.", missing: []}}}}));
+          __out.push(__dump(kitUi.panel));
+        """)
+        assert _buttons(panel)["Build kit"]["disabled"] is True
+        blocked = next(n for n in _walk(panel) if n["cls"] == "kit-blocked")
+        assert blocked["text"] == "Your profile isn't on this board yet.→ ⚙ Setup"
+
+    def test_a_blocked_kit_turns_off_only_the_builds_that_spend(self):
+        """The server refuses only a build that would spend (would_spend), so
+        the page does too: a held-back role's first build gathers its own
+        résumé and answers with no key, while Tailor anyway and every build of
+        a role over the line need one."""
+        blocked = '{available: false, who: "you", message: "No key.", missing: []}'
+        held, over, built = _kit(f"""
+          kitUi.job = __job();
+          const no = {{state: "none", text: "", note: "", url: null}};
+          for (const over of [
+              {{built: false, below_line: true, tailor_anyway: true, cover: no,
+                resume: {{state: "untailored", label: "x", note: "", url: null}}}},
+              {{built: false}},
+              {{}}]) {{
+            renderKit(Object.assign({_kit_state()}, over, {{feature: {blocked}}}));
+            __out.push({{buttons: Object.fromEntries(kitUi.buttons.map((b) => [b.textContent, b.disabled])),
+                         hints: __flat(kitUi.panel).filter((n) => n.className === "hint").map((n) => n.textContent),
+                         blocked: __flat(kitUi.panel).filter((n) => n.className === "kit-blocked").map((n) => n.textContent)}});
+          }}
+        """)
+        assert held["buttons"] == {"Build kit": False, "Tailor anyway": True}
+        assert any("doesn't use your AI key" in h for h in held["hints"])
+        assert held["blocked"] and held["blocked"][0].startswith("No key.")
+        assert over["buttons"] == {"Build kit": True} and over["blocked"]
+        assert not any("uses your AI key" in h for h in over["hints"])
+        assert built["buttons"] == {"↻ Build again": True}
+        # A watch still turns every button off, the free one included.
+        (busy,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{built: false, below_line: true,
+            tailor_anyway: true, feature: {blocked}}}));
+          kitUi.watching = "t1";
+          applyKitButtons();
+          __out.push(kitUi.buttons.map((b) => b.disabled));
+        """)
+        assert busy == [True, True]
+
+    def test_a_server_that_cant_make_pdfs_says_so_before_a_build(self):
+        (panel,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{built: false, feature: {{available: true,
+            tailors: false, missing: [{{code: "resume_pdf", who: "admin", blocks: false,
+            message: "This server can't make résumé PDFs yet."}}]}}}}));
+          __out.push(__dump(kitUi.panel));
+        """)
+        hints = [n["text"] for n in _walk(panel) if n["cls"] == "hint"]
+        assert "This server can't make résumé PDFs yet." in hints
+        assert any(h.startswith("Building writes a cover letter") for h in hints)
+
+    def test_copy_copies_the_letter_and_each_answer(self):
+        """What lands in the form is what the person copies: the letter's own
+        text, never its note, and each answer's value, never its label."""
+        (seen,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{
+            cover: {{state: "stale", text: "Dear team,\\n\\nI'd like to apply.",
+                     note: "Written before this role was last evaluated.", url: null}}}}));
+          for (const label of ["Copy letter", "Copy"]) await __buttonNamed(label).click();
+          const copies = __flat(kitUi.panel).filter((n) => n.tagName === "button"
+                                                     && n.textContent === "Copy");
+          await copies[copies.length - 1].click();
+          __out.push(__copied.slice());
+        """)
+        assert seen == ["Dear team,\n\nI'd like to apply.", "US citizen", "Open to relocation"]
+
+    def test_every_build_button_is_off_while_a_build_is_asked_for_or_watched(self):
+        """And a click that lands anyway sends nothing: one build at a time
+        from a panel, whatever the button's state."""
+        (seen,) = _kit(f"""
+          __answer = () => __json(200, {{status: "pending", steps: []}});
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{below_line: true, tailor_anyway: true,
+            cover: {{state: "none", text: "", note: "", url: null}}}}));
+          const states = [];
+          for (const [watching, starting] of [["t1", false], [null, true], [null, false]]) {{
+            kitUi.watching = watching;
+            kitUi.starting = starting;
+            applyKitButtons();
+            states.push(kitUi.buttons.map((b) => b.disabled));
+          }}
+          kitUi.watching = "t1";
+          __asked.length = 0;
+          for (const b of kitUi.buttons) await b.click();
+          __out.push({{states, labels: kitUi.buttons.map((b) => b.textContent),
+                       posts: __asked.filter((a) => a.method === "POST").length}});
+        """)
+        assert len(seen["labels"]) == 2
+        assert seen["states"] == [[True, True], [True, True], [False, False]]
+        assert seen["posts"] == 0
+
+    def test_mark_applied_is_the_status_write(self):
+        marked, refused = _kit(f"""
+          const job = __job();
+          selectedJob = job;
+          kitUi.job = job;
+          kitUi.state = {_kit_state()};
+          await markApplied(job);
+          const button = () => __flat(kitUi.panel).find((n) => n.tagName === "button"
+                                                         && n.textContent.includes("Applied"));
+          __out.push({{writes: __writes.slice(), picker: els.reportStatus.value,
+                       button: button().textContent, disabled: button().disabled,
+                       msg: kitUi.msg.textContent}});
+          __writeOk = false;
+          const other = __job({{num: 8}});
+          selectedJob = other;
+          kitUi.job = other;
+          showKitMessage("", "");
+          await markApplied(other);
+          __out.push({{msg: kitUi.msg.textContent, status: other.status_canonical}});
+        """)
+        assert marked["writes"] == ["Applied"] and marked["picker"] == "Applied"
+        assert marked["button"] == "Marked Applied ✓" and marked["disabled"] is True
+        assert "Push" in marked["msg"]
+        assert refused == {"msg": _NOT_MARKED, "status": "Evaluated"}
+
+    def test_a_write_that_never_reached_the_board_marks_nothing(self):
+        """The real status write, offline: its resync cannot reach the board
+        either, and used to throw out of it with the row left showing
+        Applied — nothing saved, the browser's "Failed to fetch" the only
+        word. The row goes back, the page says it in words, nothing throws."""
+        hosted, local = _kit_with_the_status_write(f"""
+          for (const kind of ["owner", ""]) {{
+            CAPS = kind ? {{mode: {{kind}}}} : {{}};
+            const job = __job({{status: "Evaluated"}});
+            JOBS = [job];
+            selectedJob = job;
+            els.reportStatus.value = "Evaluated";
+            kitUi.job = job;
+            kitUi.state = {_kit_state()};
+            renderKit(kitUi.state);
+            showKitMessage("", "");
+            await markApplied(job);
+            __out.push({{status: job.status_canonical, shown: job.status,
+                         pending: job.pending || false, action: __action,
+                         picker: els.reportStatus.value, msg: kitUi.msg.textContent,
+                         button: __buttonNamed("✓ Mark Applied") ? "open" : "gone",
+                         asked: __asked.map((a) => a.method + " " + a.url)}});
+            __asked.length = 0;
+          }}
+        """)
+        assert hosted["action"] == {"text": _UNREACHABLE, "kind": "error"}
+        assert local["action"] == {"text": "Failed to fetch", "kind": "error"}
+        for seen in (hosted, local):
+            assert seen["status"] == "Evaluated" and seen["shown"] == "Evaluated"
+            assert seen["pending"] is False and seen["picker"] == "Evaluated"
+            assert seen["msg"] == _NOT_MARKED and seen["button"] == "open"
+            assert seen["asked"] == ["POST /api/status", "GET /api/jobs"]
+
+    def test_a_sign_in_page_is_not_a_saved_status(self):
+        (seen,) = _kit_with_the_status_write(f"""
+          CAPS = {{mode: {{kind: "owner"}}}};
+          const job = __job();
+          JOBS = [job];
+          kitUi.job = job;
+          kitUi.state = {_kit_state()};
+          __answer = () => __json(200, {{}}, {{redirected: true,
+            json: async () => {{ throw new SyntaxError("Unexpected token '<'"); }}}});
+          await markApplied(job);
+          __out.push({{status: job.status_canonical, action: __action,
+                       msg: kitUi.msg.textContent}});
+        """)
+        assert seen["status"] == "Evaluated"
+        assert seen["action"] == {"text": "You may have been signed out — reload this page.",
+                                  "kind": "error"}
+        assert seen["msg"] == _NOT_MARKED
+
+
+class TestTheKitButton:
+    def test_it_toggles_but_reopens_a_panel_showing_no_kit(self):
+        """A 409 leaves the panel open with only "…open the kit again"; the
+        click that sentence asks for used to close it instead."""
+        opened, closed = _kit(f"""
+          __answer = () => __json(200, {_kit_state()});
+          selectedJob = __job();
+          kitUi.panel.hidden = false;           // the refusal's sentence, no kit
+          kitUi.state = null;
+          toggleKit();
+          await __settle();
+          __out.push({{hidden: kitUi.panel.hidden, shown: Boolean(kitUi.state),
+                       asked: __asked.map((a) => a.method + " " + a.url.split("?")[0])}});
+          toggleKit();                          // a kit on show: the click puts it away
+          __out.push({{hidden: kitUi.panel.hidden, shown: Boolean(kitUi.state)}});
+        """)
+        assert opened == {"hidden": False, "shown": True, "asked": ["GET /api/kit/7"]}
+        assert closed == {"hidden": True, "shown": False}
+
+    def test_the_page_wires_the_kit_in(self):
+        """The handler is the toggle above; another report, or the pane put
+        away, puts the kit away with it (its Mark Applied names the row it was
+        opened for); and capabilities set the button."""
+        js = _js()
+        assert 'kitUi.btn.addEventListener("click", toggleKit);' in js
+        for fn in ("openReport", "closeReportPane"):
+            assert "resetKit();" in _js_function(fn, js), fn
+        assert "applyKitFeature();" in _js_function("loadCaps", js)
+        # A blocked kit is asked about again on each report: by the feature,
+        # since the button is no longer disabled to say so.
+        assert "if (kitBlocked(kitFeature())) refreshKitFeature();" in _js_function("openReport", js)
+        assert "kitUi.btn.disabled)" not in js, "readiness is the feature's, not the button's"
+
+    def _apply(self, caps: str) -> dict:
+        (seen,) = _kit(f"""
+          CAPS = {caps};
+          applyKitFeature();
+          const b = kitUi.btn, u = kitUi.unavailable;
+          __out.push({{hidden: b.hidden, disabled: b.disabled, title: b.title,
+                       note_hidden: u.hidden, note: u.textContent, links: u.children.length}});
+        """)
+        return seen
+
+    def test_a_blocked_kit_keeps_it_and_says_why(self):
+        """A gap blocks building, not reading: a kit already built, its résumé,
+        letter and answers, must still open — and the build that spends
+        nothing still runs. It used to disable the button outright."""
+        yours = self._apply('{features: {kit: {available: false, who: "you", '
+                            'message: "Add an AI key in ⚙ Setup."}}}')
+        assert not yours["disabled"] and not yours["hidden"] and yours["title"] == "the kit"
+        assert not yours["note_hidden"] and yours["note"].startswith("📋 Apply kit: Add an AI key")
+        assert yours["links"] == 2, "the person's own gap gets Setup's link"
+        admin = self._apply('{features: {kit: {available: false, who: "admin", '
+                            'message: "Ask whoever runs this server."}}}')
+        assert not admin["disabled"] and admin["links"] == 1
+
+    def test_a_blocked_kit_still_opens_and_reads_the_kit(self):
+        disabled, seen = _kit(f"""
+          CAPS = {{features: {{kit: {{available: false, who: "you", message: "No key."}}}}}};
+          applyKitFeature();
+          __answer = () => __json(200, Object.assign({_kit_state()}, {{
+            feature: CAPS.features.kit}}));
+          selectedJob = __job();
+          __out.push(kitUi.btn.disabled);
+          toggleKit();                          // what the button's click runs
+          await __settle();
+          __out.push({{hidden: kitUi.panel.hidden, asked: __asked.map((a) => a.method + " " + a.url.split("?")[0]),
+                       downloads: __flat(kitUi.panel).filter((n) => n.className === "kit-download").length,
+                       letter: __flat(kitUi.panel).some((n) => n.className === "kit-letter")}});
+        """)
+        assert disabled is False
+        assert seen == {"hidden": False, "asked": ["GET /api/kit/7"], "downloads": 2,
+                        "letter": True}
+
+    def test_a_ready_kit_and_an_unknown_server_leave_it_alone(self):
+        for caps in ('{features: {kit: {available: true}}}', "{}"):
+            seen = self._apply(caps)
+            assert not seen["hidden"] and not seen["disabled"] and seen["note_hidden"]
+            assert seen["title"] == "the kit"
+
+    def test_a_server_with_no_kit_hides_it(self):
+        """Features that name no kit come from a server with no kit routes (a
+        page reloaded after ⬆ Update, before the restart)."""
+        seen = self._apply("{features: {add_job: {available: true}}}")
+        assert seen["hidden"] and seen["note_hidden"]
+
+
+class TestTheKitWatch:
+    """The page polls /api/tasks/{id} while a kit builds: the step names and
+    the time, until it ends, and a plain sentence for every way the watch
+    itself can end."""
+
+    def test_it_shows_the_steps_and_the_time(self):
+        (seen,) = _kit("""
+          kitUi.job = __job();
+          __answer = () => __json(200, {status: "pending", elapsed: 65,
+            steps: ["Reading your profile", "Getting your résumé ready"]});
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          __out.push(__said());
+        """)
+        assert seen["progress"] == ("✓ Reading your profile⏳ Getting your résumé ready…"
+                                    "Building for 1 min 05 s — a kit usually takes a minute or two.")
+        assert seen["watching"] == "t1" and seen["timers"] == 1
+        assert seen["asked"] == ["GET /api/tasks/t1"]
+
+    def test_a_finished_build_reads_the_kit_again(self):
+        ready, noted, held = _kit(f"""
+          kitUi.job = __job();
+          let __result = {{resume: "tailored", cover: "ready", notes: []}};
+          __answer = (url) => url.startsWith("/api/tasks/")
+            ? __json(200, {{status: "done", steps: [], elapsed: 70, result: __result}})
+            : __json(200, Object.assign({_kit_state()}, {{
+                cover: {{state: "none", text: "", note: "The AI couldn't write it.", url: null}}}}));
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          __out.push(__said());
+          __result = {{resume: "tailored", cover: "none",
+                      notes: ["The AI couldn't write it.", "Something else."]}};
+          watchKitBuild(kitUi.job, "t2", kitUi.view);
+          await __settle();
+          __out.push(__said());
+          // A held-back role's build says the line's note: the kit asked for.
+          __answer = (url) => url.startsWith("/api/tasks/")
+            ? __json(200, {{status: "done", steps: [], elapsed: 2,
+                           result: {{resume: "untailored", cover: "none", notes: ["below the line"]}}}})
+            : __json(200, Object.assign({_kit_state()}, {{line_note: "below the line"}}));
+          watchKitBuild(kitUi.job, "t3", kitUi.view);
+          await __settle();
+          __out.push(__said());
+        """)
+        assert ready["msg"] == "The kit is ready." and "ok" in ready["cls"]
+        assert held["msg"] == "The kit is ready." and "ok" in held["cls"]
+        assert ready["asked"][-1].startswith("GET /api/kit/7?company=Acme&role=Analyst")
+        assert ready["progress"] is None and ready["watching"] is None
+        assert noted["msg"] == "The kit is built, but: Something else." and "warn" in noted["cls"]
+
+    def test_a_description_note_alone_is_a_kit_ready(self):
+        """A hosted board reads no Indeed description, so most of its kits are
+        written from the evaluation: that is said below the letter, and the
+        build still made what it was asked for."""
+        (seen,) = _kit(f"""
+          kitUi.job = __job();
+          const note = "No job description could be read for this role, so the résumé and the cover letter were written from its evaluation alone.";
+          __answer = (url) => url.startsWith("/api/tasks/")
+            ? __json(200, {{status: "done", steps: [], elapsed: 9,
+                           result: {{built: true, resume: "tailored", cover: "ready", notes: [note]}}}})
+            : __json(200, Object.assign({_kit_state()}, {{jd_source: "report", jd_note: note}}));
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          __out.push(Object.assign(__said(), {{hints: __flat(kitUi.panel).filter(
+            (n) => n.className === "hint").map((n) => n.textContent)}}));
+        """)
+        assert seen["msg"] == "The kit is ready." and "ok" in seen["cls"]
+        assert any(h.startswith("No job description could be read") for h in seen["hints"])
+
+    def test_a_build_that_stopped_at_the_profile_says_why_and_no_more(self):
+        (seen,) = _kit(f"""
+          kitUi.job = __job();
+          __answer = (url) => url.startsWith("/api/tasks/")
+            ? __json(200, {{status: "done", steps: ["Reading your profile"], elapsed: 1,
+                           result: {{built: false, resume: "none", cover: "none",
+                                     notes: ["Your profile isn't on this board yet. Finish ⚙ Setup to add it."]}}}})
+            : __json(200, Object.assign({_kit_state()}, {{built: false}}));
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          __out.push(__said());
+        """)
+        assert seen["msg"] == "Your profile isn't on this board yet. Finish ⚙ Setup to add it."
+        assert "warn" in seen["cls"]
+
+    def test_a_failed_build_says_why_and_shows_what_it_made(self):
+        (seen,) = _kit(f"""
+          kitUi.job = __job();
+          __answer = (url) => url.startsWith("/api/tasks/")
+            ? __json(200, {{status: "error", steps: [], elapsed: 9,
+                           error: "Something went wrong while building the kit."}})
+            : __json(200, {_kit_state()});
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          __out.push(__said());
+        """)
+        assert seen["msg"] == "Something went wrong while building the kit."
+        assert "error" in seen["cls"] and seen["asked"][-1].startswith("GET /api/kit/7?")
+
+    @pytest.mark.parametrize("kind, said", [
+        ("owner", "You may have been signed out — reload this page. Your kit keeps building"),
+        ("local", "Lost contact with the server — check that it's still running"),
+    ])
+    def test_polls_that_get_no_answer_stop_and_say_why(self, kind, said):
+        (seen,) = _kit(f"""
+          CAPS = {{mode: {{kind: "{kind}"}}}};
+          kitUi.job = __job();
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          await __drain(10);
+          __out.push(__said());
+        """)
+        assert seen["msg"].startswith(said) and "warn" in seen["cls"]
+        assert len(seen["asked"]) == 4 and seen["timers"] == 0 and seen["watching"] is None
+
+    def test_an_unknown_task_is_lost_track_and_a_redirect_is_signed_out(self):
+        lost, redirected = _kit("""
+          kitUi.job = __job();
+          __answer = () => __json(404, {detail: "Unknown task"});
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          __out.push(__said());
+          __asked.length = 0;
+          __answer = () => __json(200, {}, {redirected: true});
+          watchKitBuild(kitUi.job, "t2", kitUi.view);
+          await __settle();
+          __out.push(__said());
+        """)
+        assert lost["msg"].startswith("Lost track of this build") and lost["timers"] == 0
+        assert redirected["msg"].startswith("You may have been signed out")
+        assert redirected["asked"] == ["GET /api/tasks/t2"]
+
+    def test_a_gateway_answer_keeps_watching_and_the_deadline_stops_it(self):
+        (going, stopped) = _kit("""
+          kitUi.job = __job();
+          __answer = () => __json(502, {});
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          await __drain(5);
+          __out.push(__said());
+          __now = KIT_WATCH_MS;
+          await __drain(1);
+          __out.push(__said());
+        """)
+        assert going["timers"] == 1 and going["watching"] == "t1" and going["msg"] == ""
+        assert stopped["msg"].startswith("This build is taking far longer than it should")
+        assert stopped["timers"] == 0 and stopped["watching"] is None
+
+    def test_a_panel_put_away_stops_its_watch(self):
+        (seen,) = _kit("""
+          kitUi.job = __job();
+          __answer = () => __json(200, {status: "pending", steps: [], elapsed: 1});
+          watchKitBuild(kitUi.job, "t1", kitUi.view);
+          await __settle();
+          resetKit();
+          __asked.length = 0;
+          await __drain(3);
+          __out.push(__said());
+        """)
+        assert seen["asked"] == [] and seen["timers"] == 0
+
+    def test_a_reloaded_page_finds_its_build_again(self):
+        """The kit's GET names a build still running for it (`building`)."""
+        (seen,) = _kit(f"""
+          __answer = (url) => url.startsWith("/api/kit/")
+            ? __json(200, Object.assign({_kit_state()}, {{building: "t9"}}))
+            : __json(200, {{status: "pending", steps: ["Reading your profile"], elapsed: 3}});
+          await openKit(__job());
+          await __settle();
+          __out.push(__said());
+        """)
+        assert seen["watching"] == "t9" and "GET /api/tasks/t9" in seen["asked"]
+        assert seen["progress"].startswith("⏳ Reading your profile…")
+
+
+class TestTheKitRefusals:
+    def test_a_board_changed_under_the_tab_closes_a_row_that_is_gone(self):
+        """409 with the row gone: the board is reloaded, as the sentence says,
+        the pane closes, and the sentence moves to the header."""
+        gone, kept = _kit(f"""
+          const sentence = "The board changed since this page loaded — it has been reloaded; open the kit again.";
+          __answer = () => __json(409, {{detail: sentence}});
+          selectedJob = __job();
+          await openKit(selectedJob);
+          __out.push({{reloads: __reloads, closed: __closed, action: __action}});
+          const busy = "An apply kit is still being built — try again when it finishes.";
+          __nextJobs = [__job({{num: 9}})];
+          selectedJob = __job();
+          kitUi.job = selectedJob;
+          kitUi.state = {_kit_state()};
+          __answer = () => __json(409, {{detail: busy}});
+          await startKitBuild({{}});
+          __out.push({{closed: __closed, msg: kitUi.msg.textContent, num: selectedJob.num,
+                       starting: kitUi.starting}});
+        """)
+        assert gone["reloads"] == 1 and gone["closed"] == 1
+        assert gone["action"]["text"].startswith("The board changed") and gone["action"]["kind"] == "error"
+        # Work already running: the same row, found again by what it is (it
+        # took another number in the reload), keeps its pane.
+        assert kept == {"closed": 1, "msg": "An apply kit is still being built — try again when it "
+                                            "finishes.", "num": 9, "starting": False}
+
+    def test_a_refusal_without_a_sentence_is_said_plainly(self):
+        hosted, local = _kit("""
+          for (const kind of ["owner", "local"]) {
+            CAPS = {mode: {kind}};
+            __out.push(kitRefusal({status: 502}, {}));
+          }
+        """)
+        assert hosted.startswith("The board couldn't do that just now (error 502)")
+        assert "ask whoever runs this server" in hosted
+        assert local == "The server couldn't do that (error 502) — the terminal running the UI says why."
+
+    def test_a_request_that_reaches_no_board_is_said_as_every_button_says_it(self):
+        """A kit request that never got an answer is said in the board's one
+        sentence for that (requestFailedText: UNREACHABLE hosted), a sign-in
+        page in SIGNED_OUT, and on this machine in the kit's own words rather
+        than the browser's "Failed to fetch"."""
+        hosted, redirected, local = _kit("""
+          CAPS = {mode: {kind: "owner"}};
+          await openKit(__job());
+          __out.push(kitUi.msg.textContent);
+          __answer = () => __json(200, {}, {redirected: true});
+          await openKit(__job());
+          __out.push(kitUi.msg.textContent);
+          CAPS = {};
+          __answer = () => { throw new TypeError("Failed to fetch"); };
+          await openKit(__job());
+          __out.push(kitUi.msg.textContent);
+        """)
+        assert hosted == _UNREACHABLE
+        assert redirected == "You may have been signed out — reload this page."
+        assert local == ("Couldn't reach the server — check that it's still running, then "
+                         "reload this page.")

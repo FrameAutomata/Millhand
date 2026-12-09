@@ -806,6 +806,20 @@ def resolve_caller(provider: str | None = None, model: str | None = None, *,
         from explicit → lead_env → the provider's default ONLY; BATCH_MODEL is
         skipped, since it names a model for the EVAL provider and would be a
         wrong/invalid id on a different one (e.g. a Gemini model id sent to Anthropic)."""
+    provider, model = resolve_provider_model(provider, model, lead_env=lead_env,
+                                             lead_provider_env=lead_provider_env)
+    return _build_caller(provider, model, disable_thinking=disable_thinking,
+                         on_request=on_request)
+
+
+def resolve_provider_model(provider: str | None = None, model: str | None = None, *,
+                           lead_env: str | None = None,
+                           lead_provider_env: str | None = None) -> tuple[str, str]:
+    """The (provider, model) resolve_caller builds its caller for, by the
+    precedence its docstring states — asked apart from building one by a
+    caller that has to say what it spent on (an apply kit's spend line), so
+    the line cannot name another model than the one paid for. RuntimeError
+    when there is no provider, or no model for it."""
     dedicated = (os.environ.get(lead_provider_env, "").strip() if lead_provider_env else "")
     provider = (dedicated or provider or _detect_provider() or "").strip()
     if not provider:
@@ -821,8 +835,7 @@ def resolve_caller(provider: str | None = None, model: str | None = None, *,
     if not model:
         raise RuntimeError(f"unknown LLM provider '{provider}' — no default model; "
                            "set BATCH_MODEL or use a known provider")
-    return _build_caller(provider, model, disable_thinking=disable_thinking,
-                         on_request=on_request)
+    return provider, model
 
 
 # ── Worker ───────────────────────────────────────────────────────────────────

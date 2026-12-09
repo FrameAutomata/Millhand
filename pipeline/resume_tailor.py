@@ -48,13 +48,13 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from pipeline._batch_common import parse_json_loose, read_report, read_text
+from pipeline._batch_common import node_env, parse_json_loose, read_report, read_text
 from pipeline.tailoring_guidance import guidance_section, tailoring_guidance
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Reuse the cover-letter conventions (same output dir, same sanitizer) and the
-# shared JD lookup (cached file → artifact → LinkedIn guest fetch).
+# Reuse the cover letters' filename sanitizer and the shared JD lookup (the
+# kit's saved description → the queue's cached one → a LinkedIn guest fetch).
 from pipeline.cover_letters import _safe_company, jd_text_for_job  # noqa: E402
 from pipeline.stdio import line_buffer_stdout  # noqa: E402
 
@@ -467,22 +467,10 @@ def parse_replacements(raw: str) -> dict[str, str]:
 
 # ── LibreOffice render + page count ──────────────────────────────────────────
 
-def find_soffice() -> str | None:
-    env = os.environ.get("SOFFICE_PATH")
-    if env and Path(env).exists():
-        return env
-    hit = shutil.which("soffice")
-    if hit:
-        return hit
-    for p in (
-        r"C:\Program Files\LibreOffice\program\soffice.exe",
-        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-        "/usr/bin/soffice", "/usr/local/bin/soffice",
-        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-    ):
-        if Path(p).exists():
-            return p
-    return None
+# find_soffice lives in a stdlib leaf (pipeline/soffice.py) so features can ask
+# it without importing this module; it is bound here because every render below
+# looks it up here, and so does every caller (and test) that always has.
+from pipeline.soffice import find_soffice  # noqa: E402,F401
 
 
 # LibreOffice shares one user profile (output/.lo-profile) and refuses a second
@@ -495,7 +483,12 @@ def render_pdf(docx_path: Path, out_dir: Path) -> Path | None:
     """Convert a docx to PDF with LibreOffice headless (one retry — a cold
     start or profile-lock blip shouldn't fail the job). Uses a dedicated user
     profile so it works while the user has LibreOffice open. Returns the PDF
-    path, or None when LibreOffice is unavailable or both tries fail."""
+    path, or None when LibreOffice is unavailable or both tries fail.
+
+    soffice runs on `_batch_common.node_env()`: the environment without the
+    provider keys, gh's token and the UI's password, none of which a render
+    needs — and on a hosted board it runs on the owner's behalf in a server
+    whose environment holds every one of them."""
     soffice = find_soffice()
     if not soffice:
         return None
@@ -511,7 +504,7 @@ def render_pdf(docx_path: Path, out_dir: Path) -> Path | None:
                     [soffice, "--headless", "--norestore",
                      f"-env:UserInstallation={profile.resolve().as_uri()}",
                      "--convert-to", "pdf", "--outdir", str(out_dir), str(docx_path)],
-                    check=True, capture_output=True, timeout=120,
+                    check=True, capture_output=True, timeout=120, env=node_env(),
                 )
             if pdf.exists():
                 return pdf
@@ -604,12 +597,17 @@ def find_existing(career_ops: Path, company: str) -> Path | None:
     return None
 
 
-def _resolve_caller(provider: str | None, model: str | None):
+# The env names a tailor's caller resolves by: its model leads, and its own
+# provider wins over the evaluation's (batch_evaluate.resolve_caller).
+TAILOR_LEAD = {"lead_env": "TAILOR_MODEL", "lead_provider_env": "TAILOR_PROVIDER"}
+
+
+def _resolve_caller(provider: str | None, model: str | None, *, on_request=None):
+    # `on_request` counts each request sent (an apply kit's spend line).
     from pipeline.batch_evaluate import resolve_caller
     from pipeline._batch_common import thinking_disabled
-    return resolve_caller(provider, model, lead_env="TAILOR_MODEL",
-                          lead_provider_env="TAILOR_PROVIDER",
-                          disable_thinking=thinking_disabled())
+    return resolve_caller(provider, model, **TAILOR_LEAD,
+                          disable_thinking=thinking_disabled(), on_request=on_request)
 
 
 def _replace_into(work: Path, final: Path) -> Path:

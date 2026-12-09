@@ -12,6 +12,8 @@ import pytest
 
 from pipeline import resume_content
 
+# Taken before the class fixture below stands one in, for the test of the check itself.
+REAL_RENDER_CHECK = resume_content.render_tools_missing
 
 _PROFILE = """# Jane Doe — candidate profile
 
@@ -122,6 +124,15 @@ class TestBuildForJob:
         assert resume_content.build_for_job(_PROFILE, _JD, tmp_path,
                                             caller=self._caller("no JSON here, sorry")) is None
 
+    def test_a_render_that_raises_is_none(self, tmp_path, monkeypatch):
+        """The fit used to sit outside the failure handling, after the paid
+        call: a missing LibreOffice raised out of the build."""
+        def no_soffice(content, out_dir, **kw):
+            raise RuntimeError("LibreOffice (soffice) is required to fit a résumé to one page")
+        monkeypatch.setattr("pipeline.resume_build.fit_to_page", no_soffice)
+        assert resume_content.build_for_job(_PROFILE, _JD, tmp_path,
+                                            caller=self._caller(json.dumps(_CONTENT))) is None
+
     def test_returns_none_when_caller_fails(self, tmp_path):
         def boom(system, user):
             raise RuntimeError("provider down")
@@ -197,14 +208,23 @@ class TestCorrectiveTrim:
         assert [p.name for p in tmp_path.iterdir()] == [r.pdf.name]   # the overflow is gone
 
 
-class TestGenerateForJob:
-    """generate_for_job: read PROFILE.md from the handoff dir → build → cache the
-    PDF at the company path the UI already looks in. build_for_job is patched so
-    these need no LLM."""
+def _one_page():
+    from pipeline import resume_fit
+    return resume_fit.FitResult(ok=True, code=0, verdict="OK", fill=0.95, pages=1, notes=[])
 
-    def _job(self):
+
+class TestGenerateForJob:
+    """generate_for_job / build_resume: read PROFILE.md from the handoff dir →
+    build → cache the PDF in the POSTING's kit. `_build` is patched so these
+    need no LLM, and the render check says ready so they need no LibreOffice."""
+
+    @pytest.fixture(autouse=True)
+    def _renders(self, monkeypatch):
+        monkeypatch.setattr(resume_content, "render_tools_missing", lambda: "")
+
+    def _job(self, role="Engineer", url="https://www.linkedin.com/jobs/view/1"):
         from pipeline.role_select import ApplyJob
-        return ApplyJob(num="1", company="Acme", role="Engineer", url="u", score=4.5)
+        return ApplyJob(num="1", company="Acme", role=role, url=url, score=4.5)
 
     def _dirs(self, tmp_path, profile=True):
         co = tmp_path / "career-ops"; (co / "output").mkdir(parents=True)
@@ -214,11 +234,25 @@ class TestGenerateForJob:
                                            encoding="utf-8")
         return co, pd
 
+    @staticmethod
+    def _built(pdf, fit=None):
+        """A `_build` stand-in returning `pdf` (written now) as its result."""
+        from pipeline import resume_build
+
+        def build(profile_md, jd, out_dir, **kw):
+            build.calls.append({"profile_md": profile_md, "jd": jd, "out_dir": out_dir, **kw})
+            Path(pdf).write_bytes(b"%PDF-1.4 built")
+            return resume_build.BuildResult(pdf=Path(pdf), scale=1.1, fit=fit), ""
+        build.calls = []
+        return build
+
     def test_missing_profile_returns_none(self, tmp_path, monkeypatch):
         co, pd = self._dirs(tmp_path, profile=False)
-        monkeypatch.setattr(resume_content, "build_for_job",
+        monkeypatch.setattr(resume_content, "_build",
                             lambda *a, **k: pytest.fail("must not build without a PROFILE"))
         assert resume_content.generate_for_job(co, self._job(), profile_dir=pd) is None
+        assert resume_content.build_resume(co, self._job(), profile_dir=pd) == (
+            None, resume_content.NO_PROFILE)
 
     def test_a_blank_seed_is_no_profile(self, tmp_path, monkeypatch):
         """Built from the page of placeholders setup used to seed (#283), a
@@ -226,52 +260,107 @@ class TestGenerateForJob:
         from pipeline import handoff
         co, pd = self._dirs(tmp_path, profile=False)
         (pd / "PROFILE.md").write_text(handoff.render_profile_md(), encoding="utf-8")
-        monkeypatch.setattr(resume_content, "build_for_job",
+        monkeypatch.setattr(resume_content, "_build",
                             lambda *a, **k: pytest.fail("must not build from a blank seed"))
         assert resume_content.generate_for_job(co, self._job(), profile_dir=pd) is None
 
-    def test_builds_and_caches_the_pdf_at_company_path(self, tmp_path, monkeypatch):
-        from pipeline import resume_build
+    def test_builds_and_caches_the_pdf_in_the_postings_kit(self, tmp_path, monkeypatch):
+        from pipeline import kit_files
         co, pd = self._dirs(tmp_path)
-        winner = tmp_path / "winner.pdf"; winner.write_bytes(b"%PDF-1.4 built")
-        seen = {}
-        def fake_build(profile_md, jd, out_dir, **kw):
-            seen["profile_md"] = profile_md
-            return resume_build.BuildResult(pdf=winner, scale=1.1, fit=None)
-        monkeypatch.setattr(resume_content, "build_for_job", fake_build)
+        build = self._built(tmp_path / "winner.pdf")
+        monkeypatch.setattr(resume_content, "_build", build)
         out = resume_content.generate_for_job(co, self._job(), profile_dir=pd,
                                               caller=lambda s, u: "")
-        assert out is not None and Path(out).exists()
-        assert "Acme" in Path(out).name                       # cached at the company path
-        assert "cut cost 40%" in seen["profile_md"]           # PROFILE.md fed to the builder
-        assert Path(str(out) + ".role").read_text(encoding="utf-8") == "Engineer"  # role recorded
+        kit = kit_files.kit_dir(co, self._job().url, self._job().role)
+        assert out == kit / kit_files.RESUME_PDF and out.exists()
+        assert not (co / "output" / "Acme - resume.pdf").exists()       # never the company file
+        assert "cut cost 40%" in build.calls[0]["profile_md"]            # PROFILE.md fed in
+        assert kit_files.read_marker(kit / kit_files.RESUME_MARKER) == "Engineer"
+
+    def test_two_roles_at_one_company_keep_their_own_resumes(self, tmp_path, monkeypatch):
+        """One company file served every role there: building the second
+        replaced the first, and asking for the first again paid again."""
+        co, pd = self._dirs(tmp_path)
+        first = self._job(role="Backend Engineer", url="https://www.linkedin.com/jobs/view/1")
+        second = self._job(role="Data Engineer", url="https://www.linkedin.com/jobs/view/2")
+        monkeypatch.setattr(resume_content, "_build", self._built(tmp_path / "a.pdf"))
+        a = resume_content.generate_for_job(co, first, profile_dir=pd, caller=lambda s, u: "")
+        monkeypatch.setattr(resume_content, "_build", self._built(tmp_path / "b.pdf"))
+        b = resume_content.generate_for_job(co, second, profile_dir=pd, caller=lambda s, u: "")
+        assert a != b and a.exists() and b.exists()
+        monkeypatch.setattr(resume_content, "_build",
+                            lambda *a, **k: pytest.fail("a current résumé is reused, not rebuilt"))
+        assert resume_content.generate_for_job(co, first, profile_dir=pd) == a
+
+    @pytest.mark.parametrize("missing", [resume_content.NO_SOFFICE, resume_content.NO_PDF_TOOLS])
+    def test_nothing_is_spent_when_no_pdf_can_be_made(self, tmp_path, monkeypatch, missing):
+        """Asked before the call: the fit raises without LibreOffice, and used
+        to do so after the model had been paid."""
+        co, pd = self._dirs(tmp_path)
+        monkeypatch.setattr(resume_content, "render_tools_missing", lambda: missing)
+        caller = lambda s, u: pytest.fail("the model was called with no way to render")  # noqa: E731
+        assert resume_content.build_resume(co, self._job(), profile_dir=pd,
+                                           caller=caller) == (None, missing)
+
+    def test_the_render_check_asks_for_libreoffice_and_both_packages(self, monkeypatch):
+        from pipeline import resume_tailor, soffice
+        monkeypatch.setattr(resume_tailor, "find_soffice", lambda: None)
+        assert REAL_RENDER_CHECK() == resume_content.NO_SOFFICE
+        monkeypatch.setattr(resume_tailor, "find_soffice", lambda: "/usr/bin/soffice")
+        monkeypatch.setattr(soffice, "pdf_tools_missing", lambda: ["pdfplumber"])
+        assert REAL_RENDER_CHECK() == resume_content.NO_PDF_TOOLS
+        monkeypatch.setattr(soffice, "pdf_tools_missing", lambda: [])
+        assert REAL_RENDER_CHECK() == ""
+
+    @pytest.mark.parametrize("raw, fit_raises, reason", [
+        ("no JSON here", False, resume_content.NOT_JSON),
+        (None, False, resume_content.CALL_FAILED),
+        (json.dumps(_CONTENT), True, resume_content.RENDER_FAILED),
+    ])
+    def test_build_resume_says_why(self, tmp_path, monkeypatch, raw, fit_raises, reason):
+        co, pd = self._dirs(tmp_path)
+
+        def fit(content, out_dir, **kw):
+            raise RuntimeError("soffice crashed")
+        monkeypatch.setattr("pipeline.resume_build.fit_to_page",
+                            fit if fit_raises else lambda *a, **k: pytest.fail("rendered"))
+
+        def caller(system, user):
+            if raw is None:
+                raise ValueError("bad request")
+            return raw
+        monkeypatch.setattr("pipeline.batch_evaluate._call_with_retry",
+                            lambda c, s, u, **k: c(s, u))
+        assert resume_content.build_resume(co, self._job(), profile_dir=pd, caller=caller,
+                                           jd_text="") == (None, reason)
 
     def test_overflowing_build_is_not_cached(self, tmp_path, monkeypatch):
-        from pipeline import resume_build, resume_fit, resume_tailor
+        from pipeline import resume_fit
         co, pd = self._dirs(tmp_path)
-        winner = tmp_path / "big.pdf"; winner.write_bytes(b"%PDF two pages")
         overflow = resume_fit.FitResult(ok=False, code=3, verdict="OVERFULL",
                                         fill=0.99, pages=2, notes=[])
-        monkeypatch.setattr(resume_content, "build_for_job",
-                            lambda *a, **k: resume_build.BuildResult(pdf=winner, scale=0.9, fit=overflow))
-        _, pdf_out = resume_tailor.resume_paths(co, "Acme")
-        assert resume_content.generate_for_job(co, self._job(), profile_dir=pd) is None
+        winner = tmp_path / "big.pdf"
+        monkeypatch.setattr(resume_content, "_build", self._built(winner, fit=overflow))
+        pdf_out, _ = resume_content.resume_paths(co, self._job())
+        assert resume_content.build_resume(co, self._job(), profile_dir=pd) == (
+            None, f"{resume_content.SPILLED} 2 pages")
         assert not pdf_out.exists()                           # a 2-page résumé is never cached
         assert not winner.exists()                            # …and the rejected render is removed (#164)
 
-    def test_output_dir_holds_exactly_the_product_and_its_role_marker(self, tmp_path, monkeypatch):
-        """After a build, career-ops/output/ holds the product PDF and its .role
-        sidecar and nothing else — the fit's scratch renders used to pile up
-        there, ~13 per résumé (#164). The fake build writes its result INTO
-        out_dir, as fit_to_page does, so the accounting is real."""
+    def test_the_kit_holds_exactly_the_product_and_its_role_marker(self, tmp_path, monkeypatch):
+        """After a build, the kit holds the product PDF and its .role marker
+        and nothing else — the fit's scratch renders used to pile up beside
+        the product (#164). The fake build writes its result INTO out_dir, as
+        fit_to_page does, so the accounting is real."""
         from pipeline import resume_build
         co, pd = self._dirs(tmp_path)
 
         def fake_build(profile_md, jd, out_dir, **kw):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
             pdf = Path(out_dir) / ".fit-abc123-xyz.pdf"
             pdf.write_bytes(b"%PDF built")
-            return resume_build.BuildResult(pdf=pdf, scale=1.1, fit=None)
-        monkeypatch.setattr(resume_content, "build_for_job", fake_build)
+            return resume_build.BuildResult(pdf=pdf, scale=1.1, fit=None), ""
+        monkeypatch.setattr(resume_content, "_build", fake_build)
         out = Path(resume_content.generate_for_job(co, self._job(), profile_dir=pd,
                                                    caller=lambda s, u: ""))
         assert sorted(p.name for p in out.parent.iterdir()) == sorted([out.name, out.name + ".role"])
@@ -280,35 +369,32 @@ class TestGenerateForJob:
         """The tracker's Report link is model-authored and can name a file the
         writer never created; the build then silently lost the report's proof
         points (#162). It now resolves by number, like the UI."""
-        from pipeline import resume_build
         from pipeline.role_select import ApplyJob
         co, pd = self._dirs(tmp_path)
         (co / "reports").mkdir()
         (co / "reports" / "001-acme-2026-01-01.md").write_text("PROOF POINT: shipped X", encoding="utf-8")
         job = ApplyJob(num="1", company="Acme", role="Engineer", url="u", score=4.5,
                        report_path="reports/001-acme-&-co-–-engineer-2026-01-01.md")
-        winner = tmp_path / "w.pdf"; winner.write_bytes(b"%PDF")
-        seen = {}
-        def fake_build(profile_md, jd, out_dir, *, report="", **kw):
-            seen["report"] = report
-            return resume_build.BuildResult(pdf=winner, scale=1.0, fit=None)
-        monkeypatch.setattr(resume_content, "build_for_job", fake_build)
+        build = self._built(tmp_path / "w.pdf")
+        monkeypatch.setattr(resume_content, "_build", build)
         resume_content.generate_for_job(co, job, profile_dir=pd, caller=lambda s, u: "")
-        assert "PROOF POINT: shipped X" in seen["report"]
+        assert "PROOF POINT: shipped X" in build.calls[0]["report"]
 
     def test_the_candidates_tailoring_guidance_reaches_the_build_prompt(self, tmp_path, monkeypatch):
         """The wizard's tailoring guidance (career-ops/config/tailoring.md) must
         reach the tailor the work-order actually uses — this one never read it,
         so `--handoff-tailor` built every résumé without it."""
-        from pipeline import resume_build, resume_fit
+        from pipeline import resume_build
         co, pd = self._dirs(tmp_path)
         (co / "config").mkdir()
         (co / "config" / "tailoring.md").write_text("Lead with the cost savings.", encoding="utf-8")
-        one_page = resume_fit.FitResult(ok=True, code=0, verdict="OK", fill=0.95, pages=1, notes=[])
-        monkeypatch.setattr("pipeline.resume_build.fit_to_page",
-                            lambda content, out_dir, **kw: resume_build.BuildResult(
-                                pdf=Path(out_dir) / ".fit.pdf", scale=1.0, fit=one_page))
-        (co / "output" / ".fit.pdf").write_bytes(b"%PDF")
+
+        def fit(content, out_dir, **kw):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            (Path(out_dir) / ".fit.pdf").write_bytes(b"%PDF")
+            return resume_build.BuildResult(pdf=Path(out_dir) / ".fit.pdf", scale=1.0,
+                                            fit=_one_page())
+        monkeypatch.setattr("pipeline.resume_build.fit_to_page", fit)
         prompts = []
 
         def caller(system, user):
@@ -323,19 +409,20 @@ class TestGenerateForJob:
         """Set, then cleared: both are a change. Clearing removes the file, so a
         comparison of mtimes would find nothing newer than the cache and keep
         handing out the résumé built for preferences the person deleted."""
-        from pipeline import resume_build, resume_tailor
+        from pipeline import kit_files, resume_build
         co, pd = self._dirs(tmp_path)
-        _, pdf_out = resume_tailor.resume_paths(co, "Acme")
+        pdf_out, marker = resume_content.resume_paths(co, self._job())
+        pdf_out.parent.mkdir(parents=True)
         pdf_out.write_bytes(b"%PDF cached")                   # newer than PROFILE.md,
-        Path(str(pdf_out) + ".role").write_text("Engineer", encoding="utf-8")  # built for this role
+        marker.write_text("Engineer", encoding="utf-8")       # built for this role
         winner = tmp_path / "w.pdf"
         built = []
 
         def build(*a, **k):
             built.append(k.get("guidance"))
             winner.write_bytes(b"%PDF fresh")
-            return resume_build.BuildResult(pdf=winner, scale=1.0, fit=None)
-        monkeypatch.setattr(resume_content, "build_for_job", build)
+            return resume_build.BuildResult(pdf=winner, scale=1.0, fit=None), ""
+        monkeypatch.setattr(resume_content, "_build", build)
         guidance = co / "config" / "tailoring.md"
         guidance.parent.mkdir()
         guidance.write_text("New preferences.", encoding="utf-8")
@@ -345,10 +432,10 @@ class TestGenerateForJob:
         guidance.unlink()                                     # a blank Save removes the file
         resume_content.generate_for_job(co, self._job(), profile_dir=pd, caller=lambda s, u: "")
         assert built == ["New preferences.", ""]
-        assert Path(str(pdf_out) + ".role").read_text(encoding="utf-8") == "Engineer"
+        assert kit_files.read_marker(marker) == "Engineer"
 
     def test_a_marker_reads_back_as_written_with_or_without_a_role(self):
-        """The sidecar is read back stripped, so what is written must be too —
+        """The marker is read back stripped, so what is written must be too —
         an empty role used to lead with a newline and never match again."""
         for role in ("", "Engineer"):
             for guidance in ("", "Lead with outcomes."):
@@ -356,29 +443,110 @@ class TestGenerateForJob:
                 assert built_for == built_for.strip()
 
     def test_reuses_cached_pdf_newer_than_profile_and_role(self, tmp_path, monkeypatch):
-        from pipeline import resume_tailor
         co, pd = self._dirs(tmp_path)
-        _, pdf_out = resume_tailor.resume_paths(co, "Acme")
-        pdf_out.parent.mkdir(parents=True, exist_ok=True)
+        pdf_out, marker = resume_content.resume_paths(co, self._job())
+        pdf_out.parent.mkdir(parents=True)
         pdf_out.write_bytes(b"%PDF cached")                   # cache newer than PROFILE.md…
-        Path(str(pdf_out) + ".role").write_text("Engineer", encoding="utf-8")  # …and tailored for this role
-        monkeypatch.setattr(resume_content, "build_for_job",
+        marker.write_text("Engineer", encoding="utf-8")       # …and tailored for this role
+        monkeypatch.setattr(resume_content, "_build",
                             lambda *a, **k: pytest.fail("a matching fresh cache must be reused, not rebuilt"))
         assert Path(resume_content.generate_for_job(co, self._job(), profile_dir=pd)) == pdf_out
 
     def test_rebuilds_when_cached_role_differs(self, tmp_path, monkeypatch):
-        # Company-keyed cache tailored for a DIFFERENT role must NOT be served for
-        # this role (else the agent uploads a résumé aimed at the wrong job).
-        from pipeline import resume_build, resume_tailor
+        """A job board's posting under two titles is one kit: a résumé built
+        for the other title there is not this role's, and is rebuilt."""
+        from pipeline import kit_files
         co, pd = self._dirs(tmp_path)
-        _, pdf_out = resume_tailor.resume_paths(co, "Acme")
-        pdf_out.parent.mkdir(parents=True, exist_ok=True)
+        pdf_out, marker = resume_content.resume_paths(co, self._job())
+        pdf_out.parent.mkdir(parents=True)
         pdf_out.write_bytes(b"%PDF for a different role")
-        Path(str(pdf_out) + ".role").write_text("Backend Engineer", encoding="utf-8")
-        winner = tmp_path / "new.pdf"; winner.write_bytes(b"%PDF fresh")
-        built = []
-        monkeypatch.setattr(resume_content, "build_for_job",
-                            lambda *a, **k: built.append(1) or resume_build.BuildResult(pdf=winner, scale=1.0, fit=None))
+        marker.write_text("Backend Engineer", encoding="utf-8")
+        build = self._built(tmp_path / "new.pdf")
+        monkeypatch.setattr(resume_content, "_build", build)
         resume_content.generate_for_job(co, self._job(), profile_dir=pd, caller=lambda s, u: "")
-        assert built == [1]                                   # rebuilt (role mismatch), not reused
-        assert Path(str(pdf_out) + ".role").read_text(encoding="utf-8") == "Engineer"  # marker updated
+        assert len(build.calls) == 1                          # rebuilt (role mismatch), not reused
+        assert kit_files.read_marker(marker) == "Engineer"    # marker updated
+
+
+    def test_an_interrupted_write_never_leaves_another_roles_marker(self, tmp_path,
+                                                                    monkeypatch):
+        """The PDF used to replace the cached one before its marker was
+        written, so a crash or a failed marker write left the Data Engineer's
+        résumé under the Backend Engineer's marker, offered as that role's."""
+        from pipeline import kit_files
+        co, pd = self._dirs(tmp_path)
+        monkeypatch.setattr(resume_content, "render_tools_missing", lambda: "")
+        monkeypatch.setattr(resume_content, "_build", self._built(tmp_path / "a.pdf"))
+        backend, data = self._job(role="Backend Engineer"), self._job(role="Data Engineer")
+        assert resume_content.build_resume(co, backend, profile_dir=pd, caller=lambda s, u: "",
+                                           jd_text="")[0]
+        assert resume_content.resume_status(co, backend, profile_dir=pd)[0] == "tailored"
+        monkeypatch.setattr(resume_content, "_build", self._built(tmp_path / "b.pdf"))
+
+        def full(path, text):
+            raise OSError("No space left on device")
+        monkeypatch.setattr(kit_files, "write_marker", full)
+        with pytest.raises(OSError):
+            resume_content.build_resume(co, data, profile_dir=pd, caller=lambda s, u: "",
+                                        jd_text="")
+        assert resume_content.resume_status(co, backend, profile_dir=pd) == ("", None)
+        assert resume_content.resume_status(co, data, profile_dir=pd) == ("", None)
+
+
+class TestResumeStatus:
+    """What a kit's page is told about the posting's résumé — read and nothing
+    else."""
+
+    def _setup(self, tmp_path, marker="Engineer", profile_newer=False):
+        import os
+        co = tmp_path / "career-ops"
+        pd = tmp_path / "handoff"
+        pd.mkdir(parents=True)
+        profile = pd / "PROFILE.md"
+        profile.write_text("# Jane\n", encoding="utf-8")
+        job = TestGenerateForJob._job(TestGenerateForJob())
+        pdf, mark = resume_content.resume_paths(co, job)
+        pdf.parent.mkdir(parents=True)
+        pdf.write_bytes(b"%PDF")
+        mark.write_text(marker, encoding="utf-8")
+        older, newer = (pdf, profile) if profile_newer else (profile, pdf)
+        os.utime(older, (1_000_000, 1_000_000))
+        os.utime(newer, (2_000_000, 2_000_000))
+        return co, pd, job, pdf
+
+    def test_current_is_tailored(self, tmp_path):
+        co, pd, job, pdf = self._setup(tmp_path)
+        assert resume_content.resume_status(co, job, profile_dir=pd) == ("tailored", pdf)
+        assert resume_content.cached_resume(co, job, profile_dir=pd) == pdf
+
+    def test_an_older_profile_build_is_stale_but_still_this_roles(self, tmp_path):
+        co, pd, job, pdf = self._setup(tmp_path, profile_newer=True)
+        assert resume_content.resume_status(co, job, profile_dir=pd) == ("stale", pdf)
+        assert resume_content.cached_resume(co, job, profile_dir=pd) is None
+
+    def test_other_preferences_are_stale(self, tmp_path):
+        co, pd, job, pdf = self._setup(tmp_path, marker="Engineer\nguidance 0123456789abcdef")
+        assert resume_content.resume_status(co, job, profile_dir=pd) == ("stale", pdf)
+
+    def test_another_roles_build_is_none(self, tmp_path):
+        co, pd, job, _ = self._setup(tmp_path, marker="Backend Engineer")
+        assert resume_content.resume_status(co, job, profile_dir=pd) == ("", None)
+
+    def test_a_pdf_without_its_marker_is_none(self, tmp_path):
+        """What an interrupted build leaves. With no role and no preferences
+        the marker a build writes is empty, so it is the FILE that says a
+        build finished — an absent one read as an empty one is "tailored"."""
+        import dataclasses
+        co, pd, job, _ = self._setup(tmp_path, marker="")
+        job = dataclasses.replace(job, role="")        # a LinkedIn posting: the same kit
+        pdf, mark = resume_content.resume_paths(co, job)
+        assert resume_content.resume_status(co, job, profile_dir=pd)[0] == "tailored"   # control
+        mark.unlink()
+        assert resume_content.resume_status(co, job, profile_dir=pd) == ("", None)
+
+    def test_reading_it_writes_nothing(self, tmp_path):
+        co, pd, job, _ = self._setup(tmp_path)
+        before = sorted((p, p.stat().st_mtime_ns) for p in tmp_path.rglob("*"))
+        resume_content.resume_status(co, job, profile_dir=pd)
+        resume_content.cached_resume(co, job, profile_dir=pd)
+        assert sorted((p, p.stat().st_mtime_ns) for p in tmp_path.rglob("*")) == before

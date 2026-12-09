@@ -265,7 +265,10 @@ function wireColumnDrop(col) {
   });
 }
 
+// Whether the server took the change (the apply kit's Mark Applied says so).
 async function changeStatus(job, newStatus) {
+  const before = { status: job.status, status_canonical: job.status_canonical,
+                   pending: job.pending, skip_decided: job.skip_decided };
   // Optimistic: update in-memory + re-render immediately.
   job.status = newStatus;
   job.status_canonical = newStatus;
@@ -285,13 +288,24 @@ async function changeStatus(job, newStatus) {
                              company: job.company || "", role: job.role || "",
                              url: job.posting_url || "", req: job.req_id || "" }),
     });
-    const body = await resp.json();
+    // Behind the sign-in proxy an expired session's answer is the sign-in page.
+    if (resp.redirected) throw new Error(SIGNED_OUT);
+    const body = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(body.detail || "status update failed");
-    pending = body.pending;
+    if (Number.isFinite(body.pending)) pending = body.pending;
     updatePushButton();
+    return true;
   } catch (e) {
-    showAction(String(e.message || e), "error");
-    await loadJobs(); // resync on failure
+    showAction(requestFailedText(e), "error");
+    // Put the row back as it was, then resync. A resync that cannot reach the
+    // board either leaves JOBS as it is, and the row written above would
+    // show a status nothing saved (the kit's Mark Applied among the rest).
+    Object.assign(job, before);
+    if (job === selectedJob && STATES.includes(before.status_canonical)) {
+      els.reportStatus.value = before.status_canonical;
+    }
+    await loadJobs().catch(() => render());
+    return false;
   }
 }
 
@@ -311,6 +325,10 @@ async function openReport(job) {
   selectedNum = job.report_num;
   selectedJob = job;
   resetSkillPanel();
+  resetKit();
+  // A kit the server could not build when the page loaded may be buildable
+  // now (a key saved in ⚙ Setup since), so a blocked kit asks again.
+  if (kitBlocked(kitFeature())) refreshKitFeature();
   render();
   els.reportLink.href = extractUrl(job) || "#";
   els.reportStatus.value = STATES.includes(job.status_canonical) ? job.status_canonical : STATES[0];
@@ -385,11 +403,13 @@ els.hideActionedChk.addEventListener("change", () => {
   localStorage.setItem("hideActioned", hideActioned);
   render();
 });
-els.reportClose.addEventListener("click", () => {
+function closeReportPane() {
   els.reportPane.hidden = true;
   selectedNum = null;
+  resetKit();
   render();
-});
+}
+els.reportClose.addEventListener("click", closeReportPane);
 
 els.viewTable.addEventListener("click", () => { view = "table"; render(); });
 els.viewBoard.addEventListener("click", () => { view = "board"; render(); });
@@ -432,6 +452,8 @@ function showAction(text, kind) {
 
 async function postAction(path) {
   const resp = await fetch(path, { method: "POST" });
+  // Behind the sign-in proxy an expired session's answer is the sign-in page.
+  if (resp.redirected) throw new Error(SIGNED_OUT);
   const body = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(body.detail || `${path} failed (${resp.status})`);
   return body;
@@ -468,7 +490,7 @@ refreshBtn.addEventListener("click", async () => {
     if (r.warning) msg += ` ${r.warning}`;
     showAction(msg, r.warning ? "error" : "ok");
   } catch (e) {
-    showAction(String(e.message || e), "error");
+    showAction(requestFailedText(e), "error");
   } finally {
     refreshBtn.disabled = false;
   }
@@ -993,11 +1015,13 @@ els.pushBtn.addEventListener("click", async () => {
     const said = pushDoneText(r);
     showAction(said.text, said.kind);
   } catch (e) {
-    showAction(String(e.message || e), "error");
+    showAction(requestFailedText(e), "error");
     // A failed Push may still have changed things: its pull merged the newest
     // artifact, and changes to roles the cloud lacks were saved on this board
     // before the dispatch failed — so the count and pending flags are stale.
-    await loadJobs();
+    // A Push that never reached the board changed nothing, and its resync
+    // will not reach it either.
+    await loadJobs().catch(() => {});
   } finally {
     els.pushBtn.disabled = false;
   }
@@ -1137,6 +1161,7 @@ async function loadCaps() {
     render();
   } catch { /* leave defaults; buttons explain the no-capability case */ }
   applyMode();
+  applyKitFeature();
   renderSkillActions();
 }
 
@@ -1154,8 +1179,9 @@ async function loadCaps() {
 // either way.
 const MODE_OFF = "mode-off";
 // A panel opened by a hidden toggle goes with it: the resume-polling at boot
-// opens the run-local panel by itself when a run is in flight.
-const MODE_COMPANIONS = { "run-local-btn": ["local-run-panel"], "handoff-btn": ["handoff-panel"] };
+// opens the run-local panel by itself when a run is in flight, and the kit's
+// line saying why it can't be built is shown whenever a report opens.
+const MODE_COMPANIONS = { "run-local-btn": ["local-run-panel"], "handoff-btn": ["handoff-panel"], "kit-btn": ["kit-panel", "kit-unavailable"] };
 
 function applyMode() {
   const mode = CAPS.mode || {};
@@ -1195,8 +1221,14 @@ async function handoffRolePrompt() {
   if (!selectedJob) return;
   showSkill("Building the hand-off prompt…", "");
   try {
-    const resp = await fetch(`/api/handoff/role-prompt/${encodeURIComponent(String(selectedJob.num))}`);
+    // With the row's identity, as a status write sends it: the prompt names
+    // this posting's kit files, and the number alone may be another row's now.
+    const query = new URLSearchParams(rowIdentity(selectedJob));
+    const resp = await fetch(
+      `/api/handoff/role-prompt/${encodeURIComponent(String(selectedJob.num))}?${query}`);
     const body = await resp.json().catch(() => ({}));
+    // 409: the board changed under this tab, and the sentence says it reloaded.
+    if (resp.status === 409) await loadJobs().catch(() => {});
     if (!resp.ok) throw new Error(body.detail || `hand-off failed (${resp.status})`);
     skillPanel.hidden = false;
     skillPanel.className = "skill-panel";
@@ -1360,6 +1392,677 @@ function renderPrereq(note) {
   return escapeHtml(note).replace(/`([^`]+)`/g, "<code>$1</code>");
 }
 
+// ── Apply kit ────────────────────────────────────────────────────────────────
+// One role's kit (pipeline/apply_kit.py decides what it holds): the posting, a
+// résumé — tailored to the role, or the person's own labelled as not — a cover
+// letter, the standing answers, and the out-of-area warning. The person applies
+// by hand with it and then marks the row Applied, the board's ordinary status
+// write. Built on the server (POST /api/kit/build), watched through
+// /api/tasks/{id}, and read back from /api/kit/{num}, whose `building` names a
+// build still running, so a reloaded page finds its build again. The button sits
+// outside #skill-actions, which every caller but the person at this machine
+// loses: a hosted board's owner builds kits too. The letter, the answers, the
+// role and every note come from a model, a tracker cell or the server, so all
+// of it goes in as text (kitEl, textContent) and none of it through innerHTML.
+
+const kitUi = {
+  btn: document.getElementById("kit-btn"),
+  panel: document.getElementById("kit-panel"),
+  unavailable: document.getElementById("kit-unavailable"),
+  // Kept across re-renders of the panel, so a build's progress and the last
+  // thing said survive the kit being read again.
+  progress: kitEl("div", "kit-progress"),
+  msg: kitEl("p", "kit-msg"),
+  job: null,        // the row the panel shows
+  state: null,      // the kit as the server last described it
+  view: 0,          // bumped when the panel is reset, so an older view's watch stops
+  watching: null,   // the build this view is watching
+  starting: false,  // a build request is out
+  buttons: [],      // the panel's build buttons, off while either of those is
+};
+const KIT_BTN_TITLE = kitUi.btn.title;
+const KIT_POLL_MS = 3000;
+// A build is up to three AI calls — the résumé, a second when the first comes
+// out longer than a page (resume_content's trim round), and the letter — each
+// of which the server keeps retrying for up to LLM_JOB_BUDGET (ten minutes)
+// plus the call in flight (LLM_TIMEOUT), and then the PDF renders: about forty
+// minutes at worst. The watch runs longer, so a build that will finish is not
+// abandoned (a test holds it to those numbers).
+const KIT_WATCH_MS = 45 * 60 * 1000;
+// Polls in a row that got no answer before the page stops and says why, as
+// Add-Job's watch does (a blip is not the end; a stopped server or an expired
+// sign-in is).
+const KIT_POLL_MISSES = 4;
+const KIT_TAILOR_CONFIRM = "Tailor your résumé and write a cover letter for this role anyway? This uses your AI key.";
+
+// An element with its text set as text — never as markup.
+function kitEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text) el.textContent = text;
+  return el;
+}
+
+// The row's identity as the board shows it, which a kit request sends with the
+// row's number exactly as a status write does (changeStatus): a tab left open
+// across a Refresh holds numbers the Refresh gave to other rows, and the
+// server answers 409 rather than build — and pay for — a stranger's kit.
+function rowIdentity(job) {
+  return { company: job.company || "", role: job.role || "",
+           url: job.posting_url || "", req: job.req_id || "" };
+}
+
+// The row a pane showed, found on the reloaded board by what it is rather than
+// by its number, which a Refresh may have given to another row; or null.
+function sameRowNow(job) {
+  const want = JSON.stringify(rowIdentity(job));
+  return JOBS.find((j) => JSON.stringify(rowIdentity(j)) === want) || null;
+}
+
+// The kit's readiness as the server reports it (features.kit), or null.
+function kitFeature() {
+  const f = CAPS.features && CAPS.features.kit;
+  return f && typeof f === "object" ? f : null;
+}
+
+// Whether the server says a kit that spends can't be built here (features.kit).
+// Only building is blocked: a kit already built is still opened and read, and a
+// build that calls no AI (a held-back role's own résumé and answers) still runs.
+function kitBlocked(f) {
+  return Boolean(f && f.available === false);
+}
+
+function kitBlockedSentence(f) {
+  if (f && f.message) return f.message;
+  return setupCanFix(f) ? "An apply kit can't be built yet — finish ⚙ Setup first."
+    : "An apply kit can't be built on this server yet. Ask whoever runs this server.";
+}
+
+function kitSetupLink() {
+  const link = kitEl("a", "kit-setup-link", "→ ⚙ Setup");
+  link.href = "/onboard";
+  return link;
+}
+
+// The 📋 button as the server's readiness has it. It stays enabled whenever
+// the server has kit routes: a kit already built is read through GET
+// /api/kit/{num}, which no gap stops, and only the panel's build buttons that
+// would spend are disabled (applyKitButtons). When a kit can't be built here
+// the reason is shown under the report's header, so it is seen before the
+// panel is opened. A server whose features name no kit has no kit routes (a
+// page reloaded after ⬆ Update, before the restart), so the button goes; one
+// that sent no features at all (an older server, a failed ask) keeps it, and
+// its refusal says why.
+function applyKitFeature() {
+  const f = kitFeature();
+  kitUi.btn.hidden = Boolean(CAPS.features && typeof CAPS.features === "object" && !f);
+  const blocked = kitBlocked(f);
+  kitUi.btn.disabled = false;
+  kitUi.btn.title = KIT_BTN_TITLE;
+  kitUi.unavailable.textContent = "";
+  kitUi.unavailable.hidden = !blocked || kitUi.btn.hidden;
+  if (!blocked) return;
+  kitUi.unavailable.appendChild(kitEl("span", "", `📋 Apply kit: ${kitBlockedSentence(f)}`));
+  if (setupCanFix(f)) kitUi.unavailable.appendChild(kitSetupLink());
+}
+
+async function refreshKitFeature() {
+  if (await askFeatures()) applyKitFeature();
+}
+
+class KitUnreached extends Error {}
+
+// fetch for a kit request: one that got no answer from the board throws a
+// KitUnreached carrying the sentence to show. Behind the sign-in proxy an
+// expired session is sent to sign in — a redirect fetch follows (the answer is
+// then a sign-in page, `redirected`: SIGNED_OUT) or one it cannot (it throws)
+// — and neither is an answer about the kit. A fetch that throws is said as
+// every button a hosted board shows says it (requestFailedText).
+async function kitFetch(url, options) {
+  let resp;
+  try {
+    resp = await fetch(url, options);
+  } catch (e) {
+    throw new KitUnreached(requestFailedText(e,
+      "Couldn't reach the server — check that it's still running, then reload this page."));
+  }
+  if (resp.redirected) throw new KitUnreached(SIGNED_OUT);
+  return resp;
+}
+
+// A refused kit request's sentence: the server's own, else — a proxy's page,
+// a crash — a plain one saying who can do something about it.
+function kitRefusal(resp, body) {
+  if (body && typeof body.detail === "string" && body.detail) return body.detail;
+  return hostedMode()
+    ? `The board couldn't do that just now (error ${resp.status}) — try again in a minute, `
+      + "and if it keeps happening, ask whoever runs this server."
+    : `The server couldn't do that (error ${resp.status}) — the terminal running the UI says why.`;
+}
+
+// After a refusal. A 409 is the board having changed under this tab — the
+// server's sentence says it has been reloaded, so it is — or work already
+// running, where the reload changes nothing anyone sees. Either way the pane
+// then follows its row by what it is; when the row is gone the pane closes and
+// the sentence moves to the header, where it stays readable.
+async function kitRefused(resp, body, view) {
+  const sentence = kitRefusal(resp, body);
+  if (resp.status !== 409) {
+    showKitMessage(sentence, "error");
+    return;
+  }
+  await loadJobs().catch(() => {});
+  if (view !== kitUi.view) return;
+  const row = selectedJob ? sameRowNow(selectedJob) : null;
+  if (!row) {
+    closeReportPane();
+    showAction(sentence, "error");
+    return;
+  }
+  selectedJob = row;
+  kitUi.job = row;
+  showKitMessage(sentence, "error");
+}
+
+function showKitMessage(text, kind) {
+  kitUi.msg.textContent = text || "";
+  kitUi.msg.className = "kit-msg" + (kind ? " " + kind : "");
+  kitUi.msg.hidden = !text;
+}
+
+// "45 s", "2 min 05 s".
+function kitElapsed(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+}
+
+// A running build's steps (the server's names for them, in order: each one
+// reached is done but the last) and how long it has run; null puts it away.
+function showKitProgress(task) {
+  const box = kitUi.progress;
+  box.textContent = "";
+  box.hidden = !task;
+  if (!task) return;
+  const steps = Array.isArray(task.steps) ? task.steps : [];
+  steps.forEach((label, i) => {
+    const current = i === steps.length - 1;
+    box.appendChild(kitEl("div", current ? "kit-step current" : "kit-step done",
+                          current ? `⏳ ${label}…` : `✓ ${label}`));
+  });
+  if (!steps.length) box.appendChild(kitEl("div", "kit-step current", "⏳ Starting…"));
+  box.appendChild(kitEl("div", "hint",
+    `Building for ${kitElapsed(task.elapsed)} — a kit usually takes a minute or two.`));
+}
+
+// The build buttons are off while a build request is out or a build runs; and
+// one that would spend (kitSpends, set by kitActions) is off whenever the
+// server says a kit can't be built — the server refuses exactly those.
+function applyKitButtons() {
+  const f = (kitUi.state && kitUi.state.feature) || kitFeature();
+  const busy = Boolean(kitUi.starting || kitUi.watching);
+  for (const b of kitUi.buttons) b.disabled = busy || (kitBlocked(f) && b.kitSpends !== false);
+}
+
+// Put the panel away and forget its view: a watch still running for it stops
+// at its next tick, while the build itself goes on, and is found again through
+// the kit's `building` the next time the kit is opened.
+function resetKit() {
+  kitUi.view += 1;
+  kitUi.job = null;
+  kitUi.state = null;
+  kitUi.watching = null;
+  kitUi.starting = false;
+  kitUi.buttons = [];
+  kitUi.panel.hidden = true;
+  kitUi.panel.textContent = "";
+  showKitProgress(null);
+  showKitMessage("", "");
+}
+
+async function openKit(job) {
+  resetKit();
+  const view = kitUi.view;
+  kitUi.job = job;
+  kitUi.panel.hidden = false;
+  kitUi.panel.appendChild(kitUi.msg);
+  showKitMessage("Opening the kit…", "");
+  if (await loadKit(job, view)) showKitMessage("", "");
+}
+
+// Read the kit (GET /api/kit/{num}) and show it: the kit, or null when it
+// could not be read, which is said in the panel. A build the server says is
+// still running for it is watched — how a reloaded page finds its build.
+async function loadKit(job, view) {
+  let resp;
+  let body;
+  try {
+    const query = new URLSearchParams(rowIdentity(job));
+    resp = await kitFetch(`/api/kit/${encodeURIComponent(String(job.num))}?${query}`);
+    body = (await resp.json().catch(() => null)) || {};
+  } catch (e) {
+    if (view === kitUi.view) showKitMessage(String(e.message || e), "error");
+    return null;
+  }
+  if (view !== kitUi.view) return null;
+  if (!resp.ok) {
+    await kitRefused(resp, body, view);
+    return null;
+  }
+  renderKit(body);
+  if (body.building && body.building !== kitUi.watching) watchKitBuild(job, body.building, view);
+  return body;
+}
+
+// Ask the server to build this view's kit, then watch the build. A request for
+// a kit already building (a second tab) is answered with that build's id, so it
+// is watched rather than started twice.
+async function startKitBuild(opts) {
+  const job = kitUi.job;
+  const view = kitUi.view;
+  if (!job || kitUi.starting || kitUi.watching) return;
+  kitUi.starting = true;
+  applyKitButtons();
+  showKitMessage("Starting the build…", "");
+  let resp;
+  let body;
+  try {
+    resp = await kitFetch("/api/kit/build", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ num: String(job.num), ...rowIdentity(job),
+                             force_resume: Boolean(opts.force), force_cover: Boolean(opts.force),
+                             tailor_below_line: Boolean(opts.tailorBelowLine) }),
+    });
+    body = (await resp.json().catch(() => null)) || {};
+  } catch (e) {
+    if (view !== kitUi.view) return;
+    kitUi.starting = false;
+    applyKitButtons();
+    showKitMessage(String(e.message || e), "error");
+    return;
+  }
+  if (view !== kitUi.view) return;
+  kitUi.starting = false;
+  if (!resp.ok || !body.task_id) {
+    applyKitButtons();
+    await kitRefused(resp, body, view);
+    return;
+  }
+  showKitMessage("", "");
+  watchKitBuild(job, body.task_id, view);
+}
+
+// Watch one build every few seconds — its steps and how long it has run —
+// until it is done (the kit is read again and shown), fails (its sentence, and
+// what it did make), or can't be followed. A chain of timeouts rather than an
+// interval, so a slow answer cannot overlap the next request.
+function watchKitBuild(job, taskId, view) {
+  const deadline = Date.now() + KIT_WATCH_MS;
+  let misses = 0;
+  kitUi.watching = taskId;
+  applyKitButtons();
+  showKitProgress({ steps: [], elapsed: 0 });
+  const stop = (text, kind) => {
+    kitUi.watching = null;
+    showKitProgress(null);
+    applyKitButtons();
+    showKitMessage(text, kind);
+  };
+  const tick = async () => {
+    if (view !== kitUi.view) return;   // the panel moved on; the build goes on without it
+    let resp = null;
+    let body = {};
+    try {
+      resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      body = (await resp.json().catch(() => null)) || {};
+    } catch (_) { /* no answer — counted below */ }
+    if (view !== kitUi.view) return;
+    // A redirect is the sign-in proxy's, whose page is no answer about the build.
+    if (resp && resp.redirected) {
+      stop(`${SIGNED_OUT} Your kit keeps building, and will be here when you open it again.`, "warn");
+      return;
+    }
+    misses = resp ? 0 : misses + 1;
+    if (misses >= KIT_POLL_MISSES) {
+      stop(hostedMode()
+        ? `${SIGNED_OUT} Your kit keeps building, and will be here when you open it again.`
+        : "Lost contact with the server — check that it's still running, then reload the page "
+          + "to see the kit.", "warn");
+      return;
+    }
+    // An unknown id stays unknown (the server restarted, or forgot the build).
+    if (resp && resp.status === 404) {
+      stop("Lost track of this build — the server may have restarted. Reload the page to see "
+        + "what the kit holds.", "warn");
+      return;
+    }
+    if (resp && resp.ok && body.status === "done") {
+      await finishKitBuild(job, view, body.result || {});
+      return;
+    }
+    if (resp && resp.ok && body.status === "error") {
+      stop(body.error || "The kit couldn't be built.", "error");
+      await loadKit(job, view);
+      return;
+    }
+    // A refusal (403) will not change by asking again; a gateway's 5xx while
+    // the board restarts is an answer, and keeps the watch going.
+    if (resp && !resp.ok && resp.status < 500) {
+      stop(kitRefusal(resp, body), "error");
+      return;
+    }
+    if (resp && resp.ok) showKitProgress(body);
+    if (Date.now() >= deadline) {
+      stop("This build is taking far longer than it should, so the page stopped watching it. "
+        + "Open the kit again in a few minutes to see what it holds.", "warn");
+      return;
+    }
+    setTimeout(tick, KIT_POLL_MS);
+  };
+  tick();
+}
+
+// A finished build: read the kit again and say how it went. What a step could
+// not do is mostly said beside the part it is about already (the résumé, the
+// letter), so only the rest is said here. Two notes are no shortfall: the
+// line's own (a held-back role's kit without tailoring is the kit asked for)
+// and the description's (a part written from the evaluation alone is still
+// made; the note is shown below the letter). A build that stopped before it
+// saved anything (no profile) says why, and nothing about a kit.
+async function finishKitBuild(job, view, result) {
+  kitUi.watching = null;
+  showKitProgress(null);
+  applyKitButtons();
+  const state = await loadKit(job, view);
+  if (!state || view !== kitUi.view) return;
+  const all = (Array.isArray(result.notes) ? result.notes : []).filter((n) => n);
+  if (result.built === false) {
+    showKitMessage(all.join(" ") || "The kit couldn't be built.", "warn");
+    return;
+  }
+  const notes = all.filter((n) => n !== state.line_note && n !== state.jd_note);
+  if (!notes.length) {
+    showKitMessage("The kit is ready.", "ok");
+    return;
+  }
+  const shown = new Set([(state.resume || {}).note, (state.cover || {}).note,
+                         state.jd_note, state.answers_note]);
+  const unsaid = notes.filter((n) => !shown.has(n));
+  showKitMessage(unsaid.length ? `The kit is built, but: ${unsaid.join(" ")}`
+    : "The kit is built — the notes below say what it couldn't include.", "warn");
+}
+
+function renderKit(state) {
+  const panel = kitUi.panel;
+  kitUi.state = state;
+  panel.textContent = "";
+  kitUi.buttons = [];
+  panel.appendChild(kitHead(state));
+  panel.appendChild(kitActions(state));
+  panel.appendChild(kitUi.progress);
+  panel.appendChild(kitUi.msg);
+  for (const part of kitSections(state)) panel.appendChild(part);
+  applyKitButtons();
+}
+
+function kitHead(state) {
+  const head = kitEl("div", "kit-head");
+  head.appendChild(kitEl("strong", "", "📋 Apply kit"));
+  const when = String(state.built_at || "").replace("T", " ").slice(0, 16);
+  head.appendChild(kitEl("span", "hint",
+    state.built ? (when ? `Built ${when}` : "Built") : "Not built yet"));
+  return head;
+}
+
+// What can be built from here, and what it costs. The tailoring line holds back
+// a role scored below it, or one the evaluation decided to Skip: its kit holds
+// the person's own résumé and no letter until they ask for both anyway
+// (tailor_below_line). Once built, a kit missing a part it should hold (one the
+// AI could not make, a résumé the server had no LibreOffice for) or holding one
+// out of date gets ONE build button, which makes only those parts — what the
+// kit's own notes mean by "build the kit again", so following them never pays
+// again for the part that worked or replaces a letter already copied. Only a
+// kit whose parts are all current gets Build again, which makes both afresh
+// (force) after a confirm — on a held-back role only once the person has asked
+// anyway, since otherwise it would make nothing new. When the server says a kit
+// can't be built here, the buttons that would spend are off and the reason is
+// said; a held-back role's first build spends nothing and stays on.
+function kitActions(state) {
+  const box = kitEl("div", "kit-actions");
+  const f = state.feature && typeof state.feature === "object" ? state.feature : kitFeature();
+  const blocked = kitBlocked(f);
+  const tailors = !f || f.tailors !== false;
+  const heldBack = Boolean(state.below_line || state.skip_decided);
+  const resume = (state.resume || {}).state;
+  const cover = (state.cover || {}).state;
+  const askedAnyway = heldBack && (["tailored", "stale"].includes(resume)
+                                   || ["ready", "stale"].includes(cover));
+  // What a build without force would make (apply_kit.build): every part not
+  // current. A résumé the server can't make is no shortfall a build could fix.
+  const missing = (tailors && !["tailored", "stale"].includes(resume))
+    || !["ready", "stale"].includes(cover);
+  const stale = (tailors && resume === "stale") || cover === "stale";
+  const row = kitEl("div", "kit-row");
+  // `spends`: whether the build it asks for calls the AI (apply_kit.would_spend),
+  // which is what a blocked server refuses.
+  const button = (label, primary, onClick, spends = true) => {
+    const b = kitEl("button", primary ? "primary" : "", label);
+    b.type = "button";
+    b.kitSpends = spends;
+    b.addEventListener("click", onClick);
+    kitUi.buttons.push(b);
+    row.appendChild(b);
+  };
+  // A held-back role's Tailor anyway (below) already builds what is missing.
+  const finishing = state.built && (!heldBack || askedAnyway) && (missing || stale)
+    && !state.tailor_anyway;
+  if (!state.built) {
+    button("Build kit", true, () => startKitBuild({}), !heldBack);
+  } else if (finishing) {
+    button(missing ? "↻ Build what's missing" : "↻ Bring it up to date", true,
+           () => startKitBuild({ tailorBelowLine: askedAnyway }));
+  } else if (!heldBack || askedAnyway) {
+    button("↻ Build again", false, () => {
+      if (!confirm(tailors
+        ? "Build this kit again? Your résumé is tailored and the cover letter written afresh, which uses your AI key."
+        : "Build this kit again? The cover letter is written afresh, which uses your AI key.")) return;
+      startKitBuild({ force: true, tailorBelowLine: askedAnyway });
+    });
+  }
+  if (state.tailor_anyway) {
+    button("Tailor anyway", false, () => {
+      if (confirm(KIT_TAILOR_CONFIRM)) startKitBuild({ tailorBelowLine: true });
+    });
+  }
+  if (kitUi.buttons.length) box.appendChild(row);
+  if (state.line_note) box.appendChild(kitEl("p", "hint", state.line_note));
+  if (blocked) {
+    const why = kitEl("p", "kit-blocked", kitBlockedSentence(f));
+    if (setupCanFix(f)) why.appendChild(kitSetupLink());
+    box.appendChild(why);
+  }
+  // What a build here does and costs; one that would spend, on a server that
+  // can't, is said by the sentence above instead.
+  if (!state.built && heldBack) {
+    box.appendChild(kitEl("p", "hint",
+      "Building gathers the posting, your own résumé and your answers for this role. It doesn't use your AI key."));
+  } else if (finishing && !blocked) {
+    box.appendChild(kitEl("p", "hint",
+      "This builds only the parts the kit is missing or has out of date, and keeps the rest. It uses your AI key."));
+  } else if (!state.built && !blocked) {
+    box.appendChild(kitEl("p", "hint", tailors
+      ? "Building tailors your résumé to this role and writes a cover letter. It uses your AI key and takes a minute or two."
+      : "Building writes a cover letter for this role. It uses your AI key and takes a minute or so."));
+    // What this server can't make, said before anything is built: without it,
+    // "Build the kit to tailor a résumé" would promise a résumé it won't get.
+    for (const gap of Array.isArray(f && f.missing) ? f.missing : []) {
+      if (gap && typeof gap === "object" && gap.blocks === false && gap.message) {
+        box.appendChild(kitEl("p", "hint", gap.message));
+      }
+    }
+  }
+  return box;
+}
+
+// A link the kit offers to open: http(s) only, since a posting's link is read
+// out of a tracker cell a model wrote.
+function httpUrl(text) {
+  try {
+    const u = new URL(String(text || ""));
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+  } catch { return null; }
+}
+
+// A download the server offers (/api/kit/file/<key>/<kind>, an attachment it
+// names itself), or null when it offers none.
+function kitDownload(url, label) {
+  if (typeof url !== "string" || !url.startsWith("/api/kit/file/")) return null;
+  const a = kitEl("a", "kit-download", label);
+  a.href = url;
+  a.setAttribute("download", "");
+  return a;
+}
+
+function kitCopyButton(label, text) {
+  const b = kitEl("button", "", label);
+  b.type = "button";
+  b.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      b.textContent = "Copied ✓";
+    } catch {
+      b.textContent = "Couldn't copy — select it and copy it by hand";
+    }
+  });
+  return b;
+}
+
+function kitSection(title) {
+  const section = kitEl("section", "kit-section");
+  section.appendChild(kitEl("h4", "", title));
+  return section;
+}
+
+function kitSections(state) {
+  const parts = [];
+  if (state.area) {
+    parts.push(kitEl("p", "kit-warn",
+      `⚠ Out of your search area: ${state.area}. Check you can work there before you apply.`));
+  }
+
+  const posting = kitSection("The posting");
+  const href = httpUrl(state.posting_url);
+  if (href) {
+    const a = kitEl("a", "", "Open the posting ↗");
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    posting.appendChild(a);
+  } else {
+    posting.appendChild(kitEl("span", "hint",
+      "This role's posting link isn't a web address, so it can't be opened from here."));
+  }
+  if (state.easy_apply) posting.appendChild(kitEl("span", "kit-tag", "Easy Apply"));
+  parts.push(posting);
+
+  const r = state.resume || {};
+  const resume = kitSection("Résumé");
+  const resumeRow = kitEl("div", "kit-row");
+  resumeRow.appendChild(kitEl("span", r.state === "tailored" ? "kit-good" : "", r.label || "Résumé"));
+  const resumeLink = kitDownload(r.url, "⬇ Download");
+  if (resumeLink) resumeRow.appendChild(resumeLink);
+  resume.appendChild(resumeRow);
+  if (r.note) resume.appendChild(kitEl("p", "hint", r.note));
+  parts.push(resume);
+
+  const c = state.cover || {};
+  const cover = kitSection("Cover letter");
+  if (c.text) {
+    const coverRow = kitEl("div", "kit-row");
+    coverRow.appendChild(kitCopyButton("Copy letter", c.text));
+    const coverLink = kitDownload(c.url, "⬇ Download (.txt)");
+    if (coverLink) coverRow.appendChild(coverLink);
+    cover.appendChild(coverRow);
+    if (c.note) cover.appendChild(kitEl("p", "hint", c.note));
+    cover.appendChild(kitEl("div", "kit-letter", c.text));
+  } else {
+    cover.appendChild(kitEl("p", "hint", c.note || "There's no cover letter in this kit."));
+  }
+  parts.push(cover);
+  if (state.jd_note) parts.push(kitEl("p", "hint", state.jd_note));
+
+  // Each answer as the profile records it, to copy into a form; then the line
+  // that self-identification is the person's own to answer, with nothing to
+  // copy, since nothing is stored for it.
+  const answers = kitSection("Your standing answers");
+  const list = Array.isArray(state.answers) ? state.answers : [];
+  for (const answer of list) {
+    if (!answer || !answer.value) continue;
+    const line = kitEl("div", "kit-answer");
+    const text = kitEl("div", "kit-answer-text");
+    if (answer.label) text.appendChild(kitEl("strong", "", `${answer.label}: `));
+    text.appendChild(kitEl("span", "", answer.value));
+    line.appendChild(text);
+    line.appendChild(kitCopyButton("Copy", answer.value));
+    answers.appendChild(line);
+  }
+  if (!list.length && state.answers_note) answers.appendChild(kitEl("p", "hint", state.answers_note));
+  if (state.self_id_note) answers.appendChild(kitEl("p", "kit-self-id", state.self_id_note));
+  parts.push(answers);
+
+  parts.push(kitMarkApplied());
+  return parts;
+}
+
+// Applying is the person's, by hand; marking the row Applied afterwards is the
+// board's ordinary status write (changeStatus), pending until Push like a drag.
+function kitMarkApplied() {
+  const section = kitSection("Once you've applied");
+  const job = kitUi.job;
+  if (!job || !STATES.includes("Applied")) return section;
+  const applied = job.status_canonical === "Applied";
+  const b = kitEl("button", "", applied ? "Marked Applied ✓" : "✓ Mark Applied");
+  b.type = "button";
+  b.disabled = applied;
+  b.addEventListener("click", () => markApplied(job));
+  section.appendChild(b);
+  return section;
+}
+
+async function markApplied(job) {
+  if (!(await changeStatus(job, "Applied"))) {
+    // changeStatus said why at the top of the page; the kit, where this was
+    // pressed and where its success is said, says that nothing happened.
+    if (kitUi.job === job) {
+      showKitMessage("Not marked Applied — nothing was saved. The message at the top of "
+                     + "the page says why.", "error");
+    }
+    return;
+  }
+  if (job === selectedJob) els.reportStatus.value = "Applied";
+  if (kitUi.job !== job || !kitUi.state) return;
+  renderKit(kitUi.state);
+  showKitMessage(pending > 0
+    ? "Marked Applied. Press ⇧ Push at the top of the page to send it to your cloud tracker."
+    : "Marked Applied.", "ok");
+}
+
+// The button opens the kit, and closes it again — but a panel showing no kit
+// (a refusal's sentence, "…open the kit again") is opened afresh, so the click
+// that sentence asks for does what it says.
+function toggleKit() {
+  if (!selectedJob) return;
+  if (!kitUi.panel.hidden && kitUi.state) {
+    resetKit();
+    return;
+  }
+  openKit(selectedJob);
+}
+
+kitUi.progress.hidden = true;
+kitUi.msg.hidden = true;
+kitUi.btn.addEventListener("click", toggleKit);
+
 // Boot: populate capabilities + the board, check for a template update and
 // read the local search config. Those two wait for capabilities: a hosted
 // board hides ⬆ Update and the run-local panel by design, and answered first,
@@ -1396,10 +2099,15 @@ const SIGNED_OUT = "You may have been signed out — reload this page.";
 const UNREACHABLE = "Couldn't reach the board — check your connection, or reload the page to sign in again, then try again.";
 
 // What a button's failed request is said as: UNREACHABLE on a hosted board
-// when it never got there, else the error's own text — the board's sentence
-// for an answer it gave, which the page threw on.
-function requestFailedText(e) {
-  return hostedMode() && e instanceof TypeError ? UNREACHABLE : String((e && e.message) || e);
+// when it never got there (fetch threw a TypeError), and on this machine
+// `unreached` when the caller has words for that; else the error's own text —
+// the board's sentence for an answer it gave, which the page threw on.
+function requestFailedText(e, unreached) {
+  if (e instanceof TypeError) {
+    if (hostedMode()) return UNREACHABLE;
+    if (unreached) return unreached;
+  }
+  return String((e && e.message) || e);
 }
 
 // Add-Job's readiness as the server reports it (features.add_job), or null from
@@ -1478,17 +2186,22 @@ function applyAddJobFeature() {
 // Readiness is the server's answer now, not at page load: a key saved through
 // ⚙ Setup in this tab (then Back, which restores this page from the cache) or
 // added by whoever runs a hosted board while the page sat open must not leave
-// Evaluate disabled until a reload nobody is told to do. Only `features` is
-// taken — the rest of CAPS drives controls this modal does not own — and a
-// failed ask keeps the answer already shown.
-async function refreshAddJobFeature() {
+// Evaluate — or the apply kit — disabled until a reload nobody is told to do.
+// Only `features` is taken — the rest of CAPS drives controls these do not own
+// — and a failed ask (false) keeps the answer already shown.
+async function askFeatures() {
   try {
     const resp = await fetch("/api/capabilities");
-    if (!resp.ok) return;
+    if (!resp.ok) return false;
     const fresh = await resp.json();
-    if (!fresh || !fresh.features || typeof fresh.features !== "object") return;
+    if (!fresh || !fresh.features || typeof fresh.features !== "object") return false;
     CAPS.features = fresh.features;
-  } catch { return; }
+    return true;
+  } catch { return false; }
+}
+
+async function refreshAddJobFeature() {
+  if (!(await askFeatures())) return;
   if (!addJobModal.hidden) applyAddJobFeature();
 }
 
@@ -1506,6 +2219,7 @@ function openAddJobModal() {
 
 window.addEventListener("pageshow", (e) => {
   if (e.persisted && !addJobModal.hidden) refreshAddJobFeature();
+  if (e.persisted && kitBlocked(kitFeature())) refreshKitFeature();
 });
 
 function closeAddJobModal() {
@@ -1692,9 +2406,8 @@ addJobForm.addEventListener("submit", async (e) => {
       : "Evaluating job — fetching description and running LLM… (20–60 s)", "pending");
     pollAddJobStatus(body.job_id);
   } catch (err) {
-    // fetch itself failed. Behind the sign-in proxy that is most often an
-    // expired session, whose redirect to GitHub a fetch cannot follow.
-    setAddJobStatus(hostedMode() ? UNREACHABLE : String(err.message || err), "error");
+    // fetch itself failed, said as every other button says it.
+    setAddJobStatus(requestFailedText(err), "error");
     addJobSubmit.disabled = false;
   }
 });
