@@ -5261,7 +5261,8 @@ class TestRolePromptFromTheKit:
         kitting.run()
         key = kit_files.kit_key(KIT_URL, "Eng")
         mine = kitting.client.get("/api/handoff/role-prompt/1").json()["prompt"]
-        assert f"{key}/resume.pdf" in mine and f"{key}/cover.md" in mine
+        # The prompt names real paths on this machine, so in its separator.
+        assert str(Path(key, "resume.pdf")) in mine and str(Path(key, "cover.md")) in mine
         sibling = kitting.client.get("/api/handoff/role-prompt/2").json()["prompt"]
         assert key not in sibling and "no tailored copy cached" in sibling
 
