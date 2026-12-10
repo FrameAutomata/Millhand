@@ -2048,6 +2048,44 @@ class TestLostAdditionGuard:
         out, unapplied = self._run(career_ops, tracker_dir, capsys)
         assert unapplied == 1 and "WARNING: 1 evaluation(s)" in out
 
+    def test_roles_with_no_ascii_key_are_not_one_role(self, tmp_path, capsys):
+        """The role half too: `normalize_company` keyed every fully non-Latin
+        title at one employer as "", so an addition that never landed read as
+        landed whenever that employer had any other such row, and a fold onto
+        another title was never named. `identity_key` keeps each title in its
+        own script."""
+        career_ops, tracker_dir = self._setup(
+            tmp_path, self._row("アクメ株式会社", "データアナリスト", report="200"))
+        self._addition(tracker_dir, "7.tsv", "アクメ株式会社", "プロダクトマネージャー")
+        out, unapplied = self._run(career_ops, tracker_dir, capsys)
+        assert unapplied == 1 and "WARNING: 1 evaluation(s)" in out
+
+        career_ops, tracker_dir = self._setup(
+            tmp_path / "retitled", self._row("アクメ株式会社", "データアナリスト"))
+        self._addition(tracker_dir, "8.tsv", "アクメ株式会社", "データ分析者")
+        out, unapplied = self._run(career_ops, tracker_dir, capsys)
+        assert unapplied == 0 and "WARNING" not in out
+        assert '8.tsv: アクメ株式会社 — "データ分析者" merged into "データアナリスト"' in out
+
+    def test_a_non_latin_title_that_landed_is_not_reported_lost(self, tmp_path, capsys):
+        """The landed set and the lookup key the role the same way: a title
+        that reached its own row under company::role, with another report
+        number, landed."""
+        career_ops, tracker_dir = self._setup(
+            tmp_path, self._row("アクメ株式会社", "データアナリスト", report="200"))
+        self._addition(tracker_dir, "7.tsv", "アクメ株式会社", "データアナリスト", report="201")
+        out, unapplied = self._run(career_ops, tracker_dir, capsys)
+        assert unapplied == 0 and "WARNING" not in out
+
+    def test_mixed_script_titles_are_not_one_role(self, tmp_path, capsys):
+        """A title with an English word and Chinese ones was its English word
+        alone, so "Python 工程师" read as landed on a "Python 架构师" row."""
+        career_ops, tracker_dir = self._setup(
+            tmp_path, self._row("Google", "Python 架构师", report="200"))
+        self._addition(tracker_dir, "9.tsv", "Google", "Python 工程师")
+        out, unapplied = self._run(career_ops, tracker_dir, capsys)
+        assert unapplied == 1 and "WARNING: 1 evaluation(s)" in out
+
     def test_genuinely_lost_addition_still_warns(self, tmp_path, capsys):
         """Neither identity in the tracker, and the TSV is gone from the queue —
         merge-tracker refused it (a `failed` report number, an unreadable score)

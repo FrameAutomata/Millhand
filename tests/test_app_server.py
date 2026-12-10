@@ -5541,25 +5541,38 @@ class TestInterviewPrep:
         assert view["exists"] and view["stale"] is True and view["from_report"] == "006"
         assert view["current_report"] == "007"
 
-    def test_a_fully_non_latin_row_opens_but_its_prep_is_refused(self, prepping):
-        """A row whose company and role both have no Latin letter or digit
-        reads as the empty identity, which row_locator places nowhere, so its
-        prep's read and start answer 409 while its report opens. The page
-        tells that refusal apart from a board that changed (loadPrep's
-        `unplaced`). Pinned, so the change that gives such names an identity
-        of their own flips it on purpose."""
+    def test_a_fully_non_latin_row_is_marked_kitted_and_prepared(self, prepping):
+        """A row whose company and role have no Latin letter or digit keyed as
+        the empty identity, which row_locator refused, so the board answered
+        "the board changed" to its status write, its kit and its prep."""
         apps = prepping.co / "data" / "applications.md"
         url = "https://www.linkedin.com/jobs/view/105"
         apps.write_text(KIT_TRACKER + (
             "| 5 | 2026-12-02 | 株式会社テスト | データアナリスト | 4.1/5 | Evaluated | ❌ | "
-            f"[005](reports/005-test.md) | {url} — ok |\n"), encoding="utf-8")
+            f"[005](reports/005-test.md) | {url} — ok |\n"
+            "| 6 | 2026-12-02 | Яндекс | Аналитик | 4.0/5 | Evaluated | ❌ | "
+            "[006](reports/006-ya.md) | https://www.linkedin.com/jobs/view/106 — ok |\n"),
+            encoding="utf-8")
         (prepping.co / "reports" / "005-test.md").write_text(PREP_REPORT_TEXT, encoding="utf-8")
         target = {"num": "5", "company": "株式会社テスト", "role": "データアナリスト", "url": url}
-        assert prepping.client.get("/api/reports/005").status_code == 200
-        r = prepping.client.get(_prep_query(target))
-        assert r.status_code == 409 and r.json()["detail"].startswith("The board changed")
-        assert prepping.start(**target).status_code == 409
-        assert prepping.sent == [] and not (prepping.co / "interview-prep").exists()
+        r = prepping.client.post("/api/status", json={**target, "status": "Applied"})
+        assert r.status_code == 200, r.text
+        shown = {row["num"]: row["status"] for row in prepping.client.get("/api/jobs").json()["rows"]}
+        assert shown["5"] == "Applied" and shown["6"] == "Evaluated"
+        assert prepping.run(**target)["status"] == "done"
+        view = prepping.client.get(_prep_query(target)).json()
+        assert view["exists"] and view["ours"] and view["from_report"] == "005"
+        r = prepping.kitting.start(**target)
+        assert r.status_code == 200 and r.json()["task_id"], r.text
+        prepping.kitting.wait(None, r.json()["task_id"])
+        # Another fully non-Latin row is another identity, not the same empty
+        # one: a write naming it lands on it (row_locator places by identity),
+        # never on row 5.
+        r = prepping.client.post("/api/status", json={**target, "company": "Яндекс",
+                                                      "role": "Аналитик", "status": "SKIP"})
+        assert r.status_code == 200, r.text
+        shown = {row["num"]: row["status"] for row in prepping.client.get("/api/jobs").json()["rows"]}
+        assert shown["5"] == "Applied" and shown["6"] == "SKIP"
 
     def test_answers_nested_two_or_three_spaces_render_under_their_question(self, prepping):
         """Models nest the CommonMark way; Python-Markdown nests only at four

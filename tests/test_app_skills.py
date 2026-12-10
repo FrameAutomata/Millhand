@@ -749,6 +749,19 @@ class TestPrepPath:
         # A Latin name keeps career-ops' own name whatever the posting.
         assert skills.prep_path(tmp_path, "Acme", "Eng", "1", url).name == "acme-eng.md"
 
+    def test_a_name_with_non_latin_letters_is_named_by_the_opening(self, tmp_path):
+        """Its slug is only its ASCII residue, which unrelated roles share:
+        "SK하이닉스" and "SK텔레콤" were both "sk", so their preps were one file."""
+        from pipeline.app import skills
+        a = skills.prep_path(tmp_path, "SK하이닉스", "Data Analyst", "1",
+                             "https://www.linkedin.com/jobs/view/401")
+        b = skills.prep_path(tmp_path, "SK텔레콤", "Data Analyst", "2",
+                             "https://www.linkedin.com/jobs/view/402")
+        assert a != b and a.name.startswith("posting-") and b.name.startswith("posting-")
+        assert skills.prep_path(tmp_path, "Google", "Python 工程师", "3").name == "report-3.md"
+        # An accented Latin name keeps career-ops' own name.
+        assert skills.prep_path(tmp_path, "Nestlé", "Engineer", "4").name == "nestl-engineer.md"
+
     def test_a_long_title_still_makes_a_name_the_disk_takes(self, tmp_path):
         from pipeline.app import skills
         name = skills.prep_path(tmp_path, "A" * 300, "B " * 300, "1").name

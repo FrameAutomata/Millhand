@@ -3103,14 +3103,14 @@ class TestThePrepOnThePage:
     def test_a_row_the_server_cant_place_is_not_a_board_that_changed(self):
         """A 409 for a row the reload shows at its number, as it was (today a
         company and title that both read as empty to the board's identity key,
-        such as one with no Latin letter or digit): read again, every open
+        such as "—" / "—", with no letter or digit in any script): read again, every open
         reloaded the board and every click on the button did again and said
         "the board changed … reloaded". One reload as the role opens; the form
         says what is, Prepare is off, and a click reads nothing. The next role
         opened starts afresh."""
         unplaced = json.loads(_js_const("PREP_UNPLACED").split("=", 1)[1].strip().rstrip(";"))
         opened, clicked, other = _prep(f"""
-          const row = {{company: "株式会社テスト", role: "データアナリスト"}};
+          const row = {{company: "—", role: "—"}};
           selectedJob = __job(row);
           __nextJobs = [__job(row)];
           __answer = () => __json(409, {{detail: "The board changed since this page loaded (a Refresh brought new roles) — it has been reloaded; open the interview prep again."}});

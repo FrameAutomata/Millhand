@@ -214,10 +214,9 @@ def has_pending_tracker_additions(tracker_dir: Path) -> bool:
 
 
 def normalize_company(s: str) -> str:
-    """Lowercase + strip everything but ASCII letters and digits — the
-    canonical company key used for identity matching here. One definition so
-    filename lookup, cover-letter caching, and tracker re-anchoring can't drift
-    apart. Not merge-tracker's own key, which the loss guard reads through
+    """Lowercase + strip everything but ASCII letters and digits: the key
+    `identity_key` gives a name written in the Latin alphabet. Not
+    merge-tracker's own key, which the loss guard reads through
     `_company_identity`."""
     return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
 
@@ -281,6 +280,81 @@ def _company_identity(name: str, tokens: list[str] | None = None) -> tuple[str, 
     `_company_tokens(name)` when the caller already has them."""
     key = "".join(_company_tokens(name) if tokens is None else tokens)
     return key, "" if key else (name or "").strip()
+
+
+# Letters whose Unicode name does not say LATIN but which are written in
+# Latin-script names: the micro sign (NFKC makes it the Greek mu), and the
+# Claudian letters and reversed C, which name themselves otherwise.
+_LATIN_UNNAMED = str.maketrans("", "", "\u00b5\u2132\u214e\u2183")
+_LATIN_WORD = re.compile(r"\bLATIN\b")
+# What the full key leaves out because it is no part of a name: variation
+# selectors (an emoji's U+FE0F, a Japanese ideographic variant), which are marks
+# to _company_tokens, and ™/℠, which NFKC makes the letters "tm"/"sm" where the
+# ASCII key drops them.
+_NOT_OF_THE_NAME = str.maketrans("", "", "\u2122\u2120" + "".join(
+    map(chr, [*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)])))
+
+
+def has_non_latin_letter(name: str | None) -> bool:
+    """Whether a name holds a letter from outside the Latin alphabet — CJK,
+    kana, Hangul, Cyrillic, Greek, Arabic, Hebrew, Thai, Devanagari… — read
+    after NFKC, so a fullwidth "ＮＴＴ" is the Latin "NTT" it displays and "ª"
+    the "a" it abbreviates. Letters proper only (Lu, Ll, Lt, Lo): a modifier
+    letter such as the ʻokina in "Hawaiʻi" is part of a Latin-script name, and
+    a mark or a digit is no letter at all. `unicodedata` has no script
+    property, so "outside Latin" is a letter whose name lacks the word LATIN,
+    less the few Latin-script letters named otherwise (_LATIN_UNNAMED)."""
+    name = name or ""
+    if name.isascii():
+        return False
+    return any(unicodedata.category(ch) in ("Lu", "Ll", "Lt", "Lo")
+               and not _LATIN_WORD.search(unicodedata.name(ch, ""))
+               for ch in unicodedata.normalize("NFKC", name.translate(_LATIN_UNNAMED)))
+
+
+def name_form(name: str | None) -> str:
+    """A name as its keys read it: NFKC, so a fullwidth "ＩＢＭ" is "IBM", "Ⅱ"
+    is "II" and a fullwidth bracket is a bracket, without what is no part of
+    a name (_NOT_OF_THE_NAME), which NFKC would otherwise turn into letters."""
+    return unicodedata.normalize("NFKC", (name or "").translate(_NOT_OF_THE_NAME))
+
+
+def identity_key(name: str | None) -> str:
+    """A company or role cell as identity is compared here — the board's
+    company::role (`data.row_locator`, `data._row_identity` and every override
+    and sync check), handoff's `role_key` and the loss guard's role reading.
+    Not merge-tracker's `companiesMatch` (the loss guard's company half,
+    `_company_identity`), its role matcher, or bridge's stage-2 dedup (raw
+    lowercased cells).
+
+    Every name is read in its `name_form`. A name in the Latin alphabet then
+    keys by `normalize_company`, its ASCII letters and digits, as such a name
+    always has, accented ones included ("Nestlé" is "nestl"), except that a
+    compatibility character now counts as what it stands for: "ＩＢＭ Japan"
+    is "ibmjapan", not "japan", and "Engineer Ⅱ" is "engineerii", not
+    "engineer". A name holding any letter from another script
+    (`has_non_latin_letter`) keys by its own letters, marks and numbers in
+    every script — `_company_tokens`, upstream's `normalizeCompany` key — and
+    so does a Latin name with no ASCII letter or digit left. A name with no
+    letter or number in any script ("—", an emoji) keys as "". Read by the ASCII key alone, a name
+    with no ASCII letter was "", so every fully non-Latin role was one
+    identity: the board's locator refused them all, and handoff wrote an
+    outcome for one onto another's row. And a mixed name was its ASCII
+    residue: "NTTデータ" and "NTTドコモ" were both "ntt", "Python 工程师" and
+    "Python 架构师" both "python", a salary range in a title its digits. Two
+    spellings of one employer are two names here, as "Acme Inc." and "Acme"
+    are: "株式会社テスト" and "テスト株式会社" do not match."""
+    name = name or ""
+    if name.isascii():
+        return normalize_company(name)
+    form = name_form(name)
+    if not has_non_latin_letter(name):
+        if key := normalize_company(form):
+            return key
+    # casefold, beyond _company_tokens' lower(): a Greek capital sigma lowers
+    # to ς or σ by what follows it.
+    key = "".join(_company_tokens(form)).casefold()
+    return key if any(unicodedata.category(ch)[0] in "LN" for ch in key) else ""
 
 
 def _collapse_initialisms(tokens: list[str]) -> list[str]:
@@ -3030,7 +3104,7 @@ def _classify_landing(
         # No identity at all (an unreadable headed file): only the report number
         # can find it.
         if (add["company"] or add["role"]) and \
-                (identity, normalize_company(add["role"])) in landed:
+                (identity, identity_key(add["role"])) in landed:
             continue
         rows = by_report.get(add["report"], ())
         # Two passes, as merge-tracker's fuzzy tier makes them, so a
@@ -3386,7 +3460,7 @@ def _warn_on_lost_additions(before: list[dict], queued: set[str], pending: set[s
     lost, by_report = _classify_landing(
         [add for add in before if add["name"] not in kept], career_ops)
     retitled = [(add, role) for add, _, role in by_report
-                if normalize_company(role) != normalize_company(add["role"])]
+                if identity_key(role) != identity_key(add["role"])]
     respelled = [(add, company) for add, company, _ in by_report
                  if not _same_employer(company, add["company"])]
 
@@ -3461,10 +3535,10 @@ def _tracker_identities(
     applications_md: Path,
 ) -> tuple[set[tuple[tuple[str, str], str]], dict[str, list[_ReportRow]]]:
     """The two identities every tracker data row can be found by, in one walk,
-    each row's company read once: the set of (`_company_identity`, role key),
-    and {report number: [`_ReportRow`]}, rows in tracker order. The report
-    reading is indexed rather than keyed on the company too, because it also
-    compares the tokens pairwise (`_classify_landing`).
+    each row's company read once: the set of (`_company_identity`, the role's
+    `identity_key`), and {report number: [`_ReportRow`]}, rows in tracker
+    order. The report reading is indexed rather than keyed on the company too,
+    because it also compares the tokens pairwise (`_classify_landing`).
 
     The company and role come back with the report number because they are
     what makes the guard's notes readable — the operator needs to see which
@@ -3476,7 +3550,7 @@ def _tracker_identities(
         company, role = row["company"], row["role"]
         tokens = _company_tokens(company)
         identity = _company_identity(company, tokens)
-        landed.add((identity, normalize_company(role)))
+        landed.add((identity, identity_key(role)))
         num = row_report_num(row.get("report", ""), row.get("notes", ""))
         if num:
             by_report.setdefault(num, []).append((identity, tokens, company, role.strip()))

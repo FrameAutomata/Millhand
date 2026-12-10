@@ -51,7 +51,8 @@ import yaml
 
 from pipeline._batch_common import (
     APPLY_MIN_SCORE, EVIDENCE_HEADINGS, STANDING_ANSWERS_HEADING, atomic_write_text, env_float,
-    env_int, normalize_company as _squeeze, read_text,
+    env_int, has_non_latin_letter, identity_key as _name_key, name_form, normalize_company,
+    notes_urls, read_text,
 )
 from pipeline.app import data as _data
 from pipeline.resume_text import upload_resume_path
@@ -67,6 +68,12 @@ ROOT = Path(__file__).resolve().parent.parent
 # still read on writeback (an agent may be finishing a pre-upgrade file) and used
 # as the "both"/generic fallback, but run() no longer writes it.
 DEFAULT_TRACKER_NAME = "role-status.jsonl"
+# The rule role_key keyed a ledger entry by, written beside it ("keyed"). 2 is
+# _batch_common.identity_key's: a name with a non-Latin letter keyed in full.
+# An entry without it was keyed by an older version, from its ASCII letters and
+# digits alone, and load_tracker re-keys it once (run() then names what shared
+# its key). Bump it, and teach load_tracker the step, if role_key changes again.
+IDENTITY_RULE = 2
 WORK_ORDER_JSONL = "next-roles.jsonl"
 _WORK_ORDER_GLOB = "next-roles*.jsonl"   # matches per-site files AND the legacy one
 HANDOFF_README = "HANDOFF-README.md"     # seeded agent-instructions file — a distinct name so it
@@ -345,10 +352,12 @@ _ROLE_DECOR_CITY_RE = re.compile(
 )
 
 
-def norm_company(s: str) -> str:
+def norm_company(s: str, *, older: bool = False) -> str:
     """Canonical company token: lowercased, trailing legal suffix (LLC/Inc/...)
-    dropped, then squeezed to alphanumerics, so "Ryan, LLC" == "Ryan"."""
-    s = (s or "").strip()
+    dropped, then squeezed to alphanumerics, so "Ryan, LLC" == "Ryan". Read in
+    its `name_form` and keyed by `identity_key`; `older` keys it as a version
+    before IDENTITY_RULE 2 did, for _old_role_key."""
+    s = ((s or "") if older else name_form(s)).strip()
     # Trailing parenthetical qualifiers on companies ("Skill (staffing)") are
     # descriptive, not identity.
     s = re.sub(r"\s*\([^)]*\)\s*$", "", s)
@@ -356,16 +365,16 @@ def norm_company(s: str) -> str:
     while prev != s:
         prev = s
         s = _COMPANY_SUFFIX_RE.sub("", s)
-    return _squeeze(s)
+    return normalize_company(s) if older else _name_key(s)
 
 
-def norm_role(s: str) -> str:
+def norm_role(s: str, *, older: bool = False) -> str:
     """Canonical role token: lowercased, req/ID/bracket noise and trailing
     worktype/city decorations removed, squeezed to alphanumerics, so "Full
     Stack AI Engineer [R0019979]" == "Full Stack AI Engineer" and "SWE -
     Remote" == "SWE". Level markers (II/III/Senior) are preserved — they are
     distinct roles."""
-    s = (s or "").strip()
+    s = ((s or "") if older else name_form(s)).strip()
     s = _BRACKET_GROUP_RE.sub(" ", s)
 
     def _drop_if_reqish(m: re.Match) -> str:
@@ -377,13 +386,51 @@ def norm_role(s: str) -> str:
         prev = s
         s = _ROLE_DECOR_WORK_RE.sub("", s).strip()
         s = _ROLE_DECOR_CITY_RE.sub("", s).strip()
-    return _squeeze(s)
+    return normalize_company(s) if older else _name_key(s)
 
 
 def role_key(company: str, role: str) -> str:
     """The dedup key: f"{norm_company}::{norm_role}". Board-, case-, and
-    req-id-insensitive per RUN_BOOK's dedup rule."""
+    req-id-insensitive per RUN_BOOK's dedup rule. Each half, once peeled, is
+    keyed by `_batch_common.identity_key`, the board's own key, so a name
+    holding a letter from outside the Latin alphabet keys in full, in its own
+    script: keyed by its ASCII letters and digits alone, every fully
+    non-Latin role was "::" and every "Python 工程师" was "python", and an
+    outcome recorded for one was written onto another's tracker row.
+    `load_tracker` re-keys a ledger entry recorded under the older key."""
     return f"{norm_company(company)}::{norm_role(role)}"
+
+
+def _names_a_role(key: str) -> bool:
+    """Whether a role_key can stand for one role: both halves non-empty. A
+    half is empty for a cell with no letter or digit in any script ("—",
+    "?"), or one the peel empties (a company that is all parenthetical,
+    "(Confidential)"), which every such cell shares, so a key with one stands
+    for no role in particular."""
+    company, _, role = key.partition("::")
+    return bool(company and role)
+
+
+def _old_role_key(company: str, role: str) -> str:
+    """role_key as a version before IDENTITY_RULE 2 wrote it: each half
+    squeezed to its ASCII letters and digits alone. Asked only of a ledger
+    written by such a version (load_tracker's `before`), to find the roles
+    that shared one of its keys (_shared_before)."""
+    return f"{norm_company(company, older=True)}::{norm_role(role, older=True)}"
+
+
+def _one_scope(a: frozenset[str], b: frozenset[str]) -> bool:
+    """Whether two titles' qualifiers (_paren_texts) can name one role: in
+    each script class — the Latin alphabet, every other — one side states
+    none or both state the same. So "(Remote)" and "(リモート)", one posting's
+    copy on two boards in two languages, are one role, as "(Remote)" and no
+    qualifier are, while "(東京)" and "(大阪)", like "(Tokyo)" and "(Osaka)",
+    are two offices. A key that read non-Latin text as nothing made every pair
+    of non-Latin qualifiers one."""
+    def split(texts):
+        other = frozenset(t for t in texts if has_non_latin_letter(t))
+        return texts - other, other
+    return all(not x or not y or x == y for x, y in zip(split(a), split(b)))
 
 
 def _stripped_key(company: str, role: str) -> str:
@@ -391,7 +438,7 @@ def _stripped_key(company: str, role: str) -> str:
     used to match a role whose subtitle appears on only one side ("Software
     Engineer - Ads (SEM Infrastructure)" vs "Software Engineer - Ads"). Routes
     through norm_role so trailing decorations are peeled identically."""
-    bare = _PAREN_GROUP_RE.sub(" ", _BRACKET_GROUP_RE.sub(" ", role or ""))
+    bare = _PAREN_GROUP_RE.sub(" ", _BRACKET_GROUP_RE.sub(" ", name_form(role)))
     return f"{norm_company(company)}::{norm_role(bare)}"
 
 
@@ -399,10 +446,10 @@ def _paren_texts(role: str) -> frozenset[str]:
     """The squeezed alphabetic parenthetical qualifiers of a role title.
     Digit-bearing groups are req-id noise and don't count as qualifiers."""
     out = set()
-    for m in _PAREN_GROUP_RE.finditer(role or ""):
+    for m in _PAREN_GROUP_RE.finditer(name_form(role)):
         text = m.group(1)
         if text and not any(ch.isdigit() for ch in text):
-            token = _squeeze(text)
+            token = _name_key(text)
             if token:
                 out.add(token)
     return frozenset(out)
@@ -573,7 +620,7 @@ def parse_job_log(text: str, known_companies: set[str] | None = None) -> list[Tr
             if norm_company(company) not in known_companies:
                 return
         key = role_key(company, role)
-        if not key.split("::")[0] or not key.split("::")[1]:
+        if not _names_a_role(key):
             return
         tracked.append(TrackedRole(
             key=key, company=company, role=role, status=status, board=board,
@@ -675,7 +722,9 @@ def _iter_jsonl(path: Path):
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return
-    for line in raw.splitlines():
+    # "\n" alone: JSON escapes it inside a string, while splitlines() also
+    # breaks at U+2028 and the like, which the writers here put in a name raw.
+    for line in raw.split("\n"):
         line = line.strip().strip("\x00")
         if not line:
             continue
@@ -781,18 +830,35 @@ def load_queue_from_tracker(career_ops: Path) -> list[QueueRole]:
     return out
 
 
-def load_tracker(path: Path) -> list[TrackedRole]:
-    """Read role-status.jsonl (empty list if it does not exist yet)."""
+def load_tracker(path: Path, *,
+                 before: dict[str, list[TrackedRole]] | None = None) -> list[TrackedRole]:
+    """Read role-status.jsonl (empty list if it does not exist yet).
+
+    An entry written before IDENTITY_RULE 2 (no "keyed" beside it) was keyed
+    by its names' ASCII letters and digits alone, so a fully non-Latin role
+    was "::" and "Google / Java开发工程师" was "google::java", one key for
+    every role that shared it: one outcome hid them all from the work-order.
+    Such an entry is re-keyed, once, from the company and role it stored — the
+    ones the agent wrote back, or the JOB_LOG named, for the role it acted on —
+    whenever they name a role; merge_tracked then folds it into one already
+    under its new key, and write_tracker stores the new key with the rule.
+    `before` collects {stored key: [those entries]}, for run() to find the
+    roles that shared each such key (_shared_before)."""
     out: list[TrackedRole] = []
     for o in _iter_jsonl(path):
         key = str(o.get("key") or "")
         status = str(o.get("status") or "")
         if not key or not status:
             continue
+        company = str(o.get("company") or "")
+        role = str(o.get("role") or "")
+        stored = key
+        if o.get("keyed") != IDENTITY_RULE and _names_a_role(current := role_key(company, role)):
+            key = current
         out.append(TrackedRole(
             key=key,
-            company=str(o.get("company") or ""),
-            role=str(o.get("role") or ""),
+            company=company,
+            role=role,
             status=status,
             board=str(o.get("board") or ""),
             url=str(o.get("url") or ""),
@@ -800,13 +866,16 @@ def load_tracker(path: Path) -> list[TrackedRole]:
             date=str(o.get("date") or ""),
             source=str(o.get("source") or "tracker"),
         ))
+        if o.get("keyed") != IDENTITY_RULE and before is not None:
+            before.setdefault(stored, []).append(out[-1])
     return out
 
 
 def write_tracker(path: Path, roles: list[TrackedRole]) -> None:
-    """Write role-status.jsonl deterministically (stable sort for clean diffs)."""
+    """Write role-status.jsonl deterministically (stable sort for clean diffs),
+    each entry with the rule its key was made by (IDENTITY_RULE)."""
     lines = [
-        json.dumps(asdict(t), ensure_ascii=False)
+        json.dumps({**asdict(t), "keyed": IDENTITY_RULE}, ensure_ascii=False)
         for t in sorted(roles, key=lambda t: t.key)
     ]
     atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
@@ -850,7 +919,8 @@ def _claim_stamp(value: str) -> datetime | None:
     return _as_utc(stamp)
 
 
-def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None) -> list[TrackedRole]:
+def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None,
+                   ready_keys: frozenset[str] | None = None) -> list[TrackedRole]:
     """Read agent-written statuses back out of a completed next-roles.jsonl,
     so the next reconcile folds them into the tracker. A `claimed` row is
     stamped with the file's last write, or `now` if that is later: the agent
@@ -859,7 +929,18 @@ def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None) -> li
     claim. Stamping at the first READ instead made the TTL depend on how often
     `--handoff` runs: with daily runs, a claim written just after one build was
     first read a day later and hidden for two. merge_tracked keeps the
-    first-seen date on every later fold (CLAIM_TTL_ENV)."""
+    first-seen date on every later fold (CLAIM_TTL_ENV).
+
+    A row still holding the pre-fill a build put on it (`resume_from` and
+    `status` both READY_STATUS) restates a ledger entry, which a build
+    re-emits under that entry's own key. A version before IDENTITY_RULE 2 put
+    it on whichever row shared the entry's older key, often another role's,
+    whose form nobody filled. So where `ready_keys` (the ledger's ready
+    entries) is given, such a row is not read when its key is not among them
+    and its name keys differently now than it did then (_old_role_key) — the
+    only rows the older build could have put another's pre-fill on. Every
+    other pre-fill is read, as the work-order's own record of a filled form
+    the ledger may have lost."""
     now = _utc_now(now)
     try:
         written = datetime.fromtimestamp(Path(work_order_jsonl).stat().st_mtime, timezone.utc)
@@ -884,9 +965,14 @@ def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None) -> li
             status = low
         else:
             continue  # unknown token — leave for a human to look at
+        key = role_key(company, role)
+        if (ready_keys is not None and key not in ready_keys and status == READY_STATUS
+                and str(o.get("resume_from") or "") == READY_STATUS
+                and key != _old_role_key(company, role)):
+            continue
         url = str(o.get("url") or "")
         out.append(TrackedRole(
-            key=role_key(company, role), company=company, role=role,
+            key=key, company=company, role=role,
             status=status, board=board_of(url), url=url,
             reason=_clean_reason(reason), source="writeback",
             date=claimed_at if status == "claimed" else "",
@@ -894,12 +980,13 @@ def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None) -> li
     return out
 
 
-def load_all_writeback(out_dir, *, now: datetime | None = None) -> list[TrackedRole]:
+def load_all_writeback(out_dir, *, now: datetime | None = None,
+                       ready_keys: frozenset[str] | None = None) -> list[TrackedRole]:
     """Harvest agent-written statuses from EVERY work-order file in out_dir: each
     per-site next-roles-<board>.jsonl plus the legacy combined next-roles.jsonl
     (an agent may still be finishing one written before the per-site upgrade).
     Deduped by key via merge_tracked."""
-    groups = [load_writeback(p, now=now) for p in _work_order_jsonls(out_dir)]
+    groups = [load_writeback(p, now=now, ready_keys=ready_keys) for p in _work_order_jsonls(out_dir)]
     return merge_tracked(*groups) if groups else []
 
 
@@ -1073,7 +1160,17 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
     pending cloud override — anchored on the tracker row's own identity, so it
     re-resolves against the cloud tracker — is queued (dispatched via the
     edit-tracker push). Handoff is local-only, so this only writes local state.
-    Returns the number of tracker rows updated."""
+
+    Several tracker rows can share one role_key — two openings of one title,
+    two titles one key cannot tell apart — and the outcome is the role the
+    agent acted on, so it goes to the row whose posting is the one the agent
+    wrote back, else to the one such row still Evaluated (_writeback_row),
+    unless another already carries the outcome, when it may be that one's and
+    nothing is written or said. Where none of that decides, nothing is written
+    and the outcome is named, where it once went onto whichever such row the
+    tracker listed last.
+    role-status.jsonl records it either way. Returns the number of tracker
+    rows updated."""
     applications_md = Path(applications_md)
     if not applications_md.exists():
         return 0
@@ -1083,16 +1180,59 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
     # Index the tracker by role_key -> row, reading each row's CURRENT status so
     # the write is gated on it (never trust role-status.jsonl, which non-handoff
     # channels don't update).
-    tracker = {role_key(r["company"], r["role"]): r
-               for r in _data.parse_applications(applications_md)}
-    changes = []
+    tracker: dict[str, list[dict]] = {}
+    for r in _data.parse_applications(applications_md):
+        tracker.setdefault(role_key(r["company"], r["role"]), []).append(r)
+    changes, unplaced = [], []
     for t in pending:
-        row = tracker.get(t.key)
+        row = _writeback_row(tracker.get(t.key, []), t.url, _TRACKER_STATUS[t.status])
+        if isinstance(row, list):
+            unplaced.append((t, row))
+            continue
         if row is None or row.get("status_canonical") != _ACTIONABLE_STATUS:
             continue                       # absent, or no longer actionable (don't clobber)
         changes.append((row["num"], _TRACKER_STATUS[t.status], row["company"], row["role"]))
     _data.record_status_changes(applications_md, changes)   # no-ops on []
+    if unplaced:
+        said = "; ".join(
+            f"{t.company} - {t.role} ({t.status}, "
+            f"{'posting ' + t.url if t.url else 'no posting written back'}): rows "
+            + ", ".join(str(r["num"]) for r in rows) for t, rows in unplaced)
+        print(f"[handoff] applications.md: {len(unplaced)} outcome(s) not marked, since "
+              "several Evaluated rows share the role and the posting written back names none "
+              f"of them, or several; set each on the board: {said}")
     return len(changes)
+
+
+def _writeback_row(rows: list[dict], url: str, status: str):
+    """Which of the tracker rows sharing a writeback's role_key it names, the
+    outcome being `status` (the tracker status it writes): the one row there
+    is; else the rows whose posting is the writeback's URL — by their newest
+    evaluation's URL (of several, one posting and so one role: the last still
+    Evaluated, else the last), then the one row whose Notes still hold it,
+    `data.row_locator`'s order; else, among the rows left, the one still
+    Evaluated, the only kind an outcome is written onto — unless one of them
+    already carries `status`, when the outcome may be that one's, written by
+    the person or an earlier run. None when no row is the one; the list of
+    candidates when two or more could be and nothing tells them apart."""
+    if len(rows) <= 1:
+        return rows[0] if rows else None
+
+    def open_(rs):
+        return [r for r in rs if r.get("status_canonical") == _ACTIONABLE_STATUS]
+    if want := _data._posting(url):
+        newest = [r for r in rows if _data._posting(_data._row_url(r)) == want]
+        if newest:
+            return (open_(newest) or newest)[-1]
+        held = [r for r in rows if any(_data._posting(u) == want
+                                       for u in notes_urls(r.get("notes") or ""))]
+        if len(held) == 1:
+            return held[0]
+        rows = held or rows
+    if any(r.get("status_canonical") == status for r in rows):
+        return None
+    left = open_(rows)
+    return left if len(left) > 1 else (left[0] if left else None)
 
 
 # ── Work-order ─────────────────────────────────────────────────────────────────
@@ -1164,8 +1304,7 @@ def build_work_order(
         if qualifier_sets is None:
             return False
         q_parens = _paren_texts(q.role)
-        return any(not q_parens or not t_parens or q_parens == t_parens
-                   for t_parens in qualifier_sets)
+        return any(_one_scope(q_parens, t_parens) for t_parens in qualifier_sets)
 
     ready: list[QueueRole] = []
     fresh: list[QueueRole] = []
@@ -2426,13 +2565,54 @@ def role_prompt(company: str, role: str, url: str, *,
         lines.append(f"Cover letter (use it where the form asks for one): {cover}")
     fallback_row = json.dumps({
         "company": company, "role": role, "url": url, "status": fallback_status,
-    })
+    }, ensure_ascii=False)
     lines += [
         "",
         _writeback_contract(work_order),
         f"If the role isn't listed there, append a JSON line: {fallback_row}",
     ]
     return "\n".join(lines)
+
+
+def _shared_before(names, before: dict[str, list[TrackedRole]]) -> dict[str, list[tuple[str, str]]]:
+    """The roles an older ledger could not tell apart: for each key in
+    `before` (load_tracker's: each key an entry was stored under before
+    IDENTITY_RULE 2, with those entries) that two or more roles shared under
+    that version's key (_old_role_key) and no longer share, {old key:
+    [(company, role), one per current key]} — the roles in `names`, the
+    queue's and the tracker's, and the entry's own. One entry stood for them
+    all: the work-order offered one of them and hid the rest, the outcome was
+    written onto whichever such tracker row came last, and a pre-fill put on
+    whichever such queue row ranked first."""
+    groups: dict[str, dict[str, tuple[str, str]]] = {}
+    recorded = [(t.company, t.role) for entries in before.values() for t in entries]
+    for company, role in [*recorded, *names]:
+        if (old := _old_role_key(company, role)) in before:
+            groups.setdefault(old, {}).setdefault(role_key(company, role), (company, role))
+    return {old: list(roles.values()) for old, roles in groups.items() if len(roles) > 1}
+
+
+def _say_shared(shared: dict[str, list[tuple[str, str]]], tracked: list[TrackedRole],
+                applications_md: Path) -> None:
+    """Name each group _shared_before found, with what the ledger records for
+    each role and what applications.md says as the run starts, since either
+    may be another's: the roles with nothing recorded come back as fresh
+    rows."""
+    recorded = {t.key: t.status for t in tracked}
+    rows = _data.parse_applications(applications_md) if applications_md.exists() else []
+    cells = {role_key(r["company"], r["role"]): r.get("status_canonical", "") for r in rows}
+    for group in shared.values():
+        said = []
+        for company, role in group:
+            key = role_key(company, role)
+            parts = [f"recorded {recorded[key]}" if key in recorded else "nothing recorded",
+                     f"applications.md {cells[key]}" if key in cells else ""]
+            said.append(f"{company} - {role} ({', '.join(p for p in parts if p)})")
+        print("[handoff] before this update these roles shared one key in the hand-off's "
+              "record, so one outcome stood for them all and may have been written onto "
+              f"another's row: {'; '.join(said)}. A role with nothing recorded is offered "
+              "again; if it was already applied to or skipped, or an applications.md status "
+              "here belongs to another role, set it on the board.")
 
 
 def run(
@@ -2519,14 +2699,30 @@ def run(
 
     tracker_path = Path(tracker) if tracker else out_dir / DEFAULT_TRACKER_NAME
     job_log_text = job_log.read_text(encoding="utf-8") if job_log and job_log.exists() else ""
-    existing = load_tracker(tracker_path)
+    # An older version keyed names by their ASCII letters and digits alone; the
+    # roles that shared one of its ledger's keys are named once (load_tracker,
+    # _shared_before, _say_shared), and a pre-fill this ledger did not write is
+    # not read as the agent's (load_writeback's ready_keys).
+    before: dict[str, list[TrackedRole]] = {}
+    existing = load_tracker(tracker_path, before=before)
+    ready_keys = frozenset(t.key for t in existing if t.status == READY_STATUS)
+    shared: dict[str, list[tuple[str, str]]] = {}
+    if before:
+        apps = co / "data" / "applications.md"
+        rows = _data.parse_applications(apps) if apps.exists() else []
+        shared = _shared_before([(q.company, q.role) for q in queue]
+                                + [(r["company"], r["role"]) for r in rows], before)
     # Fold in any statuses the agent wrote into the previous work-order(s) — one
     # per site now, plus a legacy combined file if one predates the upgrade —
     # before we overwrite them.
-    writeback = load_all_writeback(out_dir, now=now)
+    writeback = load_all_writeback(out_dir, now=now, ready_keys=ready_keys)
     known = {norm_company(q.company) for q in queue if q.company}
 
     tracked = reconcile(job_log_text, existing, writeback=writeback, known_companies=known)
+    if shared:
+        # Said before the ledger is stamped (write_tracker below), since it is
+        # said only on the run that stamps it.
+        _say_shared(shared, tracked, co / "data" / "applications.md")
     # #178: expire stale claims before the write (_expire_stale_claims), and
     # name them, because a role silently missing from every work-order is how
     # this was found.
@@ -2587,7 +2783,7 @@ def run(
     # than re-judging it: the first pass aged it by the ledger's first-seen
     # stamp, which this read cannot see.
     pruned = {t.key for t in stale}
-    late = [t for t in load_all_writeback(out_dir, now=now)
+    late = [t for t in load_all_writeback(out_dir, now=now, ready_keys=ready_keys)
             if not (t.status == "claimed" and t.key in pruned)]
     for b in list(sessions):
         sessions[b], _ = drop_late_writeback(sessions[b], out_dir, late=late)
