@@ -215,7 +215,7 @@ State persists in `career-ops/batch/batch-state.tsv` — safe to interrupt and r
 ./run.sh --evaluate-batch --retry-abandoned            # re-queue abandoned jobs
 ```
 
-A job that fails is re-queued on the next run. One whose answer the model cut off or refused fails the same way every time, so after three such runs it is marked `abandoned` and the run prints an `ABANDONED` line naming it. Until they are retried, the daily digest counts them on its health line (`· 2 abandoned`) and says how to bring them back. Rate limits and outages do not count toward the three, and neither does a run where most jobs failed the same way, some for the first time (that is the run's problem, not the jobs'). `--retry-abandoned` gives abandoned jobs a fresh three; in the cloud, run **Daily Job Pipeline** by hand (Actions → Run workflow) with **Re-queue evaluations abandoned after repeated failures** ticked.
+A job that fails is re-queued on the next run. One whose answer the model cut off or refused fails the same way every time, so after three such runs it is marked `abandoned` and the run prints an `ABANDONED` line naming it. Until they are retried, the daily digest counts them on its health line (`· 2 abandoned`) and says how to bring them back. Rate limits and outages do not count toward the three, and neither does a run where most jobs failed the same way, some for the first time (that is the run's problem, not the jobs'). A run where every evaluation failed exits with an error, and the daily digest names it, so a dead API key shows up the same day. `--retry-abandoned` gives abandoned jobs a fresh three; in the cloud, run **Daily Job Pipeline** by hand (Actions → Run workflow) with **Re-queue evaluations abandoned after repeated failures** ticked.
 
 Provider auto-detection order: Gemini → Groq → DeepInfra → OpenRouter → DeepSeek → OpenAI → Anthropic. The first one with a configured API key wins. Override with `BATCH_PROVIDER`.
 
@@ -389,7 +389,8 @@ After every cloud run — success or failure — one message names the roles wor
 your attention: score, the evaluator's verdict (`Apply` / `Consider` /
 `Research first`), the reasoning in a line, a link straight to the posting, and
 the full reports attached as one file. A failed run gets a single line saying so,
-with a link. A run where nothing scored high enough gets a one-line heartbeat, so
+with a link, plus the error when every evaluation failed (an expired API key, say).
+A run where nothing scored high enough gets a one-line heartbeat, so
 silence always means something is broken rather than "a quiet day".
 
 **Discord, in about two minutes:**

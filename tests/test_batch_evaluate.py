@@ -6,13 +6,14 @@ import os
 import re
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from pipeline import batch_evaluate as eval_mod
 from pipeline._batch_common import IncompleteResponse
-from pipeline.daily_digest import abandoned_count
+from pipeline.daily_digest import abandoned_count, run_failure
 from pipeline import gemini_limits as gl
 from tests.conftest import evaluate_without_a_provider, fake_clock, real_pacers_on_fake_clock
 from pipeline.batch_evaluate import (
@@ -1028,6 +1029,64 @@ class TestFailureAllowance:
         monkeypatch.setattr(eval_mod, "_check_provider", lambda p: "ANTHROPIC_API_KEY not set")
         h.run(retry_abandoned=True)
         assert (h.jobs()["1"]["status"], h.jobs()["1"]["attempts"]) == ("failed", 0)
+
+    @staticmethod
+    def _dead_key(n):
+        return RuntimeError(f"401 invalid x-api-key (request_id: req_011CiFYb{n}, "
+                            "path: /v1/messages, type: authentication_error)")
+
+    def test_a_run_whose_every_evaluation_failed_says_so(self, h):
+        h.failing.update(Acme=self._dead_key(1), Globex=self._dead_key(2))
+        before = time.time()
+        result = h.run()
+        failure = result.failure
+        assert result == EvalRun(0, failure=failure)
+        assert failure.startswith(
+            "Every evaluation failed (2), most often with: 401 invalid x-api-key (request_id: req_011")
+        # What the digest reads back, dated so an older run's is not taken for it.
+        assert run_failure(h.career_ops, str(before)) == failure
+        assert run_failure(h.career_ops, str(before + 3600)) == ""
+        # The jobs keep their own errors, are not charged for it, and come back.
+        assert "req_011CiFYb1" in h.jobs()["1"]["error"] and "attempts" not in h.jobs()["1"]
+        h.failing.clear()
+        assert h.run() == EvalRun(2)
+        assert run_failure(h.career_ops, str(before)) == ""
+
+    def test_one_success_is_not_a_failed_run(self, h):
+        h.failing["Acme"] = self._dead_key(1)
+        assert h.run() == EvalRun(1)
+        assert run_failure(h.career_ops, "1") == ""
+
+    def test_a_quiet_day_with_only_a_refused_posting_is_not_a_failed_run(self, h):
+        """The job's trouble, counted against it: the daily must not go red over
+        one posting the model will not read. The same refusals from postings
+        never tried before are the run's trouble, and do."""
+        refused = IncompleteResponse("anthropic returned empty content (stop_reason=refusal)")
+        h.failing.update(Acme=refused, Globex=refused)
+        assert h.run().failure.startswith("Every evaluation failed (2)")   # both fresh
+        assert h.run() == EvalRun(0)                                       # both stuck
+        assert h.jobs()["1"]["attempts"] == 1
+        h.failing["Globex"] = self._dead_key(1)                            # and now the key
+        assert h.run().failure.startswith("Every evaluation failed (2)")
+
+    def test_no_recorded_error_carries_a_key(self, h, monkeypatch, capsys):
+        # A key pasted with a line break: httpx quotes it back, escaped.
+        monkeypatch.setenv("GEMINI_API_KEY", "AIzaFirstHalf\nSecondHalf99")
+        h.failing.update(dict.fromkeys(
+            ("Acme", "Globex"), RuntimeError("Illegal header value b'AIzaFirstHalf\\nSecondHalf99'")))
+        assert h.run().failure.endswith("Illegal header value b'[key]\\n[key]'")
+        for text in (json.dumps(h.jobs()), capsys.readouterr().out):
+            assert "[key]" in text and "FirstHalf" not in text and "SecondHalf99" not in text
+
+    def test_the_error_named_is_the_commonest_on_one_short_line(self):
+        said = eval_mod._all_failed
+        # No two quota errors are the same string; two timeouts are.
+        quota = [f"429 RESOURCE_EXHAUSTED\n Please retry in {n}.5s." for n in range(98)]
+        assert said(["Request timed out."] * 2 + quota) == (
+            "Every evaluation failed (100), most often with: "
+            "429 RESOURCE_EXHAUSTED Please retry in 0.5s.")
+        assert said([""]).endswith("(1), most often with: no error text")
+        assert said(["x" * 5000]).endswith("x…") and len(said(["x" * 5000])) < 400
 
     @pytest.mark.parametrize("exc,countable", [
         pytest.param(IncompleteResponse("anthropic returned empty content (stop_reason=refusal)"),

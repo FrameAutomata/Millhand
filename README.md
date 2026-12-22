@@ -630,8 +630,9 @@ happened. After every cloud run — success or failure — the pipeline sends on
 message naming the roles worth your attention: score, the evaluator's verdict
 (`Apply` / `Consider` / `Research first`), the one line of reasoning, a link
 straight to the posting, and the full reports attached as a single file. If the
-run failed you get one line saying so, with a link to the run. If nothing scored
-high enough you get a one-line heartbeat, so silence always means something is
+run failed you get one line saying so, with a link to the run — and when it failed
+because every evaluation did (an expired API key, say), the error itself. If nothing
+scored high enough you get a one-line heartbeat, so silence always means something is
 broken rather than "a quiet day".
 
 **Discord, in about two minutes** (no account beyond the server you already have):

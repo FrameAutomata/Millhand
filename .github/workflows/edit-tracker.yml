@@ -135,7 +135,7 @@ jobs:
             career-ops/batch/batch-api-state.json
             career-ops/batch/jds
             career-ops/reports
-          key: pipeline-state-v1-${{ github.run_id }}
+          key: pipeline-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             pipeline-state-v1-
 
@@ -244,7 +244,7 @@ jobs:
             career-ops/batch/batch-api-state.json
             career-ops/batch/jds
             career-ops/reports
-          key: pipeline-state-v1-${{ github.run_id }}
+          key: pipeline-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload new applications.md as artifact (verification)
         if: always()

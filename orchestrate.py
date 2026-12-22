@@ -172,18 +172,19 @@ def main() -> int:
 
     notify.notify("Pipeline", f"Pipeline complete! {len(new_offers)} offers queued")
 
-    # An unclean tracker merge fails the run, but only at the end: the
-    # re-check and the handoff below still run first.
-    merge_clean = True
+    # A run whose every evaluation failed, or an unclean tracker merge, fails
+    # this one, but only at the end: the re-check and the handoff below still
+    # run first.
+    evaluation = batch_evaluate.EvalRun(0)
     if args.evaluate_batch:
-        merge_clean = batch_evaluate.run(
+        evaluation = batch_evaluate.run(
             career_ops,
             provider=args.batch_provider,
             model=args.batch_model,
             concurrency=args.batch_concurrency,
             dry_run=args.dry_run,
             retry_abandoned=args.retry_abandoned,
-        ).merge_clean
+        )
 
     if args.recheck_liveness:
         # Re-check the tracker's still-open roles and Discard the ones whose
@@ -217,13 +218,21 @@ def main() -> int:
                          career_ops=career_ops,
                          workers=args.batch_concurrency)
 
-    if not merge_clean:
+    if evaluation.failure:
+        # Nothing reached the board and, on a dead key or a wrong model, nothing
+        # will until someone acts, so it should not end green: failing the
+        # cloud daily's evaluate step is what makes the digest say so.
+        rc = rc or 1
+        print(f"[orchestrate] {evaluation.failure}; exiting {rc}", file=sys.stderr)
+
+    if not evaluation.merge_clean:
         # An evaluation that is not in the tracker should not end green. In the
         # cloud this is what fails the daily's evaluate step, and so what makes
         # the digest send its failure notice: the queue is not cached there, so
         # a refused addition is never retried and nothing else would say so.
         if rc:
-            # Something else failed too (the handoff). Not MERGE_NOT_CLEAN_LINE:
+            # Something else failed too (the handoff, or every evaluation while
+            # an earlier run's additions merged). Not MERGE_NOT_CLEAN_LINE:
             # the UI reads that line as "the run finished, only the merge was
             # not clean", which would hide this failure.
             print(f"[orchestrate] also: the tracker merge was not clean — see the "
