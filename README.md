@@ -115,7 +115,7 @@ A local, fully automated pipeline that runs the complete job-search loop end to 
 
 Evaluation has two paths, pick whichever fits:
 - `--batch` — interactive agent CLI (whichever you picked — see [Choosing an agent CLI](#choosing-an-agent-cli); free options first). Generates PDFs, can WebSearch in real time.
-- `--evaluate-batch` — synchronous parallel API calls (auto-detects Gemini / Groq / DeepInfra / OpenRouter / DeepSeek / OpenAI / Anthropic / Ollama). Immediate results. Used by the cloud workflows.
+- `--evaluate-batch` — synchronous parallel API calls (auto-detects Gemini / Groq / DeepInfra / OpenRouter / DeepSeek / OpenAI / Anthropic / Ollama). Immediate results. Used by the cloud workflows. On your own machine it can also [run on your Claude plan](#using-your-claude-plan-instead-of-an-api-key), with no API key.
 
 ## Quickstart
 
@@ -180,6 +180,24 @@ What the screen step does when `liveness: true`:
 - **Dead URL recording**: URLs that fail liveness get written to `scan-history.tsv` with status `screened-dead` so future runs skip them at the pre-screen step too. `scan-history.tsv` has three statuses in all — `added`, `screened-dead`, and `screened-offsite` for a row a remote search pass returned whose description is plainly on-site somewhere else. The first two are permanent; `screened-offsite` expires after 60 days, so widening your locations later can bring those roles back.
 
 When `liveness: false` the screen stage is a no-op (no dedup, no fetches, no backfill — bridge still does its own dedup pass).
+
+## Using your Claude plan instead of an API key
+
+If you pay for Claude (Pro, Max or Team), Millhand can ask [Claude Code](https://claude.com/claude-code) for its evaluations, tailored résumés and cover letters, on the plan that command is signed in with. Install it, run `claude` once and sign in, then set one of these in `.env` (or pick **claude-code** in ⚙ Setup → Local settings):
+
+```bash
+TAILOR_PROVIDER=claude-code   # tailored résumés only; everything else stays on your API provider
+BATCH_PROVIDER=claude-code    # evaluations, cover letters and interview prep too
+./run.sh --evaluate-batch --batch-provider claude-code --batch-model claude-sonnet-5-6   # one run, nothing saved
+```
+
+What to expect:
+
+- **It draws on your plan's usage limit**, the same one your own Claude sessions use. Two calls run at a time. A run stops at the limit, leaves the rest queued and says when it resets.
+- **It never bills an API key.** Keys and `ANTHROPIC_*` settings are kept out of the command's environment, and a `claude` signed in any other way than with a plan is refused. If a call reports that it used usage credits (paid, beyond your plan), its answer is kept and nothing more is sent.
+- **Only on your own machine.** It is never auto-detected, and the cloud workflows and a hosted board can't use it.
+- **The default model is `claude-opus-5-6`**, meant for a few roles. To evaluate a whole day's scrape, set `BATCH_MODEL=claude-sonnet-5-6`. If `BATCH_MODEL` or `TAILOR_MODEL` still names another provider's model, change or clear it (in ⚙ Setup, the model box).
+- **What is sent:** your profile and the posting, as with any provider, and Claude Code adds your account's email address, which it offers no way to turn off. A consumer plan's data terms are not the API's, so check your Claude privacy settings.
 
 ## Evaluation flags
 

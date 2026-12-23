@@ -13,6 +13,9 @@ Supported providers
   openrouter   meta-llama/llama-3.3-70b-instruct (def) OPENROUTER_API_KEY
   deepseek     deepseek-chat     (default)             DEEPSEEK_API_KEY
   ollama       qwen2.5:32b       (default)             OLLAMA_BASE_URL (default: http://localhost:11434)
+  claude-code  claude-opus-5-6   (default)             none: your Claude plan, through the
+                                                       `claude` CLI (pipeline/cli_caller.py);
+                                                       local only, never auto-detected
 
 Hosted open-model providers (deepinfra, openrouter) serve open-weight models
 like Llama 3.3 70B and DeepSeek V3 over OpenAI-compatible APIs. See
@@ -81,6 +84,7 @@ from pipeline._batch_common import (
     write_job_result,
 )
 from pipeline import cli_caller, gemini_limits
+from pipeline.agent_cli import HEADLESS_PROVIDERS, cli_available
 from pipeline.stdio import line_buffer_stdout
 
 # Hoisted to _batch_common (shared with the UI's local-run orphan guard); kept
@@ -115,6 +119,10 @@ PROVIDER_DEFAULTS: dict[str, str] = {
     # specific version (e.g. DeepSeek-V4-Pro).
     "deepseek": "deepseek-chat",
     "ollama": "qwen2.5:32b",
+    # An agent CLI on the person's own plan, no API key (#299). Opus, because
+    # it is for the few roles worth a stronger model; for bulk evaluation set
+    # BATCH_MODEL=claude-sonnet-5-6, which spends far less of the plan.
+    "claude-code": "claude-opus-5-6",
 }
 
 # OpenAI-compatible chat base URLs for the providers that use a fixed host.
@@ -683,6 +691,11 @@ def _build_single_caller(provider: str, model: str, *, disable_thinking: bool = 
     toggle (vLLM/TGI-style); ignored elsewhere so callers can pass it safely
     regardless of which provider is active."""
     toggle = disable_thinking and provider in _THINKING_TOGGLE_PROVIDERS
+    if provider in HEADLESS_PROVIDERS:
+        # Raises cli_caller.CliNotReady, with its own sentence, when the CLI is
+        # missing or would bill anything but the plan.
+        return cli_caller.build(HEADLESS_PROVIDERS[provider], model,
+                                effort=_anthropic_effort(), timeout=_llm_timeout())
     if provider == "anthropic":
         return _build_anthropic_caller(model)
     if provider == "gemini":
@@ -739,7 +752,9 @@ _PROVIDER_KEYS: dict[str, str] = {
 # — /api/capabilities among them — and failed with an ImportError at the first
 # evaluation. A hosted board's runtime ships without them unless its package
 # adds them. `TestProviderSdkModule` holds the keys to PROVIDER_DEFAULTS.
-PROVIDER_SDK_MODULE: dict[str, str] = {
+# None for an agent CLI: there is nothing to import, and `_check_provider` asks
+# whether the CLI is installed.
+PROVIDER_SDK_MODULE: dict[str, str | None] = {
     "anthropic": "anthropic",
     "gemini": "google.genai",
     "openai": "openai",
@@ -748,6 +763,7 @@ PROVIDER_SDK_MODULE: dict[str, str] = {
     "openrouter": "openai",
     "deepseek": "openai",
     "ollama": "openai",
+    "claude-code": None,
 }
 
 
@@ -780,6 +796,12 @@ def _detect_provider() -> str | None:
 
 
 def _check_provider(provider: str) -> str | None:
+    """Why `provider` cannot be used here, or None. Asked on every page load of
+    the UI, so it starts no process: an agent CLI's sign-in is checked when its
+    caller is built."""
+    cli = HEADLESS_PROVIDERS.get(provider)
+    if cli and not cli_available(cli):
+        return f"`{cli.binary}` is not on PATH, so {provider} cannot be used ({cli.install_hint})"
     key = _PROVIDER_KEYS.get(provider)
     if key and not os.environ.get(key):
         return f"{key} not set"
@@ -1165,6 +1187,10 @@ def _run_eval(
     # scrape/filter/screen/bridge already did the expensive work.
     concurrency = max(1, int(concurrency))
 
+    if provider in HEADLESS_PROVIDERS:
+        # More workers would only queue on the caller's own limit.
+        concurrency = min(concurrency, cli_caller.MAX_CONCURRENT)
+
     # Gemini free tier: when conforming (GEMINI_FREE_TIER), cap the run to the
     # model's daily RPD and defer the rest to the next run; otherwise just warn.
     # (Per-minute RPM *and* per-minute TPM pacing happen inside the caller — see
@@ -1201,7 +1227,8 @@ def _run_eval(
     err = _check_provider(provider)
     if err:
         print(f"error: {err}", file=sys.stderr)
-        return EvalRun(0)
+        # A missing CLI is red like a CLI that is signed out (below).
+        return EvalRun(0, failure=err if provider in HEADLESS_PROVIDERS else "")
 
     cv = read_text(career_ops / "cv.md")
     if not cv:
@@ -1232,7 +1259,11 @@ def _run_eval(
     state["model"] = model
     state["status"] = "in_progress"
 
-    caller = _build_caller(provider, model)
+    try:
+        caller = _build_caller(provider, model)
+    except cli_caller.CliNotReady as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EvalRun(0, failure=str(exc))
     # A configured failover chain already tries each sibling within one call, so
     # it needs far fewer whole-chain retries than a single model (which has no
     # sibling to fall over to). Bounds the worst case alongside the per-job budget.
@@ -1404,7 +1435,8 @@ def _run_eval(
 
 def _parse_argv(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Evaluate pending jobs via a synchronous LLM provider.")
-    ap.add_argument("--provider", default=None, help="anthropic|gemini|openai|groq|ollama")
+    ap.add_argument("--provider", default=None,
+                    help="anthropic|gemini|openai|groq|ollama|claude-code|…")
     ap.add_argument("--model", default=None, help="overrides BATCH_MODEL env var")
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true")

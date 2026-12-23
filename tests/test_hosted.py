@@ -1322,9 +1322,9 @@ def test_importable_without_the_board_dependencies():
     so neither may need one to start. A fresh interpreter, because conftest has
     already imported the server and its dependencies into this one."""
     from pipeline.batch_evaluate import PROVIDER_SDK_MODULE
+    sdks = [m for m in PROVIDER_SDK_MODULE.values() if m]  # an agent CLI has none
     blocked = {"fastapi", "pydantic", "markdown", "yaml", "requests", "dotenv",
-               *PROVIDER_SDK_MODULE.values(),
-               *(m.split(".")[0] for m in PROVIDER_SDK_MODULE.values())}
+               *sdks, *(m.split(".")[0] for m in sdks)}
     probe = ("import sys\n"
              f"for name in {sorted(blocked)!r}:\n"
              "    sys.modules[name] = None\n"

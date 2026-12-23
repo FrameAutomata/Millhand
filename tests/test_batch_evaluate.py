@@ -219,7 +219,11 @@ class TestProviderSdkModule:
         # read as ready (unknown → None) with nothing checked.
         assert set(PROVIDER_SDK_MODULE) == set(PROVIDER_DEFAULTS)
 
-    @pytest.mark.parametrize("provider", sorted(PROVIDER_DEFAULTS))
+    def test_only_an_agent_cli_imports_nothing(self):
+        assert ({p for p, module in PROVIDER_SDK_MODULE.items() if module is None}
+                == set(eval_mod.HEADLESS_PROVIDERS))
+
+    @pytest.mark.parametrize("provider", sorted(p for p, m in PROVIDER_SDK_MODULE.items() if m))
     def test_names_the_module_the_builder_imports(self, provider, monkeypatch):
         """Blocking the named module stops that provider's caller being built,
         so the table names what `_build_single_caller` actually imports rather
@@ -1265,6 +1269,67 @@ class TestRunStop:
         assert h.calls == list(range(1, 9))
 
 
+class TestAgentCliProvider:
+    """`claude-code` end to end through run(), against the stub `claude` (#299)."""
+
+    @pytest.fixture
+    def career_ops(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("LLM_JOB_BUDGET", "0")
+        monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
+        monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
+        return _queued_career_ops(tmp_path)
+
+    def jobs(self, career_ops):
+        state = career_ops / "batch" / "batch-api-state.json"
+        return json.loads(state.read_text(encoding="utf-8"))["jobs"]
+
+    def test_it_is_only_used_when_named(self, claude_stub, monkeypatch):
+        assert eval_mod._detect_provider() is None
+        assert "claude-code" not in _PROVIDER_KEYS
+        monkeypatch.setenv("BATCH_PROVIDER", "claude-code")
+        assert eval_mod._detect_provider() == "claude-code"
+        assert _check_provider("claude-code") is None
+
+    def test_a_missing_cli_is_said_and_fails_the_run(self, career_ops, monkeypatch, tmp_path,
+                                                     capsys):
+        monkeypatch.setenv("PATH", str(tmp_path / "nothing-here"))
+        result = run(career_ops, provider="claude-code")
+        assert result.processed == 0 and "not on PATH" in result.failure
+        assert "not on PATH" in capsys.readouterr().err
+
+    def test_a_run_evaluates_on_the_plan_two_at_a_time(self, career_ops, claude_stub, monkeypatch,
+                                                       capsys):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-sent")
+        monkeypatch.setenv("ANTHROPIC_EFFORT", "low")
+        claude_stub.set(claude_stub.answer(TestFailureAllowance.ANSWER))
+        assert run(career_ops, provider="claude-code", concurrency=9) == EvalRun(2)
+        assert "model=claude-opus-5-6 | workers=2" in capsys.readouterr().out
+        calls = claude_stub.records()
+        assert len(calls) == 2
+        for call in calls:
+            assert call["system"] == "SYSTEM"
+            assert call["argv"][call["argv"].index("--effort") + 1] == "low"
+            assert "ANTHROPIC_API_KEY" not in call["env"]
+
+    def test_a_sign_in_that_would_bill_a_key_sends_nothing(self, career_ops, claude_stub):
+        claude_stub.set(auth={"loggedIn": True, "authMethod": "api_key"})
+        result = run(career_ops, provider="claude-code")
+        assert result.processed == 0 and "would bill api_key" in result.failure
+        assert claude_stub.records() == []
+
+    def test_a_plan_limit_stops_the_run_and_charges_nothing(self, career_ops, claude_stub,
+                                                            capsys):
+        claude_stub.set(claude_stub.failure("You've hit your session limit · resets 3:45pm",
+                                            status=429))
+        result = run(career_ops, provider="claude-code", concurrency=1)
+        assert result.processed == 0 and "session limit" in result.failure
+        assert len(claude_stub.records()) == 1
+        for job in self.jobs(career_ops).values():
+            assert job["status"] == "pending"
+            assert "attempts" not in job and "error" not in job
+        assert "2 job(s) not evaluated" in capsys.readouterr().out
+
+
 class TestEvalLock:
     """Single-flight across processes — two concurrent evaluations (a forgotten
     background run + a fresh one) contend on the state file."""
@@ -1719,3 +1784,14 @@ class TestUnconformableWarningAtBuildCaller:
         # the unpaced-but-looks-fine case the warning exists for.
         err = self._build(monkeypatch, capsys, "gemini", "gemini-2.5-flash,gemini-99-new")
         assert "gemini-99-new" in err
+
+
+class TestEnvExampleProviderList:
+    """`.env.example` restates the provider names for a person to choose from;
+    PROVIDER_DEFAULTS is the list."""
+
+    def test_the_options_line_names_every_provider(self):
+        text = (Path(__file__).resolve().parent.parent / ".env.example").read_text(
+            encoding="utf-8")
+        (line,) = re.findall(r"^# Options: (anthropic\b.+)$", text, re.MULTILINE)
+        assert {name.strip() for name in line.split("|")} == set(eval_mod.PROVIDER_DEFAULTS)

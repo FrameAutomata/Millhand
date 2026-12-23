@@ -52,6 +52,7 @@ from pydantic import BaseModel
 from pipeline.app import data, features, gh, local_run, onboard, reset, self_update, skills
 from pipeline.app import tasks
 from pipeline import agent_cli
+from pipeline import cli_caller
 from pipeline import article_digest
 from pipeline import gemini_limits
 from pipeline._batch_common import (
@@ -1497,14 +1498,15 @@ _CONTROL_ROUTES = {
 # or writes something — the agent CLI it would launch, a folder on its disk,
 # what that agent does at Submit — so it is the admin's; save_local_config
 # refuses a non-empty one with 400, and `mode.refused_fields` hands the page
-# the controls to hide. Ollama is refused the same way (_OWNER_REFUSED_PROVIDERS):
-# it runs on this server's own machine, at an address only .env could name.
+# the controls to hide. Ollama and an agent CLI's own sign-in are refused the
+# same way (_OWNER_REFUSED_PROVIDERS): they run on this server's own machine,
+# at an address only .env could name, or on a person's plan signed in there.
 _OWNER_REFUSED_FIELDS = {
     "batch_cli": ("local-cli-select", "the agent CLI"),
     "handoff_out_dir": ("local-handoff-dir", "the browser-agent handoff folder"),
     "handoff_submit_policy": ("local-submit-policy", "what the agent does at Submit"),
 }
-_OWNER_REFUSED_PROVIDERS = frozenset({"ollama"})
+_OWNER_REFUSED_PROVIDERS = frozenset({"ollama", *agent_cli.HEADLESS_PROVIDERS})
 
 
 def _mode(request) -> dict:
@@ -1996,7 +1998,7 @@ async def onboard_extract_text(request: Request, filename: str = "") -> JSONResp
 # The registry owns the vocabulary (and its default); this is a view of it, so
 # the save endpoint can't accept a CLI a run wouldn't resolve.
 _KNOWN_CLIS = list(agent_cli.AGENT_CLIS)
-_KNOWN_PROVIDERS = set(onboard.PROVIDER_SECRETS) | {"ollama"}
+_KNOWN_PROVIDERS = set(onboard.PROVIDER_SECRETS) | {"ollama", *agent_cli.HEADLESS_PROVIDERS}
 
 
 @app.get("/api/onboard/providers")
@@ -2056,6 +2058,17 @@ def get_providers(request: Request) -> JSONResponse:
         "key_var": "OLLAMA_BASE_URL",
         "default_model": PROVIDER_DEFAULTS.get("ollama", "qwen2.5:32b"),
     })
+    for name, cli in agent_cli.HEADLESS_PROVIDERS.items():
+        # No key: what it can lack is the CLI. Whether it is signed in is asked
+        # when it is used, since that starts a process.
+        api_providers.append({
+            "name": name,
+            "configured": agent_cli.cli_available(cli),
+            "key_var": "",
+            "default_model": PROVIDER_DEFAULTS.get(name, ""),
+            "missing": "not installed",
+            "note": cli.headless.pays,
+        })
     current.update({
         "batch_cli": agent_cli.resolve_cli().id,
         "handoff_submit_policy": handoff.submit_policy(),
@@ -2146,7 +2159,8 @@ def _validate_provider(name: str, label: str) -> str:
 # Provider names as a person reads them, for the sentences below; any other is
 # its id capitalised.
 _PROVIDER_LABELS = {"openai": "OpenAI", "deepinfra": "DeepInfra",
-                    "openrouter": "OpenRouter", "deepseek": "DeepSeek"}
+                    "openrouter": "OpenRouter", "deepseek": "DeepSeek",
+                    **{name: cli.label for name, cli in agent_cli.HEADLESS_PROVIDERS.items()}}
 # What each setting the owner may set is, for the sentence naming the ones the
 # deployment's own environment already sets (save_local_config's `kept`).
 _SETTING_WORDS = {
@@ -2175,9 +2189,10 @@ def _owner_config_refusal(req: LocalConfigRequest, provider: str,
         return (f"{what[:1].upper()}{what[1:]} can't be changed from the hosted board — "
                 f"whoever runs this server sets {'it' if len(asked) == 1 else 'them'}. "
                 "Nothing was saved.")
-    if provider in _OWNER_REFUSED_PROVIDERS or tailor_provider in _OWNER_REFUSED_PROVIDERS:
-        return ("Ollama runs on this server's own machine, so it can't be chosen from the "
-                "hosted board. Pick another provider. Nothing was saved.")
+    for name in (provider, tailor_provider):
+        if name in _OWNER_REFUSED_PROVIDERS:
+            return (f"{_provider_label(name)} runs on this server's own machine, so it can't "
+                    "be chosen from the hosted board. Pick another provider. Nothing was saved.")
     return None
 
 
@@ -2284,6 +2299,17 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
             detail="Pick a tailoring provider for this API key — leaving it on "
                    "'inherit' can't tell which provider the key belongs to.",
         )
+
+    # A CLI's own sign-in takes no key. Dropping one silently would leave the
+    # person thinking it is what pays.
+    for name, key in ((provider, req.api_key), (tailor_provider, req.tailor_api_key)):
+        cli_provider = agent_cli.HEADLESS_PROVIDERS.get(name)
+        if key.strip() and cli_provider:
+            raise HTTPException(
+                status_code=400,
+                detail=(f"{cli_provider.label} signs in with {cli_provider.headless.pays} and "
+                        "takes no API key. Clear the key box. Nothing was saved."),
+            )
 
     env_path = ROOT / ".env"
     if not env_path.exists():
@@ -3448,7 +3474,10 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
         # and every retry (batch_evaluate._counted), not each call into it.
         nonlocal calls
         calls += 1
-    caller = _build_caller(plan.provider, model, on_request=sent)
+    try:
+        caller = _build_caller(plan.provider, model, on_request=sent)
+    except cli_caller.CliNotReady as exc:
+        raise _LlmCallFailed(str(exc)) from exc
     try:
         response_text = _call_with_retry(caller, system, build_user_message(job_meta, today))
     except Exception as exc:

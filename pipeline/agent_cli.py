@@ -323,6 +323,7 @@ class HeadlessCli:
     The environment scrub and the switches are for that one call and never for
     a launcher: the CLI a person applies with keeps their environment."""
     provider: str            # the LLM provider id this CLI answers as
+    pays: str                # whose plan a call spends, as a person reads it
     argv: tuple              # flags every call carries
     system_prompt_flag: str  # takes a FILE, so the prompt never shows in `ps`
     effort_flag: str
@@ -548,6 +549,7 @@ AGENT_CLIS: dict = {c.id: c for c in (
         # does these calls need a flag that turns it off.
         headless=HeadlessCli(
             provider="claude-code",
+            pays="your Claude plan",
             argv=("-p", "--tools", "", "--output-format", "stream-json", "--verbose",
                   "--no-session-persistence", "--strict-mcp-config",
                   "--setting-sources", "", "--disable-slash-commands"),

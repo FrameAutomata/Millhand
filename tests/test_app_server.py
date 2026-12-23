@@ -3945,8 +3945,8 @@ class TestProvidersForTheOwner:
         monkeypatch.setattr(server, "_ENV_BEFORE_DOTENV", frozenset({"GEMINI_API_KEY"}))
         body = owner.client().get("/api/onboard/providers").json()
         assert "cli_tools" not in body and "submit_policies" not in body
-        assert "ollama" not in {p["name"] for p in body["api_providers"]}
-        assert "ollama" not in body["provider_defaults"]
+        assert {"ollama", "claude-code"}.isdisjoint(p["name"] for p in body["api_providers"])
+        assert {"ollama", "claude-code"}.isdisjoint(body["provider_defaults"])
         for key in self.SERVER_ONLY:
             assert key not in body["current"], key
         gemini = next(p for p in body["api_providers"] if p["name"] == "gemini")
@@ -3960,6 +3960,10 @@ class TestProvidersForTheOwner:
         body = client.get("/api/onboard/providers").json()
         assert body["cli_tools"] and body["submit_policies"]
         assert "ollama" in {p["name"] for p in body["api_providers"]}
+        (entry,) = [p for p in body["api_providers"] if p["name"] == "claude-code"]
+        assert entry == {"name": "claude-code", "configured": entry["configured"], "key_var": "",
+                         "default_model": "claude-opus-5-6", "missing": "not installed",
+                         "note": "your Claude plan"}
         for key in self.SERVER_ONLY:
             assert key in body["current"], key
         assert all("admin_key" not in p for p in body["api_providers"])

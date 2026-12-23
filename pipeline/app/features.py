@@ -53,6 +53,7 @@ import shutil
 from pathlib import Path
 from typing import NamedTuple
 
+from pipeline import agent_cli
 from pipeline import batch_evaluate as be
 from pipeline import screen, soffice
 from pipeline._batch_common import read_text
@@ -121,6 +122,24 @@ class Gap(NamedTuple):
 
 # ── the checks ───────────────────────────────────────────────────────────────
 
+def _cli_gaps(provider: str, code: str, setting: str, *, hosted: bool) -> list[Gap]:
+    """A provider that is an agent CLI on a person's own sign-in: never on a
+    hosted board, installed there or not, and locally only where the CLI is."""
+    cli = agent_cli.HEADLESS_PROVIDERS[provider]
+    if hosted:
+        return [Gap(code, ADMIN,
+                    f"This server is set to use {cli.label}, which runs on one person's own "
+                    f"sign-in and isn't used on a hosted board. {_ASK} to change it.",
+                    fix=f"{setting} is {provider!r} — set an API provider in the board's "
+                        "environment, or remove it.")]
+    if not agent_cli.cli_available(cli):
+        return [Gap(code, YOU,
+                    f"{provider} is the chosen provider but `{cli.binary}` isn't installed "
+                    f"here. Install {cli.label} ({cli.install_hint}), or pick another "
+                    "provider in ⚙ Setup → Local settings.")]
+    return []
+
+
 def provider_gaps(*, hosted: bool) -> list[Gap]:
     """The evaluation provider: one is chosen, its key is set, its SDK imports.
     Read through batch_evaluate's own detection, which is what the evaluation
@@ -145,6 +164,10 @@ def provider_gaps(*, hosted: bool) -> list[Gap]:
         return [Gap(PROVIDER_KEY, YOU,
                     f"BATCH_PROVIDER is {provider!r}, which isn't a provider this knows. "
                     "Use ⚙ Setup → Local evaluation to pick one.")]
+    if provider in agent_cli.HEADLESS_PROVIDERS:
+        # PROVIDER_SDK: what is missing is software, and the résumé route words
+        # its refusal from that code.
+        return _cli_gaps(provider, PROVIDER_SDK, "BATCH_PROVIDER", hosted=hosted)
     if be._check_provider(provider):
         if hosted:
             return [Gap(PROVIDER_KEY, YOU, NO_KEY_HOSTED)]
@@ -373,6 +396,8 @@ def tailor_provider_gaps(*, hosted: bool) -> list[Gap]:
                             "in the board's environment, or remove it.")]
         return [Gap(TAILOR_PROVIDER, YOU,
                     f"{unknown}. Use ⚙ Setup → Local evaluation to pick one, or clear it.")]
+    if provider in agent_cli.HEADLESS_PROVIDERS:
+        return _cli_gaps(provider, TAILOR_PROVIDER, "TAILOR_PROVIDER", hosted=hosted)
     if be._check_provider(provider):
         key = be._PROVIDER_KEYS[provider]
         if hosted:

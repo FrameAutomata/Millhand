@@ -343,6 +343,35 @@ def _dotenv(root):
     return dotenv_values(path) if path.exists() else {}
 
 
+class TestAgentCliProvider:
+    """claude-code (#299) has no key: it signs in with a person's own plan."""
+
+    @pytest.mark.parametrize("field", ["batch_provider", "tailor_provider"])
+    def test_it_can_be_chosen(self, env, field):
+        client, root, server = env
+        r = _post(client, **{field: "claude-code"})
+        assert r.status_code == 200, r.text
+        assert "claude-code" in (root / ".env").read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("fields", [
+        {"batch_provider": "claude-code", "api_key": "sk-x"},
+        {"tailor_provider": "claude-code", "tailor_api_key": "sk-x"}])
+    def test_a_key_for_it_is_refused_not_dropped(self, env, fields):
+        client, root, server = env
+        r = _post(client, **fields)
+        assert r.status_code == 400
+        assert "takes no API key" in r.json()["detail"]
+        assert not (root / ".env").exists()
+
+    @pytest.mark.parametrize("field", ["batch_provider", "tailor_provider"])
+    def test_a_hosted_owner_cannot_choose_it(self, owner_env, field):
+        client, root, server = owner_env
+        r = _post(client, **{field: "claude-code"})
+        assert r.status_code == 400
+        assert r.json()["detail"].startswith("Claude Code runs on this server's own machine")
+        assert _dotenv(root) == {}
+
+
 class TestOwnerLocalConfig:
     """What a hosted owner's wizard may set on the board: the keys and the
     model choices. Where the server runs or writes something is its admin's,

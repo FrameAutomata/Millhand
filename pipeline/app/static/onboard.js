@@ -1081,7 +1081,8 @@ async function loadLocalProviders() {
     // Build detection summary.
     const apiLines = boardProviders.map((p) => {
       const tick = p.configured ? "✓" : "✗";
-      return `<span class="${p.configured ? "ok-text" : "muted"}">${tick} ${p.name}${p.configured ? "" : " (no key)"}</span>`;
+      const why = p.configured ? "" : ` (${p.missing || "no key"})`;
+      return `<span class="${p.configured ? "ok-text" : "muted"}">${tick} ${p.name}${why}</span>`;
     });
     const cliLines = cliTools.map((c) => {
       const tick = c.available ? "✓" : "✗";
@@ -1091,12 +1092,15 @@ async function loadLocalProviders() {
       `<strong>API providers:</strong> ${apiLines.join(" &nbsp; ")} &nbsp;&nbsp; ` +
       `<strong>CLIs:</strong> ${cliLines.join(" &nbsp; ")}`;
 
+    // One with no key (an agent CLI) says what pays instead.
+    const optionName = (p) => (p.note ? `${p.name} — ${p.note}` : p.name);
+
     // Populate provider select — only configured ones enabled.
     select.innerHTML = '<option value="">— auto-detect (first available key) —</option>';
     for (const p of boardProviders) {
       const opt = document.createElement("option");
       opt.value = p.name;
-      opt.textContent = p.name + (p.configured ? " ✓" : " (no key)");
+      opt.textContent = optionName(p) + (p.configured ? " ✓" : ` (${p.missing || "no key"})`);
       if (!p.configured) opt.disabled = true;
       select.appendChild(opt);
     }
@@ -1114,7 +1118,7 @@ async function loadLocalProviders() {
       for (const p of boardProviders) {
         const opt = document.createElement("option");
         opt.value = p.name;
-        opt.textContent = p.name + (p.configured ? " ✓" : " (needs key)");
+        opt.textContent = optionName(p) + (p.configured ? " ✓" : ` (${p.missing || "needs key"})`);
         tailorSelect.appendChild(opt);
       }
       if (d.current.tailor_provider) tailorSelect.value = d.current.tailor_provider;
