@@ -855,9 +855,9 @@ def claude_stub(tmp_path, monkeypatch):
     bindir, scratch = tmp_path / "stub-bin", tmp_path / "stub-tmp"
     bindir.mkdir()
     scratch.mkdir()
-    script = bindir / "claude_stub.py"
-    script.write_text(_CLAUDE_STUB, encoding="utf-8")
     if os.name == "nt":
+        script = bindir / "claude_stub.py"
+        script.write_text(_CLAUDE_STUB, encoding="utf-8")
         (bindir / "claude.cmd").write_text(
             f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
     else:
@@ -867,5 +867,6 @@ def claude_stub(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     monkeypatch.setattr(cli_caller, "_stopping", False)
+    monkeypatch.setattr(cli_caller, "_refused", {})
     assert Path(shutil.which("claude")).parent == bindir, "the real claude would be run"
     return ClaudeStub(bindir, scratch)

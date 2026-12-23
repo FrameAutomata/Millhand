@@ -232,10 +232,7 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     Checks numeric status_code/code attributes first (most reliable when the
     SDK exposes them), then falls back to substring matching against the
     error message."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(exc, "code", None)
-    if status == 429 or status == "429":
+    if _error_status(exc) == 429:
         return True
     msg = str(exc).lower()
     return any(marker in msg for marker in _RATE_LIMIT_MARKERS)
@@ -885,7 +882,6 @@ class _JobResult(NamedTuple):
     countable: bool = False      # counts against the job's allowance (#206)
     run_wide: bool = False       # an error every job would meet the same way (#266)
     plan_limit: bool = False     # not evaluated: the plan has no room
-    tried: bool = True           # False: the run had stopped before this one
 
 
 def _process_one(
@@ -1279,10 +1275,10 @@ def _run_eval(
     stop = _RunStop(previously_failed)
     interrupted = {"flag": False}
 
-    def _attempt(meta: dict) -> _JobResult:
-        """One queued job, unless the run has stopped since it was queued."""
+    def _attempt(meta: dict) -> _JobResult | None:
+        """One queued job, or None when the run has stopped since it was queued."""
         if stop.reason:
-            return _JobResult(False, meta["id"], tried=False)
+            return None
         result = _process_one(
             meta, system_prompt, caller, reports_dir, tracker_dir, today,
             state, state_lock, max_attempts=call_attempts, budget=job_budget,
@@ -1367,14 +1363,14 @@ def _run_eval(
                 for future in done:
                     meta = futures[future]
                     result = future.result()
-                    jid = result.jid
-                    if result.success:
+                    jid = meta["id"]
+                    if result is None or result.plan_limit:   # not evaluated
+                        not_run.append(jid)
+                    elif result.success:
                         report = state["jobs"][jid].get("report", "")
                         score = state["jobs"][jid].get("score", "?")
                         print(f"  [{jid}] {meta['company'] or '?'} -> score={score} {report}")
                         processed += 1
-                    elif result.plan_limit or not result.tried:
-                        not_run.append(jid)
                     else:
                         print(f"  [{jid}] FAILED: {result.error}")
                         failures[jid] = result.countable

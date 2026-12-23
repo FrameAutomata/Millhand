@@ -1998,7 +1998,7 @@ async def onboard_extract_text(request: Request, filename: str = "") -> JSONResp
 # The registry owns the vocabulary (and its default); this is a view of it, so
 # the save endpoint can't accept a CLI a run wouldn't resolve.
 _KNOWN_CLIS = list(agent_cli.AGENT_CLIS)
-_KNOWN_PROVIDERS = set(onboard.PROVIDER_SECRETS) | {"ollama", *agent_cli.HEADLESS_PROVIDERS}
+_KNOWN_PROVIDERS = set(PROVIDER_DEFAULTS)
 
 
 @app.get("/api/onboard/providers")

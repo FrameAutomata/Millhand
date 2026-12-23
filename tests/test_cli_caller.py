@@ -2,6 +2,7 @@
 the real one, which would spend the developer's plan."""
 
 import contextlib
+import math
 import os
 import threading
 import time
@@ -11,7 +12,7 @@ import pytest
 
 from tests.conftest import STUB_ACCOUNT_EMAIL
 from pipeline import cli_caller
-from pipeline._batch_common import IncompleteResponse, PlanLimitReached
+from pipeline._batch_common import IncompleteResponse, PlanLimitReached, pid_alive
 from pipeline.agent_cli import AGENT_CLIS, HEADLESS_PROVIDERS
 from pipeline.batch_evaluate import _is_rate_limit_error, _is_transient_provider_error
 
@@ -206,6 +207,46 @@ class TestWhatCameBack:
             call("s", "u")
         assert len(claude_stub.records()) == 1
 
+    def test_the_next_caller_is_refused_too(self, claude_stub):
+        # The UI builds a caller for each task and an apply kit two.
+        claude_stub.set(claude_stub.answer("paid for", limit={"isUsingOverage": True}))
+        first, second = build(), build()
+        first("s", "u")
+        for call in (second, build()):
+            with pytest.raises(PlanLimitReached, match="usage credits"):
+                call("s", "u")
+        assert len(claude_stub.records()) == 1
+
+    @pytest.mark.parametrize("reply, lasts", [
+        (("failure", {"status": "rejected", "resetsAt": "soon"}), "until it resets"),
+        (("failure", {"status": "rejected", "resetsAt": None}), "an hour"),
+        (("answer", {"isUsingOverage": True, "resetsAt": "soon"}), "until it resets"),
+        (("answer", {"isUsingOverage": True, "resetsAt": None}), "for good"),
+    ])
+    def test_how_long_nothing_more_is_sent(self, claude_stub, reply, lasts):
+        kind, limit = reply
+        soon = int(time.time()) + 900
+        limit = {**limit, "resetsAt": soon if limit["resetsAt"] == "soon" else None}
+        if kind == "failure":
+            claude_stub.set(claude_stub.failure("Usage limit reached", status=429, limit=limit))
+            with pytest.raises(PlanLimitReached):
+                build()("s", "u")
+        else:
+            claude_stub.set(claude_stub.answer("paid for", limit=limit))
+            build()("s", "u")
+        until = cli_caller._refused["claude-code"][1]
+        if lasts == "until it resets":
+            assert until == soon
+        elif lasts == "an hour":
+            assert time.time() + 3500 < until <= time.time() + 3600
+        else:
+            assert until == math.inf
+
+    def test_a_refusal_that_has_run_out_lets_calls_through(self, claude_stub):
+        cli_caller._refused["claude-code"] = ("Claude Code plan limit", time.time() - 1)
+        claude_stub.set(claude_stub.answer("ok"))
+        assert build()("s", "u") == "ok"
+
     def test_no_result_reports_the_error_without_addresses(self, claude_stub):
         claude_stub.set({"exit": 3, "stderr": "boom for someone@example.com\n" + "x" * 900})
         with pytest.raises(cli_caller.CliError, match="exited with 3") as raised:
@@ -214,7 +255,7 @@ class TestWhatCameBack:
 
     def test_an_answer_using_the_account_address_is_thrown_away(self, claude_stub):
         claude_stub.set(claude_stub.answer(f"Contact me at {STUB_ACCOUNT_EMAIL.upper()}."))
-        with pytest.raises(cli_caller.CliError, match="account's email") as raised:
+        with pytest.raises(IncompleteResponse, match="account's email") as raised:
             build()("A résumé with no address.", "u")
         assert "@" not in str(raised.value)
         assert not _is_transient_provider_error(raised.value)
@@ -290,9 +331,7 @@ class TestNothingButThePlanCanBeBilled:
 def _gone(pid: int, wait: float = 10.0) -> bool:
     end = time.monotonic() + wait
     while time.monotonic() < end:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not pid_alive(pid):
             return True
         # Killed but not yet reaped by whatever adopted it.
         status = Path(f"/proc/{pid}/status")

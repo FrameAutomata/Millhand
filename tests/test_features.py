@@ -215,8 +215,6 @@ class TestAgentCliProvider:
     @pytest.mark.parametrize("hosted, who", [(False, "you"), (True, "admin")])
     def test_as_the_tailoring_provider(self, ready, monkeypatch, hosted, who):
         monkeypatch.setenv("TAILOR_PROVIDER", "claude-code")
-        monkeypatch.setattr(features.shutil, "which",
-                            lambda name, *a, **k: f"/usr/bin/{name}" if name in _ON_PATH else None)
         k = features.report(ready, hosted=hosted)["kit"]
         assert codes(k) == [features.TAILOR_PROVIDER] and k["who"] == who
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import re
 import shutil
@@ -63,6 +64,14 @@ _AUTH_TIMEOUT = 60.0
 _live_lock = threading.RLock()
 _live: dict = {}  # pid -> (Popen, its directory)
 _stopping = False
+
+# Why nothing more is sent to a provider, and until when (unix seconds). Held
+# for the process and not by the caller: the UI builds a caller for each task
+# and an apply kit two, and each would otherwise spend again.
+_refused: dict = {}  # provider -> (why, until)
+# How long a plan limit that did not say when it resets is believed. A call past
+# a limit fails without spending, so asking again costs nothing.
+_UNKNOWN_RESET_SECONDS = 3600.0
 
 # Claude Code's words for a plan that has no room, as opposed to a throttle,
 # which says it is "not your usage limit".
@@ -180,7 +189,7 @@ def _run(argv: list, stdin: str, env: dict, timeout: float,
             out, err = proc.communicate(stdin.encode("utf-8", errors="replace"), timeout=timeout)
         except subprocess.TimeoutExpired:
             raise CliError(f"{Path(argv[0]).name} gave no answer within {timeout:g}s "
-                           "(timed out)") from None
+                           "(timed out)", status_code=408) from None
         finished = True
         return (proc.returncode, out.decode("utf-8", errors="replace"),
                 err.decode("utf-8", errors="replace"))
@@ -241,6 +250,31 @@ def _said(text: str) -> str:
     return _clip(_ADDRESS_RE.sub("<address>", " ".join(text.split())), 200)
 
 
+def _refuse(provider: str, why: str, until: float) -> None:
+    """Send nothing more to `provider` before `until`."""
+    with _live_lock:
+        ends = _refused.get(provider, ("", 0.0))[1]
+        if time.time() >= ends:
+            print(f"[{provider}] {why}")
+        if until > ends:
+            _refused[provider] = (why, until)
+
+
+def _refusal(provider: str) -> str | None:
+    why, until = _refused.get(provider, (None, 0.0))
+    return why if time.time() < until else None
+
+
+def _reset_at(limits: list[dict], key: str, value) -> float | None:
+    """When the window of the first limit with `key` == `value` resets, if it
+    says and that is still to come."""
+    for info in limits:
+        when = info.get("resetsAt")
+        if info.get(key) == value and isinstance(when, (int, float)) and when > time.time():
+            return float(when)
+    return None
+
+
 def _resets(limits: list[dict]) -> str:
     for info in limits:
         when = info.get("resetsAt")
@@ -257,7 +291,7 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
     """A caller that asks `cli` on the person's own login.
 
     Raises CliNotReady here, before anything is sent, when the CLI is missing
-    or would bill anything but the plan. One process asks once per caller."""
+    or would bill anything but the plan. The sign-in is asked once a build."""
     headless = cli.headless
     path = shutil.which(cli.binary)  # the full path, so an npm .cmd shim runs
     if path is None:
@@ -269,19 +303,13 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
     argv = [path, *headless.argv, cli.model_flag, model]
     if effort:
         argv += [headless.effort_flag, effort]
-    spent: list[str] = []  # why nothing more may be sent
-
-    def stop_sending(why: str) -> None:
-        if not spent:
-            print(f"[{headless.provider}] {why}")
-        spent.append(why)
-
     def call(system: str, user: str) -> str:
         with _slots:
             # Read after the wait: a call that finished meanwhile may have
             # used up the plan.
-            if spent:
-                raise PlanLimitReached(spent[0])
+            why = _refusal(headless.provider)
+            if why:
+                raise PlanLimitReached(why)
             code, out, err = _run(argv, user, env, timeout,
                                   system=system, system_flag=headless.system_prompt_flag)
         events = _events(out)
@@ -290,15 +318,18 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
                   if e.get("type") == "rate_limit_event" and isinstance(e.get("rate_limit_info"), dict)]
         # An answer that was billed is kept; what stops is the next call.
         if any(info.get("isUsingOverage") is True for info in limits):
-            stop_sending(f"{cli.label} began spending paid usage credits, so nothing more is "
-                         "sent. Turn usage credits off in your Claude settings, or wait for "
-                         "the plan limit to reset.")
+            _refuse(headless.provider,
+                    f"{cli.label} began spending paid usage credits, so nothing more is sent. "
+                    "Turn usage credits off in your Claude settings, or wait for the plan limit "
+                    "to reset.",
+                    _reset_at(limits, "isUsingOverage", True) or math.inf)
         for event in events:
             if event.get("type") == "system" and event.get("subtype") == "init":
                 source = event.get("apiKeySource")
                 if source is not None and source not in headless.plan_key_sources:
-                    stop_sending(f"{cli.label} used an API key rather than your plan, so "
-                                 "nothing more is sent.")
+                    _refuse(headless.provider,
+                            f"{cli.label} used an API key rather than your plan, so nothing "
+                            "more is sent.", math.inf)
         if not results:
             raise CliError(f"{cli.binary} exited with {code} and no result: "
                            f"{_said(err) or 'no error text'}")
@@ -312,7 +343,9 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
             status = None
         if failed and _NOT_PLAN not in text.lower() and (status == 429 or _LIMIT_TEXT_RE.search(text)):
             message = f"{cli.label} plan limit: {_said(text) or 'reached'}{_resets(limits)}"
-            stop_sending(message)
+            _refuse(headless.provider, message,
+                    _reset_at(limits, "status", "rejected")
+                    or time.time() + _UNKNOWN_RESET_SECONDS)
             raise PlanLimitReached(message)
         # At its output cap the CLI carries on by itself, and `result` is then
         # only the last piece, reported as a success: an answer with no
@@ -330,8 +363,11 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
         if not text or stop not in COMPLETE_STOPS:
             raise CliError(f"{headless.provider} returned empty content (stop_reason={stop})")
         if account and account.lower() in text.lower() and account.lower() not in (system + user).lower():
-            raise CliError(f"{cli.label}'s answer used the account's email address, which is in "
-                           "none of the documents it was given, so it was thrown away")
+            # This answer's failure, not the run's, so it counts against the
+            # job. Not worded as empty content, which would ask again at once.
+            raise IncompleteResponse(f"{cli.label}'s answer used the account's email address, "
+                                     "which is in none of the documents it was given, so it was "
+                                     "thrown away")
         return text
 
     return call

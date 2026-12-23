@@ -788,13 +788,15 @@ class TestAnthropicCaller:
         assert eval_mod._is_countable_failure(exc.value) is (stop_reason in ("max_tokens", "refusal"))
 
 
-def _queued_career_ops(tmp_path, *, state_jobs=None, additions=None):
-    """A career-ops with two queued jobs — 1 Acme, 2 Globex — and a CV."""
+def _queued_career_ops(tmp_path, *, state_jobs=None, additions=None, rows=None):
+    """A career-ops with a CV and queued jobs — 1 Acme and 2 Globex unless
+    `rows` (batch-input.tsv lines) says otherwise."""
+    rows = rows or ["1\thttps://a.com\tAcme\tEng", "2\thttps://b.com\tGlobex\tDev"]
     career_ops = tmp_path / "career-ops"
     batch = career_ops / "batch"
     (batch / "tracker-additions").mkdir(parents=True)
     with open(batch / "batch-input.tsv", "w", newline="", encoding="utf-8") as f:
-        f.write("id\turl\tsource\tnotes\n1\thttps://a.com\tAcme\tEng\n2\thttps://b.com\tGlobex\tDev\n")
+        f.write("".join(f"{line}\n" for line in ["id\turl\tsource\tnotes", *rows]))
     (career_ops / "cv.md").write_text("# CV", encoding="utf-8")
     if state_jobs is not None:
         (batch / "batch-api-state.json").write_text(
@@ -802,6 +804,35 @@ def _queued_career_ops(tmp_path, *, state_jobs=None, additions=None):
     for name in (additions or []):
         (batch / "tracker-additions" / name).write_text("1\t2026-06-01\tAcme\n", encoding="utf-8")
     return career_ops
+
+
+def _state_path(career_ops):
+    return career_ops / "batch" / "batch-api-state.json"
+
+
+def _state_jobs(career_ops):
+    return json.loads(_state_path(career_ops).read_text(encoding="utf-8"))["jobs"]
+
+
+def _around_the_model(monkeypatch):
+    """What run() does besides asking the model: no prompt build, no merge, and a
+    zero job budget, so a transient failure gives up instead of backing off."""
+    monkeypatch.setenv("LLM_JOB_BUDGET", "0")
+    monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
+    monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
+
+
+def _harness(monkeypatch, career_ops, caller):
+    """run() over `career_ops` with `caller` as the model, one worker."""
+    _around_the_model(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(eval_mod, "_build_caller", lambda provider, model: caller)
+    return SimpleNamespace(
+        career_ops=career_ops, calls=[], failing={},
+        seed=lambda jobs: _state_path(career_ops).write_text(
+            json.dumps({"jobs": jobs}), encoding="utf-8"),
+        jobs=lambda: _state_jobs(career_ops),
+        run=lambda **kw: run(career_ops, provider="anthropic", concurrency=1, **kw))
 
 
 class TestMergeAndConcurrency:
@@ -882,15 +913,6 @@ class TestFailureAllowance:
 
     @pytest.fixture
     def h(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
-        # A zero job budget: a transient failure gives up instead of backing
-        # off, so each job costs one call per run and nothing sleeps.
-        monkeypatch.setenv("LLM_JOB_BUDGET", "0")
-        monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
-        monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
-        h = SimpleNamespace(career_ops=_queued_career_ops(tmp_path), failing={}, calls=[],
-                            answers={})
-
         def caller(system, user):
             company = "Acme" if "Acme" in user else "Globex"
             h.calls.append(company)
@@ -898,11 +920,8 @@ class TestFailureAllowance:
                 raise h.failing[company]
             return h.answers.get(company, self.ANSWER)
 
-        monkeypatch.setattr(eval_mod, "_build_caller", lambda provider, model: caller)
-        state_path = h.career_ops / "batch" / "batch-api-state.json"
-        h.seed = lambda jobs: state_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
-        h.jobs = lambda: json.loads(state_path.read_text(encoding="utf-8"))["jobs"]
-        h.run = lambda **kw: run(h.career_ops, provider="anthropic", concurrency=1, **kw)
+        h = _harness(monkeypatch, _queued_career_ops(tmp_path), caller)
+        h.answers = {}
         return h
 
     def test_a_countable_failure_is_abandoned_on_the_third_run(self, h, capsys):
@@ -1130,19 +1149,6 @@ class TestRunStop:
 
     @pytest.fixture
     def h(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
-        monkeypatch.setenv("LLM_JOB_BUDGET", "0")      # a transient failure: one call
-        monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
-        monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
-        career_ops = tmp_path / "career-ops"
-        (career_ops / "batch").mkdir(parents=True)
-        (career_ops / "cv.md").write_text("# CV", encoding="utf-8")
-        with open(career_ops / "batch" / "batch-input.tsv", "w", encoding="utf-8") as f:
-            f.write("id\turl\tsource\tnotes\n")
-            for n in range(1, self.JOBS + 1):
-                f.write(f"{n}\thttps://a.com/{n}\tCompany{n:02d}\tDev\n")
-        h = SimpleNamespace(career_ops=career_ops, failing={}, calls=[])
-
         def caller(system, user):
             n = int(re.search(r"Company(\d\d)", user).group(1))
             h.calls.append(n)
@@ -1150,11 +1156,8 @@ class TestRunStop:
                 raise h.failing[n]
             return TestFailureAllowance.ANSWER
 
-        monkeypatch.setattr(eval_mod, "_build_caller", lambda provider, model: caller)
-        state_path = career_ops / "batch" / "batch-api-state.json"
-        h.seed = lambda jobs: state_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
-        h.jobs = lambda: json.loads(state_path.read_text(encoding="utf-8"))["jobs"]
-        h.run = lambda **kw: run(h.career_ops, provider="anthropic", concurrency=1, **kw)
+        rows = [f"{n}\thttps://a.com/{n}\tCompany{n:02d}\tDev" for n in range(1, self.JOBS + 1)]
+        h = _harness(monkeypatch, _queued_career_ops(tmp_path, rows=rows), caller)
         h.fail = lambda exc, *jobs: h.failing.update(
             dict.fromkeys(jobs or range(1, self.JOBS + 1), exc))
         return h
@@ -1274,14 +1277,8 @@ class TestAgentCliProvider:
 
     @pytest.fixture
     def career_ops(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("LLM_JOB_BUDGET", "0")
-        monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
-        monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
+        _around_the_model(monkeypatch)
         return _queued_career_ops(tmp_path)
-
-    def jobs(self, career_ops):
-        state = career_ops / "batch" / "batch-api-state.json"
-        return json.loads(state.read_text(encoding="utf-8"))["jobs"]
 
     def test_it_is_only_used_when_named(self, claude_stub, monkeypatch):
         assert eval_mod._detect_provider() is None
@@ -1324,7 +1321,7 @@ class TestAgentCliProvider:
         result = run(career_ops, provider="claude-code", concurrency=1)
         assert result.processed == 0 and "session limit" in result.failure
         assert len(claude_stub.records()) == 1
-        for job in self.jobs(career_ops).values():
+        for job in _state_jobs(career_ops).values():
             assert job["status"] == "pending"
             assert "attempts" not in job and "error" not in job
         assert "2 job(s) not evaluated" in capsys.readouterr().out
