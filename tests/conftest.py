@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -743,3 +744,128 @@ def patch_bridge_paths(monkeypatch, tmp_path):
     filtered_path = tmp_path / "filtered_jobs.csv"
     monkeypatch.setattr(bridge_mod, "FILTERED_PATH", filtered_path)
     return filtered_path
+
+
+# ── A stand-in for the `claude` CLI (#299) ──────────────────────────────────
+# Tests never run the real one: every call would spend the developer's plan.
+# The event shapes are the ones Claude Code 2.1.354 printed in stream-json.
+
+_CLAUDE_STUB = '''
+import json, os, subprocess, sys, time
+HERE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
+    scenario = json.load(handle)
+argv = sys.argv[1:]
+
+def log(record):
+    with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\\n")
+
+if "auth" in argv:
+    log({"kind": "auth", "argv": argv, "env": dict(os.environ)})
+    print(scenario["auth"] if isinstance(scenario["auth"], str) else json.dumps(scenario["auth"]))
+    sys.exit(0)
+
+system_file = argv[argv.index("--system-prompt-file") + 1]
+stdin = sys.stdin.buffer.read().decode("utf-8")
+with open(system_file, encoding="utf-8") as handle:
+    system = handle.read()
+try:
+    with open(os.path.join(HERE, "calls.jsonl"), encoding="utf-8") as handle:
+        number = sum(1 for line in handle if '"kind": "call"' in line)
+except FileNotFoundError:
+    number = 0
+workdir = os.path.dirname(system_file)
+reply = scenario["replies"][min(number, len(scenario["replies"]) - 1)]
+log({"kind": "call", "argv": argv, "stdin": stdin, "system": system, "env": dict(os.environ),
+     "workdir": workdir, "cwd": os.getcwd(), "cwd_files": os.listdir("."),
+     "file_mode": os.stat(system_file).st_mode & 0o777,
+     "dir_mode": os.stat(workdir).st_mode & 0o777})
+if reply.get("grandchild"):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    with open(os.path.join(HERE, "grandchild.pid"), "w", encoding="utf-8") as handle:
+        handle.write(str(child.pid))
+log({"kind": "start", "at": time.time()})
+time.sleep(reply.get("sleep", 0))
+log({"kind": "end", "at": time.time()})
+for event in reply.get("events", []):
+    print(json.dumps(event))
+sys.stderr.write(reply.get("stderr", ""))
+sys.exit(reply.get("exit", 0))
+'''
+
+STUB_ACCOUNT_EMAIL = "plan-owner@example.org"
+_STUB_AUTH = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+              "email": STUB_ACCOUNT_EMAIL, "orgName": "Example Org"}
+
+
+class ClaudeStub:
+    def __init__(self, bindir: Path, scratch: Path):
+        self.bindir, self.scratch = bindir, scratch
+        self.replies, self.auth = [self.answer("ok")], dict(_STUB_AUTH)
+        self._write()
+
+    def _write(self):
+        (self.bindir / "scenario.json").write_text(
+            json.dumps({"auth": self.auth, "replies": self.replies}), encoding="utf-8")
+
+    def set(self, *replies, auth=None):
+        self.replies = list(replies) or self.replies
+        if auth is not None:
+            self.auth = auth
+        self._write()
+
+    @staticmethod
+    def _events(result: dict, *, key_source="none", limit=None, turns=1, error=None):
+        return [
+            {"type": "system", "subtype": "init", "tools": [], "mcp_servers": [],
+             "apiKeySource": key_source, "claude_code_version": "2.1.354"},
+            *([{"type": "assistant", "error": error, "message": {"content": []}}] if error else []),
+            {"type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed", "resetsAt": 1798473600, "rateLimitType": "seven_day",
+                "overageStatus": "rejected", "isUsingOverage": False, **(limit or {})}},
+            {"type": "result", "num_turns": turns, **result},
+        ]
+
+    def answer(self, text, *, stop="end_turn", sleep=0, **events):
+        result = {"subtype": "success", "is_error": False, "api_error_status": None,
+                  "result": text, "stop_reason": stop}
+        return {"events": self._events(result, **events), "sleep": sleep}
+
+    def failure(self, text, *, status=None, stop="stop_sequence", **events):
+        # `subtype` really does say "success" on a failed call.
+        result = {"subtype": "success", "is_error": True, "api_error_status": status,
+                  "result": text, "stop_reason": stop}
+        return {"events": self._events(result, **events), "exit": 1}
+
+    def records(self, kind="call") -> list:
+        try:
+            lines = (self.bindir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+        return [record for record in map(json.loads, lines) if record["kind"] == kind]
+
+
+@pytest.fixture
+def claude_stub(tmp_path, monkeypatch):
+    """A `claude` on PATH that answers what the test says, and a private temp
+    directory for the caller's files."""
+    from pipeline import cli_caller
+
+    bindir, scratch = tmp_path / "stub-bin", tmp_path / "stub-tmp"
+    bindir.mkdir()
+    scratch.mkdir()
+    script = bindir / "claude_stub.py"
+    script.write_text(_CLAUDE_STUB, encoding="utf-8")
+    if os.name == "nt":
+        (bindir / "claude.cmd").write_text(
+            f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        launcher = bindir / "claude"
+        launcher.write_text(f"#!{sys.executable}\n{_CLAUDE_STUB}", encoding="utf-8")
+        launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(cli_caller, "_stopping", False)
+    assert Path(shutil.which("claude")).parent == bindir, "the real claude would be run"
+    return ClaudeStub(bindir, scratch)

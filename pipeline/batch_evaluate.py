@@ -55,6 +55,8 @@ from typing import Callable, NamedTuple
 from pipeline._batch_common import (
     ABANDONED,
     BATCH_API_STATE,
+    COMPLETE_STOPS,
+    JOB_SHAPED_STOPS,
     MAX_TOKENS,
     IncompleteResponse,
     PlanLimitReached,
@@ -78,7 +80,7 @@ from pipeline._batch_common import (
     run_merge_tracker,
     write_job_result,
 )
-from pipeline import gemini_limits
+from pipeline import cli_caller, gemini_limits
 from pipeline.stdio import line_buffer_stdout
 
 # Hoisted to _batch_common (shared with the UI's local-run orphan guard); kept
@@ -408,20 +410,9 @@ ANTHROPIC_EFFORT_ENV = "ANTHROPIC_EFFORT"
 ANTHROPIC_EFFORTS = ("low", "medium", "high")
 _warned_efforts: set[str] = set()
 
-# A response that ended any other way (max_tokens, refusal, or a stop reason
-# added later) is incomplete. write_job_result would reject one that lost a
-# closing tag (#204), but raising here, where only the caller can see why the
-# answer ended, gets it an in-run retry and failover first — and catches a cut
-# that kept every tag, which the writer cannot see.
-_COMPLETE_STOPS = ("end_turn", "stop_sequence")
-# The stop reasons that say the JD itself is what failed — cut off by the
-# output cap, refused, or too long for the context — so the same JD fails the
-# same way tomorrow (#206). A reason the API adds later is not assumed to be one.
-_JOB_SHAPED_STOPS = ("max_tokens", "refusal", "model_context_window_exceeded")
-
-# The Gemini and OpenAI-compatible callers' _JOB_SHAPED_STOPS (#204): only these
+# The Gemini and OpenAI-compatible callers' JOB_SHAPED_STOPS (#204): only these
 # reasons raise IncompleteResponse, in the empty-content wording (see
-# _COMPLETE_STOPS above). Unlike _COMPLETE_STOPS, an unlisted or missing reason
+# COMPLETE_STOPS in _batch_common). Unlike COMPLETE_STOPS, an unlisted or missing reason
 # is accepted: these backends are many and their vocabularies grow, so an
 # unlisted reason is far likelier a dialect of "stop" than a cut, and the
 # writer still rejects an answer that lost a tag.
@@ -483,11 +474,11 @@ def _build_anthropic_caller(model: str) -> Caller:
         # thinking block, which has no .text, so reading content[0] crashed
         # whenever the model thought first.
         text = "".join(b.text for b in msg.content if b.type == "text")
-        if msg.stop_reason in _JOB_SHAPED_STOPS:
+        if msg.stop_reason in JOB_SHAPED_STOPS:
             # Cut off or refused: the job's failure, counted against it (#206).
             raise IncompleteResponse(
                 f"anthropic returned empty content (stop_reason={msg.stop_reason})")
-        if not text or msg.stop_reason not in _COMPLETE_STOPS:
+        if not text or msg.stop_reason not in COMPLETE_STOPS:
             # An unknown reason is not assumed to be the JD's: failed, not counted.
             raise RuntimeError(
                 f"anthropic returned empty content (stop_reason={msg.stop_reason})")
@@ -1248,7 +1239,9 @@ def _run_eval(
     call_attempts = 3 if len(_split_models(model)) > 1 else 6
     job_budget = _llm_job_budget()
 
-    state_lock = threading.Lock()
+    # Re-entrant: the interrupt handler takes it, and may land on the main
+    # thread while that thread is flushing state under it.
+    state_lock = threading.RLock()
     processed = 0
     failures: dict[str, bool] = {}     # job id -> countable
     not_run: list[str] = []            # queued, never evaluated: the run stopped
@@ -1272,13 +1265,20 @@ def _run_eval(
         # froze the old code. State was persisted after every finished job and
         # unfinished jobs stay pending, so a hard exit loses nothing.
         if interrupted["flag"]:
+            cli_caller.stop_all()
             os._exit(130)
         interrupted["flag"] = True
-        with state_lock:
-            # Charged on the way out too, or a run cut short every time (a
-            # timeout, a cancel) never moves a stuck job's count.
-            _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
-            atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
+        try:
+            with state_lock:
+                # Charged on the way out too, or a run cut short every time (a
+                # timeout, a cancel) never moves a stuck job's count.
+                _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
+                atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
+        finally:
+            # An agent CLI call is a child of ours in a session of its own, so
+            # nothing else stops it. After the save: a call killed here must
+            # not be recorded as that job's failure.
+            cli_caller.stop_all()
         print(f"\n[batch-eval] interrupted — {processed} processed, {len(failures)} failed; "
               "remaining jobs stay pending for the next run.")
         # os._exit skips stdio flushing and atexit entirely, so this is the one
@@ -1290,13 +1290,16 @@ def _run_eval(
         sys.stdout.flush()
         os._exit(130)
 
-    # Install a SIGINT handler so a second Ctrl-C re-enters cleanly. Only works
-    # from the main thread; if we're not on it (ValueError), the timed-wait loop
-    # below still catches KeyboardInterrupt.
-    try:
-        old_sigint = signal.signal(signal.SIGINT, _save_and_exit)
-    except (ValueError, OSError):
-        old_sigint = None
+    # Install a handler so a second Ctrl-C re-enters cleanly, and so SIGTERM
+    # (the UI's Cancel) saves the same way. Only works from the main thread; if
+    # we're not on it (ValueError), the timed-wait loop below still catches
+    # KeyboardInterrupt.
+    old_handlers = {}
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            old_handlers[signum] = signal.signal(signum, _save_and_exit)
+        except (ValueError, OSError):
+            pass
 
     lock_path = career_ops / "batch" / ".eval-lock"
     # Heartbeat the lock often enough that even a single slow job (up to the
@@ -1351,11 +1354,12 @@ def _run_eval(
                         atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
                     last_flush = now
     finally:
-        if old_sigint is not None:
-            try:
-                signal.signal(signal.SIGINT, old_sigint)
-            except (ValueError, OSError):
-                pass
+        for signum, handler in old_handlers.items():
+            if handler is not None:
+                try:
+                    signal.signal(signum, handler)
+                except (ValueError, OSError):
+                    pass
 
     # A job never sent is as it was before this run: still failed if it had
     # failed, so the next run's run-wide tests do not take it for a fresh one.

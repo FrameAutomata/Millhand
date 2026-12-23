@@ -982,21 +982,25 @@ class TestFailureAllowance:
         job = h.jobs()["1"]
         assert job["status"] == "completed" and "error" not in job
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="SIGINT delivery to the main thread is POSIX")
-    def test_an_interrupted_run_still_charges_what_failed(self, h, monkeypatch):
+    @pytest.mark.skipif(sys.platform == "win32", reason="signal delivery to the main thread is POSIX")
+    @pytest.mark.parametrize("name", ["SIGINT", "SIGTERM"])
+    def test_an_interrupted_run_still_charges_what_failed(self, h, monkeypatch, name):
         """A run cut short every time (a timeout, a cancel) must still move a
         stuck job's count, or it is re-queued at the head of the queue forever."""
         import signal
         import time
         h.failing["Acme"] = self.CUT_OFF
         monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+        stopped = []
+        monkeypatch.setattr(eval_mod.cli_caller, "stop_all", lambda: stopped.append(True))
+        before = signal.getsignal(getattr(signal, name))
 
         def interrupt_on_globex(system, user):
             if "Acme" in user:
                 h.calls.append("Acme")
                 raise self.CUT_OFF
             time.sleep(1.5)                # let the run record Acme's failure first
-            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), getattr(signal, name))
             time.sleep(1.0)
             return self.ANSWER
 
@@ -1004,6 +1008,8 @@ class TestFailureAllowance:
         with pytest.raises(SystemExit):
             h.run()
         assert h.jobs()["1"]["attempts"] == 1
+        assert stopped, "an agent CLI call would have outlived the run"
+        assert signal.getsignal(getattr(signal, name)) == before
 
     def test_an_incomplete_answer_is_a_counted_failure(self, h):
         """#204: an answer missing <report> or <tracker_tsv> was recorded as
