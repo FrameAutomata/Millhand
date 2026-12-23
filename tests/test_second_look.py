@@ -176,8 +176,43 @@ class TestResults:
         _run(co)
         printed = capsys.readouterr().out
         assert "3.1" not in printed and "apply" not in printed
-        listed = re.findall(r"^\[second-look\]   (\w+) — ", printed, re.M)
-        assert listed == NAMES
+        # Every name shown, alphabetically, and nowhere else: calls go out in
+        # the first scores' order.
+        assert re.findall("|".join(NAMES), printed) == NAMES
+
+
+class TestOrder:
+    def test_an_out_of_area_role_goes_last_and_says_why(self, co, use, monkeypatch):
+        tracker = co / "data" / "applications.md"
+        tracker.write_text(tracker.read_text(encoding="utf-8").replace(
+            _url("Cobalt"), f"{_url('Cobalt')} — Work location: On-site Chicago, IL"),
+            encoding="utf-8")
+        config = co.parent / "search.yml"
+        config.write_text("searches:\n  - name: local\n    location: Dallas, TX\n",
+                          encoding="utf-8")
+        monkeypatch.setenv("SEARCH_CONFIG", str(config))
+        use(Model(order=[3, 1, 2]))
+        text = _run(co).summary.read_text(encoding="utf-8")
+        order = text.split("## Order to apply in")[1].split("## Role by role")[0]
+        assert order.index("Apexon") < order.index("Bellwether") < order.index("Cobalt")
+        assert "out of area — On-site Chicago, IL" in order
+
+    def test_a_hard_stop_caps_the_verdict(self):
+        got = second_look.parse_judgement(
+            '{"score": 4.8, "verdict": "apply", "hard_stops": ["a licence"]}')
+        assert got["verdict"] == "maybe"
+
+    def test_a_decorated_decision_is_read(self, co):
+        atomic_write_text(co / "reports" / "001-x.md", _report("Apexon", "Consider (location)"))
+        job = next(j for j in second_look.role_select.select(co) if j.company == "Apexon")
+        assert second_look.first_evaluation(co, job)["verdict"] == "maybe"
+
+    def test_a_cut_description_is_said(self, co, use):
+        assert kit_files.save_jd(co, _url("Cobalt"), "Coordinator", "x" * 6000)
+        model = use(Model())
+        out = _run(co, limit=1)
+        assert "cut off" in model.calls[0][1]
+        assert "cut at 5,000 characters" in out.summary.read_text(encoding="utf-8")
 
 
 class TestRerun:
@@ -214,6 +249,17 @@ class TestNotJudged:
         assert [job.company for job, _ in out.not_judged] == ["Bellwether"]
         text = out.summary.read_text(encoding="utf-8")
         assert "## Not judged" in text and "Bellwether — Coordinator: no job description" in text
+
+    def test_force_keeps_the_judgement_of_a_role_it_cannot_judge_again(self, co, use, monkeypatch):
+        use(Model())
+        _run(co)
+        (kit_files.kit_dir(co, _url("Bellwether"), "Coordinator") / kit_files.JD_TXT).unlink()
+        monkeypatch.setattr(cover_letters, "_fetched_jd", lambda url, public_only: "")
+        use(Model())
+        _run(co, force=True)
+        model = use(Model())
+        out = _run(co)
+        assert model.judged == [] and len(out.kept) == 3
 
     def test_an_answer_with_no_verdict_is_that_roles_failure(self, co, use):
         model = Model()
@@ -258,6 +304,18 @@ class TestStops:
             NAMES.remove("Dorian")
         assert len(model.calls) == batch_evaluate.RUN_STOP_AFTER
         assert out.stopped and not out.ok
+
+
+class TestInterrupt:
+    def test_ctrl_c_under_force_leaves_the_rest_to_a_plain_run(self, co, use):
+        use(Model())
+        _run(co)
+        use(Model(fail={"Apexon": KeyboardInterrupt()}))    # the last sent
+        with pytest.raises(KeyboardInterrupt):
+            _run(co, force=True)
+        model = use(Model())
+        _run(co)
+        assert len(model.judged) == 1 and "Apexon" in model.judged[0]
 
 
 class TestTheClaudeProvider:

@@ -213,9 +213,9 @@ The evaluator is a good filter and a weak tie-breaker: scores bunch, and the ord
 
 - **It runs only when you run it**, on your own machine, and never changes the tracker or its scores.
 - **Which model:** without `--provider` it uses the one your evaluations use, which is the model that scored these roles the first time. Name a stronger one with `--provider` or `--model`. On a plan it makes up to one call per role plus one for the order.
-- **The result** is a dated file under `output/second-look/`: the order to apply in, each role's score, verdict, evidence, hard stops and what to check first, and where it disagrees with the first evaluation. The terminal shows no scores, so you can pick your own favourites before you open it.
+- **The result** is a dated file under `output/second-look/`: the order to apply in, each role's score, verdict, evidence, hard stops and what to check first, and where it disagrees with the first evaluation. The terminal shows no scores or order, so you can pick your own favourites before you open it.
 - **It needs each posting's description**: one an apply kit saved, one batch prep cached, or LinkedIn's public page. A role with none is listed as not judged; an Indeed role evaluated in the cloud is usually one.
-- **Run it again** to judge only what is new or was re-evaluated. That is also how a run stopped by a plan limit carries on. `--force` judges everything again.
+- **Run it again** to judge only what is new or was re-evaluated. That is also how a run stopped by a plan limit carries on. `--force` judges everything again, which is also how to have a different model judge roles already judged.
 
 ## Evaluation flags
 
