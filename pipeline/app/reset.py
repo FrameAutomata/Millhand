@@ -34,7 +34,7 @@ _CO_DIRS = [
 ]
 # Main-repo output files + the downloaded-artifact dirs (glob).
 _REPO_FILES = ["output/jobs.csv", "output/filtered_jobs.csv", "output/_keywords.json"]
-_REPO_GLOBS = [("output", "pipeline-output-*")]
+_REPO_GLOBS = [("output", "pipeline-output-*"), ("output", "second-look")]
 # .ui-cache overlays (files) + cache dirs (removed wholesale — no .gitkeep).
 # cloud-applications.md is the last pulled cloud tracker Push resolves against
 # (state_sync.CLOUD_TRACKER_FILE): after a reset that may also clear the cloud,

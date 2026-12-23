@@ -4380,6 +4380,19 @@ def _target_roles_block(target_roles) -> str:
             + "If the candidate profile above names different target roles, it is newer: use those.\n")
 
 
+def band_rules() -> str:
+    """What counts against a role under the score bands: stated with the table
+    in every prompt that asks for a score on them (the evaluation's, and the
+    second look's), so two judgements are on one scale."""
+    return f"""What counts against a role, for the bands:
+- **Stated requirements** are the qualifications the posting says a candidate must have ("required", "minimum", "must"). Falling a few months short of a years-of-experience minimum, with closely related experience, is one requirement the candidate can credibly cover.
+- **Duties are not requirements.** What the job does - present to groups, run a program, keep records - is what the hire will be trained to do, above all in an entry-level role. A duty the candidate has not done before is not a gap.
+- **Preferred qualifications** ("preferred", "a plus", "nice to have") never on their own hold a role below {APPLY_MIN_SCORE}.
+- **Pay counts only when the posting states it.** An estimate never moves the band.
+
+Judge the role at the level it is posted at: an entry-level role is not marked down because the candidate is early in their career. Use the whole scale. A role that clears a band's bar earns that band without being perfect."""
+
+
 def candidate_profile_section(cv: str, profile_yml: str, profile_md: str = "",
                               article_digest: str = "", *, profile_master: str = "") -> str:
     """The CANDIDATE PROFILE block of the evaluation prompt (build_system_prompt),
@@ -4480,13 +4493,7 @@ The Global score is a holistic judgement of how well this candidate fits this ro
 
 {_score_band_table()}
 
-What counts against a role, for the bands:
-- **Stated requirements** are the qualifications the posting says a candidate must have ("required", "minimum", "must"). Falling a few months short of a years-of-experience minimum, with closely related experience, is one requirement the candidate can credibly cover.
-- **Duties are not requirements.** What the job does - present to groups, run a program, keep records - is what the hire will be trained to do, above all in an entry-level role. A duty the candidate has not done before is not a gap.
-- **Preferred qualifications** ("preferred", "a plus", "nice to have") never on their own hold a role below {APPLY_MIN_SCORE}.
-- **Pay counts only when the posting states it.** An estimate never moves the band.
-
-Judge the role at the level it is posted at: an entry-level role is not marked down because the candidate is early in their career. Use the whole scale. A role that clears a band's bar earns that band without being perfect.
+{band_rules()}
 
 `final_decision` follows the band, unless a hard stop or a job-board location outside the candidate's area caps it (below): "Apply" at {APPLY_MIN_SCORE} and above, "Consider" from {SKIP_BELOW} to {APPLY_MIN_SCORE - 0.1:.1f}, "Skip" below {SKIP_BELOW}. Use "Research first" only when the band turns on a fact the posting leaves out.
 

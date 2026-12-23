@@ -199,6 +199,24 @@ What to expect:
 - **The default model is `claude-opus-5-6`**, meant for a few roles. To evaluate a whole day's scrape, set `BATCH_MODEL=claude-sonnet-5-6`. If `BATCH_MODEL` or `TAILOR_MODEL` still names another provider's model, change or clear it (in ⚙ Setup, the model box).
 - **What is sent:** your profile and the posting, as with any provider, and Claude Code adds your account's email address, which it offers no way to turn off. A consumer plan's data terms are not the API's, so check your Claude privacy settings.
 
+## A second look at your top roles
+
+The evaluator is a good filter and a weak tie-breaker: scores bunch, and the order at the top is what you act on. `second_look` reads your best pending roles again, one call each, **without showing the model the first score or report**, and then says what order to apply in:
+
+```bash
+.venv/bin/python -m pipeline.second_look                          # 25 roles scoring 4.0 or more
+.venv/bin/python -m pipeline.second_look --provider claude-code   # on your Claude plan (above)
+.venv/bin/python -m pipeline.second_look --limit 10 --min-score 4.5 --force
+```
+
+(On Windows, in Git Bash: `.venv/Scripts/python -m pipeline.second_look`.)
+
+- **It runs only when you run it**, on your own machine, and never changes the tracker or its scores.
+- **Which model:** without `--provider` it uses the one your evaluations use, which is the model that scored these roles the first time. Name a stronger one with `--provider` or `--model`. On a plan it makes up to one call per role plus one for the order.
+- **The result** is a dated file under `output/second-look/`: the order to apply in, each role's score, verdict, evidence, hard stops and what to check first, and where it disagrees with the first evaluation. The terminal shows no scores, so you can pick your own favourites before you open it.
+- **It needs each posting's description**: one an apply kit saved, one batch prep cached, or LinkedIn's public page. A role with none is listed as not judged; an Indeed role evaluated in the cloud is usually one.
+- **Run it again** to judge only what is new or was re-evaluated. That is also how a run stopped by a plan limit carries on. `--force` judges everything again.
+
 ## Evaluation flags
 
 ```bash
