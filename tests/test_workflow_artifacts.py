@@ -69,6 +69,11 @@ RETENTION_CEILING = 7
 #             files THIS run added may ship; uploading the directory is the bug.
 #   "whole" — must ship entire because a consumer needs its current value, and
 #             the growth that comes with that is accepted and named here.
+#   "picked" — restored every run and accumulating, like "delta", but never
+#             shipped as a directory or by run_artifact. A step of its own
+#             copies out only the files THIS run's strong roles were evaluated
+#             from (pipeline/artifact_jds.py, #299), so the artifact stays one
+#             run's size.
 #   "local" — never leaves the cache.
 #
 # A table rather than a blocklist, and asserted EXACT against the workflow
@@ -89,7 +94,7 @@ CACHED_PATHS = {
     "career-ops/data/easy-apply-urls.txt":   "local",
     "career-ops/batch/batch-input.tsv":      "local",
     "career-ops/batch/batch-api-state.json": "local",
-    "career-ops/batch/jds":                  "local",
+    "career-ops/batch/jds":                  "picked",
 }
 
 DAILY = "daily-pipeline.yml"
@@ -209,6 +214,16 @@ def _run_artifact_args(mode: str) -> dict[str, list[str]]:
 
 def _stage_args() -> dict[str, list[str]]:
     return _run_artifact_args("stage")
+
+
+def _jds_args() -> dict[str, list[str]]:
+    """The daily's `python -m pipeline.artifact_jds` invocation, as
+    `_run_artifact_args` reads run_artifact's."""
+    steps = _steps(DAILY, "scrape-and-evaluate")
+    run = steps[_step_index(
+        steps, lambda s: "pipeline.artifact_jds" in str(s.get("run") or ""))]["run"]
+    tokens = run.replace("\\\n", " ").split()
+    return {tok[2:]: [tokens[i + 1]] for i, tok in enumerate(tokens) if tok.startswith("--")}
 
 
 def _steps_using(action: str) -> list[Step]:
@@ -411,7 +426,7 @@ class TestNoUploadCarriesAccumulatedState:
         assert deltaed == {p for p, k in CACHED_PATHS.items() if k == "delta"}
         assert wholed & set(CACHED_PATHS) == {
             p for p, k in CACHED_PATHS.items() if k == "whole"}
-        leaked = sorted(p for p in wholed if CACHED_PATHS.get(p) == "local")
+        leaked = sorted(p for p in wholed if CACHED_PATHS.get(p) in ("local", "picked"))
         assert not leaked, (
             f"{leaked} are classified 'local' but the daily ships them whole. "
             "Both pipeline.md and easy-apply-urls.txt are append-only and were "
@@ -477,6 +492,22 @@ class TestNoUploadCarriesAccumulatedState:
             "it over a local career-ops/ is what the workflow header promises "
             "and what run-ui.sh --data expects."
         )
+
+    def test_descriptions_are_added_to_the_staged_tree(self):
+        """`run_artifact stage` empties --into before it writes, so the step
+        that adds descriptions has to come after it and before the upload, and
+        has to agree with it on what "this run" is and where the tree is."""
+        steps = _steps(DAILY, "scrape-and-evaluate")
+
+        def runs(needle):
+            return _step_index(steps, lambda s: needle in str(s.get("run") or ""))
+
+        upload = _step_index(
+            steps, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact"))
+        assert runs("run_artifact stage") < runs("pipeline.artifact_jds") < upload
+        jds, stage = _jds_args(), _stage_args()
+        for flag in ("root", "manifest", "into"):
+            assert jds[flag] == stage[flag], flag
 
     def test_snapshot_and_stage_agree_on_what_the_manifest_covers(self):
         """Different --root or --delta between the two steps and the manifest's

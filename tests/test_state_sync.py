@@ -292,6 +292,25 @@ MERCY = ("Mercy Health", "Patient Access Rep")
 R100, R200 = "https://jobs.example/mercy/r-100", "https://jobs.example/mercy/r-200"
 
 
+class TestPulledDescriptions:
+    def test_a_refresh_keeps_them_in_their_kits(self, career_ops, tmp_path, monkeypatch):
+        art = tmp_path / "artifact"
+        (art / "data").mkdir(parents=True)
+        (art / "data" / "applications.md").write_text(
+            (career_ops / "data" / "applications.md").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        (art / "jds").mkdir()
+        (art / "jds" / "0123456789abcdef.txt").write_text("THE JD", encoding="utf-8")
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run",
+                            lambda *a: {"databaseId": 7})
+        monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
+        monkeypatch.setattr(state_sync, "backfill_reports",
+                            lambda *a: {"backfilled": 0})
+        state_sync.refresh(career_ops)
+        kept = career_ops / "output" / "kits" / "0123456789abcdef" / "jd.txt"
+        assert kept.read_text(encoding="utf-8") == "THE JD\n"
+
+
 class TestLocalOnlyRows:
     """A role only this board has — an Add-Job, a local run — has a number
     every Refresh may change (reconcile_trackers renumbers it after the cloud's

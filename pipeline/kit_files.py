@@ -46,7 +46,7 @@ RESUME_PDF = "resume.pdf"
 RESUME_MARKER = "resume.pdf.role"     # which role (and preferences) it was built for
 COVER_MD = "cover.md"
 COVER_MARKER = "cover.md.role"        # which role (and evaluation) it was written for
-JD_TXT = "jd.txt"                     # the description, when it came from nowhere cached
+JD_TXT = "jd.txt"                     # the description: no queue here holds it
 KIT_JSON = "kit.json"                 # what the last build did, said for the page
 
 # A kit key as a route accepts it. \A…\Z, not ^…$: `$` also matches before a
@@ -124,6 +124,33 @@ def save_jd(career_ops, url: str, role: str, text: str) -> bool:
     except (OSError, ValueError) as exc:
         print(f"[kit] could not keep the job description ({type(exc).__name__}: {exc})")
         return False
+
+
+def add_jd(career_ops, key: str, text: str) -> bool:
+    """Keep `text` as the jd.txt of the kit `key` names, only if it has none:
+    an exclusive create, so a description already there — Add-Job's, a build's,
+    or one written meanwhile — is never replaced. False when there was one, or
+    nothing to save. A write that fails part-way removes what it wrote. For a
+    caller that holds a key rather than a link (the daily's artifact);
+    ValueError for anything that is not a kit key."""
+    if not isinstance(key, str) or not KEY_RE.match(key):
+        raise ValueError("not a kit key")
+    text = (text or "").strip()
+    if not text:
+        return False
+    path = Path(career_ops) / KITS_DIR / key / JD_TXT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out = open(path, "x", encoding="utf-8")
+    except FileExistsError:
+        return False
+    try:
+        with out:
+            out.write(text + "\n")
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return True
 
 
 def read_jd(career_ops, url: str, role: str) -> str:

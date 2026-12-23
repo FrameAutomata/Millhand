@@ -731,6 +731,19 @@ class TestJdText:
         assert kit_files.save_jd(co, self.URL, "Y", "ADD-JOB JD")
         assert jd_for_job(co, None, self._job()) == ("ADD-JOB JD", JD_SAVED)
 
+    def test_the_limit_is_the_callers(self, tmp_path):
+        from pipeline import kit_files
+        from pipeline.cover_letters import _JD_MAX, jd_for_job
+        long = "x" * (_JD_MAX * 2)
+        for name, co in (("queue", tmp_path / "q"), ("saved", tmp_path / "s")):
+            if name == "queue":
+                _queue(co, [("12", self.URL, long)])
+            else:
+                assert kit_files.save_jd(co, self.URL, "Y", long)
+            assert len(jd_for_job(co, None, self._job())[0]) == _JD_MAX
+            assert len(jd_for_job(co, None, self._job(), limit=None)[0]) == len(long)
+            assert len(jd_for_job(co, None, self._job(), limit=7)[0]) == 7
+
     def test_falls_back_to_the_artifact_then_a_fetch(self, tmp_path, monkeypatch):
         from pipeline.cover_letters import JD_FETCHED, jd_for_job
         co = tmp_path / "career-ops"

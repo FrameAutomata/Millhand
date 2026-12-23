@@ -34,6 +34,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
+from pipeline import artifact_jds
 from pipeline._batch_common import (
     RESERVED_REPORT_SUFFIX,
     _company_slug,
@@ -369,6 +370,8 @@ def _pull(run: dict, career_ops: Path) -> dict:
         local_md = local_apps.read_text(encoding="utf-8") if local_apps.exists() else ""
         settled = _carry_overrides(local_md, cloud_md)
     summary = {**data.sync_pulled_tracker(artifact, career_ops), **settled, "cloud_md": cloud_md}
+    # The descriptions of the run's best roles, each into its kit (#299).
+    artifact_jds.save(artifact, career_ops)
     # After the merge, never before; and never left behind (CLOUD_TRACKER_FILE).
     if cloud_md.strip():
         try:
