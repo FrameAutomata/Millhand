@@ -886,6 +886,27 @@ class _JobResult(NamedTuple):
     plan_limit: bool = False     # not evaluated: the plan has no room
 
 
+def _failed_result(jid: str, exc: BaseException) -> _JobResult:
+    """What a job's exception says about the job and about the run: the one
+    classification _RunStop reads, for every stage that sends jobs."""
+    error = _without_keys(str(exc))
+    if isinstance(exc, PlanLimitReached):
+        return _JobResult(False, jid, error, plan_limit=True)
+    countable = _is_countable_failure(exc)
+    # A 413 reads as a rate limit (Groq says so) and is retried as one, but a
+    # request too large for the plan is too large every time.
+    run_wide = not countable and (not _is_transient_provider_error(exc)
+                                  or _error_status(exc) == 413)
+    return _JobResult(False, jid, error, countable=countable, run_wide=run_wide)
+
+
+def _call_attempts(model: str) -> int:
+    """How many tries a job gets. A failover chain already tries each sibling
+    within one call, so it needs far fewer whole-chain retries than a single
+    model, which has no sibling to fall over to."""
+    return 3 if len(_split_models(model)) > 1 else 6
+
+
 def _process_one(
     job_meta: dict,
     system_prompt: str,
@@ -918,21 +939,15 @@ def _process_one(
 
         return _JobResult(True, jid)
 
-    except PlanLimitReached as exc:
-        # Not this job's failure: its entry stays as the run queued it.
-        return _JobResult(False, jid, _without_keys(str(exc)), plan_limit=True)
-
     except Exception as exc:
-        error = _without_keys(str(exc))
-        with state_lock:
-            state["jobs"][jid]["status"] = "failed"
-            state["jobs"][jid]["error"] = error
-        countable = _is_countable_failure(exc)
-        # A 413 reads as a rate limit (Groq says so) and is retried as one, but
-        # a request too large for the plan is too large every time.
-        run_wide = not countable and (not _is_transient_provider_error(exc)
-                                      or _error_status(exc) == 413)
-        return _JobResult(False, jid, error, countable=countable, run_wide=run_wide)
+        result = _failed_result(jid, exc)
+        # A plan limit is not this job's failure: its entry stays as the run
+        # queued it.
+        if not result.plan_limit:
+            with state_lock:
+                state["jobs"][jid]["status"] = "failed"
+                state["jobs"][jid]["error"] = result.error
+        return result
 
 
 def _runs_trouble(failures: dict[str, bool], processed: int,
@@ -1272,10 +1287,7 @@ def _run_eval(
     except cli_caller.CliNotReady as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EvalRun(0, failure=str(exc))
-    # A configured failover chain already tries each sibling within one call, so
-    # it needs far fewer whole-chain retries than a single model (which has no
-    # sibling to fall over to). Bounds the worst case alongside the per-job budget.
-    call_attempts = 3 if len(_split_models(model)) > 1 else 6
+    call_attempts = _call_attempts(model)
     job_budget = _llm_job_budget()
 
     # Re-entrant: the interrupt handler takes it, and may land on the main

@@ -65,7 +65,7 @@ class Model:
 
     @property
     def judged(self):
-        return [u for s, u in self.calls if s != "rank" and not s.startswith("You put job roles")]
+        return [u for s, u in self.calls if not s.startswith(second_look.RANK_SYSTEM)]
 
     def __call__(self, system, user):
         self.calls.append((system, user))
@@ -143,8 +143,8 @@ class TestResults:
         out = _run(co)
         stored = _stored(co, "Apexon")
         assert (stored["score"], stored["model"], stored["report_num"]) == (3.1, "qwen2.5:32b", "001")
-        assert any(d.startswith("score: 4.2 at first") for d in stored["disagreements"])
         text = out.summary.read_text(encoding="utf-8")
+        assert "score: 4.2 at first, 3.1 now" in text
         order = text.split("## Order to apply in")[1].split("## Role by role")[0]
         assert order.index("Cobalt") < order.index("Apexon") < order.index("Bellwether")
         assert "why 3" in order

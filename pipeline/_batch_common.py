@@ -1733,6 +1733,17 @@ DECISION_SKIP_RE = re.compile(
     rf"{NOTES_CLAUSE_START}{DECISION_SKIP_MARK}(?=\s*(?:—|[.;]|$))")
 
 
+def one_line(text) -> str:
+    """`text` with every run of whitespace, line breaks included, as one space."""
+    return " ".join(str(text or "").split())
+
+
+def as_data(text: str) -> str:
+    """Text for inside a delimited data block of a prompt, unable to close it:
+    the markers are runs of `=`, which the text loses."""
+    return re.sub(r"={3,}", "==", (text or "").strip())
+
+
 def is_skip_decision(final_decision) -> bool:
     """Whether a Machine Summary's `final_decision` is a Skip — the one reading,
     for the mark's writer and the digest's report fallback. Tolerant of the
