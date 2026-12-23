@@ -214,7 +214,8 @@ def run(env=None, fetcher=None, out=print) -> int:
             f"model chain was NOT verified")
 
     out(f"[verify-models] {counts['ok']} ok, {counts['missing']} missing, "
-        f"{counts['error']} error (unreadable), {counts['skipped']} skipped (no key)")
+        f"{counts['error']} error (unreadable), {counts['skipped']} skipped "
+        "(no key, or no catalogue to check)")
     if counts["missing"] or unknown:
         out("[verify-models] FAIL — update the stale model ID in .env / PROVIDER_DEFAULTS "
             "(or fix BATCH_PROVIDER).")

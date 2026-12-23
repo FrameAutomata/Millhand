@@ -316,6 +316,26 @@ class McpRegistration:
 
 
 @dataclass(frozen=True)
+class HeadlessCli:
+    """How to ask a CLI one question on its own login, with no tools and nothing
+    from this machine in the context (`pipeline/cli_caller.py`, #299).
+
+    The environment scrub and the switches are for that one call and never for
+    a launcher: the CLI a person applies with keeps their environment."""
+    provider: str            # the LLM provider id this CLI answers as
+    pays: str                # whose plan a call spends, as a person reads it
+    argv: tuple              # flags every call carries
+    system_prompt_flag: str  # takes a FILE, so the prompt never shows in `ps`
+    effort_flag: str
+    auth_argv: tuple         # prints the sign-in state as JSON
+    auth_method: str         # the only sign-in that bills the plan
+    plan_key_sources: tuple  # what a call may report as the key it used
+    drop_prefixes: tuple     # env names (upper-cased) the child never gets
+    keep_env: tuple          # ...except these
+    switches: tuple          # (name, value) pairs set in the child
+
+
+@dataclass(frozen=True)
 class AgentCli:
     id: str
     label: str
@@ -356,6 +376,8 @@ class AgentCli:
     # A nested server map and its entry shape; OpenCode only (`_merge_config`).
     mcp_native_key: str = ""
     mcp_native_entry: dict = field(default_factory=dict, hash=False)
+    # None means this CLI cannot be used as an LLM provider.
+    headless: HeadlessCli | None = None
 
     def interactive_argv(self, prompt: str, *, model: str | None = None) -> list:
         """The argv that opens the CLI interactively, seeded with `prompt`.
@@ -521,6 +543,38 @@ AGENT_CLIS: dict = {c.id: c for c in (
         # from the repo root is invisible to `cd career-ops && claude …`, a
         # separate checkout. `-s user` makes it seen from everywhere.
         mcp_add_args=("mcp", "add", "-s", "user", PLAYWRIGHT_MCP_SERVER, "--", *PLAYWRIGHT_MCP_COMMAND),
+        # Read off 2.1.354. `--bare` would be the simpler way to leave the
+        # machine's context out, but it does not use the plan login; Claude
+        # Code's docs say it will become the default for `-p`, and when it
+        # does these calls need a flag that turns it off.
+        headless=HeadlessCli(
+            provider="claude-code",
+            pays="your Claude plan",
+            argv=("-p", "--tools", "", "--output-format", "stream-json", "--verbose",
+                  "--no-session-persistence", "--strict-mcp-config",
+                  "--setting-sources", "", "--disable-slash-commands"),
+            system_prompt_flag="--system-prompt-file",
+            effort_flag="--effort",
+            auth_argv=("--setting-sources", "", "auth", "status"),
+            auth_method="claude.ai",
+            plan_key_sources=("none", "oauth"),
+            # By prefix: an API key, a base URL, a Bedrock or Vertex switch or
+            # a parent session's variables can each move the bill elsewhere.
+            drop_prefixes=("ANTHROPIC_", "CLAUDE"),
+            keep_env=("CLAUDE_CONFIG_DIR",),
+            switches=(
+                # A posting that says `@/home/you/file` must stay text.
+                ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
+                ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+                ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+                ("CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO", "1"),
+                ("CLAUDE_CODE_DISABLE_CURRENT_DATE", "1"),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+                ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1"),
+                # Our retry layer owns recovery.
+                ("CLAUDE_CODE_MAX_RETRIES", "0"),
+            ),
+        ),
     ),
     AgentCli(
         id="qwen",
@@ -542,6 +596,8 @@ AGENT_CLIS: dict = {c.id: c for c in (
 )}
 
 assert DEFAULT_CLI in AGENT_CLIS
+# The CLIs that can answer as an LLM provider, by provider id.
+HEADLESS_PROVIDERS: dict = {c.headless.provider: c for c in AGENT_CLIS.values() if c.headless}
 # An unset BATCH_CLI resolves to the default, so a default `--batch` cannot run
 # would refuse every `./run.sh --batch` that configured nothing.
 assert AGENT_CLIS[DEFAULT_CLI].batch

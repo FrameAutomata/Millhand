@@ -57,7 +57,8 @@ def main() -> int:
     ap.add_argument("--evaluate-batch", action="store_true",
                     help="Evaluate jobs synchronously via any LLM provider (auto-detected from env keys)")
     ap.add_argument("--batch-provider", type=str, default=None,
-                    help="LLM provider for --evaluate-batch: anthropic|gemini|openai|groq|ollama")
+                    help="LLM provider for --evaluate-batch: "
+                         "anthropic|gemini|openai|groq|ollama|claude-code|…")
     ap.add_argument("--batch-model", type=str, default=None,
                     help="Model name (overrides BATCH_MODEL env var)")
     ap.add_argument("--batch-concurrency", type=int,

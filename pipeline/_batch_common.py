@@ -1919,12 +1919,33 @@ def _report_location_mark(report_text: str) -> str:
     return _report_marks(report_text)[0]
 
 
+# Claude's stop reasons, read by both ways of asking it (the API caller and the
+# agent CLI's). A response that ended any other way (max_tokens, refusal, or a
+# stop reason added later) is incomplete. write_job_result would reject one that
+# lost a closing tag (#204), but raising in the caller, where only it can see
+# why the answer ended, gets an in-run retry and failover first — and catches a
+# cut that kept every tag, which the writer cannot see.
+COMPLETE_STOPS = ("end_turn", "stop_sequence")
+# The stop reasons that say the JD itself is what failed — cut off by the
+# output cap, refused, or too long for the context — so the same JD fails the
+# same way tomorrow (#206). A reason added later is not assumed to be one.
+JOB_SHAPED_STOPS = ("max_tokens", "refusal", "model_context_window_exceeded")
+
+
 class IncompleteResponse(RuntimeError):
     """A provider answered, but not with a whole evaluation — the JOB's failure,
     not the run's — so it counts against the job's allowance of failed runs
     (`batch_evaluate._is_countable_failure`, #206). Raised by the provider
     callers for an answer their provider says it cut off or withheld, and by
     `write_job_result` for one missing a tag (#204)."""
+
+
+class PlanLimitReached(RuntimeError):
+    """A plan the run is spending (an agent CLI's own login) has no room left.
+    Every later call would be refused too, so nothing retries it or fails it
+    over, no job is charged for it, and the run stops sending. The message is
+    what the person reads, so it says when the limit resets where the provider
+    said."""
 
 
 def _require_whole_evaluation(response_text: str, report: str, tracker_tsv: str,

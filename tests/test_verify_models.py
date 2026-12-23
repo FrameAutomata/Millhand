@@ -178,3 +178,14 @@ class TestLiveFetch:
 
         out = vm._live_fetch("openrouter", {}, get=fake)
         assert out == {"meta-llama/llama-3.3-70b-instruct"}
+
+
+def test_an_agent_cli_is_skipped_as_having_no_catalogue():
+    """claude-code (#299) has no key and no model list to ask."""
+    out = []
+    env = {"BATCH_PROVIDER": "claude-code", "BATCH_MODEL": "claude-sonnet-5-6",
+           "ANTHROPIC_API_KEY": "k"}
+    assert vm._live_fetch("claude-code", env) is None
+    assert vm.run(env=env, fetcher=lambda provider, e: None, out=out.append) == 0
+    assert any("claude-code" in line and "claude-sonnet-5-6" in line for line in out)
+    assert any("no catalogue to check" in line for line in out)

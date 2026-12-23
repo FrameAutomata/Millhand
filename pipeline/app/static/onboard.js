@@ -534,6 +534,7 @@ async function saveProviderStep() {
     batch_model:    cloudModel || "",
     batch_cli:      "",
     api_key:        apiKey || "",
+    keep_this_machine: true,
     gemini_limits:  limits.limits,
     // handoff_submit_policy is deliberately absent: only the screen that
     // SHOWS a field may write it, and this step's select is still on its
@@ -1081,7 +1082,8 @@ async function loadLocalProviders() {
     // Build detection summary.
     const apiLines = boardProviders.map((p) => {
       const tick = p.configured ? "✓" : "✗";
-      return `<span class="${p.configured ? "ok-text" : "muted"}">${tick} ${p.name}${p.configured ? "" : " (no key)"}</span>`;
+      const why = p.configured ? "" : ` (${p.missing || "no key"})`;
+      return `<span class="${p.configured ? "ok-text" : "muted"}">${tick} ${p.name}${why}</span>`;
     });
     const cliLines = cliTools.map((c) => {
       const tick = c.available ? "✓" : "✗";
@@ -1091,12 +1093,15 @@ async function loadLocalProviders() {
       `<strong>API providers:</strong> ${apiLines.join(" &nbsp; ")} &nbsp;&nbsp; ` +
       `<strong>CLIs:</strong> ${cliLines.join(" &nbsp; ")}`;
 
+    // One with no key (an agent CLI) says what pays instead.
+    const optionName = (p) => (p.note ? `${p.name} — ${p.note}` : p.name);
+
     // Populate provider select — only configured ones enabled.
     select.innerHTML = '<option value="">— auto-detect (first available key) —</option>';
     for (const p of boardProviders) {
       const opt = document.createElement("option");
       opt.value = p.name;
-      opt.textContent = p.name + (p.configured ? " ✓" : " (no key)");
+      opt.textContent = optionName(p) + (p.configured ? " ✓" : ` (${p.missing || "no key"})`);
       if (!p.configured) opt.disabled = true;
       select.appendChild(opt);
     }
@@ -1114,12 +1119,29 @@ async function loadLocalProviders() {
       for (const p of boardProviders) {
         const opt = document.createElement("option");
         opt.value = p.name;
-        opt.textContent = p.name + (p.configured ? " ✓" : " (needs key)");
+        opt.textContent = optionName(p) + (p.configured ? " ✓" : ` (${p.missing || "needs key"})`);
         tailorSelect.appendChild(opt);
       }
       if (d.current.tailor_provider) tailorSelect.value = d.current.tailor_provider;
     }
     if (tailorModel) tailorModel.value = d.current.tailor_model || "";
+
+    // A model name is one provider's, and an agent CLI's and an API's never
+    // match: choosing across that line leaves the box blank, or back on the
+    // saved model when the saved provider is chosen again. `note` marks a CLI.
+    const signsIn = (name) => boardProviders.some((p) => p.name === name && p.note);
+    const modelFollows = (providerSelect, box, saved, savedModel) => {
+      if (!providerSelect || !box) return;
+      let was = providerSelect.value;
+      providerSelect.onchange = () => {
+        const now = providerSelect.value;
+        if (signsIn(was) || signsIn(now)) box.value = now === saved ? savedModel : "";
+        was = now;
+      };
+    };
+    modelFollows(select, modelInput, d.current.batch_provider || "", d.current.batch_model || "");
+    modelFollows(tailorSelect, tailorModel,
+                 d.current.tailor_provider || "", d.current.tailor_model || "");
 
     const handoffDirInput = document.getElementById("local-handoff-dir");
     if (handoffDirInput) handoffDirInput.value = d.current.handoff_out_dir || "";

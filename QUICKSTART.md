@@ -215,7 +215,7 @@ State persists in `career-ops/batch/batch-state.tsv` — safe to interrupt and r
 ./run.sh --evaluate-batch --retry-abandoned            # re-queue abandoned jobs
 ```
 
-A job that fails is re-queued on the next run. One whose answer the model cut off or refused fails the same way every time, so after three such runs it is marked `abandoned` and the run prints an `ABANDONED` line naming it. Until they are retried, the daily digest counts them on its health line (`· 2 abandoned`) and says how to bring them back. Rate limits and outages do not count toward the three, and neither does a run where most jobs failed the same way, some for the first time (that is the run's problem, not the jobs'). A run where every evaluation failed exits with an error, and the daily digest names it, so a dead API key shows up the same day. `--retry-abandoned` gives abandoned jobs a fresh three; in the cloud, run **Daily Job Pipeline** by hand (Actions → Run workflow) with **Re-queue evaluations abandoned after repeated failures** ticked.
+A job that fails is re-queued on the next run. One whose answer the model cut off or refused fails the same way every time, so after three such runs it is marked `abandoned` and the run prints an `ABANDONED` line naming it. Until they are retried, the daily digest counts them on its health line (`· 2 abandoned`) and says how to bring them back. Rate limits and outages do not count toward the three, and neither does a run where most jobs failed the same way, some for the first time (that is the run's problem, not the jobs'). A run where every evaluation failed exits with an error, and the daily digest names it, so a dead API key shows up the same day. A run whose first jobs all fail the same way, with nothing evaluated (a bad key, a wrong model ID), stops after three of them and leaves the rest queued. `--retry-abandoned` gives abandoned jobs a fresh three; in the cloud, run **Daily Job Pipeline** by hand (Actions → Run workflow) with **Re-queue evaluations abandoned after repeated failures** ticked.
 
 Provider auto-detection order: Gemini → Groq → DeepInfra → OpenRouter → DeepSeek → OpenAI → Anthropic. The first one with a configured API key wins. Override with `BATCH_PROVIDER`.
 
@@ -229,6 +229,7 @@ Provider auto-detection order: Gemini → Groq → DeepInfra → OpenRouter → 
 | OpenRouter | `OPENROUTER_API_KEY` | `meta-llama/llama-3.3-70b-instruct` | Pay-as-you-go (varies by model) | Meta-aggregator — one key, switch models via `BATCH_MODEL`. Pricing varies by which backend model you select. |
 | DeepSeek | `DEEPSEEK_API_KEY` | `deepseek-chat` | Pay-as-you-go (cheaper than frontier) | DeepSeek's first-party API — cheaper than DeepInfra hosting the same open weights. Sign up at platform.deepseek.com. |
 | Ollama | `OLLAMA_BASE_URL` | `qwen2.5:32b` | Free (you operate the server) | Local self-hosted. Not reachable from GHA cloud workflow without exposing the server publicly. |
+| Claude Code (`claude-code`) | none: your `claude` sign-in | `claude-opus-5-6` | Your Claude plan (Pro, Max or Team) | Never auto-detected; your own machine only. Draws on the plan's usage limit and stops the run there. See [Using your Claude plan](README.md#using-your-claude-plan-instead-of-an-api-key). |
 
 For current per-token pricing, check each provider's pricing page — rates change too often to enumerate here reliably.
 
@@ -241,6 +242,7 @@ There are three real factors to weigh: **cost**, **output quality**, and **opera
 - **Free, willing to navigate quotas.** Groq's free tier is fast but the TPM ceiling is tight against our large prompts. Workable for small runs, not for daily 100+ job evaluations.
 - **Active job search, cost matters at scale.** Hosted open-weight providers (DeepInfra, OpenRouter) typically run a fraction of frontier API per-token rates. Worth using after you've validated the pipeline against a frontier baseline so you know what "good output" looks like — open-weight models like Llama 3.3 70B are capable but occasionally weaker on the more nuanced report sections.
 - **A/B testing several models.** OpenRouter — single API key, dozens of backends accessible via `BATCH_MODEL`.
+- **You already pay for a Claude plan.** `TAILOR_PROVIDER=claude-code` puts tailored résumés on it and leaves evaluation where it is; `BATCH_PROVIDER=claude-code` moves evaluation and cover letters too. It shares the usage limit with your own Claude sessions, so for a large daily scrape an API provider is the better fit.
 - **Maximum control / data stays local.** Ollama for local runs. Or set `OPENAI_BASE_URL` to point the `openai` provider at your own vLLM / TGI / LM Studio endpoint.
 
 Override the model with `BATCH_MODEL=...` in `.env` or `--batch-model <name>`.

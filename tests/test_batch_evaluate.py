@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from pipeline import batch_evaluate as eval_mod
-from pipeline._batch_common import IncompleteResponse
+from pipeline._batch_common import IncompleteResponse, PlanLimitReached
 from pipeline.daily_digest import abandoned_count, run_failure
 from pipeline import gemini_limits as gl
 from tests.conftest import evaluate_without_a_provider, fake_clock, real_pacers_on_fake_clock
@@ -219,7 +219,11 @@ class TestProviderSdkModule:
         # read as ready (unknown → None) with nothing checked.
         assert set(PROVIDER_SDK_MODULE) == set(PROVIDER_DEFAULTS)
 
-    @pytest.mark.parametrize("provider", sorted(PROVIDER_DEFAULTS))
+    def test_only_an_agent_cli_imports_nothing(self):
+        assert ({p for p, module in PROVIDER_SDK_MODULE.items() if module is None}
+                == set(eval_mod.HEADLESS_PROVIDERS))
+
+    @pytest.mark.parametrize("provider", sorted(p for p, m in PROVIDER_SDK_MODULE.items() if m))
     def test_names_the_module_the_builder_imports(self, provider, monkeypatch):
         """Blocking the named module stops that provider's caller being built,
         so the table names what `_build_single_caller` actually imports rather
@@ -784,13 +788,15 @@ class TestAnthropicCaller:
         assert eval_mod._is_countable_failure(exc.value) is (stop_reason in ("max_tokens", "refusal"))
 
 
-def _queued_career_ops(tmp_path, *, state_jobs=None, additions=None):
-    """A career-ops with two queued jobs — 1 Acme, 2 Globex — and a CV."""
+def _queued_career_ops(tmp_path, *, state_jobs=None, additions=None, rows=None):
+    """A career-ops with a CV and queued jobs — 1 Acme and 2 Globex unless
+    `rows` (batch-input.tsv lines) says otherwise."""
+    rows = rows or ["1\thttps://a.com\tAcme\tEng", "2\thttps://b.com\tGlobex\tDev"]
     career_ops = tmp_path / "career-ops"
     batch = career_ops / "batch"
     (batch / "tracker-additions").mkdir(parents=True)
     with open(batch / "batch-input.tsv", "w", newline="", encoding="utf-8") as f:
-        f.write("id\turl\tsource\tnotes\n1\thttps://a.com\tAcme\tEng\n2\thttps://b.com\tGlobex\tDev\n")
+        f.write("".join(f"{line}\n" for line in ["id\turl\tsource\tnotes", *rows]))
     (career_ops / "cv.md").write_text("# CV", encoding="utf-8")
     if state_jobs is not None:
         (batch / "batch-api-state.json").write_text(
@@ -798,6 +804,35 @@ def _queued_career_ops(tmp_path, *, state_jobs=None, additions=None):
     for name in (additions or []):
         (batch / "tracker-additions" / name).write_text("1\t2026-06-01\tAcme\n", encoding="utf-8")
     return career_ops
+
+
+def _state_path(career_ops):
+    return career_ops / "batch" / "batch-api-state.json"
+
+
+def _state_jobs(career_ops):
+    return json.loads(_state_path(career_ops).read_text(encoding="utf-8"))["jobs"]
+
+
+def _around_the_model(monkeypatch):
+    """What run() does besides asking the model: no prompt build, no merge, and a
+    zero job budget, so a transient failure gives up instead of backing off."""
+    monkeypatch.setenv("LLM_JOB_BUDGET", "0")
+    monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
+    monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
+
+
+def _harness(monkeypatch, career_ops, caller):
+    """run() over `career_ops` with `caller` as the model, one worker."""
+    _around_the_model(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(eval_mod, "_build_caller", lambda provider, model: caller)
+    return SimpleNamespace(
+        career_ops=career_ops, calls=[], failing={},
+        seed=lambda jobs: _state_path(career_ops).write_text(
+            json.dumps({"jobs": jobs}), encoding="utf-8"),
+        jobs=lambda: _state_jobs(career_ops),
+        run=lambda **kw: run(career_ops, provider="anthropic", concurrency=1, **kw))
 
 
 class TestMergeAndConcurrency:
@@ -878,15 +913,6 @@ class TestFailureAllowance:
 
     @pytest.fixture
     def h(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
-        # A zero job budget: a transient failure gives up instead of backing
-        # off, so each job costs one call per run and nothing sleeps.
-        monkeypatch.setenv("LLM_JOB_BUDGET", "0")
-        monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
-        monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
-        h = SimpleNamespace(career_ops=_queued_career_ops(tmp_path), failing={}, calls=[],
-                            answers={})
-
         def caller(system, user):
             company = "Acme" if "Acme" in user else "Globex"
             h.calls.append(company)
@@ -894,11 +920,8 @@ class TestFailureAllowance:
                 raise h.failing[company]
             return h.answers.get(company, self.ANSWER)
 
-        monkeypatch.setattr(eval_mod, "_build_caller", lambda provider, model: caller)
-        state_path = h.career_ops / "batch" / "batch-api-state.json"
-        h.seed = lambda jobs: state_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
-        h.jobs = lambda: json.loads(state_path.read_text(encoding="utf-8"))["jobs"]
-        h.run = lambda **kw: run(h.career_ops, provider="anthropic", concurrency=1, **kw)
+        h = _harness(monkeypatch, _queued_career_ops(tmp_path), caller)
+        h.answers = {}
         return h
 
     def test_a_countable_failure_is_abandoned_on_the_third_run(self, h, capsys):
@@ -982,21 +1005,26 @@ class TestFailureAllowance:
         job = h.jobs()["1"]
         assert job["status"] == "completed" and "error" not in job
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="SIGINT delivery to the main thread is POSIX")
-    def test_an_interrupted_run_still_charges_what_failed(self, h, monkeypatch):
+    @pytest.mark.skipif(sys.platform == "win32", reason="signal delivery to the main thread is POSIX")
+    @pytest.mark.parametrize("name", ["SIGINT", "SIGTERM"])
+    def test_an_interrupted_run_still_charges_what_failed(self, h, monkeypatch, name):
         """A run cut short every time (a timeout, a cancel) must still move a
         stuck job's count, or it is re-queued at the head of the queue forever."""
         import signal
         import time
         h.failing["Acme"] = self.CUT_OFF
         monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+        stopped = []
+        monkeypatch.setattr(eval_mod.cli_caller, "stop_all", lambda: stopped.append(True))
+        before = signal.getsignal(getattr(signal, name))
+        h.seed({"2": {"status": "failed", "error": "earlier"}})
 
         def interrupt_on_globex(system, user):
             if "Acme" in user:
                 h.calls.append("Acme")
                 raise self.CUT_OFF
             time.sleep(1.5)                # let the run record Acme's failure first
-            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), getattr(signal, name))
             time.sleep(1.0)
             return self.ANSWER
 
@@ -1004,6 +1032,10 @@ class TestFailureAllowance:
         with pytest.raises(SystemExit):
             h.run()
         assert h.jobs()["1"]["attempts"] == 1
+        # Globex was in flight: it is as it was before the run, not fresh.
+        assert (h.jobs()["2"]["status"], h.jobs()["2"]["error"]) == ("failed", "earlier")
+        assert stopped, "an agent CLI call would have outlived the run"
+        assert signal.getsignal(getattr(signal, name)) == before
 
     def test_an_incomplete_answer_is_a_counted_failure(self, h):
         """#204: an answer missing <report> or <tracker_tsv> was recorded as
@@ -1109,6 +1141,221 @@ class TestFailureAllowance:
         assert eval_mod._parse_argv([]).retry_abandoned is False
 
 
+class TestRunStop:
+    """A run stops sending jobs when every later one would meet the same end: a
+    plan limit at once, and (#266) the same run-wide error on RUN_STOP_AFTER
+    jobs with nothing evaluated. Driven through run() with a fake provider, one
+    worker, so what was sent is exactly `h.calls`."""
+
+    JOBS = 8
+    LIMIT = PlanLimitReached("Claude plan limit: You've hit your session limit · resets 3:45pm")
+
+    @pytest.fixture
+    def h(self, tmp_path, monkeypatch):
+        def caller(system, user):
+            n = int(re.search(r"Company(\d\d)", user).group(1))
+            h.calls.append(n)
+            if n in h.failing:
+                raise h.failing[n]
+            return TestFailureAllowance.ANSWER
+
+        rows = [f"{n}\thttps://a.com/{n}\tCompany{n:02d}\tDev" for n in range(1, self.JOBS + 1)]
+        h = _harness(monkeypatch, _queued_career_ops(tmp_path, rows=rows), caller)
+        h.fail = lambda exc, *jobs: h.failing.update(
+            dict.fromkeys(jobs or range(1, self.JOBS + 1), exc))
+        return h
+
+    def test_a_plan_limit_stops_the_run_and_the_next_does_only_the_rest(self, h, capsys):
+        h.fail(self.LIMIT, *range(3, 9))
+        assert h.run() == EvalRun(2)                    # some were evaluated: not a failed run
+        assert h.calls == [1, 2, 3]
+        jobs = h.jobs()
+        assert [jobs[str(n)]["status"] for n in (1, 2)] == ["completed", "completed"]
+        for n in range(3, 9):
+            assert jobs[str(n)]["status"] == "pending"
+            assert "attempts" not in jobs[str(n)] and "error" not in jobs[str(n)]
+        out = capsys.readouterr().out
+        assert (f"[batch-eval] stopped: {self.LIMIT} — 6 job(s) not evaluated, "
+                "still queued for the next run.\n") in out
+        assert "FAILED" not in out
+
+        h.failing.clear()
+        h.calls.clear()
+        assert h.run() == EvalRun(6)
+        assert h.calls == [3, 4, 5, 6, 7, 8]
+
+    def test_a_plan_limit_before_anything_is_a_failed_run(self, h):
+        h.fail(self.LIMIT)
+        before = time.time()
+        assert h.run() == EvalRun(0, failure=str(self.LIMIT))
+        assert run_failure(h.career_ops, str(before)) == str(self.LIMIT)
+        assert h.calls == [1]
+
+    def test_a_job_never_sent_stays_as_it_was(self, h):
+        h.seed({"5": {"status": "failed", "attempts": 2, "error": "earlier"}})
+        h.fail(self.LIMIT)
+        h.run()
+        job = h.jobs()["5"]
+        assert (job["status"], job["attempts"], job["error"]) == ("failed", 2, "earlier")
+
+    def test_a_plan_limit_is_never_retried_or_failed_over(self):
+        exc = PlanLimitReached("429: rate limit; request timed out")
+        assert not _is_transient_provider_error(exc)
+        calls = []
+
+        def caller(system, user):
+            calls.append(1)
+            raise exc
+
+        with pytest.raises(PlanLimitReached):
+            _call_with_retry(caller, "s", "u", sleep=lambda s: calls.append("slept"))
+        assert calls == [1]
+
+    @pytest.mark.parametrize("error", [
+        pytest.param("Error code: 401 - invalid x-api-key (request_id: req_{n})", id="bad-key"),
+        pytest.param("Error code: 404 - model: nope-1 not_found_error", id="bad-model"),
+        pytest.param("Connection error: connection refused", id="dead-host"),
+    ])
+    def test_the_same_run_wide_error_stops_the_run(self, h, capsys, error):
+        for n in range(1, 9):
+            h.failing[n] = RuntimeError(error.format(n=n))
+        result = h.run()
+        assert h.calls == [1, 2, 3]
+        assert result.failure.startswith("Every evaluation failed (3), most often with: ")
+        assert result.failure.endswith(" (5 more not tried)")
+        jobs = h.jobs()
+        assert [jobs[str(n)]["status"] for n in range(1, 9)] == ["failed"] * 3 + ["pending"] * 5
+        assert not any("attempts" in j for j in jobs.values())
+        out = capsys.readouterr().out
+        assert "5 job(s) not evaluated" in out and "Check the API key, the model" in out
+
+    def test_a_request_too_large_for_the_plan_stops_it_too(self, h):
+        """Groq's 413 calls itself rate_limit_exceeded, so it is retried as a
+        rate limit, but it is as large on the next job (#223)."""
+        class TooLarge(Exception):
+            status_code = 413
+
+        h.fail(TooLarge("Error code: 413 - rate_limit_exceeded: Request too large, "
+                        "Limit 6000, Requested 9500"))
+        h.run()
+        assert h.calls == [1, 2, 3]
+
+    def test_postings_stuck_at_the_head_stop_the_first_run_only(self, h):
+        """Three over-long postings look like a run-wide error until they are
+        known to have failed before. Without that rule they would stop every
+        run for good."""
+        h.fail(RuntimeError("Error code: 400 - prompt is too long"), 1, 2, 3)
+        h.run()
+        assert h.calls == [1, 2, 3]
+        h.calls.clear()
+        assert h.run() == EvalRun(5)
+        assert h.calls == [1, 2, 3, 4, 5, 6, 7, 8]
+
+    @pytest.mark.parametrize("exc", [
+        pytest.param(RuntimeError("Error code: 429 - rate limit exceeded"), id="rate-limit"),
+        pytest.param(RuntimeError("Error code: 500 - internal server error"), id="5xx"),
+        pytest.param(IncompleteResponse("x returned empty content (finish_reason=length)"),
+                     id="cut-off"),
+    ])
+    def test_errors_that_clear_or_count_never_stop_it(self, h, exc):
+        h.fail(exc)
+        h.run()
+        assert sorted(set(h.calls)) == list(range(1, 9))
+
+    def test_one_success_keeps_the_run_going(self, h):
+        h.fail(RuntimeError("Error code: 401 - invalid x-api-key"), *range(2, 9))
+        assert h.run() == EvalRun(1)
+        assert h.calls == list(range(1, 9))
+
+    def test_different_errors_do_not_add_up(self, h):
+        for n in range(1, 9):       # four kinds, two jobs each
+            h.failing[n] = RuntimeError(
+                f"Error code: 400 - {('alpha', 'beta', 'gamma', 'delta')[(n - 1) % 4]}")
+        h.run()
+        assert h.calls == list(range(1, 9))
+
+
+class TestAgentCliProvider:
+    """`claude-code` end to end through run(), against the stub `claude` (#299)."""
+
+    @pytest.fixture
+    def career_ops(self, tmp_path, monkeypatch):
+        _around_the_model(monkeypatch)
+        return _queued_career_ops(tmp_path)
+
+    def test_it_is_only_used_when_named(self, claude_stub, monkeypatch):
+        assert eval_mod._detect_provider() is None
+        assert "claude-code" not in _PROVIDER_KEYS
+        monkeypatch.setenv("BATCH_PROVIDER", "claude-code")
+        assert eval_mod._detect_provider() == "claude-code"
+        assert _check_provider("claude-code") is None
+
+    def test_a_missing_cli_is_said_and_fails_the_run(self, career_ops, monkeypatch, tmp_path,
+                                                     capsys):
+        monkeypatch.setenv("PATH", str(tmp_path / "nothing-here"))
+        result = run(career_ops, provider="claude-code")
+        assert result.processed == 0 and "not on PATH" in result.failure
+        assert "not on PATH" in capsys.readouterr().err
+
+    def test_a_run_evaluates_on_the_plan_two_at_a_time(self, career_ops, claude_stub, monkeypatch,
+                                                       capsys):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-sent")
+        monkeypatch.setenv("ANTHROPIC_EFFORT", "low")
+        claude_stub.set(claude_stub.answer(TestFailureAllowance.ANSWER))
+        assert run(career_ops, provider="claude-code", concurrency=9) == EvalRun(2)
+        assert "model=claude-opus-5-6 | workers=2" in capsys.readouterr().out
+        calls = claude_stub.records()
+        assert len(calls) == 2
+        for call in calls:
+            assert call["system"] == "SYSTEM"
+            assert call["argv"][call["argv"].index("--effort") + 1] == "low"
+            assert "ANTHROPIC_API_KEY" not in call["env"]
+
+    def test_a_sign_in_that_would_bill_a_key_sends_nothing(self, career_ops, claude_stub):
+        claude_stub.set(auth={"loggedIn": True, "authMethod": "api_key"})
+        result = run(career_ops, provider="claude-code")
+        assert result.processed == 0 and "would bill api_key" in result.failure
+        assert claude_stub.records() == []
+
+    def test_a_plan_limit_stops_the_run_and_charges_nothing(self, career_ops, claude_stub,
+                                                            capsys):
+        claude_stub.set(claude_stub.failure("You've hit your session limit · resets 3:45pm",
+                                            status=429))
+        result = run(career_ops, provider="claude-code", concurrency=1)
+        assert result.processed == 0 and "session limit" in result.failure
+        assert len(claude_stub.records()) == 1
+        for job in _state_jobs(career_ops).values():
+            assert job["status"] == "pending"
+            assert "attempts" not in job and "error" not in job
+        assert "2 job(s) not evaluated" in capsys.readouterr().out
+
+    def test_a_run_wide_failure_points_at_the_sign_in_not_a_key(self, claude_stub, monkeypatch,
+                                                               tmp_path, capsys):
+        _around_the_model(monkeypatch)
+        career_ops = _queued_career_ops(
+            tmp_path,
+            rows=[f"{n}\thttps://example.com/{n}\tAcme\tEng" for n in range(1, 6)])
+        claude_stub.set(claude_stub.failure("model not found", status=404))
+        result = run(career_ops, provider="claude-code", concurrency=1)
+        assert result.processed == 0
+        assert len(claude_stub.records()) == 3      # of 5 queued
+        out = capsys.readouterr().out
+        assert "Check Claude Code's sign-in and the model." in out
+        assert "API key" not in out
+
+    @pytest.mark.parametrize("setting, seconds", [(None, 600.0), ("90", 90.0)])
+    def test_it_gets_longer_than_an_api_to_answer(self, monkeypatch, setting, seconds):
+        seen = {}
+        monkeypatch.delenv("LLM_TIMEOUT", raising=False)
+        if setting:
+            monkeypatch.setenv("LLM_TIMEOUT", setting)
+        monkeypatch.setattr(eval_mod.cli_caller, "build",
+                            lambda cli, model, **kwargs: seen.update(kwargs))
+        eval_mod._build_single_caller("claude-code", "claude-opus-5-6")
+        assert seen["timeout"] == seconds
+        assert eval_mod._llm_timeout() == float(setting or 180)
+
+
 class TestEvalLock:
     """Single-flight across processes — two concurrent evaluations (a forgotten
     background run + a fresh one) contend on the state file."""
@@ -1207,7 +1454,7 @@ class TestCallWithRetry:
             calls.append(1)
             if len(calls) == 1:
                 st["t"] += 599.6                      # the pacer slept this long…
-                gl._record_pacer_wait(599.6)          # …and said so
+                gl.record_pacer_wait(599.6)          # …and said so
                 raise Exception("429 Too Many Requests")
             return "ok"
         out = _call_with_retry(paced_then_busy, "s", "u", budget=600.0, base_delay=1.0,
@@ -1220,7 +1467,7 @@ class TestCallWithRetry:
         # The control: the same elapsed time with NO pacer wait recorded for
         # THIS job is the provider's, and the deadline holds — also when a
         # paced call that succeeded earlier on this thread left a credit behind.
-        gl._record_pacer_wait(stale_credit)
+        gl.record_pacer_wait(stale_credit)
         st, mono, _ = fake_clock()
 
         def slow_then_busy(system, user):
@@ -1563,3 +1810,14 @@ class TestUnconformableWarningAtBuildCaller:
         # the unpaced-but-looks-fine case the warning exists for.
         err = self._build(monkeypatch, capsys, "gemini", "gemini-2.5-flash,gemini-99-new")
         assert "gemini-99-new" in err
+
+
+class TestEnvExampleProviderList:
+    """`.env.example` restates the provider names for a person to choose from;
+    PROVIDER_DEFAULTS is the list."""
+
+    def test_the_options_line_names_every_provider(self):
+        text = (Path(__file__).resolve().parent.parent / ".env.example").read_text(
+            encoding="utf-8")
+        (line,) = re.findall(r"^# Options: (anthropic\b.+)$", text, re.MULTILINE)
+        assert {name.strip() for name in line.split("|")} == set(eval_mod.PROVIDER_DEFAULTS)

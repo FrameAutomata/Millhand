@@ -179,6 +179,46 @@ class TestProvider:
         assert asked and set(asked) == {"gemini"}      # every feature asks the same one
 
 
+class TestAgentCliProvider:
+    """claude-code (#299): an agent CLI on one person's sign-in, not a key."""
+
+    @pytest.fixture
+    def chosen(self, ready, monkeypatch):
+        monkeypatch.setenv("BATCH_PROVIDER", "claude-code")
+
+        def installed(yes):
+            found = _ON_PATH + (("claude",) if yes else ())
+            monkeypatch.setattr(features.shutil, "which",
+                                lambda name, *a, **k: f"/usr/bin/{name}" if name in found else None)
+        installed(True)
+        return ready, installed
+
+    def test_installed_is_ready_locally_without_a_key(self, chosen, monkeypatch):
+        monkeypatch.delenv("GEMINI_API_KEY")
+        assert add_job(chosen[0], False)["available"] is True
+
+    def test_missing_says_to_install_it(self, chosen):
+        ready, installed = chosen
+        installed(False)
+        f = add_job(ready, False)
+        assert f["available"] is False and codes(f) == [features.PROVIDER_SDK]
+        assert f["who"] == "you" and "`claude` isn't installed" in f["message"]
+
+    @pytest.mark.parametrize("there", [True, False])
+    def test_a_hosted_board_never_uses_it(self, chosen, there):
+        ready, installed = chosen
+        installed(there)
+        f = add_job(ready, True)
+        assert f["available"] is False and f["who"] == "admin"
+        assert "Claude Code" in f["message"] and ASK in f["message"]
+
+    @pytest.mark.parametrize("hosted, who", [(False, "you"), (True, "admin")])
+    def test_as_the_tailoring_provider(self, ready, monkeypatch, hosted, who):
+        monkeypatch.setenv("TAILOR_PROVIDER", "claude-code")
+        k = features.report(ready, hosted=hosted)["kit"]
+        assert codes(k) == [features.TAILOR_PROVIDER] and k["who"] == who
+
+
 class TestCandidateProfile:
     @pytest.mark.parametrize("rel", ["cv.md", "config/profile.yml"])
     def test_either_file_is_enough(self, ready, rel):

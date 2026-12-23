@@ -1483,7 +1483,14 @@ def _make_tailor_fn(career_ops: Path, out_dir=None):
     def shared_caller(system: str, user: str) -> str:
         with lock:
             if not cell:
-                cell.append(rt._resolve_caller(None, None))
+                # A failed build is kept too: building one can start a process
+                # (an agent CLI's sign-in check), so it is tried once a run.
+                try:
+                    cell.append(rt._resolve_caller(None, None))
+                except Exception as exc:
+                    cell.append(exc)
+        if isinstance(cell[0], Exception):
+            raise cell[0]
         return cell[0](system, user)
 
     def tailor(item: WorkOrderItem):

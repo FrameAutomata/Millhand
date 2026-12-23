@@ -52,6 +52,7 @@ from pydantic import BaseModel
 from pipeline.app import data, features, gh, local_run, onboard, reset, self_update, skills
 from pipeline.app import tasks
 from pipeline import agent_cli
+from pipeline import cli_caller
 from pipeline import article_digest
 from pipeline import gemini_limits
 from pipeline._batch_common import (
@@ -1497,14 +1498,15 @@ _CONTROL_ROUTES = {
 # or writes something — the agent CLI it would launch, a folder on its disk,
 # what that agent does at Submit — so it is the admin's; save_local_config
 # refuses a non-empty one with 400, and `mode.refused_fields` hands the page
-# the controls to hide. Ollama is refused the same way (_OWNER_REFUSED_PROVIDERS):
-# it runs on this server's own machine, at an address only .env could name.
+# the controls to hide. Ollama and an agent CLI's own sign-in are refused the
+# same way (_THIS_MACHINE_PROVIDERS): they run on this server's own machine,
+# at an address only .env could name, or on a person's plan signed in there.
 _OWNER_REFUSED_FIELDS = {
     "batch_cli": ("local-cli-select", "the agent CLI"),
     "handoff_out_dir": ("local-handoff-dir", "the browser-agent handoff folder"),
     "handoff_submit_policy": ("local-submit-policy", "what the agent does at Submit"),
 }
-_OWNER_REFUSED_PROVIDERS = frozenset({"ollama"})
+_THIS_MACHINE_PROVIDERS = frozenset({"ollama", *agent_cli.HEADLESS_PROVIDERS})
 
 
 def _mode(request) -> dict:
@@ -1996,7 +1998,7 @@ async def onboard_extract_text(request: Request, filename: str = "") -> JSONResp
 # The registry owns the vocabulary (and its default); this is a view of it, so
 # the save endpoint can't accept a CLI a run wouldn't resolve.
 _KNOWN_CLIS = list(agent_cli.AGENT_CLIS)
-_KNOWN_PROVIDERS = set(onboard.PROVIDER_SECRETS) | {"ollama"}
+_KNOWN_PROVIDERS = set(PROVIDER_DEFAULTS)
 
 
 @app.get("/api/onboard/providers")
@@ -2046,7 +2048,7 @@ def get_providers(request: Request) -> JSONResponse:
         "free_tier_recommendation": gemini_limits.batch_recommendation() or "",
         "current": current,
         "provider_defaults": {k: v for k, v in PROVIDER_DEFAULTS.items()
-                              if not (owner and k in _OWNER_REFUSED_PROVIDERS)},
+                              if not (owner and k in _THIS_MACHINE_PROVIDERS)},
     }
     if owner:
         return JSONResponse(payload)
@@ -2056,6 +2058,17 @@ def get_providers(request: Request) -> JSONResponse:
         "key_var": "OLLAMA_BASE_URL",
         "default_model": PROVIDER_DEFAULTS.get("ollama", "qwen2.5:32b"),
     })
+    for name, cli in agent_cli.HEADLESS_PROVIDERS.items():
+        # No key: what it can lack is the CLI. Whether it is signed in is asked
+        # when it is used, since that starts a process.
+        api_providers.append({
+            "name": name,
+            "configured": agent_cli.cli_available(cli),
+            "key_var": "",
+            "default_model": PROVIDER_DEFAULTS.get(name, ""),
+            "missing": "not installed",
+            "note": cli.headless.pays,
+        })
     current.update({
         "batch_cli": agent_cli.resolve_cli().id,
         "handoff_submit_policy": handoff.submit_policy(),
@@ -2091,6 +2104,9 @@ class LocalConfigRequest(BaseModel):
     batch_model: str = ""
     batch_cli: str = ""
     api_key: str = ""   # optional — write the provider's API key to .env too
+    # Sent by the wizard's Provider step, which names the CLOUD's provider: an
+    # evaluation provider that only runs on this machine stays chosen.
+    keep_this_machine: bool = False
     # Conform eval/tailoring to Gemini free-tier limits. None (absent) leaves
     # GEMINI_FREE_TIER as it is: the checkbox lives on the wizard's Provider
     # step now, and the Local step's Save — which never mentions it — must not
@@ -2146,7 +2162,8 @@ def _validate_provider(name: str, label: str) -> str:
 # Provider names as a person reads them, for the sentences below; any other is
 # its id capitalised.
 _PROVIDER_LABELS = {"openai": "OpenAI", "deepinfra": "DeepInfra",
-                    "openrouter": "OpenRouter", "deepseek": "DeepSeek"}
+                    "openrouter": "OpenRouter", "deepseek": "DeepSeek",
+                    **{name: cli.label for name, cli in agent_cli.HEADLESS_PROVIDERS.items()}}
 # What each setting the owner may set is, for the sentence naming the ones the
 # deployment's own environment already sets (save_local_config's `kept`).
 _SETTING_WORDS = {
@@ -2175,9 +2192,10 @@ def _owner_config_refusal(req: LocalConfigRequest, provider: str,
         return (f"{what[:1].upper()}{what[1:]} can't be changed from the hosted board — "
                 f"whoever runs this server sets {'it' if len(asked) == 1 else 'them'}. "
                 "Nothing was saved.")
-    if provider in _OWNER_REFUSED_PROVIDERS or tailor_provider in _OWNER_REFUSED_PROVIDERS:
-        return ("Ollama runs on this server's own machine, so it can't be chosen from the "
-                "hosted board. Pick another provider. Nothing was saved.")
+    for name in (provider, tailor_provider):
+        if name in _THIS_MACHINE_PROVIDERS:
+            return (f"{_provider_label(name)} runs on this server's own machine, so it can't "
+                    "be chosen from the hosted board. Pick another provider. Nothing was saved.")
     return None
 
 
@@ -2209,6 +2227,11 @@ def _skipped_sentence(provider: str) -> str:
 def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse:
     """Write BATCH_PROVIDER, BATCH_MODEL, BATCH_CLI (and optionally the
     provider API key) to the local .env and update os.environ immediately.
+
+    `keep_this_machine` is the Provider step saying it names the cloud's
+    provider: a BATCH_PROVIDER that only runs here (Ollama, an agent CLI's
+    sign-in) and its model are left alone, since the cloud can't use them and
+    the person chose them for this machine.
 
     A hosted board's owner may set the keys and model choices and nothing
     else (_OWNER_REFUSED_FIELDS, Ollama), and three more rules hold for
@@ -2285,6 +2308,17 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
                    "'inherit' can't tell which provider the key belongs to.",
         )
 
+    # A CLI's own sign-in takes no key. Dropping one silently would leave the
+    # person thinking it is what pays.
+    for name, key in ((provider, req.api_key), (tailor_provider, req.tailor_api_key)):
+        cli_provider = agent_cli.HEADLESS_PROVIDERS.get(name)
+        if key.strip() and cli_provider:
+            raise HTTPException(
+                status_code=400,
+                detail=(f"{cli_provider.label} signs in with {cli_provider.headless.pays} and "
+                        "takes no API key. Clear the key box. Nothing was saved."),
+            )
+
     env_path = ROOT / ".env"
     if not env_path.exists():
         env_path.write_text("", encoding="utf-8")
@@ -2320,9 +2354,12 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
         # The cloud's rule (onboard_submit): a blank model on Gemini is the free
         # tier's best row, never the provider default's ~20 requests a day.
         model = gemini_limits.batch_recommendation() or ""
+    here = os.environ.get("BATCH_PROVIDER", "").strip().lower()
+    stays = (req.keep_this_machine and not owner and here != provider
+             and here in _THIS_MACHINE_PROVIDERS)
     if owner and provider and not _has_key(provider):
         skipped += ["BATCH_PROVIDER", "BATCH_MODEL"]
-    else:
+    elif not stays:
         _set("BATCH_PROVIDER", provider)
         _set("BATCH_MODEL", model)
     if cli:
@@ -2364,6 +2401,9 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
             _set("TAILOR_MODEL", req.tailor_model.strip())
 
     sentences = []
+    if stays:
+        sentences.append(f"Evaluations on this computer stay on {_provider_label(here)}. "
+                         "Change that on the Local settings step.")
     if kept:
         sentences.append(_kept_sentence(kept))
     if "BATCH_PROVIDER" in skipped:
@@ -2397,7 +2437,7 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
             seed_warning = f"saved, but couldn't create/seed {handoff_dir}: {e}"
 
     return JSONResponse({"ok": True, "updated": updated, "kept": kept, "skipped": skipped,
-                         "warning": seed_warning})
+                         "warning": " ".join([*sentences, seed_warning]).strip()})
 
 
 @app.post("/api/onboard/pick-folder")
@@ -3448,7 +3488,10 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
         # and every retry (batch_evaluate._counted), not each call into it.
         nonlocal calls
         calls += 1
-    caller = _build_caller(plan.provider, model, on_request=sent)
+    try:
+        caller = _build_caller(plan.provider, model, on_request=sent)
+    except cli_caller.CliNotReady as exc:
+        raise _LlmCallFailed(str(exc)) from exc
     try:
         response_text = _call_with_retry(caller, system, build_user_message(job_meta, today))
     except Exception as exc:

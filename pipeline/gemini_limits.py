@@ -656,8 +656,9 @@ class RateLimiter:
 # budget is not that: charged to it, a transient 429 after the queue came back
 # to a retry loop whose deadline had already passed, so it raised on attempt 1
 # with no backoff — the very fallback the soft token estimate leans on. The
-# pacers record what they slept, per thread (one job per worker thread), and
-# the retry loop credits it back. Taking resets, so a job's credit is its own.
+# pacers record what they slept, and cli_caller what it waited for one of its
+# own slots, per thread (one job per worker thread), and the retry loop credits
+# it back. Taking resets, so a job's credit is its own.
 class _PacerWait(threading.local):
     total = 0.0         # a threading.local subclass re-applies its class defaults per thread
 
@@ -665,7 +666,7 @@ class _PacerWait(threading.local):
 _pacer_wait = _PacerWait()
 
 
-def _record_pacer_wait(seconds: float) -> None:
+def record_pacer_wait(seconds: float) -> None:
     if seconds > 0:
         _pacer_wait.total += seconds
 
@@ -742,7 +743,7 @@ def paced_caller(caller, model: str):
     def wrapped(*args, **kwargs):
         prompt = sum(estimate_tokens(v) for v in (*args, *kwargs.values())
                      if isinstance(v, str))
-        _record_pacer_wait(budget.acquire(prompt + _RESERVED_OUTPUT_TOKENS) + limiter.acquire())
+        record_pacer_wait(budget.acquire(prompt + _RESERVED_OUTPUT_TOKENS) + limiter.acquire())
         result = caller(*args, **kwargs)
         # Reconcile the reservation upward when the response was bigger than it.
         # Only upward: a smaller response leaves the window slightly conservative,

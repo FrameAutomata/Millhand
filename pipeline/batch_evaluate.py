@@ -13,6 +13,9 @@ Supported providers
   openrouter   meta-llama/llama-3.3-70b-instruct (def) OPENROUTER_API_KEY
   deepseek     deepseek-chat     (default)             DEEPSEEK_API_KEY
   ollama       qwen2.5:32b       (default)             OLLAMA_BASE_URL (default: http://localhost:11434)
+  claude-code  claude-opus-5-6   (default)             none: your Claude plan, through the
+                                                       `claude` CLI (pipeline/cli_caller.py);
+                                                       local only, never auto-detected
 
 Hosted open-model providers (deepinfra, openrouter) serve open-weight models
 like Llama 3.3 70B and DeepSeek V3 over OpenAI-compatible APIs. See
@@ -50,13 +53,16 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 from pipeline._batch_common import (
     ABANDONED,
     BATCH_API_STATE,
+    COMPLETE_STOPS,
+    JOB_SHAPED_STOPS,
     MAX_TOKENS,
     IncompleteResponse,
+    PlanLimitReached,
     _clip,
     acquire_process_lock,
     assign_job_numbers,
@@ -77,7 +83,8 @@ from pipeline._batch_common import (
     run_merge_tracker,
     write_job_result,
 )
-from pipeline import gemini_limits
+from pipeline import cli_caller, gemini_limits
+from pipeline.agent_cli import HEADLESS_PROVIDERS, cli_available
 from pipeline.stdio import line_buffer_stdout
 
 # Hoisted to _batch_common (shared with the UI's local-run orphan guard); kept
@@ -112,6 +119,10 @@ PROVIDER_DEFAULTS: dict[str, str] = {
     # specific version (e.g. DeepSeek-V4-Pro).
     "deepseek": "deepseek-chat",
     "ollama": "qwen2.5:32b",
+    # An agent CLI on the person's own plan, no API key (#299). Opus, because
+    # it is for the few roles worth a stronger model; for bulk evaluation set
+    # BATCH_MODEL=claude-sonnet-5-6, which spends far less of the plan.
+    "claude-code": "claude-opus-5-6",
 }
 
 # OpenAI-compatible chat base URLs for the providers that use a fixed host.
@@ -221,20 +232,18 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     Checks numeric status_code/code attributes first (most reliable when the
     SDK exposes them), then falls back to substring matching against the
     error message."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(exc, "code", None)
-    if status == 429 or status == "429":
+    if _error_status(exc) == 429:
         return True
     msg = str(exc).lower()
     return any(marker in msg for marker in _RATE_LIMIT_MARKERS)
 
 
-def _llm_timeout() -> float:
-    """Per-request timeout in seconds (LLM_TIMEOUT env, default 180). Long
-    enough for a reasoning model writing a full evaluation, short enough that
-    a dead endpoint fails over instead of freezing a worker."""
-    return env_float("LLM_TIMEOUT", 180.0)
+def _llm_timeout(default: float = 180.0) -> float:
+    """Per-request timeout in seconds (LLM_TIMEOUT env, else `default`). The
+    180 an API gets is long enough for a reasoning model writing a full
+    evaluation, short enough that a dead endpoint fails over instead of
+    freezing a worker; an agent CLI gets cli_caller.DEFAULT_TIMEOUT."""
+    return env_float("LLM_TIMEOUT", default)
 
 
 def _llm_job_budget() -> float:
@@ -251,12 +260,27 @@ def _is_empty_content_error(exc: BaseException) -> bool:
     return "empty content" in str(exc).lower()
 
 
+def _error_status(exc: BaseException) -> int | None:
+    """The HTTP status an SDK's exception (or our own) carries, else None."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _is_transient_provider_error(exc: BaseException) -> bool:
     """Rate limits PLUS server-side failures (5xx, timeouts, 'inference
     error'): everything where a retry or a failover to a sibling model makes
     sense. Definitive caller/config errors (401 auth, 404 bad model id, a dead
     host/port) stay non-transient so a misconfiguration fails loudly on job 1
     instead of burning the whole chain x backlog."""
+    # By type and first: a plan limit's own words ("limit", a 429 inside them)
+    # would read below as a rate limit worth waiting out.
+    if isinstance(exc, PlanLimitReached):
+        return False
     # Combine the message with its __cause__ — openai's APIConnectionError
     # stringifies to a bare "Connection error." and puts the real reason
     # ("All connection attempts failed") on the cause.
@@ -265,13 +289,7 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
         return False
     if _is_rate_limit_error(exc):
         return True
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(exc, "code", None)
-    try:
-        code = int(status) if status is not None else None
-    except (TypeError, ValueError):
-        code = None
+    code = _error_status(exc)
     if code is not None:
         if code in (408, 429):     # request timeout / too many requests — transient
             return True
@@ -398,20 +416,9 @@ ANTHROPIC_EFFORT_ENV = "ANTHROPIC_EFFORT"
 ANTHROPIC_EFFORTS = ("low", "medium", "high")
 _warned_efforts: set[str] = set()
 
-# A response that ended any other way (max_tokens, refusal, or a stop reason
-# added later) is incomplete. write_job_result would reject one that lost a
-# closing tag (#204), but raising here, where only the caller can see why the
-# answer ended, gets it an in-run retry and failover first — and catches a cut
-# that kept every tag, which the writer cannot see.
-_COMPLETE_STOPS = ("end_turn", "stop_sequence")
-# The stop reasons that say the JD itself is what failed — cut off by the
-# output cap, refused, or too long for the context — so the same JD fails the
-# same way tomorrow (#206). A reason the API adds later is not assumed to be one.
-_JOB_SHAPED_STOPS = ("max_tokens", "refusal", "model_context_window_exceeded")
-
-# The Gemini and OpenAI-compatible callers' _JOB_SHAPED_STOPS (#204): only these
+# The Gemini and OpenAI-compatible callers' JOB_SHAPED_STOPS (#204): only these
 # reasons raise IncompleteResponse, in the empty-content wording (see
-# _COMPLETE_STOPS above). Unlike _COMPLETE_STOPS, an unlisted or missing reason
+# COMPLETE_STOPS in _batch_common). Unlike COMPLETE_STOPS, an unlisted or missing reason
 # is accepted: these backends are many and their vocabularies grow, so an
 # unlisted reason is far likelier a dialect of "stop" than a cut, and the
 # writer still rejects an answer that lost a tag.
@@ -473,11 +480,11 @@ def _build_anthropic_caller(model: str) -> Caller:
         # thinking block, which has no .text, so reading content[0] crashed
         # whenever the model thought first.
         text = "".join(b.text for b in msg.content if b.type == "text")
-        if msg.stop_reason in _JOB_SHAPED_STOPS:
+        if msg.stop_reason in JOB_SHAPED_STOPS:
             # Cut off or refused: the job's failure, counted against it (#206).
             raise IncompleteResponse(
                 f"anthropic returned empty content (stop_reason={msg.stop_reason})")
-        if not text or msg.stop_reason not in _COMPLETE_STOPS:
+        if not text or msg.stop_reason not in COMPLETE_STOPS:
             # An unknown reason is not assumed to be the JD's: failed, not counted.
             raise RuntimeError(
                 f"anthropic returned empty content (stop_reason={msg.stop_reason})")
@@ -682,6 +689,12 @@ def _build_single_caller(provider: str, model: str, *, disable_thinking: bool = 
     toggle (vLLM/TGI-style); ignored elsewhere so callers can pass it safely
     regardless of which provider is active."""
     toggle = disable_thinking and provider in _THINKING_TOGGLE_PROVIDERS
+    if provider in HEADLESS_PROVIDERS:
+        # Raises cli_caller.CliNotReady, with its own sentence, when the CLI is
+        # missing or would bill anything but the plan.
+        return cli_caller.build(HEADLESS_PROVIDERS[provider], model,
+                                effort=_anthropic_effort(),
+                                timeout=_llm_timeout(cli_caller.DEFAULT_TIMEOUT))
     if provider == "anthropic":
         return _build_anthropic_caller(model)
     if provider == "gemini":
@@ -738,7 +751,9 @@ _PROVIDER_KEYS: dict[str, str] = {
 # — /api/capabilities among them — and failed with an ImportError at the first
 # evaluation. A hosted board's runtime ships without them unless its package
 # adds them. `TestProviderSdkModule` holds the keys to PROVIDER_DEFAULTS.
-PROVIDER_SDK_MODULE: dict[str, str] = {
+# None for an agent CLI: there is nothing to import, and `_check_provider` asks
+# whether the CLI is installed.
+PROVIDER_SDK_MODULE: dict[str, str | None] = {
     "anthropic": "anthropic",
     "gemini": "google.genai",
     "openai": "openai",
@@ -747,6 +762,7 @@ PROVIDER_SDK_MODULE: dict[str, str] = {
     "openrouter": "openai",
     "deepseek": "openai",
     "ollama": "openai",
+    "claude-code": None,
 }
 
 
@@ -779,6 +795,12 @@ def _detect_provider() -> str | None:
 
 
 def _check_provider(provider: str) -> str | None:
+    """Why `provider` cannot be used here, or None. Asked on every page load of
+    the UI, so it starts no process: an agent CLI's sign-in is checked when its
+    caller is built."""
+    cli = HEADLESS_PROVIDERS.get(provider)
+    if cli and not cli_available(cli):
+        return f"`{cli.binary}` is not on PATH, so {provider} cannot be used ({cli.install_hint})"
     key = _PROVIDER_KEYS.get(provider)
     if key and not os.environ.get(key):
         return f"{key} not set"
@@ -854,6 +876,16 @@ def _without_keys(text: str) -> str:
     return text
 
 
+class _JobResult(NamedTuple):
+    """What became of one queued job."""
+    success: bool
+    jid: str
+    error: str | None = None
+    countable: bool = False      # counts against the job's allowance (#206)
+    run_wide: bool = False       # an error every job would meet the same way (#266)
+    plan_limit: bool = False     # not evaluated: the plan has no room
+
+
 def _process_one(
     job_meta: dict,
     system_prompt: str,
@@ -866,10 +898,10 @@ def _process_one(
     *,
     max_attempts: int = 6,
     budget: float | None = None,
-) -> tuple[bool, str, str | None, bool]:
-    """Evaluate one job. Returns (success, job_id, error_or_None, countable):
-    whether the failure counts against the job's allowance is the exception's
-    type, decided here; whether the RUN lets it count is _charge_failed_runs'."""
+) -> _JobResult:
+    """Evaluate one job. Whether a failure counts against the job's allowance
+    is the exception's type, decided here; whether the RUN lets it count is
+    _charge_failed_runs'."""
     jid = job_meta["id"]
     try:
         response = _call_with_retry(
@@ -884,14 +916,23 @@ def _process_one(
             if out["summary"].get("score") is not None:
                 state["jobs"][jid]["score"] = out["summary"]["score"]
 
-        return True, jid, None, False
+        return _JobResult(True, jid)
+
+    except PlanLimitReached as exc:
+        # Not this job's failure: its entry stays as the run queued it.
+        return _JobResult(False, jid, _without_keys(str(exc)), plan_limit=True)
 
     except Exception as exc:
         error = _without_keys(str(exc))
         with state_lock:
             state["jobs"][jid]["status"] = "failed"
             state["jobs"][jid]["error"] = error
-        return False, jid, error, _is_countable_failure(exc)
+        countable = _is_countable_failure(exc)
+        # A 413 reads as a rate limit (Groq says so) and is retried as one, but
+        # a request too large for the plan is too large every time.
+        run_wide = not countable and (not _is_transient_provider_error(exc)
+                                      or _error_status(exc) == 413)
+        return _JobResult(False, jid, error, countable=countable, run_wide=run_wide)
 
 
 def _runs_trouble(failures: dict[str, bool], processed: int,
@@ -938,17 +979,72 @@ def _charge_failed_runs(jobs_state: dict, failures: dict[str, bool], processed: 
 RUN_ERROR_MAX = 300
 
 
+def _error_kind(error: str) -> str:
+    """What makes two errors the same one: their words, less any holding a
+    digit. A request id, "retry in 41.2s" or a token count makes every copy of
+    one error a different string."""
+    return " ".join(w for w in error.split() if not any(c.isdigit() for c in w))
+
+
+# How many jobs must fail the same run-wide way, with nothing evaluated, before
+# the run stops sending (#266).
+RUN_STOP_AFTER = 3
+
+
+class _RunStop:
+    """Why this run has stopped sending jobs, or "" while it goes on.
+
+    Two things stop it. A plan limit, at once: every later call would be
+    refused. And (#266) RUN_STOP_AFTER jobs failing the same run-wide way while
+    nothing has succeeded — a bad key or a wrong model, which a queue of 190
+    would otherwise meet 190 times. At least one of them must not have failed
+    before, `_runs_trouble`'s rule: postings stuck at the head of the queue (too
+    long for the model, say) must not stop every run for good.
+
+    Workers record each result as it lands and ask before taking the next job,
+    so the stop takes effect without waiting for the main thread."""
+
+    def __init__(self, previously_failed: set[str]) -> None:
+        self.reason = ""
+        self.plan_limit = False
+        self._previously_failed = previously_failed
+        self._succeeded = False
+        self._kinds: dict[str, list[str]] = defaultdict(list)
+        self._lock = threading.Lock()
+
+    def record(self, result: _JobResult) -> None:
+        with self._lock:
+            if result.success:
+                self._succeeded = True
+            elif self.reason:
+                return
+            elif result.plan_limit:
+                self.reason, self.plan_limit = result.error, True
+            elif result.run_wide and not self._succeeded:
+                jids = self._kinds[_error_kind(result.error)]
+                jids.append(result.jid)
+                if (len(jids) >= RUN_STOP_AFTER
+                        and any(j not in self._previously_failed for j in jids)):
+                    self.reason = result.error
+
+
+def _restore_unfinished(jobs_state: dict, earlier_errors: dict) -> None:
+    """A job this run did not finish is as it was before it: still failed if it
+    had failed, so the next run's run-wide tests do not take it for a fresh
+    one."""
+    for jid, error in earlier_errors.items():
+        job = jobs_state.get(jid)
+        if job and job.get("status") == "pending":
+            job.update(status="failed", error=error)
+
+
 def _all_failed(errors: list[str]) -> str:
     """What a run in which no evaluation succeeded says of itself, from every
-    job's error: how many there were, and one of the kind most of them are.
-
-    Words holding a digit are left out of the comparison: a request id, "retry
-    in 41.2s" or a token count makes every copy of one error a different
-    string, and then any two identical ones of another kind would win."""
+    job's error: how many there were, and one of the kind most of them are
+    (`_error_kind`, or any two identical errors of another kind would win)."""
     kinds = defaultdict(list)
     for error in errors:
-        words = error.split()
-        kinds[" ".join(w for w in words if not any(c.isdigit() for c in w))].append(" ".join(words))
+        kinds[_error_kind(error)].append(" ".join(error.split()))
     said = max(kinds.values(), key=len)[0]
     return (f"Every evaluation failed ({len(errors)}), most often with: "
             f"{_clip(said, RUN_ERROR_MAX) or 'no error text'}")
@@ -971,10 +1067,11 @@ class EvalRun:
     earlier run's additions, or the merge after evaluating — was clean
     (`run_merge_tracker`'s True). A run that merged nothing is clean: no
     evaluation and no queued addition is not a failure. `failure` is what an
-    all-failed run says of itself (`_all_failed`), "" for any other: nothing to
-    evaluate is not one, nor is a run where some succeeded, nor a quiet day
-    whose only jobs are ones the model refuses or cuts off, since that is the
-    jobs' trouble and is counted against them.
+    all-failed run says of itself (`_all_failed`), or one a plan limit stopped
+    before it evaluated anything; "" for any other: nothing to evaluate is not
+    one, nor is a run where some succeeded, nor a quiet day whose only jobs are
+    ones the model refuses or cuts off, since that is the jobs' trouble and is
+    counted against them.
 
     orchestrate turns `merge_clean=False` and `failure` into its exit code
     after every later stage has run, which is what fails the cloud daily's
@@ -1098,6 +1195,10 @@ def _run_eval(
     # scrape/filter/screen/bridge already did the expensive work.
     concurrency = max(1, int(concurrency))
 
+    if provider in HEADLESS_PROVIDERS:
+        # More workers would only queue on the caller's own limit.
+        concurrency = min(concurrency, cli_caller.MAX_CONCURRENT)
+
     # Gemini free tier: when conforming (GEMINI_FREE_TIER), cap the run to the
     # model's daily RPD and defer the rest to the next run; otherwise just warn.
     # (Per-minute RPM *and* per-minute TPM pacing happen inside the caller — see
@@ -1134,7 +1235,8 @@ def _run_eval(
     err = _check_provider(provider)
     if err:
         print(f"error: {err}", file=sys.stderr)
-        return EvalRun(0)
+        # A missing CLI is red like a CLI that is signed out (below).
+        return EvalRun(0, failure=err if provider in HEADLESS_PROVIDERS else "")
 
     cv = read_text(career_ops / "cv.md")
     if not cv:
@@ -1154,26 +1256,47 @@ def _run_eval(
     tracker_dir.mkdir(parents=True, exist_ok=True)
 
     # Before assign_job_numbers rebuilds the entries: which jobs had failed
-    # before this run, for _charge_failed_runs' run-wide test.
-    previously_failed = {jid for jid, j in state.get("jobs", {}).items()
-                         if j.get("status") == "failed"}
+    # before this run (and with what), for the run-wide tests and for any this
+    # run queues and never sends.
+    earlier_errors = {jid: j.get("error", "") for jid, j in state.get("jobs", {}).items()
+                      if j.get("status") == "failed"}
+    previously_failed = set(earlier_errors)
     jobs = assign_job_numbers(pending, state, report_counter, tracker_counter, career_ops)
 
     state["provider"] = provider
     state["model"] = model
     state["status"] = "in_progress"
 
-    caller = _build_caller(provider, model)
+    try:
+        caller = _build_caller(provider, model)
+    except cli_caller.CliNotReady as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EvalRun(0, failure=str(exc))
     # A configured failover chain already tries each sibling within one call, so
     # it needs far fewer whole-chain retries than a single model (which has no
     # sibling to fall over to). Bounds the worst case alongside the per-job budget.
     call_attempts = 3 if len(_split_models(model)) > 1 else 6
     job_budget = _llm_job_budget()
 
-    state_lock = threading.Lock()
+    # Re-entrant: the interrupt handler takes it, and may land on the main
+    # thread while that thread is flushing state under it.
+    state_lock = threading.RLock()
     processed = 0
     failures: dict[str, bool] = {}     # job id -> countable
+    not_run: list[str] = []            # queued, never evaluated: the run stopped
+    stop = _RunStop(previously_failed)
     interrupted = {"flag": False}
+
+    def _attempt(meta: dict) -> _JobResult | None:
+        """One queued job, or None when the run has stopped since it was queued."""
+        if stop.reason:
+            return None
+        result = _process_one(
+            meta, system_prompt, caller, reports_dir, tracker_dir, today,
+            state, state_lock, max_attempts=call_attempts, budget=job_budget,
+        )
+        stop.record(result)
+        return result
 
     def _save_and_exit(*_a) -> None:
         # Re-entrant: a SECOND Ctrl-C while we're still saving goes straight to a
@@ -1181,13 +1304,21 @@ def _run_eval(
         # froze the old code. State was persisted after every finished job and
         # unfinished jobs stay pending, so a hard exit loses nothing.
         if interrupted["flag"]:
+            cli_caller.stop_all()
             os._exit(130)
         interrupted["flag"] = True
-        with state_lock:
-            # Charged on the way out too, or a run cut short every time (a
-            # timeout, a cancel) never moves a stuck job's count.
-            _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
-            atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
+        try:
+            with state_lock:
+                # Charged on the way out too, or a run cut short every time (a
+                # timeout, a cancel) never moves a stuck job's count.
+                _restore_unfinished(state["jobs"], earlier_errors)
+                _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
+                atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
+        finally:
+            # An agent CLI call is a child of ours in a session of its own, so
+            # nothing else stops it. After the save: a call killed here must
+            # not be recorded as that job's failure.
+            cli_caller.stop_all()
         print(f"\n[batch-eval] interrupted — {processed} processed, {len(failures)} failed; "
               "remaining jobs stay pending for the next run.")
         # os._exit skips stdio flushing and atexit entirely, so this is the one
@@ -1199,13 +1330,16 @@ def _run_eval(
         sys.stdout.flush()
         os._exit(130)
 
-    # Install a SIGINT handler so a second Ctrl-C re-enters cleanly. Only works
-    # from the main thread; if we're not on it (ValueError), the timed-wait loop
-    # below still catches KeyboardInterrupt.
-    try:
-        old_sigint = signal.signal(signal.SIGINT, _save_and_exit)
-    except (ValueError, OSError):
-        old_sigint = None
+    # Install a handler so a second Ctrl-C re-enters cleanly, and so SIGTERM
+    # (the UI's Cancel) saves the same way. Only works from the main thread; if
+    # we're not on it (ValueError), the timed-wait loop below still catches
+    # KeyboardInterrupt.
+    old_handlers = {}
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            old_handlers[signum] = signal.signal(signum, _save_and_exit)
+        except (ValueError, OSError):
+            pass
 
     lock_path = career_ops / "batch" / ".eval-lock"
     # Heartbeat the lock often enough that even a single slow job (up to the
@@ -1222,16 +1356,7 @@ def _run_eval(
 
     try:
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futures = {
-                pool.submit(
-                    _process_one,
-                    meta, system_prompt, caller,
-                    reports_dir, tracker_dir, today,
-                    state, state_lock,
-                    max_attempts=call_attempts, budget=job_budget,
-                ): meta
-                for meta in jobs
-            }
+            futures = {pool.submit(_attempt, meta): meta for meta in jobs}
             remaining = set(futures)
             while remaining:
                 # TIMED wait, not an unbounded as_completed(): the latter sits in
@@ -1250,15 +1375,18 @@ def _run_eval(
                     last_heartbeat = now
                 for future in done:
                     meta = futures[future]
-                    success, jid, err, countable = future.result()
-                    if success:
+                    result = future.result()
+                    jid = meta["id"]
+                    if result is None or result.plan_limit:   # not evaluated
+                        not_run.append(jid)
+                    elif result.success:
                         report = state["jobs"][jid].get("report", "")
                         score = state["jobs"][jid].get("score", "?")
                         print(f"  [{jid}] {meta['company'] or '?'} -> score={score} {report}")
                         processed += 1
                     else:
-                        print(f"  [{jid}] FAILED: {err}")
-                        failures[jid] = countable
+                        print(f"  [{jid}] FAILED: {result.error}")
+                        failures[jid] = result.countable
                 if done and now - last_flush >= FLUSH_S:
                     # Atomic snapshot+write under the lock so concurrent writers
                     # can't interleave or leave a partially-written file.
@@ -1266,18 +1394,34 @@ def _run_eval(
                         atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
                     last_flush = now
     finally:
-        if old_sigint is not None:
-            try:
-                signal.signal(signal.SIGINT, old_sigint)
-            except (ValueError, OSError):
-                pass
+        for signum, handler in old_handlers.items():
+            if handler is not None:
+                try:
+                    signal.signal(signum, handler)
+                except (ValueError, OSError):
+                    pass
 
+    _restore_unfinished(state["jobs"], earlier_errors)
     abandoned = _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
 
     failure = ""
-    if failures and not processed and (not all(failures.values())
-                                       or _runs_trouble(failures, processed, previously_failed)):
+    if stop.plan_limit and not processed:
+        failure = _clip(stop.reason, RUN_ERROR_MAX)
+    elif failures and not processed and (not all(failures.values())
+                                         or _runs_trouble(failures, processed, previously_failed)):
         failure = _all_failed([state["jobs"][jid]["error"] for jid in failures])
+        if not_run:                    # "every" alone would read as the whole queue
+            failure += f" ({len(not_run)} more not tried)"
+    if stop.reason and not_run:
+        cli = HEADLESS_PROVIDERS.get(provider)
+        if stop.plan_limit:
+            hint = ""
+        elif cli:
+            hint = f" Check {cli.label}'s sign-in and the model."
+        else:
+            hint = " Check the API key, the model and the provider's plan."
+        print(f"[batch-eval] stopped: {_clip(stop.reason, RUN_ERROR_MAX)} — "
+              f"{len(not_run)} job(s) not evaluated, still queued for the next run.{hint}")
 
     state["status"] = "completed"
     state["completed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -1301,7 +1445,8 @@ def _run_eval(
 
 def _parse_argv(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Evaluate pending jobs via a synchronous LLM provider.")
-    ap.add_argument("--provider", default=None, help="anthropic|gemini|openai|groq|ollama")
+    ap.add_argument("--provider", default=None,
+                    help="anthropic|gemini|openai|groq|ollama|claude-code|…")
     ap.add_argument("--model", default=None, help="overrides BATCH_MODEL env var")
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true")

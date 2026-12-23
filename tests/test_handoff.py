@@ -1029,6 +1029,26 @@ class TestSharedTailorCaller:
         # …and exactly once across invocations (one shared rate limiter).
         assert resolved == [1]
 
+    def test_a_caller_that_cannot_be_built_is_tried_once(self, monkeypatch, tmp_path):
+        # Building one can start a process: an agent CLI's sign-in check (#299).
+        import pipeline.resume_tailor as rt
+        from pipeline import resume_content
+        tries, captured = [], []
+
+        def refuse(provider, model):
+            tries.append(1)
+            raise RuntimeError("Claude Code is not signed in.")
+        monkeypatch.setattr(rt, "_resolve_caller", refuse)
+        monkeypatch.setattr(resume_content, "generate_for_job",
+                            lambda co, job, caller=None, **kw: captured.append(caller) or None)
+        fn = handoff._make_tailor_fn(tmp_path)
+        fn(handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="A", role="R",
+                                 board="linkedin", url="u", resume_base="content_adhoc"))
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="not signed in"):
+                captured[0]("sys", "user")
+        assert tries == [1]
+
     def test_builds_from_the_handoff_profile_dir(self, monkeypatch, tmp_path):
         # The tailor now builds from PROFILE.md in the handoff dir (resume_content),
         # not the slot-edit tailor — so _make_tailor_fn threads out_dir through.
