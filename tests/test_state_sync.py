@@ -292,6 +292,23 @@ MERCY = ("Mercy Health", "Patient Access Rep")
 R100, R200 = "https://jobs.example/mercy/r-100", "https://jobs.example/mercy/r-200"
 
 
+class TestPulledDescriptions:
+    def test_a_refresh_keeps_them_in_their_kits(self, career_ops, tmp_path, monkeypatch):
+        art = tmp_path / "artifact"
+        (art / "data").mkdir(parents=True)
+        (art / "data" / "applications.md").write_text(
+            (career_ops / "data" / "applications.md").read_text(encoding="utf-8"),
+            encoding="utf-8")
+        (art / "jds").mkdir()
+        (art / "jds" / "0123456789abcdef.txt").write_text("THE JD", encoding="utf-8")
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run",
+                            daily_only({"databaseId": 7}))
+        monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
+        state_sync.refresh(career_ops)
+        kept = career_ops / "output" / "kits" / "0123456789abcdef" / "jd.txt"
+        assert kept.read_text(encoding="utf-8") == "THE JD\n"
+
+
 class TestLocalOnlyRows:
     """A role only this board has — an Add-Job, a local run — has a number
     every Refresh may change (reconcile_trackers renumbers it after the cloud's
@@ -1546,20 +1563,20 @@ class TestReportBackfill:
     def test_a_copy_cut_short_leaves_nothing_behind(self, copy_, monkeypatch):
         """The real _copy_new, its copy cut off part-way. A short file left
         behind would put the number on disk — so the row no longer counts as
-        missing — and the exclusive create would never replace it: the pane
+        missing — and `create_new` would never replace it: the pane
         would show the cut-off report for good."""
         copy_.export("002-x.md", "Gamma's full report")
         dest, real = copy_.reports / "002-x.md", shutil.copyfileobj
 
         def cut(inp, out, *a, **k):
-            if Path(out.name) == dest:
+            if Path(out.name).name.startswith(f".{dest.name}."):
                 out.write(inp.read(3))
                 raise OSError(28, "No space left on device")
             return real(inp, out, *a, **k)
         monkeypatch.setattr(shutil, "copyfileobj", cut)
         result = state_sync.refresh(copy_.career_ops)
         assert result["backfilled"] == 0 and "No space left" in result["backfill_warning"]
-        assert not dest.exists()
+        assert not dest.exists() and not list(dest.parent.glob(".*"))
         monkeypatch.setattr(shutil, "copyfileobj", real)
         assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
         assert dest.read_text(encoding="utf-8") == "Gamma's full report"

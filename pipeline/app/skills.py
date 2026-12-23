@@ -476,7 +476,7 @@ def tailor_resume_markdown(
 # for one role (career-ops' `interview-prep/{company-slug}-{role-slug}.md`, so a
 # CLI agent and career-ops' viewer find the same file) from what is already on
 # this server: the role's evaluation report, the candidate's profile (the
-# evaluator's own redacted block), the description an apply kit saved, and the
+# evaluator's own redacted block), the description its apply kit holds, and the
 # person's notes about the interview. Nothing is looked up, and the file says
 # so in three places code writes — never the model, whose text about sources
 # is exactly what cannot be trusted: a header that names its sources, a banner,
@@ -1159,7 +1159,7 @@ def interview_prep_markdown(local: Path, *, company: str, role: str, report_num:
     """Write one role's interview prep and return its path.
 
     Steps, each told to `on_step(label)` as it starts: the evaluation (the
-    report and the description an apply kit saved for this posting —
+    report and the description its apply kit holds for this posting —
     kit_files.read_jd, never a fetch); the AI's notes (one call on the
     evaluation's provider and model, retried as every call is); saving
     (header, banner, the scrubbed notes and the research list, atomically).

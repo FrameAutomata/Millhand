@@ -489,6 +489,19 @@ jobs:
             --whole data/applications.md \
             --whole batch/tracker-additions
 
+      # The descriptions of THIS RUN's roles at 4.0 and up (#299; why, and what
+      # they hold, is in pipeline/artifact_jds.py). Picked out of batch/jds,
+      # which accumulates and is never uploaded as a directory. --root and
+      # --manifest must match the snapshot step's, and --into the stage step's.
+      # It exits 0 whatever happens.
+      - name: Stage this run's job descriptions
+        if: always()
+        run: |
+          python -m pipeline.artifact_jds \
+            --root career-ops \
+            --manifest "$RUNNER_TEMP/artifact-manifest.json" \
+            --into "$RUNNER_TEMP/pipeline-artifact"
+
       - name: Upload this run's reports and tracker artifact
         if: always()
         uses: actions/upload-artifact@v7

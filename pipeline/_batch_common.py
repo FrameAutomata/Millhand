@@ -53,6 +53,32 @@ def parse_date_posted(val: str) -> datetime | None:
     return None
 
 
+def create_new(path: Path, write) -> bool:
+    """Create `path` and let `write` fill the open binary file, only if nothing
+    is there: an existing file (or a link, or one written meanwhile) is never
+    replaced. False when something was. The file is filled under a temporary
+    sibling name and linked into place whole, so neither a killed process nor a
+    reader meanwhile meets part of it under `path` — which nothing would ever
+    write again."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}-{threading.get_native_id()}.tmp")
+    try:
+        with open(tmp, "wb") as out:
+            write(out)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        except OSError:
+            # A filesystem with no hard links: a replace is whole too, and only
+            # a file created between these two lines could be lost.
+            if os.path.lexists(path):
+                return False
+            os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
+
+
 def atomic_write_text(path: Path, content: str, newline: str | None = None,
                       mode: int | None = None) -> None:
     """Write content atomically — write to a tmp sibling then os.replace.
