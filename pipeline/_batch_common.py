@@ -1927,6 +1927,14 @@ class IncompleteResponse(RuntimeError):
     `write_job_result` for one missing a tag (#204)."""
 
 
+class PlanLimitReached(RuntimeError):
+    """A plan the run is spending (an agent CLI's own login) has no room left.
+    Every later call would be refused too, so nothing retries it or fails it
+    over, no job is charged for it, and the run stops sending. The message is
+    what the person reads, so it says when the limit resets where the provider
+    said."""
+
+
 def _require_whole_evaluation(response_text: str, report: str, tracker_tsv: str,
                               summary: dict) -> None:
     """Raise IncompleteResponse unless the response carries both the report and

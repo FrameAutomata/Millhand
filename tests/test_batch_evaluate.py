@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from pipeline import batch_evaluate as eval_mod
-from pipeline._batch_common import IncompleteResponse
+from pipeline._batch_common import IncompleteResponse, PlanLimitReached
 from pipeline.daily_digest import abandoned_count, run_failure
 from pipeline import gemini_limits as gl
 from tests.conftest import evaluate_without_a_provider, fake_clock, real_pacers_on_fake_clock
@@ -1107,6 +1107,156 @@ class TestFailureAllowance:
     def test_the_module_entry_point_takes_the_flag(self):
         assert eval_mod._parse_argv(["--retry-abandoned"]).retry_abandoned is True
         assert eval_mod._parse_argv([]).retry_abandoned is False
+
+
+class TestRunStop:
+    """A run stops sending jobs when every later one would meet the same end: a
+    plan limit at once, and (#266) the same run-wide error on RUN_STOP_AFTER
+    jobs with nothing evaluated. Driven through run() with a fake provider, one
+    worker, so what was sent is exactly `h.calls`."""
+
+    JOBS = 8
+    LIMIT = PlanLimitReached("Claude plan limit: You've hit your session limit · resets 3:45pm")
+
+    @pytest.fixture
+    def h(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+        monkeypatch.setenv("LLM_JOB_BUDGET", "0")      # a transient failure: one call
+        monkeypatch.setattr(eval_mod, "eval_system_prompt", lambda co: "SYSTEM")
+        monkeypatch.setattr(eval_mod, "run_merge_tracker", lambda co: True)
+        career_ops = tmp_path / "career-ops"
+        (career_ops / "batch").mkdir(parents=True)
+        (career_ops / "cv.md").write_text("# CV", encoding="utf-8")
+        with open(career_ops / "batch" / "batch-input.tsv", "w", encoding="utf-8") as f:
+            f.write("id\turl\tsource\tnotes\n")
+            for n in range(1, self.JOBS + 1):
+                f.write(f"{n}\thttps://a.com/{n}\tCompany{n:02d}\tDev\n")
+        h = SimpleNamespace(career_ops=career_ops, failing={}, calls=[])
+
+        def caller(system, user):
+            n = int(re.search(r"Company(\d\d)", user).group(1))
+            h.calls.append(n)
+            if n in h.failing:
+                raise h.failing[n]
+            return TestFailureAllowance.ANSWER
+
+        monkeypatch.setattr(eval_mod, "_build_caller", lambda provider, model: caller)
+        state_path = career_ops / "batch" / "batch-api-state.json"
+        h.seed = lambda jobs: state_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        h.jobs = lambda: json.loads(state_path.read_text(encoding="utf-8"))["jobs"]
+        h.run = lambda **kw: run(h.career_ops, provider="anthropic", concurrency=1, **kw)
+        h.fail = lambda exc, *jobs: h.failing.update(
+            dict.fromkeys(jobs or range(1, self.JOBS + 1), exc))
+        return h
+
+    def test_a_plan_limit_stops_the_run_and_the_next_does_only_the_rest(self, h, capsys):
+        h.fail(self.LIMIT, *range(3, 9))
+        assert h.run() == EvalRun(2)                    # some were evaluated: not a failed run
+        assert h.calls == [1, 2, 3]
+        jobs = h.jobs()
+        assert [jobs[str(n)]["status"] for n in (1, 2)] == ["completed", "completed"]
+        for n in range(3, 9):
+            assert jobs[str(n)]["status"] == "pending"
+            assert "attempts" not in jobs[str(n)] and "error" not in jobs[str(n)]
+        out = capsys.readouterr().out
+        assert (f"[batch-eval] stopped: {self.LIMIT} — 6 job(s) not evaluated, "
+                "still queued for the next run.\n") in out
+        assert "FAILED" not in out
+
+        h.failing.clear()
+        h.calls.clear()
+        assert h.run() == EvalRun(6)
+        assert h.calls == [3, 4, 5, 6, 7, 8]
+
+    def test_a_plan_limit_before_anything_is_a_failed_run(self, h):
+        h.fail(self.LIMIT)
+        before = time.time()
+        assert h.run() == EvalRun(0, failure=str(self.LIMIT))
+        assert run_failure(h.career_ops, str(before)) == str(self.LIMIT)
+        assert h.calls == [1]
+
+    def test_a_job_never_sent_stays_as_it_was(self, h):
+        h.seed({"5": {"status": "failed", "attempts": 2, "error": "earlier"}})
+        h.fail(self.LIMIT)
+        h.run()
+        job = h.jobs()["5"]
+        assert (job["status"], job["attempts"], job["error"]) == ("failed", 2, "earlier")
+
+    def test_a_plan_limit_is_never_retried_or_failed_over(self):
+        exc = PlanLimitReached("429: rate limit; request timed out")
+        assert not _is_transient_provider_error(exc)
+        calls = []
+
+        def caller(system, user):
+            calls.append(1)
+            raise exc
+
+        with pytest.raises(PlanLimitReached):
+            _call_with_retry(caller, "s", "u", sleep=lambda s: calls.append("slept"))
+        assert calls == [1]
+
+    @pytest.mark.parametrize("error", [
+        pytest.param("Error code: 401 - invalid x-api-key (request_id: req_{n})", id="bad-key"),
+        pytest.param("Error code: 404 - model: nope-1 not_found_error", id="bad-model"),
+        pytest.param("Connection error: connection refused", id="dead-host"),
+    ])
+    def test_the_same_run_wide_error_stops_the_run(self, h, capsys, error):
+        for n in range(1, 9):
+            h.failing[n] = RuntimeError(error.format(n=n))
+        result = h.run()
+        assert h.calls == [1, 2, 3]
+        assert result.failure.startswith("Every evaluation failed (3), most often with: ")
+        assert result.failure.endswith(" (5 more not tried)")
+        jobs = h.jobs()
+        assert [jobs[str(n)]["status"] for n in range(1, 9)] == ["failed"] * 3 + ["pending"] * 5
+        assert not any("attempts" in j for j in jobs.values())
+        out = capsys.readouterr().out
+        assert "5 job(s) not evaluated" in out and "Check the API key, the model" in out
+
+    def test_a_request_too_large_for_the_plan_stops_it_too(self, h):
+        """Groq's 413 calls itself rate_limit_exceeded, so it is retried as a
+        rate limit, but it is as large on the next job (#223)."""
+        class TooLarge(Exception):
+            status_code = 413
+
+        h.fail(TooLarge("Error code: 413 - rate_limit_exceeded: Request too large, "
+                        "Limit 6000, Requested 9500"))
+        h.run()
+        assert h.calls == [1, 2, 3]
+
+    def test_postings_stuck_at_the_head_stop_the_first_run_only(self, h):
+        """Three over-long postings look like a run-wide error until they are
+        known to have failed before. Without that rule they would stop every
+        run for good."""
+        h.fail(RuntimeError("Error code: 400 - prompt is too long"), 1, 2, 3)
+        h.run()
+        assert h.calls == [1, 2, 3]
+        h.calls.clear()
+        assert h.run() == EvalRun(5)
+        assert h.calls == [1, 2, 3, 4, 5, 6, 7, 8]
+
+    @pytest.mark.parametrize("exc", [
+        pytest.param(RuntimeError("Error code: 429 - rate limit exceeded"), id="rate-limit"),
+        pytest.param(RuntimeError("Error code: 500 - internal server error"), id="5xx"),
+        pytest.param(IncompleteResponse("x returned empty content (finish_reason=length)"),
+                     id="cut-off"),
+    ])
+    def test_errors_that_clear_or_count_never_stop_it(self, h, exc):
+        h.fail(exc)
+        h.run()
+        assert sorted(set(h.calls)) == list(range(1, 9))
+
+    def test_one_success_keeps_the_run_going(self, h):
+        h.fail(RuntimeError("Error code: 401 - invalid x-api-key"), *range(2, 9))
+        assert h.run() == EvalRun(1)
+        assert h.calls == list(range(1, 9))
+
+    def test_different_errors_do_not_add_up(self, h):
+        for n in range(1, 9):       # four kinds, two jobs each
+            h.failing[n] = RuntimeError(
+                f"Error code: 400 - {('alpha', 'beta', 'gamma', 'delta')[(n - 1) % 4]}")
+        h.run()
+        assert h.calls == list(range(1, 9))
 
 
 class TestEvalLock:

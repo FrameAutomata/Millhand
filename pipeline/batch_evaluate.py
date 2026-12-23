@@ -50,13 +50,14 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 from pipeline._batch_common import (
     ABANDONED,
     BATCH_API_STATE,
     MAX_TOKENS,
     IncompleteResponse,
+    PlanLimitReached,
     _clip,
     acquire_process_lock,
     assign_job_numbers,
@@ -251,12 +252,27 @@ def _is_empty_content_error(exc: BaseException) -> bool:
     return "empty content" in str(exc).lower()
 
 
+def _error_status(exc: BaseException) -> int | None:
+    """The HTTP status an SDK's exception (or our own) carries, else None."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _is_transient_provider_error(exc: BaseException) -> bool:
     """Rate limits PLUS server-side failures (5xx, timeouts, 'inference
     error'): everything where a retry or a failover to a sibling model makes
     sense. Definitive caller/config errors (401 auth, 404 bad model id, a dead
     host/port) stay non-transient so a misconfiguration fails loudly on job 1
     instead of burning the whole chain x backlog."""
+    # By type and first: a plan limit's own words ("limit", a 429 inside them)
+    # would read below as a rate limit worth waiting out.
+    if isinstance(exc, PlanLimitReached):
+        return False
     # Combine the message with its __cause__ — openai's APIConnectionError
     # stringifies to a bare "Connection error." and puts the real reason
     # ("All connection attempts failed") on the cause.
@@ -265,13 +281,7 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
         return False
     if _is_rate_limit_error(exc):
         return True
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(exc, "code", None)
-    try:
-        code = int(status) if status is not None else None
-    except (TypeError, ValueError):
-        code = None
+    code = _error_status(exc)
     if code is not None:
         if code in (408, 429):     # request timeout / too many requests — transient
             return True
@@ -854,6 +864,17 @@ def _without_keys(text: str) -> str:
     return text
 
 
+class _JobResult(NamedTuple):
+    """What became of one queued job."""
+    success: bool
+    jid: str
+    error: str | None = None
+    countable: bool = False      # counts against the job's allowance (#206)
+    run_wide: bool = False       # an error every job would meet the same way (#266)
+    plan_limit: bool = False     # not evaluated: the plan has no room
+    tried: bool = True           # False: the run had stopped before this one
+
+
 def _process_one(
     job_meta: dict,
     system_prompt: str,
@@ -866,10 +887,10 @@ def _process_one(
     *,
     max_attempts: int = 6,
     budget: float | None = None,
-) -> tuple[bool, str, str | None, bool]:
-    """Evaluate one job. Returns (success, job_id, error_or_None, countable):
-    whether the failure counts against the job's allowance is the exception's
-    type, decided here; whether the RUN lets it count is _charge_failed_runs'."""
+) -> _JobResult:
+    """Evaluate one job. Whether a failure counts against the job's allowance
+    is the exception's type, decided here; whether the RUN lets it count is
+    _charge_failed_runs'."""
     jid = job_meta["id"]
     try:
         response = _call_with_retry(
@@ -884,14 +905,23 @@ def _process_one(
             if out["summary"].get("score") is not None:
                 state["jobs"][jid]["score"] = out["summary"]["score"]
 
-        return True, jid, None, False
+        return _JobResult(True, jid)
+
+    except PlanLimitReached as exc:
+        # Not this job's failure: its entry stays as the run queued it.
+        return _JobResult(False, jid, _without_keys(str(exc)), plan_limit=True)
 
     except Exception as exc:
         error = _without_keys(str(exc))
         with state_lock:
             state["jobs"][jid]["status"] = "failed"
             state["jobs"][jid]["error"] = error
-        return False, jid, error, _is_countable_failure(exc)
+        countable = _is_countable_failure(exc)
+        # A 413 reads as a rate limit (Groq says so) and is retried as one, but
+        # a request too large for the plan is too large every time.
+        run_wide = not countable and (not _is_transient_provider_error(exc)
+                                      or _error_status(exc) == 413)
+        return _JobResult(False, jid, error, countable=countable, run_wide=run_wide)
 
 
 def _runs_trouble(failures: dict[str, bool], processed: int,
@@ -938,17 +968,62 @@ def _charge_failed_runs(jobs_state: dict, failures: dict[str, bool], processed: 
 RUN_ERROR_MAX = 300
 
 
+def _error_kind(error: str) -> str:
+    """What makes two errors the same one: their words, less any holding a
+    digit. A request id, "retry in 41.2s" or a token count makes every copy of
+    one error a different string."""
+    return " ".join(w for w in error.split() if not any(c.isdigit() for c in w))
+
+
+# How many jobs must fail the same run-wide way, with nothing evaluated, before
+# the run stops sending (#266).
+RUN_STOP_AFTER = 3
+
+
+class _RunStop:
+    """Why this run has stopped sending jobs, or "" while it goes on.
+
+    Two things stop it. A plan limit, at once: every later call would be
+    refused. And (#266) RUN_STOP_AFTER jobs failing the same run-wide way while
+    nothing has succeeded — a bad key or a wrong model, which a queue of 190
+    would otherwise meet 190 times. At least one of them must not have failed
+    before, `_runs_trouble`'s rule: postings stuck at the head of the queue (too
+    long for the model, say) must not stop every run for good.
+
+    Workers record each result as it lands and ask before taking the next job,
+    so the stop takes effect without waiting for the main thread."""
+
+    def __init__(self, previously_failed: set[str]) -> None:
+        self.reason = ""
+        self.plan_limit = False
+        self._previously_failed = previously_failed
+        self._succeeded = False
+        self._kinds: dict[str, list[str]] = defaultdict(list)
+        self._lock = threading.Lock()
+
+    def record(self, result: _JobResult) -> None:
+        with self._lock:
+            if result.success:
+                self._succeeded = True
+            elif self.reason:
+                return
+            elif result.plan_limit:
+                self.reason, self.plan_limit = result.error, True
+            elif result.run_wide and not self._succeeded:
+                jids = self._kinds[_error_kind(result.error)]
+                jids.append(result.jid)
+                if (len(jids) >= RUN_STOP_AFTER
+                        and any(j not in self._previously_failed for j in jids)):
+                    self.reason = result.error
+
+
 def _all_failed(errors: list[str]) -> str:
     """What a run in which no evaluation succeeded says of itself, from every
-    job's error: how many there were, and one of the kind most of them are.
-
-    Words holding a digit are left out of the comparison: a request id, "retry
-    in 41.2s" or a token count makes every copy of one error a different
-    string, and then any two identical ones of another kind would win."""
+    job's error: how many there were, and one of the kind most of them are
+    (`_error_kind`, or any two identical errors of another kind would win)."""
     kinds = defaultdict(list)
     for error in errors:
-        words = error.split()
-        kinds[" ".join(w for w in words if not any(c.isdigit() for c in w))].append(" ".join(words))
+        kinds[_error_kind(error)].append(" ".join(error.split()))
     said = max(kinds.values(), key=len)[0]
     return (f"Every evaluation failed ({len(errors)}), most often with: "
             f"{_clip(said, RUN_ERROR_MAX) or 'no error text'}")
@@ -971,10 +1046,11 @@ class EvalRun:
     earlier run's additions, or the merge after evaluating — was clean
     (`run_merge_tracker`'s True). A run that merged nothing is clean: no
     evaluation and no queued addition is not a failure. `failure` is what an
-    all-failed run says of itself (`_all_failed`), "" for any other: nothing to
-    evaluate is not one, nor is a run where some succeeded, nor a quiet day
-    whose only jobs are ones the model refuses or cuts off, since that is the
-    jobs' trouble and is counted against them.
+    all-failed run says of itself (`_all_failed`), or one a plan limit stopped
+    before it evaluated anything; "" for any other: nothing to evaluate is not
+    one, nor is a run where some succeeded, nor a quiet day whose only jobs are
+    ones the model refuses or cuts off, since that is the jobs' trouble and is
+    counted against them.
 
     orchestrate turns `merge_clean=False` and `failure` into its exit code
     after every later stage has run, which is what fails the cloud daily's
@@ -1154,9 +1230,11 @@ def _run_eval(
     tracker_dir.mkdir(parents=True, exist_ok=True)
 
     # Before assign_job_numbers rebuilds the entries: which jobs had failed
-    # before this run, for _charge_failed_runs' run-wide test.
-    previously_failed = {jid for jid, j in state.get("jobs", {}).items()
-                         if j.get("status") == "failed"}
+    # before this run (and with what), for the run-wide tests and for any this
+    # run queues and never sends.
+    earlier_errors = {jid: j.get("error", "") for jid, j in state.get("jobs", {}).items()
+                      if j.get("status") == "failed"}
+    previously_failed = set(earlier_errors)
     jobs = assign_job_numbers(pending, state, report_counter, tracker_counter, career_ops)
 
     state["provider"] = provider
@@ -1173,7 +1251,20 @@ def _run_eval(
     state_lock = threading.Lock()
     processed = 0
     failures: dict[str, bool] = {}     # job id -> countable
+    not_run: list[str] = []            # queued, never evaluated: the run stopped
+    stop = _RunStop(previously_failed)
     interrupted = {"flag": False}
+
+    def _attempt(meta: dict) -> _JobResult:
+        """One queued job, unless the run has stopped since it was queued."""
+        if stop.reason:
+            return _JobResult(False, meta["id"], tried=False)
+        result = _process_one(
+            meta, system_prompt, caller, reports_dir, tracker_dir, today,
+            state, state_lock, max_attempts=call_attempts, budget=job_budget,
+        )
+        stop.record(result)
+        return result
 
     def _save_and_exit(*_a) -> None:
         # Re-entrant: a SECOND Ctrl-C while we're still saving goes straight to a
@@ -1222,16 +1313,7 @@ def _run_eval(
 
     try:
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futures = {
-                pool.submit(
-                    _process_one,
-                    meta, system_prompt, caller,
-                    reports_dir, tracker_dir, today,
-                    state, state_lock,
-                    max_attempts=call_attempts, budget=job_budget,
-                ): meta
-                for meta in jobs
-            }
+            futures = {pool.submit(_attempt, meta): meta for meta in jobs}
             remaining = set(futures)
             while remaining:
                 # TIMED wait, not an unbounded as_completed(): the latter sits in
@@ -1250,15 +1332,18 @@ def _run_eval(
                     last_heartbeat = now
                 for future in done:
                     meta = futures[future]
-                    success, jid, err, countable = future.result()
-                    if success:
+                    result = future.result()
+                    jid = result.jid
+                    if result.success:
                         report = state["jobs"][jid].get("report", "")
                         score = state["jobs"][jid].get("score", "?")
                         print(f"  [{jid}] {meta['company'] or '?'} -> score={score} {report}")
                         processed += 1
+                    elif result.plan_limit or not result.tried:
+                        not_run.append(jid)
                     else:
-                        print(f"  [{jid}] FAILED: {err}")
-                        failures[jid] = countable
+                        print(f"  [{jid}] FAILED: {result.error}")
+                        failures[jid] = result.countable
                 if done and now - last_flush >= FLUSH_S:
                     # Atomic snapshot+write under the lock so concurrent writers
                     # can't interleave or leave a partially-written file.
@@ -1272,12 +1357,26 @@ def _run_eval(
             except (ValueError, OSError):
                 pass
 
+    # A job never sent is as it was before this run: still failed if it had
+    # failed, so the next run's run-wide tests do not take it for a fresh one.
+    for jid in not_run:
+        if jid in earlier_errors:
+            state["jobs"][jid].update(status="failed", error=earlier_errors[jid])
+
     abandoned = _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
 
     failure = ""
-    if failures and not processed and (not all(failures.values())
-                                       or _runs_trouble(failures, processed, previously_failed)):
+    if stop.plan_limit and not processed:
+        failure = _clip(stop.reason, RUN_ERROR_MAX)
+    elif failures and not processed and (not all(failures.values())
+                                         or _runs_trouble(failures, processed, previously_failed)):
         failure = _all_failed([state["jobs"][jid]["error"] for jid in failures])
+        if not_run:                    # "every" alone would read as the whole queue
+            failure += f" ({len(not_run)} more not tried)"
+    if stop.reason and not_run:
+        hint = "" if stop.plan_limit else " Check the API key, the model and the provider's plan."
+        print(f"[batch-eval] stopped: {_clip(stop.reason, RUN_ERROR_MAX)} — "
+              f"{len(not_run)} job(s) not evaluated, still queued for the next run.{hint}")
 
     state["status"] = "completed"
     state["completed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
