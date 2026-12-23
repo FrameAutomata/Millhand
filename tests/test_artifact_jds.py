@@ -2,10 +2,11 @@
 roles' descriptions, and a pull keeps them in their kits (#299)."""
 
 import json
+import os
 
 import pytest
 
-from pipeline import artifact_jds, kit_files, run_artifact
+from pipeline import _batch_common, artifact_jds, kit_files, run_artifact
 from pipeline._batch_common import APPLICATIONS_HEADER
 
 LINKEDIN = "https://www.linkedin.com/jobs/view/{}"
@@ -136,6 +137,28 @@ class TestSave:
         assert kit_files.add_jd(co, self.KEY, "MINE")
         assert artifact_jds.save(self._artifact(tmp_path, f"{self.KEY}.txt"), co) == 0
         assert (co / kit_files.KITS_DIR / self.KEY / "jd.txt").read_text() == "MINE\n"
+
+    @pytest.mark.parametrize("links", [True, False])
+    def test_a_write_killed_part_way_leaves_no_description(self, tmp_path, monkeypatch, links):
+        """A process killed mid-write runs no cleanup, so the text must not be
+        under jd.txt until it is all there: nothing would write it again. And
+        with no hard links the file is still made, and still only once."""
+        if not links:
+            def refuse(*a):
+                raise PermissionError("no hard links here")
+            monkeypatch.setattr(os, "link", refuse)
+        path = tmp_path / "jd.txt"
+
+        def half(out):
+            out.write(b"HALF")
+            out.flush()
+            assert not path.exists()
+            out.write(b" AND THE REST")
+
+        assert _batch_common.create_new(path, half)
+        assert not _batch_common.create_new(path, lambda out: out.write(b"other"))
+        assert path.read_bytes() == b"HALF AND THE REST"
+        assert [p.name for p in tmp_path.iterdir()] == ["jd.txt"]
 
     @pytest.mark.parametrize("name", ["jd.txt", "0123456789ABCDEF.txt",
                                       "0123456789abcdef.md", "0123456789abcdef0.txt",

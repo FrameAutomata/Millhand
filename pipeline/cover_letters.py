@@ -100,7 +100,7 @@ def current_letter(career_ops: Path, job) -> str:
 _JD_MAX = 5000
 
 # Where a description came from (jd_for_job), as an apply kit records it.
-JD_SAVED = "saved"        # kept in the posting's kit: Add-Job's, or one a kit build fetched
+JD_SAVED = "saved"        # kept in the posting's kit (kit_files.JD_TXT)
 JD_QUEUED = "queue"       # cached by batch prep for the evaluation
 JD_FETCHED = "fetched"    # read just now from LinkedIn's guest endpoint
 

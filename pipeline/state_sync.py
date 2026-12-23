@@ -371,8 +371,6 @@ def _pull(run: dict, career_ops: Path) -> dict:
         local_md = local_apps.read_text(encoding="utf-8") if local_apps.exists() else ""
         settled = _carry_overrides(local_md, cloud_md)
     summary = {**data.sync_pulled_tracker(artifact, career_ops), **settled, "cloud_md": cloud_md}
-    # The descriptions of the run's best roles, each into its kit (#299).
-    artifact_jds.save(artifact, career_ops)
     # After the merge, never before; and never left behind (CLOUD_TRACKER_FILE).
     if cloud_md.strip():
         try:
@@ -388,6 +386,9 @@ def _pull(run: dict, career_ops: Path) -> dict:
                          "this board instead of sending them")
             summary["warning"] = (f"Couldn't save a copy of the cloud tracker ({e}) — {after}.")
             print(f"[sync] {summary['warning']}")
+    # The descriptions of the run's best roles, each into its kit (#299). Last,
+    # so it never delays the copy above.
+    artifact_jds.save(artifact, career_ops)
     return summary
 
 

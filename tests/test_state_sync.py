@@ -1563,20 +1563,20 @@ class TestReportBackfill:
     def test_a_copy_cut_short_leaves_nothing_behind(self, copy_, monkeypatch):
         """The real _copy_new, its copy cut off part-way. A short file left
         behind would put the number on disk — so the row no longer counts as
-        missing — and the exclusive create would never replace it: the pane
+        missing — and `create_new` would never replace it: the pane
         would show the cut-off report for good."""
         copy_.export("002-x.md", "Gamma's full report")
         dest, real = copy_.reports / "002-x.md", shutil.copyfileobj
 
         def cut(inp, out, *a, **k):
-            if Path(out.name) == dest:
+            if Path(out.name).name.startswith(f".{dest.name}."):
                 out.write(inp.read(3))
                 raise OSError(28, "No space left on device")
             return real(inp, out, *a, **k)
         monkeypatch.setattr(shutil, "copyfileobj", cut)
         result = state_sync.refresh(copy_.career_ops)
         assert result["backfilled"] == 0 and "No space left" in result["backfill_warning"]
-        assert not dest.exists()
+        assert not dest.exists() and not list(dest.parent.glob(".*"))
         monkeypatch.setattr(shutil, "copyfileobj", real)
         assert state_sync.refresh(copy_.career_ops)["backfilled"] == 1
         assert dest.read_text(encoding="utf-8") == "Gamma's full report"

@@ -381,7 +381,7 @@ def kit_state(career_ops, root, row, *, hosted: bool) -> dict:
                 or ("" if held_back else NOT_BUILT_RESUME))
         if base is not None:
             resume = {"state": "untailored", "label": "Your résumé (not tailored)", "note": note,
-                      # Downloads are by kit key, and a kit is a folder a build made.
+                      # Downloads are by kit key, so the kit's folder has to exist.
                       "url": url("base-resume") if have_folder else None}
         else:
             resume = {"state": "none", "label": "No résumé file", "note": note, "url": None}
