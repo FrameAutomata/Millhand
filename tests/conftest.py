@@ -751,15 +751,22 @@ def patch_bridge_paths(monkeypatch, tmp_path):
 # The event shapes are the ones Claude Code 2.1.354 printed in stream-json.
 
 _CLAUDE_STUB = '''
-import json, os, subprocess, sys, time
+import glob, itertools, json, os, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
+CALLS = os.path.join(HERE, "calls")
+ORDER = itertools.count()
 with open(os.path.join(HERE, "scenario.json"), encoding="utf-8") as handle:
     scenario = json.load(handle)
 argv = sys.argv[1:]
 
 def log(record):
-    with open(os.path.join(HERE, "calls.jsonl"), "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record) + "\\n")
+    # A file per record: Windows does not keep two processes' appends to one
+    # file apart. Renamed into place, so a reader never sees half of one.
+    name = f"{time.time_ns()}-{os.getpid()}-{next(ORDER)}-{record['kind']}"
+    path = os.path.join(CALLS, name)
+    with open(path + ".part", "w", encoding="utf-8") as handle:
+        json.dump(record, handle)
+    os.replace(path + ".part", path + ".json")
 
 if "auth" in argv:
     log({"kind": "auth", "argv": argv, "env": dict(os.environ)})
@@ -770,11 +777,7 @@ system_file = argv[argv.index("--system-prompt-file") + 1]
 stdin = sys.stdin.buffer.read().decode("utf-8")
 with open(system_file, encoding="utf-8") as handle:
     system = handle.read()
-try:
-    with open(os.path.join(HERE, "calls.jsonl"), encoding="utf-8") as handle:
-        number = sum(1 for line in handle if '"kind": "call"' in line)
-except FileNotFoundError:
-    number = 0
+number = len(glob.glob("*-call.json", root_dir=CALLS))
 workdir = os.path.dirname(system_file)
 reply = scenario["replies"][min(number, len(scenario["replies"]) - 1)]
 log({"kind": "call", "argv": argv, "stdin": stdin, "system": system, "env": dict(os.environ),
@@ -803,6 +806,7 @@ class ClaudeStub:
     def __init__(self, bindir: Path, scratch: Path):
         self.bindir, self.scratch = bindir, scratch
         self.replies, self.auth = [self.answer("ok")], dict(_STUB_AUTH)
+        (bindir / "calls").mkdir()
         self._write()
 
     def _write(self):
@@ -839,11 +843,8 @@ class ClaudeStub:
         return {"events": self._events(result, **events), "exit": 1}
 
     def records(self, kind="call") -> list:
-        try:
-            lines = (self.bindir / "calls.jsonl").read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError:
-            return []
-        return [record for record in map(json.loads, lines) if record["kind"] == kind]
+        return [json.loads(path.read_text(encoding="utf-8"))
+                for path in sorted((self.bindir / "calls").glob(f"*-{kind}.json"))]
 
 
 @pytest.fixture
