@@ -69,6 +69,11 @@ RETENTION_CEILING = 7
 #             files THIS run added may ship; uploading the directory is the bug.
 #   "whole" — must ship entire because a consumer needs its current value, and
 #             the growth that comes with that is accepted and named here.
+#   "picked" — restored every run and accumulating, like "delta", but never
+#             shipped as a directory or by run_artifact. A step of its own
+#             copies out only the files THIS run's strong roles were evaluated
+#             from (pipeline/artifact_jds.py, #299), so the artifact stays one
+#             run's size.
 #   "local" — never leaves the cache.
 #
 # A table rather than a blocklist, and asserted EXACT against the workflow
@@ -89,7 +94,7 @@ CACHED_PATHS = {
     "career-ops/data/easy-apply-urls.txt":   "local",
     "career-ops/batch/batch-input.tsv":      "local",
     "career-ops/batch/batch-api-state.json": "local",
-    "career-ops/batch/jds":                  "local",
+    "career-ops/batch/jds":                  "picked",
 }
 
 DAILY = "daily-pipeline.yml"
@@ -188,13 +193,13 @@ def _covers(entry: str, target: str) -> bool:
         or entry.startswith(target + "/")
 
 
-def _run_artifact_args(mode: str) -> dict[str, list[str]]:
-    """The daily's `python -m pipeline.run_artifact <mode>` invocation, parsed
-    into {flag: [values]}. Reads the parsed step's `run` rather than splitting
+def _step_args(needle: str) -> dict[str, list[str]]:
+    """The flags of the daily step whose `run` holds `needle`, parsed into
+    {flag: [values]}. Reads the parsed step's `run` rather than splitting
     the raw YAML, so indentation and step order can change freely."""
     steps = _steps(DAILY, "scrape-and-evaluate")
     run = steps[_step_index(
-        steps, lambda s: f"run_artifact {mode}" in str(s.get("run") or ""))]["run"]
+        steps, lambda s: needle in str(s.get("run") or ""))]["run"]
     tokens = run.replace("\\\n", " ").split()
     args: dict[str, list[str]] = {}
     flag = None
@@ -205,6 +210,11 @@ def _run_artifact_args(mode: str) -> dict[str, list[str]]:
         elif flag is not None:
             args[flag].append(tok)
     return args
+
+
+def _run_artifact_args(mode: str) -> dict[str, list[str]]:
+    """The daily's `python -m pipeline.run_artifact <mode>` invocation."""
+    return _step_args(f"run_artifact {mode}")
 
 
 def _stage_args() -> dict[str, list[str]]:
@@ -411,7 +421,7 @@ class TestNoUploadCarriesAccumulatedState:
         assert deltaed == {p for p, k in CACHED_PATHS.items() if k == "delta"}
         assert wholed & set(CACHED_PATHS) == {
             p for p, k in CACHED_PATHS.items() if k == "whole"}
-        leaked = sorted(p for p in wholed if CACHED_PATHS.get(p) == "local")
+        leaked = sorted(p for p in wholed if CACHED_PATHS.get(p) in ("local", "picked"))
         assert not leaked, (
             f"{leaked} are classified 'local' but the daily ships them whole. "
             "Both pipeline.md and easy-apply-urls.txt are append-only and were "
@@ -477,6 +487,22 @@ class TestNoUploadCarriesAccumulatedState:
             "it over a local career-ops/ is what the workflow header promises "
             "and what run-ui.sh --data expects."
         )
+
+    def test_descriptions_are_added_to_the_staged_tree(self):
+        """`run_artifact stage` empties --into before it writes, so the step
+        that adds descriptions has to come after it and before the upload, and
+        has to agree with it on what "this run" is and where the tree is."""
+        steps = _steps(DAILY, "scrape-and-evaluate")
+
+        def runs(needle):
+            return _step_index(steps, lambda s: needle in str(s.get("run") or ""))
+
+        upload = _step_index(
+            steps, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact"))
+        assert runs("run_artifact stage") < runs("pipeline.artifact_jds") < upload
+        jds, stage = _step_args("pipeline.artifact_jds"), _stage_args()
+        for flag in ("root", "manifest", "into"):
+            assert jds[flag] == stage[flag], flag
 
     def test_snapshot_and_stage_agree_on_what_the_manifest_covers(self):
         """Different --root or --delta between the two steps and the manifest's

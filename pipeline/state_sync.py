@@ -34,9 +34,11 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
+from pipeline import artifact_jds
 from pipeline._batch_common import (
     RESERVED_REPORT_SUFFIX,
     _company_slug,
+    create_new,
     _report_int,
     _report_num_prefix,
     acquire_process_lock,
@@ -384,6 +386,9 @@ def _pull(run: dict, career_ops: Path) -> dict:
                          "this board instead of sending them")
             summary["warning"] = (f"Couldn't save a copy of the cloud tracker ({e}) — {after}.")
             print(f"[sync] {summary['warning']}")
+    # The descriptions of the run's best roles, each into its kit (#299). Last,
+    # so it never delays the copy above.
+    artifact_jds.save(artifact, career_ops)
     return summary
 
 
@@ -496,21 +501,12 @@ def _names_the_row(name: str, row: dict) -> bool:
 
 
 def _copy_new(src: Path, dest: Path) -> bool:
-    """Copy `src` to `dest` only if nothing is there — an exclusive create, so
-    an existing file (or a link, or one written meanwhile) is never replaced.
-    False when something was. A copy that fails part-way removes what it
-    wrote, so a short file never reads as the report."""
-    try:
-        out = open(dest, "xb")
-    except FileExistsError:
-        return False
-    try:
-        with out, open(src, "rb") as inp:
+    """Copy `src` to `dest` only if nothing is there (`create_new`), so a
+    report on disk is never replaced and a short copy never reads as one."""
+    def fill(out) -> None:
+        with open(src, "rb") as inp:
             shutil.copyfileobj(inp, out)
-    except BaseException:
-        dest.unlink(missing_ok=True)
-        raise
-    return True
+    return create_new(dest, fill)
 
 
 def _applied_export() -> str:
