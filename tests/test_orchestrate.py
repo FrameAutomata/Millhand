@@ -87,6 +87,15 @@ class TestRecheckWiring:
         assert len(ran) == 1 and not drained
 
 
+@pytest.fixture
+def stages(monkeypatch):
+    """The order things happened in: the merge, then the later stages."""
+    events = []
+    monkeypatch.setattr(recheck, "run", lambda *a, **k: events.append("recheck"))
+    monkeypatch.setattr(handoff, "run", lambda *a, **k: events.append("handoff") or 0)
+    return events
+
+
 class TestUncleanMergeExitCode:
     """--evaluate-batch's tracker merge decides the exit code, at the END: a
     merge that was not clean (`run_merge_tracker` False) still lets every later
@@ -110,14 +119,6 @@ class TestUncleanMergeExitCode:
                 json.dumps({"jobs": {"1": {"status": "completed"}}}), encoding="utf-8")
             (batch / "tracker-additions" / "1.tsv").write_text("1\t2026-06-01\tAcme\n",
                                                                 encoding="utf-8")
-
-    @pytest.fixture
-    def stages(self, monkeypatch):
-        """The order things happened in: the merge, then the later stages."""
-        events = []
-        monkeypatch.setattr(recheck, "run", lambda *a, **k: events.append("recheck"))
-        monkeypatch.setattr(handoff, "run", lambda *a, **k: events.append("handoff") or 0)
-        return events
 
     @pytest.mark.parametrize("site", ["heal sweep", "after evaluating"])
     @pytest.mark.parametrize("clean", [True, False])
@@ -178,6 +179,49 @@ class TestUncleanMergeExitCode:
                                                "anthropic"))
         assert orchestrate.main() == 0
         assert stages == []
+
+
+class TestEveryEvaluationFailed:
+    """A run that tried to evaluate and got nowhere ends red, after every later
+    stage, and its last line names the error: a dead API key ran green daily."""
+
+    FAILURE = "Every evaluation failed (692), most often with: 401 invalid x-api-key"
+
+    @pytest.fixture
+    def main(self, quiet_pipeline, monkeypatch, stages):
+        cfg, _ = quiet_pipeline
+        monkeypatch.setattr(sys, "argv", _argv(cfg, "--evaluate-batch", "--recheck-liveness",
+                                               "--handoff"))
+
+        def _main(**result):
+            monkeypatch.setattr(batch_evaluate, "run",
+                                lambda career_ops, **kw: batch_evaluate.EvalRun(0, **result))
+            rc = orchestrate.main()
+            assert stages == ["recheck", "handoff"]      # nothing stopped early
+            return rc
+        return _main
+
+    def test_it_exits_one_naming_the_error_last(self, main, capsys):
+        assert main(failure=self.FAILURE) == 1
+        assert capsys.readouterr().err.rstrip().splitlines()[-1] == (
+            f"[orchestrate] {self.FAILURE}; exiting 1")
+
+    def test_nothing_to_evaluate_stays_green(self, main, capsys):
+        assert main() == 0
+        assert "[orchestrate]" not in capsys.readouterr().err
+
+    def test_an_unclean_merge_beside_it_does_not_hide_it(self, main, capsys):
+        # An earlier run's additions merged, badly. The UI reads
+        # MERGE_NOT_CLEAN_LINE as "only the merge", so it must not be said.
+        assert main(failure=self.FAILURE, merge_clean=False) == 1
+        err = capsys.readouterr().err
+        assert self.FAILURE in err and "also: the tracker merge was not clean" in err
+        assert not any(line.startswith(MERGE_NOT_CLEAN_LINE) for line in err.splitlines())
+
+    def test_a_failed_handoffs_code_is_kept(self, main, monkeypatch, capsys, stages):
+        monkeypatch.setattr(handoff, "run", lambda *a, **k: stages.append("handoff") or 2)
+        assert main(failure=self.FAILURE) == 2
+        assert f"{self.FAILURE}; exiting 2" in capsys.readouterr().err
 
 
 class TestEvaluateBatchWiring:

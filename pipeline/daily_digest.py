@@ -37,8 +37,10 @@ Two rules are load-bearing:
   - **When the run failed, say so.** `RUN_OUTCOME` (the pipeline step's
     `outcome`) other than `success` always sends a one-line failure notice with
     the run URL, whatever else qualified — a daily that silently stops running
-    is the failure the whole feature exists to make visible. `DIGEST_ALWAYS`
-    (default true) is the heartbeat for the success case with nothing to show.
+    is the failure the whole feature exists to make visible. When it failed
+    because every evaluation did, the next line names the error most of them
+    gave (`run_failure`). `DIGEST_ALWAYS` (default true) is the heartbeat for
+    the success case with nothing to show.
 
 Not a leaf: no third-party imports of its own (urllib, smtplib, email, json,
 re), but it reads the tracker through `pipeline.app.data` and shares
@@ -82,6 +84,7 @@ from pipeline._batch_common import (
     SCORE_BANDS,
     LIVENESS_CLOSED_RE,
     RESERVED_REPORT_SUFFIX,
+    _clip,
     _report_int,
     env_float,
     env_int,
@@ -259,11 +262,6 @@ class DigestItem:
         return _clip("\n".join(parts), DISCORD_MAX_DESCRIPTION)
 
 
-def _clip(text: str, limit: int) -> str:
-    text = text or ""
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
-
-
 def load_manifest(manifest: Path, root: Path) -> dict | None:
     """The pre-run manifest's files, or None when it cannot be trusted.
 
@@ -437,6 +435,28 @@ def abandoned_count(root: Path) -> int:
         return 0
 
 
+def run_failure(root: Path, run_started_at: str) -> str:
+    """What `batch_evaluate` said of THIS run when every evaluation it tried
+    failed, with any provider key already cut out; "" otherwise.
+
+    The state is cached, so when today's run stopped before evaluating, the one
+    on disk is an earlier run's, and yesterday's dead key must not be named for
+    today's failed scrape: one that did not finish after `run_started_at` is
+    not reported, nor is any when that is missing. Whatever cannot be read is
+    nothing to report, never a reason the notice does not go."""
+    try:
+        state = load_state(Path(root) / BATCH_API_STATE)
+        failure = state.get("run_failure")
+        if not failure:
+            return ""
+        # `_duration`: None with no start time, 0 for one later than this.
+        took = _duration(run_started_at, datetime.fromisoformat(state["completed_at"]))
+        return failure if took else ""
+    except Exception as exc:
+        _log(f"batch state unreadable ({exc!r}); not saying why evaluation failed")
+        return ""
+
+
 # ── The digest itself ────────────────────────────────────────────────────────
 
 @dataclass
@@ -460,6 +480,7 @@ class Digest:
     attachment_name: str = ""
     attachment_text: str = ""
     abandoned: int = 0          # `abandoned_count` at digest time
+    eval_failure: str = ""      # `run_failure`: "" unless every evaluation failed
 
     @property
     def evaluated_text(self) -> str:
@@ -528,6 +549,8 @@ class Digest:
         lines = []
         if self.failed:
             lines.append(self.failure_line)
+        if self.eval_failure:
+            lines.append(self.eval_failure)
         if self.items:
             lines.append(f"Job digest {self.date}: {len(self.items)} role"
                          f"{'s' if len(self.items) != 1 else ''} worth a look")
@@ -621,10 +644,13 @@ def build_digest(root: Path, manifest: Path, *, min_score: float, limit: int,
         items=shown, dropped=dropped, always=always,
         next_step=(next_step or "").strip() or DEFAULT_NEXT_STEP,
         abandoned=abandoned_count(root),
+        eval_failure=run_failure(root, run_started_at),
     )
     if attach and shown:
         digest.attachment_name, digest.attachment_text = build_attachment(shown, root, date)
 
+    if digest.eval_failure:
+        _log(digest.eval_failure)
     _log(digest.health)
     if digest.abandoned_line:
         _log(digest.abandoned_line)

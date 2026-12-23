@@ -96,7 +96,7 @@ DAILY = "daily-pipeline.yml"
 CAREER_OPS = "career-ops"
 
 # The one concurrency group every WRITER of the pipeline-state cache runs under.
-# A save writes a whole snapshot keyed pipeline-state-v1-<run_id> and the next
+# A save writes a whole snapshot under a key of its own (pipeline-state-v1-…) and the next
 # run restores by prefix, so two writers overlapping means the later save wins
 # outright — there is no merge and no log line anywhere that says so. And the
 # critical section is a writer's whole run, not its save step: each one restores
@@ -548,6 +548,16 @@ class TestEveryCacheStepSharesOnePathSet:
             "every step in the same commit, or the ones left behind keep "
             "reading and writing the old entries."
         )
+
+    def test_a_rerun_saves_a_snapshot_of_its_own(self):
+        """A cache entry is never overwritten and a re-run keeps its run id, so
+        keyed on that alone, "Re-run jobs" after replacing a dead API key
+        evaluated the whole backlog and then could not save any of it."""
+        wrong = [c.label for c in _all_cache_steps()
+                 if "github.run_id" in str(c.block.get("key"))
+                 and "github.run_attempt" not in str(c.block.get("key"))]
+        assert not wrong, f"these cache keys are the same on a re-run: {wrong}"
+        assert "github.run_attempt" in _daily_cache_step()["key"]
 
 
 class TestEveryCacheWriterSharesOneConcurrencyGroup:

@@ -17,7 +17,7 @@ import ssl
 import subprocess
 import sys
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -559,6 +559,44 @@ class TestAbandoned:
         assert "[digest] batch state unreadable" in capsys.readouterr().out
         payload, _ = _payload(calls[0][0])
         assert payload["content"].startswith("Today's run failed — open")
+
+
+# ── Every evaluation failed ──────────────────────────────────────────────────
+
+class TestEveryEvaluationFailed:
+    """A daily on a dead API key said "0 evaluated this run" for days. The run
+    is red now, and the line under the notice names the provider's error."""
+
+    STARTED = str(int(NOW.timestamp()) - 40 * 60)
+    FAILURE = ("Every evaluation failed (692), most often with: 401 invalid x-api-key "
+               "(path: /v1/messages, type: authentication_error)")
+
+    def _build(self, world, *, started=STARTED, **state):
+        root, manifest = world
+        state = {"jobs": {}, "completed_at": NOW.isoformat().replace("+00:00", "Z"),
+                 "run_failure": self.FAILURE, **state}
+        _write(root / dd.BATCH_API_STATE, json.dumps(state))
+        return _build(root, manifest, run_outcome="failure", run_url="https://gh/run/2",
+                      run_started_at=started)
+
+    def test_the_error_is_named_under_the_failure_notice(self, world, capsys):
+        d = self._build(world)
+        assert d.content().splitlines()[:2] == [
+            "Today's run failed — open https://gh/run/2", self.FAILURE]
+        assert self.FAILURE in capsys.readouterr().out
+
+    @pytest.mark.parametrize("kw", [
+        pytest.param({"run_failure": ""}, id="some succeeded"),
+        # The state is cached: when the scrape crashes, the file on disk is
+        # still yesterday's, and its error is not why today failed.
+        pytest.param({"completed_at": (NOW - timedelta(days=1)).isoformat()}, id="an earlier run's"),
+        pytest.param({"completed_at": None}, id="undated"),
+        pytest.param({"started": ""}, id="no start time to date it by"),
+    ])
+    def test_otherwise_the_notice_stands_alone(self, world, kw):
+        lines = self._build(world, **kw).content().splitlines()
+        assert lines[0] == "Today's run failed — open https://gh/run/2"
+        assert "Every evaluation failed" not in "\n".join(lines)
 
 
 # ── Discord ──────────────────────────────────────────────────────────────────

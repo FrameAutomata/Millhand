@@ -124,6 +124,11 @@ def tail_text(path: Path, tail_lines: int, max_bytes: int = 16384) -> str:
     return "\n".join(raw.decode("utf-8", errors="replace").splitlines()[-tail_lines:])
 
 
+def _clip(text: str, limit: int) -> str:
+    text = text or ""
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def env_float(name: str, default: float) -> float:
     """A float env override that can NEVER crash startup: a malformed or
     set-but-empty value warns and falls back rather than raising. Shared by
@@ -535,7 +540,8 @@ def process_lock_active(path: Path, *, max_age: float) -> bool:
 # The `--evaluate-batch` state, relative to the career-ops root: per-job
 # metadata, report/tracker numbers and status. The evaluator writes it, the
 # UI's Add-Job reads the numbers it has assigned, the start-over reset wipes
-# it, and the daily digest reads it for the abandoned count (#206).
+# it, and the daily digest reads it for the abandoned count (#206) and for why a
+# run's every evaluation failed.
 BATCH_API_STATE = "batch/batch-api-state.json"
 
 

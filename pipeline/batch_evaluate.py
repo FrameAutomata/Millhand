@@ -45,6 +45,7 @@ import signal
 import sys
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -56,6 +57,7 @@ from pipeline._batch_common import (
     BATCH_API_STATE,
     MAX_TOKENS,
     IncompleteResponse,
+    _clip,
     acquire_process_lock,
     assign_job_numbers,
     atomic_write_text,
@@ -840,6 +842,18 @@ def resolve_provider_model(provider: str | None = None, model: str | None = None
 
 # ── Worker ───────────────────────────────────────────────────────────────────
 
+def _without_keys(text: str) -> str:
+    """`text` with every provider key this process holds cut out. A job's error
+    is kept in the state file and can reach Discord or email through the daily
+    digest, where GitHub masks nothing, and a key pasted with a line break
+    comes back in the exception whole ("Illegal header value b'…'")."""
+    for name in _PROVIDER_KEYS.values():
+        for part in os.environ.get(name, "").split():
+            if len(part) >= 8:
+                text = text.replace(part, "[key]")
+    return text
+
+
 def _process_one(
     job_meta: dict,
     system_prompt: str,
@@ -873,31 +887,39 @@ def _process_one(
         return True, jid, None, False
 
     except Exception as exc:
+        error = _without_keys(str(exc))
         with state_lock:
             state["jobs"][jid]["status"] = "failed"
-            state["jobs"][jid]["error"] = str(exc)
-        return False, jid, str(exc), _is_countable_failure(exc)
+            state["jobs"][jid]["error"] = error
+        return False, jid, error, _is_countable_failure(exc)
+
+
+def _runs_trouble(failures: dict[str, bool], processed: int,
+                  previously_failed: set[str]) -> bool:
+    """Whether this run's countable failures (`failures`: job id → countable)
+    look like the RUN's trouble rather than the jobs': two or more jobs ran, at
+    least half of them failed countably, and at least one of those had never
+    failed before (`previously_failed`: the jobs whose state said `failed` when
+    the run began). Run-wide trouble hits fresh jobs too — an effort setting
+    that thinks past the output cap cuts most answers off."""
+    countable = [jid for jid, c in failures.items() if c]
+    ran = processed + len(failures)
+    return (ran >= 2 and 2 * len(countable) >= ran
+            and any(jid not in previously_failed for jid in countable))
 
 
 def _charge_failed_runs(jobs_state: dict, failures: dict[str, bool], processed: int,
                         previously_failed: set[str]) -> list[str]:
-    """Count this run's countable failures (`failures`: job id → countable)
-    against each job's allowance; return the ids that reached MAX_ATTEMPTS, now
-    `abandoned` with their error kept.
+    """Count this run's countable failures against each job's allowance; return
+    the ids that reached MAX_ATTEMPTS, now `abandoned` with their error kept.
 
-    A run counts for nobody when it looks like the RUN's trouble: two or more
-    jobs ran, at least half of them failed countably, and at least one of those
-    had never failed before (`previously_failed`: the jobs whose state said
-    `failed` when the run began). Run-wide trouble hits fresh jobs too — an
-    effort setting that thinks past the output cap cuts most answers off — and
-    counting it would abandon the whole backlog in MAX_ATTEMPTS days. A queue
-    left with only stuck jobs is counted, which "nothing succeeded" alone never
-    did, and one success no longer switches the protection off."""
+    A run in trouble of its own (`_runs_trouble`) counts for nobody: counting it
+    would abandon the whole backlog in MAX_ATTEMPTS days. A queue left with only
+    stuck jobs is counted, which "nothing succeeded" alone never did, and one
+    success no longer switches the protection off."""
     countable = [jid for jid, c in failures.items() if c]
-    ran = processed + len(failures)
-    if (ran >= 2 and 2 * len(countable) >= ran
-            and any(jid not in previously_failed for jid in countable)):
-        print(f"[batch-eval] {len(countable)} of {ran} jobs failed the same way, some for the "
+    if _runs_trouble(failures, processed, previously_failed):
+        print(f"[batch-eval] {len(countable)} of {processed + len(failures)} jobs failed the same way, some for the "
               "first time — read as a problem with the run, not the jobs, so no job's "
               "attempt count moved")
         return []
@@ -911,6 +933,25 @@ def _charge_failed_runs(jobs_state: dict, failures: dict[str, bool], processed: 
             print(f"  [{jid}] ABANDONED after {MAX_ATTEMPTS} failed runs: "
                   f"{job.get('company') or '?'} — {job.get('error')}")
     return abandoned
+
+
+RUN_ERROR_MAX = 300
+
+
+def _all_failed(errors: list[str]) -> str:
+    """What a run in which no evaluation succeeded says of itself, from every
+    job's error: how many there were, and one of the kind most of them are.
+
+    Words holding a digit are left out of the comparison: a request id, "retry
+    in 41.2s" or a token count makes every copy of one error a different
+    string, and then any two identical ones of another kind would win."""
+    kinds = defaultdict(list)
+    for error in errors:
+        words = error.split()
+        kinds[" ".join(w for w in words if not any(c.isdigit() for c in w))].append(" ".join(words))
+    said = max(kinds.values(), key=len)[0]
+    return (f"Every evaluation failed ({len(errors)}), most often with: "
+            f"{_clip(said, RUN_ERROR_MAX) or 'no error text'}")
 
 
 # ── Main entry point ─────────────────────────────────────────────────────────
@@ -929,14 +970,19 @@ class EvalRun:
     evaluate), and whether the tracker merge it ran — the heal sweep of an
     earlier run's additions, or the merge after evaluating — was clean
     (`run_merge_tracker`'s True). A run that merged nothing is clean: no
-    evaluation and no queued addition is not a failure.
+    evaluation and no queued addition is not a failure. `failure` is what an
+    all-failed run says of itself (`_all_failed`), "" for any other: nothing to
+    evaluate is not one, nor is a run where some succeeded, nor a quiet day
+    whose only jobs are ones the model refuses or cuts off, since that is the
+    jobs' trouble and is counted against them.
 
-    orchestrate turns `merge_clean=False` into its exit code after every later
-    stage has run, which is what fails the cloud daily's evaluate step — there
-    the queue is not cached, so a refused addition is not retried, and the
-    digest's failure notice is what reaches the person."""
+    orchestrate turns `merge_clean=False` and `failure` into its exit code
+    after every later stage has run, which is what fails the cloud daily's
+    evaluate step — there the queue is not cached, so a refused addition is not
+    retried, and the digest's failure notice is what reaches the person."""
     processed: int
     merge_clean: bool = True
+    failure: str = ""
 
 
 def run(
@@ -1228,8 +1274,15 @@ def _run_eval(
 
     abandoned = _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
 
+    failure = ""
+    if failures and not processed and (not all(failures.values())
+                                       or _runs_trouble(failures, processed, previously_failed)):
+        failure = _all_failed([state["jobs"][jid]["error"] for jid in failures])
+
     state["status"] = "completed"
     state["completed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    # Read by daily_digest.run_failure, dated by completed_at.
+    state["run_failure"] = failure
     atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
     print(f"[batch-eval] done — processed={processed} failed={len(failures)} "
           f"abandoned={len(abandoned)}")
@@ -1240,9 +1293,10 @@ def _run_eval(
     # Merge when we produced results OR when unmerged TSVs are sitting around
     # from an earlier interrupted run. merge-tracker moves merged files out, so
     # a clean run won't re-merge endlessly.
+    merge_clean = True
     if processed > 0 or has_pending_tracker_additions(tracker_dir):
-        return EvalRun(processed, merge_clean=run_merge_tracker(career_ops))
-    return EvalRun(processed)
+        merge_clean = run_merge_tracker(career_ops)
+    return EvalRun(processed, merge_clean=merge_clean, failure=failure)
 
 
 def _parse_argv(argv: list[str]) -> argparse.Namespace:
@@ -1264,9 +1318,8 @@ if __name__ == "__main__":
     load_dotenv(ROOT / ".env")
     args = _parse_argv(sys.argv[1:])
     career_ops_path = Path(os.environ.get("CAREER_OPS_PATH", ROOT / "career-ops")).resolve()
-    # Exit 1 when the tracker merge was not clean; run_merge_tracker has
-    # already printed which additions and why.
-    sys.exit(
-        0 if run(career_ops_path, args.provider, args.model, args.concurrency, args.dry_run,
-                 retry_abandoned=args.retry_abandoned).merge_clean else 1
-    )
+    result = run(career_ops_path, args.provider, args.model, args.concurrency, args.dry_run,
+                 retry_abandoned=args.retry_abandoned)
+    # Exit 1 when every evaluation failed or the tracker merge was not clean;
+    # the FAILED lines and run_merge_tracker have already said which and why.
+    sys.exit(1 if result.failure or not result.merge_clean else 0)
