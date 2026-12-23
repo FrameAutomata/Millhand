@@ -193,13 +193,13 @@ def _covers(entry: str, target: str) -> bool:
         or entry.startswith(target + "/")
 
 
-def _run_artifact_args(mode: str) -> dict[str, list[str]]:
-    """The daily's `python -m pipeline.run_artifact <mode>` invocation, parsed
-    into {flag: [values]}. Reads the parsed step's `run` rather than splitting
+def _step_args(needle: str) -> dict[str, list[str]]:
+    """The flags of the daily step whose `run` holds `needle`, parsed into
+    {flag: [values]}. Reads the parsed step's `run` rather than splitting
     the raw YAML, so indentation and step order can change freely."""
     steps = _steps(DAILY, "scrape-and-evaluate")
     run = steps[_step_index(
-        steps, lambda s: f"run_artifact {mode}" in str(s.get("run") or ""))]["run"]
+        steps, lambda s: needle in str(s.get("run") or ""))]["run"]
     tokens = run.replace("\\\n", " ").split()
     args: dict[str, list[str]] = {}
     flag = None
@@ -212,18 +212,13 @@ def _run_artifact_args(mode: str) -> dict[str, list[str]]:
     return args
 
 
+def _run_artifact_args(mode: str) -> dict[str, list[str]]:
+    """The daily's `python -m pipeline.run_artifact <mode>` invocation."""
+    return _step_args(f"run_artifact {mode}")
+
+
 def _stage_args() -> dict[str, list[str]]:
     return _run_artifact_args("stage")
-
-
-def _jds_args() -> dict[str, list[str]]:
-    """The daily's `python -m pipeline.artifact_jds` invocation, as
-    `_run_artifact_args` reads run_artifact's."""
-    steps = _steps(DAILY, "scrape-and-evaluate")
-    run = steps[_step_index(
-        steps, lambda s: "pipeline.artifact_jds" in str(s.get("run") or ""))]["run"]
-    tokens = run.replace("\\\n", " ").split()
-    return {tok[2:]: [tokens[i + 1]] for i, tok in enumerate(tokens) if tok.startswith("--")}
 
 
 def _steps_using(action: str) -> list[Step]:
@@ -505,7 +500,7 @@ class TestNoUploadCarriesAccumulatedState:
         upload = _step_index(
             steps, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact"))
         assert runs("run_artifact stage") < runs("pipeline.artifact_jds") < upload
-        jds, stage = _jds_args(), _stage_args()
+        jds, stage = _step_args("pipeline.artifact_jds"), _stage_args()
         for flag in ("root", "manifest", "into"):
             assert jds[flag] == stage[flag], flag
 

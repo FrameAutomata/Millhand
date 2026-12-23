@@ -24,22 +24,19 @@ only ever stored, and `save` takes nothing whose name is not a kit key.
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from pathlib import Path
 
 from pipeline import kit_files
 from pipeline._batch_common import (
-    APPLY_MIN_SCORE, BATCH_API_STATE, jd_cache_path, load_state, read_text,
+    APPLY_MIN_SCORE, BATCH_API_STATE, atomic_write_text, jd_cache_path,
+    load_state, read_text,
 )
 from pipeline.screen import posting_key
 from pipeline.stdio import line_buffer_stdout
 
 # Under the artifact's root, beside data/ and reports/.
 JDS_DIR = "jds"
-# A name `save` accepts: a kit key and nothing else, so no name in an artifact
-# can put a file anywhere but a kit folder.
-_NAME_RE = re.compile(r"\A([0-9a-f]{16})\.txt\Z")
 # The most of one description that is staged or kept. Far above any real
 # posting; it bounds what one odd row can add to the artifact.
 MAX_CHARS = 30_000
@@ -91,8 +88,7 @@ def stage(root: Path, into: Path, manifest: Path) -> int:
             if not text:
                 continue
             dest = into / JDS_DIR / f"{kit_files.kit_key(url, row.get('role', ''))}.txt"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text + "\n", encoding="utf-8")
+            atomic_write_text(dest, text + "\n")
         except (OSError, ValueError) as exc:
             _log(f"#{row.get('num')}: not staged ({type(exc).__name__}: {exc})")
             continue
@@ -115,13 +111,15 @@ def save(artifact_dir: Path, career_ops: Path) -> int:
         _log(f"could not read the artifact's descriptions ({exc})")
         return 0
     for path in files:
-        m = _NAME_RE.match(path.name)
-        if not m or path.is_symlink() or not path.is_file():
+        # A kit key and nothing else names a file, so no name in an artifact
+        # can put one anywhere but a kit folder.
+        if (path.suffix != ".txt" or not kit_files.KEY_RE.match(path.stem)
+                or path.is_symlink() or not path.is_file()):
             continue
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read(MAX_CHARS)
-            saved += kit_files.add_jd(career_ops, m.group(1), text)
+            saved += kit_files.add_jd(career_ops, path.stem, text)
         except (OSError, ValueError) as exc:
             _log(f"could not keep a description ({type(exc).__name__}: {exc})")
     if saved:

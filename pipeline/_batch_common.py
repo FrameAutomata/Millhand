@@ -53,6 +53,25 @@ def parse_date_posted(val: str) -> datetime | None:
     return None
 
 
+def create_new(path: Path, write) -> bool:
+    """Create `path` and let `write` fill the open binary file, only if nothing
+    is there — an exclusive create, so an existing file (or a link, or one
+    written meanwhile) is never replaced. False when something was. A write that
+    fails part-way removes what it wrote, so a short file is never left to read
+    as a whole one."""
+    try:
+        out = open(path, "xb")
+    except FileExistsError:
+        return False
+    try:
+        with out:
+            write(out)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return True
+
+
 def atomic_write_text(path: Path, content: str, newline: str | None = None,
                       mode: int | None = None) -> None:
     """Write content atomically — write to a tmp sibling then os.replace.

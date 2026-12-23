@@ -302,10 +302,8 @@ class TestPulledDescriptions:
         (art / "jds").mkdir()
         (art / "jds" / "0123456789abcdef.txt").write_text("THE JD", encoding="utf-8")
         monkeypatch.setattr(state_sync.gh, "latest_successful_run",
-                            lambda *a: {"databaseId": 7})
+                            daily_only({"databaseId": 7}))
         monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
-        monkeypatch.setattr(state_sync, "backfill_reports",
-                            lambda *a: {"backfilled": 0})
         state_sync.refresh(career_ops)
         kept = career_ops / "output" / "kits" / "0123456789abcdef" / "jd.txt"
         assert kept.read_text(encoding="utf-8") == "THE JD\n"

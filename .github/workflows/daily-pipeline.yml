@@ -489,14 +489,11 @@ jobs:
             --whole data/applications.md \
             --whole batch/tracker-additions
 
-      # The descriptions of THIS RUN's roles at 4.0 and up, so an apply kit or
-      # a second opinion on a local copy can read the posting (#299). Picked
-      # out of batch/jds, which accumulates and is never uploaded as a
-      # directory; named by a hash of the posting's link. A description is
-      # public posting text, but it is verbatim and can name a recruiter; it
-      # sits beside the reports for the same 7 days. --root and --manifest
-      # must match the snapshot step's, and --into the stage step's. It exits
-      # 0 whatever happens.
+      # The descriptions of THIS RUN's roles at 4.0 and up (#299; why, and what
+      # they hold, is in pipeline/artifact_jds.py). Picked out of batch/jds,
+      # which accumulates and is never uploaded as a directory. --root and
+      # --manifest must match the snapshot step's, and --into the stage step's.
+      # It exits 0 whatever happens.
       - name: Stage this run's job descriptions
         if: always()
         run: |
