@@ -493,6 +493,16 @@ class TestBuild:
         assert "A LIVE POSTING'S DESCRIPTION" in kit_files.read_jd(kit.co, LINKEDIN, "Engineer")
         assert kit.state(kit.row())["jd_source"] == cover_letters.JD_FETCHED
 
+    def test_a_long_fetched_description_is_saved_whole_and_cut_in_the_prompts(self, kit,
+                                                                              monkeypatch):
+        body = "<body>" + "duty " * 1500 + "AN RN LICENCE AT THE END</body>"
+        monkeypatch.setattr("pipeline.screen.fetch_and_classify",
+                            lambda *a, **k: ("active", "", body))
+        kit.build(kit.row())
+        assert "AN RN LICENCE AT THE END" in kit_files.read_jd(kit.co, LINKEDIN, "Engineer")
+        for prompt in kit.resume_calls + kit.cover_calls:
+            assert "duty" in prompt and "AN RN LICENCE AT THE END" not in prompt
+
     def test_a_failed_letter_is_a_sentence_and_the_rest_stands(self, kit, capsys):
         kit.cover_answer = ValueError("PROVIDER SAYS: invalid request for key AIza-secret")
         out = kit.build(kit.row(), hosted=True)

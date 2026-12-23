@@ -207,12 +207,12 @@ class TestOrder:
         job = next(j for j in second_look.role_select.select(co) if j.company == "Apexon")
         assert second_look.first_evaluation(co, job)["verdict"] == "maybe"
 
-    def test_a_cut_description_is_said(self, co, use):
-        assert kit_files.save_jd(co, _url("Cobalt"), "Coordinator", "x" * 6000)
+    def test_the_whole_description_is_judged(self, co, use):
+        assert kit_files.save_jd(co, _url("Cobalt"), "Coordinator",
+                                 "x" * 6000 + " An RN licence is required.")
         model = use(Model())
-        out = _run(co, limit=1)
-        assert "cut off" in model.calls[0][1]
-        assert "cut at 5,000 characters" in out.summary.read_text(encoding="utf-8")
+        _run(co, limit=1)
+        assert "An RN licence is required." in model.calls[0][1]
 
 
 class TestRerun:
