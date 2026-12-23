@@ -1333,10 +1333,12 @@ class TestAgentCliProvider:
                                                                tmp_path, capsys):
         _around_the_model(monkeypatch)
         career_ops = _queued_career_ops(
-            tmp_path, rows=[(str(n), f"https://example.com/{n}") for n in range(1, 6)])
+            tmp_path,
+            rows=[f"{n}\thttps://example.com/{n}\tAcme\tEng" for n in range(1, 6)])
         claude_stub.set(claude_stub.failure("model not found", status=404))
         result = run(career_ops, provider="claude-code", concurrency=1)
         assert result.processed == 0
+        assert len(claude_stub.records()) == 3      # of 5 queued
         out = capsys.readouterr().out
         assert "Check Claude Code's sign-in and the model." in out
         assert "API key" not in out
