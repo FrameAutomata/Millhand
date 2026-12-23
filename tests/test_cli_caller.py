@@ -174,6 +174,7 @@ class TestWhatCameBack:
         ("You've hit your session limit · resets 3:45pm", None),
         ("You’ve hit your weekly limit · resets Mon 12:00am", 429),
         ("You've hit your Opus limit · resets 3:45pm", None),
+        ("You've hit your 5-hour limit · resets 3:45pm", None),
         ("You're out of usage credits", None),
         ("API Error: Request rejected (429)", 429),
     ])
@@ -186,6 +187,51 @@ class TestWhatCameBack:
             assert not _is_transient_provider_error(raised.value)
         assert len(claude_stub.records()) == 1, "a second process was started"
         assert capsys.readouterr().out.count("[claude-code]") == 1
+
+    def test_a_rejected_window_is_a_plan_limit_whatever_it_says(self, claude_stub):
+        claude_stub.set(claude_stub.failure("Something new about your plan",
+                                            limit={"status": "rejected"}))
+        with pytest.raises(PlanLimitReached, match="Something new"):
+            build()("s", "u")
+
+    def test_a_plan_limit_is_held_for_the_model_that_hit_it(self, claude_stub):
+        claude_stub.set(claude_stub.failure("You've hit your Opus limit", status=429),
+                        claude_stub.answer("ok"))
+        with pytest.raises(PlanLimitReached):
+            build()("s", "u")
+        assert cli_caller.build(CLAUDE, "claude-sonnet-5-6")("s", "u") == "ok"
+        with pytest.raises(PlanLimitReached, match="Opus limit"):
+            build()("s", "u")
+        assert len(claude_stub.records()) == 2
+
+    def test_a_billed_answer_stops_every_model(self, claude_stub):
+        claude_stub.set(claude_stub.answer("paid for", limit={"isUsingOverage": True}),
+                        claude_stub.answer("ok"))
+        build()("s", "u")
+        with pytest.raises(PlanLimitReached, match="usage credits"):
+            cli_caller.build(CLAUDE, "claude-sonnet-5-6")("s", "u")
+        assert len(claude_stub.records()) == 1
+
+    def test_an_answer_with_no_stop_reason_is_kept(self, claude_stub):
+        claude_stub.set(claude_stub.answer("whole", stop=None))
+        assert build()("s", "u") == "whole"
+
+    def test_waiting_for_a_slot_is_not_the_providers_time(self, claude_stub):
+        from pipeline import gemini_limits
+        call = build()
+        credited = []
+
+        def go():
+            gemini_limits.take_pacer_wait()
+            call("s", "u")
+            credited.append(gemini_limits.take_pacer_wait())
+
+        thread = threading.Thread(target=go)
+        with cli_caller._slots, cli_caller._slots:
+            thread.start()
+            time.sleep(0.5)
+        thread.join(30)
+        assert credited and credited[0] >= 0.3
 
     def test_a_plan_limit_says_when_it_resets(self, claude_stub):
         claude_stub.set(claude_stub.failure("Usage limit reached", status=429,
@@ -234,7 +280,7 @@ class TestWhatCameBack:
         else:
             claude_stub.set(claude_stub.answer("paid for", limit=limit))
             build()("s", "u")
-        until = cli_caller._refused["claude-code"][1]
+        [(_, until)] = cli_caller._refused.values()
         if lasts == "until it resets":
             assert until == soon
         elif lasts == "an hour":
@@ -243,7 +289,7 @@ class TestWhatCameBack:
             assert until == math.inf
 
     def test_a_refusal_that_has_run_out_lets_calls_through(self, claude_stub):
-        cli_caller._refused["claude-code"] = ("Claude Code plan limit", time.time() - 1)
+        cli_caller._refused["claude-code", None] = ("Claude Code plan limit", time.time() - 1)
         claude_stub.set(claude_stub.answer("ok"))
         assert build()("s", "u") == "ok"
 

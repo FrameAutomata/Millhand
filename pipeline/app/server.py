@@ -1499,14 +1499,14 @@ _CONTROL_ROUTES = {
 # what that agent does at Submit — so it is the admin's; save_local_config
 # refuses a non-empty one with 400, and `mode.refused_fields` hands the page
 # the controls to hide. Ollama and an agent CLI's own sign-in are refused the
-# same way (_OWNER_REFUSED_PROVIDERS): they run on this server's own machine,
+# same way (_THIS_MACHINE_PROVIDERS): they run on this server's own machine,
 # at an address only .env could name, or on a person's plan signed in there.
 _OWNER_REFUSED_FIELDS = {
     "batch_cli": ("local-cli-select", "the agent CLI"),
     "handoff_out_dir": ("local-handoff-dir", "the browser-agent handoff folder"),
     "handoff_submit_policy": ("local-submit-policy", "what the agent does at Submit"),
 }
-_OWNER_REFUSED_PROVIDERS = frozenset({"ollama", *agent_cli.HEADLESS_PROVIDERS})
+_THIS_MACHINE_PROVIDERS = frozenset({"ollama", *agent_cli.HEADLESS_PROVIDERS})
 
 
 def _mode(request) -> dict:
@@ -2048,7 +2048,7 @@ def get_providers(request: Request) -> JSONResponse:
         "free_tier_recommendation": gemini_limits.batch_recommendation() or "",
         "current": current,
         "provider_defaults": {k: v for k, v in PROVIDER_DEFAULTS.items()
-                              if not (owner and k in _OWNER_REFUSED_PROVIDERS)},
+                              if not (owner and k in _THIS_MACHINE_PROVIDERS)},
     }
     if owner:
         return JSONResponse(payload)
@@ -2104,6 +2104,9 @@ class LocalConfigRequest(BaseModel):
     batch_model: str = ""
     batch_cli: str = ""
     api_key: str = ""   # optional — write the provider's API key to .env too
+    # Sent by the wizard's Provider step, which names the CLOUD's provider: an
+    # evaluation provider that only runs on this machine stays chosen.
+    keep_this_machine: bool = False
     # Conform eval/tailoring to Gemini free-tier limits. None (absent) leaves
     # GEMINI_FREE_TIER as it is: the checkbox lives on the wizard's Provider
     # step now, and the Local step's Save — which never mentions it — must not
@@ -2190,7 +2193,7 @@ def _owner_config_refusal(req: LocalConfigRequest, provider: str,
                 f"whoever runs this server sets {'it' if len(asked) == 1 else 'them'}. "
                 "Nothing was saved.")
     for name in (provider, tailor_provider):
-        if name in _OWNER_REFUSED_PROVIDERS:
+        if name in _THIS_MACHINE_PROVIDERS:
             return (f"{_provider_label(name)} runs on this server's own machine, so it can't "
                     "be chosen from the hosted board. Pick another provider. Nothing was saved.")
     return None
@@ -2224,6 +2227,11 @@ def _skipped_sentence(provider: str) -> str:
 def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse:
     """Write BATCH_PROVIDER, BATCH_MODEL, BATCH_CLI (and optionally the
     provider API key) to the local .env and update os.environ immediately.
+
+    `keep_this_machine` is the Provider step saying it names the cloud's
+    provider: a BATCH_PROVIDER that only runs here (Ollama, an agent CLI's
+    sign-in) and its model are left alone, since the cloud can't use them and
+    the person chose them for this machine.
 
     A hosted board's owner may set the keys and model choices and nothing
     else (_OWNER_REFUSED_FIELDS, Ollama), and three more rules hold for
@@ -2346,9 +2354,12 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
         # The cloud's rule (onboard_submit): a blank model on Gemini is the free
         # tier's best row, never the provider default's ~20 requests a day.
         model = gemini_limits.batch_recommendation() or ""
+    here = os.environ.get("BATCH_PROVIDER", "").strip().lower()
+    stays = (req.keep_this_machine and not owner and here != provider
+             and here in _THIS_MACHINE_PROVIDERS)
     if owner and provider and not _has_key(provider):
         skipped += ["BATCH_PROVIDER", "BATCH_MODEL"]
-    else:
+    elif not stays:
         _set("BATCH_PROVIDER", provider)
         _set("BATCH_MODEL", model)
     if cli:
@@ -2390,6 +2401,9 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
             _set("TAILOR_MODEL", req.tailor_model.strip())
 
     sentences = []
+    if stays:
+        sentences.append(f"Evaluations on this computer stay on {_provider_label(here)}. "
+                         "Change that on the Local settings step.")
     if kept:
         sentences.append(_kept_sentence(kept))
     if "BATCH_PROVIDER" in skipped:
@@ -2423,7 +2437,7 @@ def save_local_config(req: LocalConfigRequest, request: Request) -> JSONResponse
             seed_warning = f"saved, but couldn't create/seed {handoff_dir}: {e}"
 
     return JSONResponse({"ok": True, "updated": updated, "kept": kept, "skipped": skipped,
-                         "warning": seed_warning})
+                         "warning": " ".join([*sentences, seed_warning]).strip()})
 
 
 @app.post("/api/onboard/pick-folder")

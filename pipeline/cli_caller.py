@@ -47,6 +47,7 @@ from pipeline._batch_common import (
     node_env,
 )
 from pipeline.agent_cli import AgentCli
+from pipeline.gemini_limits import record_pacer_wait
 
 # A plan is one person's, shared with whatever else they are doing with it.
 # Held here rather than by a caller so it covers evaluations, the tailoring
@@ -58,6 +59,10 @@ _PREFIX = "millhand-cli-"
 # Our own directories this old are left over from a process that was killed.
 _STALE_SECONDS = 3600.0
 _AUTH_TIMEOUT = 60.0
+# How long one call may take when LLM_TIMEOUT is unset. Longer than an API
+# call's: a larger model thinks for minutes on a long posting, and a call killed
+# at the timeout has spent the plan for nothing.
+DEFAULT_TIMEOUT = 600.0
 
 # Re-entrant because `stop_all` runs from a signal handler, which may land on a
 # thread that already holds it.
@@ -65,10 +70,12 @@ _live_lock = threading.RLock()
 _live: dict = {}  # pid -> (Popen, its directory)
 _stopping = False
 
-# Why nothing more is sent to a provider, and until when (unix seconds). Held
-# for the process and not by the caller: the UI builds a caller for each task
-# and an apply kit two, and each would otherwise spend again.
-_refused: dict = {}  # provider -> (why, until)
+# Why nothing more is sent, and until when (unix seconds). Held for the process
+# and not by the caller: the UI builds a caller for each task and an apply kit
+# two, and each would otherwise spend again. A plan limit is held for the model
+# that hit it, since some are one model's alone, and a billed answer for the
+# whole provider.
+_refused: dict = {}  # (provider, model, or None for every model) -> (why, until)
 # How long a plan limit that did not say when it resets is believed. A call past
 # a limit fails without spending, so asking again costs nothing.
 _UNKNOWN_RESET_SECONDS = 3600.0
@@ -76,7 +83,7 @@ _UNKNOWN_RESET_SECONDS = 3600.0
 # Claude Code's words for a plan that has no room, as opposed to a throttle,
 # which says it is "not your usage limit".
 _LIMIT_TEXT_RE = re.compile(
-    r"hit your [\w ]{0,40}?limit|usage limit reached|out of (?:extra usage|usage credits)"
+    r"hit your [\w .-]{0,40}?limit|usage limit reached|out of (?:extra usage|usage credits)"
     r"|(?:monthly )?spend limit", re.IGNORECASE)
 _NOT_PLAN = "not your usage limit"
 _ADDRESS_RE = re.compile(r"[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
@@ -250,19 +257,24 @@ def _said(text: str) -> str:
     return _clip(_ADDRESS_RE.sub("<address>", " ".join(text.split())), 200)
 
 
-def _refuse(provider: str, why: str, until: float) -> None:
-    """Send nothing more to `provider` before `until`."""
+def _refuse(provider: str, why: str, until: float, model: str | None = None) -> None:
+    """Send nothing more to `provider` before `until`: nothing at all, or with
+    `model`, nothing on that model."""
+    key = (provider, model)
     with _live_lock:
-        ends = _refused.get(provider, ("", 0.0))[1]
+        ends = _refused.get(key, ("", 0.0))[1]
         if time.time() >= ends:
             print(f"[{provider}] {why}")
         if until > ends:
-            _refused[provider] = (why, until)
+            _refused[key] = (why, until)
 
 
-def _refusal(provider: str) -> str | None:
-    why, until = _refused.get(provider, (None, 0.0))
-    return why if time.time() < until else None
+def _refusal(provider: str, model: str) -> str | None:
+    for key in ((provider, None), (provider, model)):
+        why, until = _refused.get(key, (None, 0.0))
+        if time.time() < until:
+            return why
+    return None
 
 
 def _reset_at(limits: list[dict], key: str, value) -> float | None:
@@ -287,7 +299,7 @@ def _resets(limits: list[dict]) -> str:
 
 
 def build(cli: AgentCli, model: str, *, effort: str | None = None,
-          timeout: float = 180.0) -> Callable[[str, str], str]:
+          timeout: float = DEFAULT_TIMEOUT) -> Callable[[str, str], str]:
     """A caller that asks `cli` on the person's own login.
 
     Raises CliNotReady here, before anything is sent, when the CLI is missing
@@ -304,10 +316,14 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
     if effort:
         argv += [headless.effort_flag, effort]
     def call(system: str, user: str) -> str:
+        queued = time.monotonic()
         with _slots:
+            # Waiting for one of our own slots is not the provider's time, so
+            # it does not count against LLM_JOB_BUDGET.
+            record_pacer_wait(time.monotonic() - queued)
             # Read after the wait: a call that finished meanwhile may have
             # used up the plan.
-            why = _refusal(headless.provider)
+            why = _refusal(headless.provider, model)
             if why:
                 raise PlanLimitReached(why)
             code, out, err = _run(argv, user, env, timeout,
@@ -341,11 +357,15 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
         status = result.get("api_error_status")
         if not isinstance(status, int):
             status = None
-        if failed and _NOT_PLAN not in text.lower() and (status == 429 or _LIMIT_TEXT_RE.search(text)):
+        # "rejected" is the CLI saying the window has no room, whatever the
+        # words of the answer.
+        rejected = any(info.get("status") == "rejected" for info in limits)
+        if failed and _NOT_PLAN not in text.lower() and (
+                status == 429 or rejected or _LIMIT_TEXT_RE.search(text)):
             message = f"{cli.label} plan limit: {_said(text) or 'reached'}{_resets(limits)}"
             _refuse(headless.provider, message,
                     _reset_at(limits, "status", "rejected")
-                    or time.time() + _UNKNOWN_RESET_SECONDS)
+                    or time.time() + _UNKNOWN_RESET_SECONDS, model)
             raise PlanLimitReached(message)
         # At its output cap the CLI carries on by itself, and `result` is then
         # only the last piece, reported as a success: an answer with no
@@ -360,7 +380,9 @@ def build(cli: AgentCli, model: str, *, effort: str | None = None,
         if failed:
             raise CliError(f"{cli.binary} failed: {_said(text) or _said(err) or f'exit {code}'}",
                            status_code=status)
-        if not text or stop not in COMPLETE_STOPS:
+        # No stop reason at all is an older CLI, not a cut: the turn count
+        # above is what finds one, and the writer refuses a partial evaluation.
+        if not text or (stop is not None and stop not in COMPLETE_STOPS):
             raise CliError(f"{headless.provider} returned empty content (stop_reason={stop})")
         if account and account.lower() in text.lower() and account.lower() not in (system + user).lower():
             # This answer's failure, not the run's, so it counts against the

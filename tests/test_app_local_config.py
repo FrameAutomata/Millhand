@@ -3,6 +3,7 @@ the local .env (never to profile.yml or GitHub Secrets), with immediate
 os.environ effect so the running server picks changes up without a restart."""
 import importlib
 import os
+from pathlib import Path
 
 import pytest
 from dotenv import dotenv_values
@@ -370,6 +371,55 @@ class TestAgentCliProvider:
         assert r.status_code == 400
         assert r.json()["detail"].startswith("Claude Code runs on this server's own machine")
         assert _dotenv(root) == {}
+
+
+class TestTheProviderStepKeepsThisMachinesProvider:
+    """The wizard's Provider step names the CLOUD's provider. One that only
+    runs on this machine stays chosen when that step is walked again."""
+
+    CLOUD = {"batch_provider": "gemini", "batch_model": "gemini-x", "api_key": "sk-g"}
+
+    def _choose(self, monkeypatch, provider):
+        monkeypatch.setenv("BATCH_PROVIDER", provider)
+        monkeypatch.setenv("BATCH_MODEL", "my-model")
+
+    @pytest.mark.parametrize("chosen", ["claude-code", "ollama"])
+    def test_it_stays(self, env, monkeypatch, chosen):
+        client, root, server = env
+        self._choose(monkeypatch, chosen)
+        r = _post(client, keep_this_machine=True, **self.CLOUD)
+        assert r.status_code == 200, r.text
+        assert (os.environ["BATCH_PROVIDER"], os.environ["BATCH_MODEL"]) == (chosen, "my-model")
+        written = dotenv_values(root / ".env")
+        assert written["GEMINI_API_KEY"] == "sk-g"      # the cloud's key is still saved
+        assert "BATCH_PROVIDER" not in written and "BATCH_MODEL" not in written
+        assert "stay on" in r.json()["warning"]
+        assert r.json()["skipped"] == []                # so Next moves on
+
+    @pytest.mark.parametrize("chosen, from_step", [("claude-code", False), ("groq", True)])
+    def test_the_local_step_and_an_api_provider_change(self, env, monkeypatch, chosen,
+                                                      from_step):
+        client, root, server = env
+        self._choose(monkeypatch, chosen)
+        r = _post(client, keep_this_machine=from_step, **self.CLOUD)
+        assert r.status_code == 200, r.text
+        assert dotenv_values(root / ".env")["BATCH_PROVIDER"] == "gemini"
+        assert r.json()["warning"] == ""
+
+    def test_a_hosted_owner_is_not_held_to_it(self, owner_env, monkeypatch):
+        client, root, server = owner_env
+        self._choose(monkeypatch, "claude-code")        # a laptop's .env, copied over
+        r = _post(client, keep_this_machine=True, **self.CLOUD)
+        assert r.status_code == 200, r.text
+        assert _dotenv(root)["BATCH_PROVIDER"] == "gemini"
+
+    def test_the_provider_step_says_it_is_one(self):
+        page = (Path(__file__).resolve().parent.parent / "pipeline" / "app" / "static"
+                / "onboard.js").read_text(encoding="utf-8")
+        step = page[page.index("async function saveProviderStep()"):
+                    page.index("async function goNext()")]
+        assert "keep_this_machine: true" in step
+        assert page.count("keep_this_machine") == 1     # the Local step may change it
 
 
 class TestOwnerLocalConfig:

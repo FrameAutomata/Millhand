@@ -238,11 +238,12 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     return any(marker in msg for marker in _RATE_LIMIT_MARKERS)
 
 
-def _llm_timeout() -> float:
-    """Per-request timeout in seconds (LLM_TIMEOUT env, default 180). Long
-    enough for a reasoning model writing a full evaluation, short enough that
-    a dead endpoint fails over instead of freezing a worker."""
-    return env_float("LLM_TIMEOUT", 180.0)
+def _llm_timeout(default: float = 180.0) -> float:
+    """Per-request timeout in seconds (LLM_TIMEOUT env, else `default`). The
+    180 an API gets is long enough for a reasoning model writing a full
+    evaluation, short enough that a dead endpoint fails over instead of
+    freezing a worker; an agent CLI gets cli_caller.DEFAULT_TIMEOUT."""
+    return env_float("LLM_TIMEOUT", default)
 
 
 def _llm_job_budget() -> float:
@@ -692,7 +693,8 @@ def _build_single_caller(provider: str, model: str, *, disable_thinking: bool = 
         # Raises cli_caller.CliNotReady, with its own sentence, when the CLI is
         # missing or would bill anything but the plan.
         return cli_caller.build(HEADLESS_PROVIDERS[provider], model,
-                                effort=_anthropic_effort(), timeout=_llm_timeout())
+                                effort=_anthropic_effort(),
+                                timeout=_llm_timeout(cli_caller.DEFAULT_TIMEOUT))
     if provider == "anthropic":
         return _build_anthropic_caller(model)
     if provider == "gemini":
@@ -1026,6 +1028,16 @@ class _RunStop:
                     self.reason = result.error
 
 
+def _restore_unfinished(jobs_state: dict, earlier_errors: dict) -> None:
+    """A job this run did not finish is as it was before it: still failed if it
+    had failed, so the next run's run-wide tests do not take it for a fresh
+    one."""
+    for jid, error in earlier_errors.items():
+        job = jobs_state.get(jid)
+        if job and job.get("status") == "pending":
+            job.update(status="failed", error=error)
+
+
 def _all_failed(errors: list[str]) -> str:
     """What a run in which no evaluation succeeded says of itself, from every
     job's error: how many there were, and one of the kind most of them are
@@ -1299,6 +1311,7 @@ def _run_eval(
             with state_lock:
                 # Charged on the way out too, or a run cut short every time (a
                 # timeout, a cancel) never moves a stuck job's count.
+                _restore_unfinished(state["jobs"], earlier_errors)
                 _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
                 atomic_write_text(state_path, json.dumps(state, indent=2, ensure_ascii=False))
         finally:
@@ -1388,12 +1401,7 @@ def _run_eval(
                 except (ValueError, OSError):
                     pass
 
-    # A job never sent is as it was before this run: still failed if it had
-    # failed, so the next run's run-wide tests do not take it for a fresh one.
-    for jid in not_run:
-        if jid in earlier_errors:
-            state["jobs"][jid].update(status="failed", error=earlier_errors[jid])
-
+    _restore_unfinished(state["jobs"], earlier_errors)
     abandoned = _charge_failed_runs(state["jobs"], failures, processed, previously_failed)
 
     failure = ""
@@ -1405,7 +1413,13 @@ def _run_eval(
         if not_run:                    # "every" alone would read as the whole queue
             failure += f" ({len(not_run)} more not tried)"
     if stop.reason and not_run:
-        hint = "" if stop.plan_limit else " Check the API key, the model and the provider's plan."
+        cli = HEADLESS_PROVIDERS.get(provider)
+        if stop.plan_limit:
+            hint = ""
+        elif cli:
+            hint = f" Check {cli.label}'s sign-in and the model."
+        else:
+            hint = " Check the API key, the model and the provider's plan."
         print(f"[batch-eval] stopped: {_clip(stop.reason, RUN_ERROR_MAX)} — "
               f"{len(not_run)} job(s) not evaluated, still queued for the next run.{hint}")
 

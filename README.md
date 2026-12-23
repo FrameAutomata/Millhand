@@ -193,7 +193,7 @@ BATCH_PROVIDER=claude-code    # evaluations, cover letters and interview prep to
 
 What to expect:
 
-- **It draws on your plan's usage limit**, the same one your own Claude sessions use. Two calls run at a time. A run stops at the limit, leaves the rest queued and says when it resets.
+- **It draws on your plan's usage limit**, the same one your own Claude sessions use. Two calls run at a time, each given up to 10 minutes (`LLM_TIMEOUT`). A run stops at the limit, leaves the rest queued and says when it resets.
 - **It never bills an API key.** Keys and `ANTHROPIC_*` settings are kept out of the command's environment, and a `claude` signed in any other way than with a plan is refused. If a call reports that it used usage credits (paid, beyond your plan), its answer is kept and nothing more is sent.
 - **Only on your own machine.** It is never auto-detected, and the cloud workflows and a hosted board can't use it.
 - **The default model is `claude-opus-5-6`**, meant for a few roles. To evaluate a whole day's scrape, set `BATCH_MODEL=claude-sonnet-5-6`. If `BATCH_MODEL` or `TAILOR_MODEL` still names another provider's model, change or clear it (in ⚙ Setup, the model box).

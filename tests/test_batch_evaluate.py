@@ -1017,6 +1017,7 @@ class TestFailureAllowance:
         stopped = []
         monkeypatch.setattr(eval_mod.cli_caller, "stop_all", lambda: stopped.append(True))
         before = signal.getsignal(getattr(signal, name))
+        h.seed({"2": {"status": "failed", "error": "earlier"}})
 
         def interrupt_on_globex(system, user):
             if "Acme" in user:
@@ -1031,6 +1032,8 @@ class TestFailureAllowance:
         with pytest.raises(SystemExit):
             h.run()
         assert h.jobs()["1"]["attempts"] == 1
+        # Globex was in flight: it is as it was before the run, not fresh.
+        assert (h.jobs()["2"]["status"], h.jobs()["2"]["error"]) == ("failed", "earlier")
         assert stopped, "an agent CLI call would have outlived the run"
         assert signal.getsignal(getattr(signal, name)) == before
 
@@ -1326,6 +1329,30 @@ class TestAgentCliProvider:
             assert "attempts" not in job and "error" not in job
         assert "2 job(s) not evaluated" in capsys.readouterr().out
 
+    def test_a_run_wide_failure_points_at_the_sign_in_not_a_key(self, claude_stub, monkeypatch,
+                                                               tmp_path, capsys):
+        _around_the_model(monkeypatch)
+        career_ops = _queued_career_ops(
+            tmp_path, rows=[(str(n), f"https://example.com/{n}") for n in range(1, 6)])
+        claude_stub.set(claude_stub.failure("model not found", status=404))
+        result = run(career_ops, provider="claude-code", concurrency=1)
+        assert result.processed == 0
+        out = capsys.readouterr().out
+        assert "Check Claude Code's sign-in and the model." in out
+        assert "API key" not in out
+
+    @pytest.mark.parametrize("setting, seconds", [(None, 600.0), ("90", 90.0)])
+    def test_it_gets_longer_than_an_api_to_answer(self, monkeypatch, setting, seconds):
+        seen = {}
+        monkeypatch.delenv("LLM_TIMEOUT", raising=False)
+        if setting:
+            monkeypatch.setenv("LLM_TIMEOUT", setting)
+        monkeypatch.setattr(eval_mod.cli_caller, "build",
+                            lambda cli, model, **kwargs: seen.update(kwargs))
+        eval_mod._build_single_caller("claude-code", "claude-opus-5-6")
+        assert seen["timeout"] == seconds
+        assert eval_mod._llm_timeout() == float(setting or 180)
+
 
 class TestEvalLock:
     """Single-flight across processes — two concurrent evaluations (a forgotten
@@ -1425,7 +1452,7 @@ class TestCallWithRetry:
             calls.append(1)
             if len(calls) == 1:
                 st["t"] += 599.6                      # the pacer slept this long…
-                gl._record_pacer_wait(599.6)          # …and said so
+                gl.record_pacer_wait(599.6)          # …and said so
                 raise Exception("429 Too Many Requests")
             return "ok"
         out = _call_with_retry(paced_then_busy, "s", "u", budget=600.0, base_delay=1.0,
@@ -1438,7 +1465,7 @@ class TestCallWithRetry:
         # The control: the same elapsed time with NO pacer wait recorded for
         # THIS job is the provider's, and the deadline holds — also when a
         # paced call that succeeded earlier on this thread left a credit behind.
-        gl._record_pacer_wait(stale_credit)
+        gl.record_pacer_wait(stale_credit)
         st, mono, _ = fake_clock()
 
         def slow_then_busy(system, user):
