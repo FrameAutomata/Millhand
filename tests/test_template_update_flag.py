@@ -94,6 +94,7 @@ class TestWorkflowFilesNeedTheToken:
     repositories, with the template's URL pointed at one of them."""
 
     WORKFLOW = ".github/workflows/daily-pipeline.yml"
+    OTHER_WORKFLOW = ".github/workflows/tests.yml"
 
     @pytest.fixture
     def update(self, tmp_path):
@@ -137,13 +138,18 @@ class TestWorkflowFilesNeedTheToken:
         return run
 
     def test_without_the_token_a_workflow_change_stops_before_the_push(self, update):
-        result, landed = update("app.py", self.WORKFLOW)
+        result, landed = update("app.py", self.WORKFLOW, self.OTHER_WORKFLOW)
         assert not landed, "pushed a workflow change GitHub refuses from the run's own token"
         assert result.returncode == 1
         errors = [l for l in result.stdout.splitlines() if l.startswith("::error::")]
         assert len(errors) == 1, result.stdout
-        assert self.WORKFLOW in errors[0] and "app.py" not in errors[0]
-        assert "Update available" in errors[0] and "TEMPLATE_UPDATE_TOKEN" in errors[0]
+        # GitHub shows an ::error:: only up to its first line break, so the files
+        # share the line with what to do.
+        assert f"{self.WORKFLOW}, {self.OTHER_WORKFLOW}, " in errors[0]
+        assert "app.py" not in errors[0]
+        assert "from your computer" in errors[0] and "TEMPLATE_UPDATE_TOKEN" in errors[0]
+        section = re.search(r"README has the steps for both under '(.+)'", errors[0])[1]
+        assert f"### {section}\n" in (ROOT / "README.md").read_text(encoding="utf-8")
 
     def test_without_the_token_any_other_change_is_pushed(self, update):
         result, landed = update("app.py")

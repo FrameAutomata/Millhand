@@ -70,7 +70,7 @@ jobs:
           if git merge --no-edit --allow-unrelated-histories FETCH_HEAD; then
             workflows=$(git diff --name-only "$before" HEAD -- .github/workflows)
             if [ -n "$workflows" ] && [ "$HAS_UPDATE_TOKEN" != "true" ]; then
-              echo "::error::Nothing was updated. This update changes ${workflows//$'\n'/, }, and GitHub does not let this run change workflow files. Either run 'git pull' in your copy's folder on your computer and then click Update available on the board, or add the TEMPLATE_UPDATE_TOKEN secret and run this again. The README explains both under 'Pulling updates from the template later'."
+              echo "::error::Nothing was updated. This update changes ${workflows//$'\n'/, }, and GitHub does not let this run change workflow files. Either update your copy from your computer, or add the TEMPLATE_UPDATE_TOKEN secret and run this again. The README has the steps for both under 'Pulling updates from the template later'."
               exit 1
             fi
             git push origin HEAD

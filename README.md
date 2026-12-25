@@ -101,11 +101,20 @@ git push
 
 Conflicts only happen if you've edited the same files locally — your data lives in cache/secrets/artifacts, not in tracked files.
 
-The board's **⬆ Update available** button and the **Update from Template** workflow (every Monday, if you ticked the wizard's weekly box) do the same merge for you.
+The **Update from Template** workflow (every Monday, if you ticked the wizard's weekly box) does the same merge for you.
 
 **When an update changes a workflow file.** GitHub doesn't let the **Update from Template** workflow change files in `.github/workflows`. When an update includes one, the run fails, names the files and updates nothing, and so does every weekly run after it, until you do one of these:
 
-- **Update from your computer.** Run `git pull` in your copy's folder, then click **⬆ Update available** on the board. If either refuses because of local changes and `git status` lists only `package-lock.json`, an older setup changed that file: run `git checkout package-lock.json` once and try again.
+- **Update from your computer.** In your copy's folder, run:
+
+  ```bash
+  git pull
+  git fetch https://github.com/FrameAutomata/Millhand.git main
+  git merge --no-edit --allow-unrelated-histories FETCH_HEAD
+  git push
+  ```
+
+  If git says your local changes to `package-lock.json` would be overwritten, an older setup changed that file: run `git checkout package-lock.json` once, then all four commands again.
 - **Give the workflow a token**, and updates like this go through by themselves from then on. On GitHub, open your account's **Settings → Developer settings → Personal access tokens → Fine-grained tokens** and generate one for your copy only (**Only select repositories**), with **Contents** and **Workflows** both set to **Read and write**. Save it in your copy as the repository secret `TEMPLATE_UPDATE_TOKEN` (**Settings → Secrets and variables → Actions**). Once it expires, every run of the workflow fails until you save a new one or delete the secret.
 
 ### For maintainers of this template
