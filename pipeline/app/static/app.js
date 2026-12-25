@@ -331,7 +331,9 @@ async function openReport(job) {
   // now (a key saved in ⚙ Setup since), so a blocked kit asks again.
   if (kitBlocked(kitFeature())) refreshKitFeature();
   render();
-  els.reportLink.href = extractUrl(job) || "#";
+  // The posting the row's newest evaluation read, as the server picks it out of
+  // Notes (data.extract_url): a re-evaluated row still lists its old one first.
+  els.reportLink.href = job.posting_url || "#";
   els.reportStatus.value = STATES.includes(job.status_canonical) ? job.status_canonical : STATES[0];
   els.reportPane.hidden = false;
   loadPrepFor(job);
@@ -356,12 +358,12 @@ async function showReportBody(job) {
     linksOpenAside(els.reportBody);
     // Fallback: rows evaluated before the URL-into-notes splice landed (or
     // produced by a provider that ignored the splice) have no URL in the
-    // tracker's notes cell, so extractUrl returned null and the link is "#".
-    // Every report's markdown header carries a "**URL:** ..." line, so once
+    // tracker's notes cell, so posting_url is "" and the link is "#". A
+    // report's header names the posting on its "**URL:** ..." line, so once
     // the report body is in the DOM we can recover the link from there.
     if (resp.ok && els.reportLink.getAttribute("href") === "#") {
-      const m = (els.reportBody.textContent || "").match(/https?:\/\/[^\s<>"')]+/);
-      if (m) els.reportLink.href = m[0];
+      const url = reportHeaderUrl(els.reportBody.textContent);
+      if (url) els.reportLink.href = url;
     }
   } catch (e) {
     if (shown !== reportBodyShown) return;
@@ -389,11 +391,14 @@ async function reportMissing(resp) {
   return body.not_here_yet && body.detail ? body.detail : "Report not found.";
 }
 
-// The report URL isn't a tracker column; pull the first http(s) link out of
-// the notes cell if present. (The full URL also lives in the report header,
-// recovered as a fallback in openReport above.)
-function extractUrl(job) {
-  const m = (job.notes || "").match(/https?:\/\/\S+/);
+// The posting a report's text names on its own "URL:" line, or null. The label
+// starts a line or follows a "|", and only the first one counts, as in
+// _batch_common.report_header_url: when it says "N/A", a link further down (a
+// pay site, a careers page) is not the posting. The markers let past are those
+// of a report shown as its raw markdown, on a server without that package.
+function reportHeaderUrl(text) {
+  const line = (text || "").match(/(?:^|\|)[ \t*+-]*URL[ \t*]*:[ \t*<]*([^\s|]*)/im);
+  const m = line && line[1].match(/^https?:\/\/[^\s<>"')]+/);
   return m ? m[0] : null;
 }
 

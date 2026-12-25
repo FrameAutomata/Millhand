@@ -3228,3 +3228,117 @@ def test_a_prep_another_tab_made_is_read_again_after_the_refusal():
     """)
     assert seen["msg"].startswith("Interview prep for this role already exists")
     assert seen["start"] == "↻ Prepare again" and seen["bar"].startswith("🎤 Interview prep")
+
+
+# ── "Open posting", run under node (#256) ────────────────────────────────────
+
+_POSTING_FUNCTIONS = ("openReport", "showReportBody", "reportHeaderUrl", "reportMissing",
+                      "linksOpenAside", "escapeHtml")
+
+# What openReport touches besides the link: the report area, whose textContent
+# is whatever text the fetched report renders to, and no-ops for the rest.
+_POSTING_DOM = """
+let __report = "";
+const els = {
+  reportLink: { href: "#", getAttribute(name) { return this[name]; } },
+  reportStatus: { value: "" }, reportPane: { hidden: true },
+  reportBody: { textContent: "", querySelectorAll: () => [],
+                set innerHTML(v) { this.textContent = v; } },
+};
+const STATES = ["Evaluated", "Applied"];
+let selectedNum = null, selectedJob = null, reportBodyShown = 0;
+const resetSkillPanel = () => {}, resetKit = () => {}, resetPrep = () => {};
+const kitFeature = () => null, kitBlocked = () => false, refreshKitFeature = () => {};
+const render = () => {}, loadPrepFor = () => {};
+const __links = [];   // the link as each request goes out, before a report is read
+async function fetch() {
+  __links.push(els.reportLink.href);
+  return { ok: true, text: async () => __report };
+}
+"""
+
+
+def _row(notes: str) -> dict:
+    """A tracker row with this Notes cell, as /api/jobs sends it."""
+    from pipeline.app import data
+    (row,) = data.parse_applications_text(
+        "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+        "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
+        f"| 1 | 2026-05-27 | Acme | Eng | 4.2/5 | Evaluated | ❌ | [001](reports/001-a.md) | {notes} |\n")
+    return row
+
+
+def _report_text(tmp_path, markdown: str) -> str:
+    """The text of a report as the page holds it once the server rendered it."""
+    from pipeline.app import data
+    path = tmp_path / "001-a.md"
+    path.write_text(markdown, encoding="utf-8")
+    text: list[str] = []
+    parser = HTMLParser()
+    parser.handle_data = text.append
+    parser.feed(data.render_report_html(path))
+    parser.close()
+    return "".join(text)
+
+
+def _posting_link(row: dict, report: str = "") -> tuple[str, str]:
+    """The "Open posting" href as a row opens, and once its report is shown."""
+    js = _js()
+    funcs = "\n".join(_js_function(n, js) for n in _POSTING_FUNCTIONS)
+    (seen,) = _run_node(_POSTING_DOM + funcs, f"""
+      __report = {json.dumps(report)};
+      await openReport({json.dumps(row)});
+      __out.push([__links[0], els.reportLink.href]);
+    """)
+    return tuple(seen)
+
+
+_REPORT = "# Evaluation: Acme - Eng\n\n**Score:** 4.2/5\n**URL:** {url}\n**PDF:** null\n\n---\n\n{body}\n"
+
+
+class TestOpenPosting:
+    @pytest.mark.parametrize("notes", [
+        # merge-tracker's re-evaluation onto a re-post: the old Notes stay first.
+        "https://a/old — APPLY. Re-eval 2026-09-08 (4.1→4.7): https://a/new — APPLY",
+        # A --batch one, whose URL the #190 backfill put at the end of the cell.
+        "https://a/old — APPLY. Re-eval 2026-09-08 (4.1→4.7): CONSIDER — https://a/new",
+    ])
+    def test_a_re_evaluated_row_opens_its_newest_posting(self, notes, tmp_path):
+        report = _report_text(tmp_path, _REPORT.format(url="https://a/other", body=""))
+        assert _posting_link(_row(notes), report) == ("https://a/new", "https://a/new")
+
+    def test_the_page_never_reads_a_url_out_of_notes(self):
+        """The rule has one implementation, data.extract_url."""
+        row = _row("https://a/old — APPLY") | {"posting_url": ""}
+        assert _posting_link(row) == ("#", "#")
+
+    def test_nor_has_code_that_would(self):
+        """The same, where node is not installed."""
+        js = _js()
+        assert "extractUrl" not in js
+        assert 'els.reportLink.href = job.posting_url || "#";' in _js_function("openReport", js)
+        code = [ln for ln in js.splitlines() if not ln.lstrip().startswith("//")]
+        assert not [ln for ln in code if re.search(r"\bnotes\b", ln) and "https?:" in ln]
+
+    @pytest.mark.parametrize("markdown", [
+        _REPORT.format(url="https://a/1", body="See https://b/2"),
+        _REPORT.format(url="<https://a/1>", body=""),
+        "# Acme\n\n**Score:** 4.1/5 | **URL:** https://a/1 | **Legitimacy:** ok\n",
+        "# Acme\n\n- **Score:** 4.1/5\n- **URL**: https://a/1\n",
+    ])
+    def test_a_row_with_no_url_takes_the_reports_own(self, markdown, tmp_path):
+        assert _posting_link(_row("APPLY"), _report_text(tmp_path, markdown)) == ("#", "https://a/1")
+        # And as a server without the markdown package shows it: the raw text.
+        assert _posting_link(_row("APPLY"), markdown) == ("#", "https://a/1")
+
+    @pytest.mark.parametrize("markdown", [
+        _REPORT.format(url="N/A", body="Pay: see https://www.levels.fyi/x"),
+        _REPORT.format(url="N/A", body="Careers URL: https://careers.example/"),
+        _REPORT.format(url="", body="Pay: see https://www.levels.fyi/x"),
+        "# Acme\n\n**Score:** 4.1/5\n\nPay: see https://www.levels.fyi/x\n",
+        "# Acme\n\n**Score:** 4.1/5\n\nCareers URL: https://careers.example/\n",
+    ])
+    def test_a_report_naming_no_posting_offers_no_other_link(self, markdown, tmp_path):
+        """The first URL anywhere in the report was taken for the posting."""
+        assert _posting_link(_row("APPLY"), _report_text(tmp_path, markdown)) == ("#", "#")
+        assert _posting_link(_row("APPLY"), markdown) == ("#", "#")

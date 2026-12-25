@@ -120,10 +120,29 @@ def test_a_report_still_in_the_cloud_says_so(client):
 def test_the_report_pane_shows_the_not_here_yet_sentence():
     js = (Path(__file__).resolve().parent.parent / "pipeline" / "app" / "static" / "app.js"
           ).read_text(encoding="utf-8")
-    pane = js[js.index("async function openReport("):js.index("function extractUrl(")]
+    pane = js[js.index("async function openReport("):js.index("function reportHeaderUrl(")]
     assert "reportMissing(resp)" in pane and "body.not_here_yet" in pane
     assert "escapeHtml(await reportMissing(resp))" in pane     # the sentence is text, not markup
     assert '"Report not found."' in pane                       # everything else, as before
+
+
+def test_jobs_carry_the_newest_evaluations_posting(client):
+    """What the report pane's "Open posting" opens (#256). merge-tracker keeps
+    a re-evaluated row's old Notes first, so the first URL in the cell is the
+    posting that died; the #190 backfill puts the live one at the very end."""
+    from pipeline.app import server
+    (server._career_ops_local() / "data" / "applications.md").write_text(
+        "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+        "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
+        "| 1 | 2026-05-27 | Acme | Eng | 4.2/5 | Evaluated | ❌ | [001](reports/001-a.md) "
+        "| https://a/old — APPLY. Re-eval 2026-09-08 (4.1→4.2): https://a/new — APPLY |\n"
+        "| 2 | 2026-05-27 | Beta | QA | 4.7/5 | Evaluated | ❌ | [002](reports/002-b.md) "
+        "| https://b/old — APPLY. Re-eval 2026-09-08 (4.1→4.7): CONSIDER — https://b/new |\n"
+        "| 3 | 2026-05-27 | Gamma | PM | 4.0/5 | Evaluated | ❌ | [003](reports/003-g.md) | APPLY |\n",
+        encoding="utf-8")
+    rows = client.get("/api/jobs").json()["rows"]
+    assert {r["company"]: r["posting_url"] for r in rows} == {
+        "Acme": "https://a/new", "Beta": "https://b/new", "Gamma": ""}
 
 
 def test_index_served(client):

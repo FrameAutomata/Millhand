@@ -1218,7 +1218,8 @@ def _realign_cells(cells: list[str], columns: list[str]) -> list[str]:
 def extract_url(notes: str) -> str:
     """The posting URL of a Notes cell — the first URL of its newest evaluation
     — or "" if none. Shared by the apply queue (pick a posting to apply to),
-    the handoff work-order and the liveness re-check (re-fetch it).
+    the handoff work-order, the liveness re-check (re-fetch it) and the board's
+    "Open posting" link, which gets it as the row's `posting_url` (#256).
 
     "Newest evaluation", not "first in the cell" (#163): when a posting dies
     and the opening is re-posted, the re-eval lands on the same row and the
@@ -1295,7 +1296,8 @@ def _derive_fields(row: dict, *, easy_apply_urls: set[str], commutable,
     # The leading float of "4.2/5" → 4.2, for sorting.
     row["score_value"] = score_value(row.get("score", ""))
     row["status_canonical"] = canonical_status(row.get("status", ""), vocabulary)
-    # The posting the row's newest evaluation names: the board sends it back
+    # The posting the row's newest evaluation names: the board's "Open posting"
+    # link, never re-read out of Notes in app.js (#256), and sent back by it
     # with a status write, as the witness `row_locator` tells apart two
     # same-titled reqs by once a Refresh has renumbered them.
     row["posting_url"] = _row_url(row)
