@@ -13,7 +13,7 @@ Scrapes job boards, filters results against your resume, optionally pre-screens 
 ## Prerequisites
 
 - Python 3.12 (jobspy pins `numpy==1.26.3`, no 3.13 wheel). On Windows, install it from [python.org](https://www.python.org/downloads/windows/): setup finds it through the `py` launcher that installer adds
-- Node.js 20+ (career-ops + profile setup — career-ops pins `playwright@1.62.1`, which requires Node 20)
+- Node.js 22.19+ (career-ops + profile setup; career-ops asks for 22.19)
 - **On Windows:** [Git for Windows](https://git-scm.com/download/win), for **Git Bash** — every script here is a bash script, and Git Bash is where Windows runs them (see [Step 1](#step-1--install))
 - A resume — Markdown (`.md`), DOCX, ODT, or PDF (the first three extract more cleanly than a PDF; a Markdown resume becomes your career-ops CV as written, and the wizard renders a PDF of it for application uploads, which needs LibreOffice)
 - At least one of:
@@ -40,7 +40,7 @@ The setup script:
 
 It does **not** ask for your details — you create your profile in step 2. Its last lines name that step for your machine (see the rule below), or the run line when a profile already exists.
 
-**On Windows**, install Git for Windows, Python 3.12 from python.org and Node.js 20+ (see [Prerequisites](#prerequisites)), then open **Git Bash** from the Start menu, `cd` into your clone (Git Bash spells `C:\Users\you\Millhand` as `/c/Users/you/Millhand`) and run the same `./setup.sh`. Every `./setup.sh`, `./run.sh` and `./run-ui.sh` command in this guide is then the same on Windows, macOS and Linux; the one path that differs is the venv's interpreter, `.venv/Scripts/python.exe` where macOS and Linux have `.venv/bin/python`. There are no PowerShell versions of the scripts any more — one set of scripts instead of two kept in step — so there is no execution-policy step either. WSL works too, since it is Linux, but you don't need it.
+**On Windows**, install Git for Windows, Python 3.12 from python.org and Node.js 22.19+ (see [Prerequisites](#prerequisites)), then open **Git Bash** from the Start menu, `cd` into your clone (Git Bash spells `C:\Users\you\Millhand` as `/c/Users/you/Millhand`) and run the same `./setup.sh`. Every `./setup.sh`, `./run.sh` and `./run-ui.sh` command in this guide is then the same on Windows, macOS and Linux; the one path that differs is the venv's interpreter, `.venv/Scripts/python.exe` where macOS and Linux have `.venv/bin/python`. There are no PowerShell versions of the scripts any more — one set of scripts instead of two kept in step — so there is no execution-policy step either. WSL works too, since it is Linux, but you don't need it.
 
 ### Step 2 — create your profile
 

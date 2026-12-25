@@ -66,6 +66,7 @@ from pipeline._batch_common import (
     build_user_message,
     load_state,
     eval_system_prompt,
+    evaluation_day,
     max_report_num,
     max_tracker_num,
     read_addition,
@@ -3401,11 +3402,12 @@ class _LlmCallFailed(Exception):
     synchronous route quotes as it always has."""
 
 
-def _merge_note(apps_md: Path, report_num: str, owner: bool) -> str:
+def _merge_note(apps_md: Path, report_num: str, owner: bool, queued: bool) -> str:
     """What to say when the merge was not clean. run_merge_tracker's False
-    covers two cases a person needs told apart: this role is still queued, or
-    it landed and something else in the queue was refused (a kept refusal makes
-    every merge unclean until someone deals with it)."""
+    covers three cases a person needs told apart: this role is still `queued`,
+    it was merged but the board kept another evaluation of it, or it landed and
+    something else in the queue was refused (a kept refusal makes every merge
+    unclean until someone deals with it)."""
     try:
         landed = any(r.get("report_num") == report_num
                      for r in data.parse_applications(apps_md))
@@ -3420,6 +3422,9 @@ def _merge_note(apps_md: Path, report_num: str, owner: bool) -> str:
     if landed:
         return ("It was added, but another addition in career-ops/batch/tracker-additions "
                 "could not be merged — the terminal running the UI says why.")
+    if not queued:
+        return ("The report was written, but the board did not take this evaluation. The "
+                "terminal running the UI says why and what to do.")
     return ("It's queued in career-ops/batch/tracker-additions, and the next merge or "
             "pipeline run adds it to the board — the terminal running the UI says why it "
             "didn't merge now.")
@@ -3469,7 +3474,7 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
     state = load_state(co / BATCH_API_STATE)
     tracker_num = max_tracker_num(apps_md, state) + 1
     report_num = str(max_report_num(reports_dir, state, apps_md) + 1).zfill(3)
-    today = datetime.date.today().isoformat()
+    today = evaluation_day()
     job_meta = {
         "id":          f"manual-{tracker_num}",
         "url":         plan.url,
@@ -3525,7 +3530,8 @@ def _evaluate_added_job(plan: _AddJobPlan) -> dict:
         "merged":      merged,
     }
     if not merged:
-        out["merge_note"] = _merge_note(apps_md, report_num, plan.owner)
+        out["merge_note"] = _merge_note(apps_md, report_num, plan.owner,
+                                        queued=(tracker_dir / result["tracker_file"]).exists())
     if jd_note:
         out["jd_note"] = jd_note
     return out

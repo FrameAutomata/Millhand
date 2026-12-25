@@ -135,7 +135,7 @@ Evaluation has two paths, pick whichever fits:
 
 ## Quickstart
 
-The same commands on every platform. On **Windows**, install [Git for Windows](https://git-scm.com/download/win), [Python 3.12](https://www.python.org/downloads/) and [Node.js 20+](https://nodejs.org) first, then run them in **Git Bash** (Start menu), which Git for Windows installs. Windows runs the same bash scripts as macOS and Linux rather than a PowerShell copy of them, so it gets every fix the moment they do. (WSL works too, being Linux, but you don't need it.)
+The same commands on every platform. On **Windows**, install [Git for Windows](https://git-scm.com/download/win), [Python 3.12](https://www.python.org/downloads/) and [Node.js 22.19+](https://nodejs.org) first, then run them in **Git Bash** (Start menu), which Git for Windows installs. Windows runs the same bash scripts as macOS and Linux rather than a PowerShell copy of them, so it gets every fix the moment they do. (WSL works too, being Linux, but you don't need it.)
 
 ```bash
 git clone <this repo>
@@ -829,7 +829,7 @@ end to end.
 
 - **On Windows: [Git for Windows](https://git-scm.com/download/win)**, which installs Git Bash. Every script here is a bash script, and Windows runs the same ones macOS and Linux do, in Git Bash — there are no PowerShell scripts, so no execution-policy step. (WSL works too, being Linux, but isn't required.)
 - Python 3.12 (jobspy pins `numpy==1.26.3`, which has no Python 3.13 wheel). `setup.sh` picks 3.12 itself: `python3.12` where it is on PATH, else on Windows the `py -3.12` launcher that the [python.org](https://www.python.org/downloads/) installer adds — so on Windows install it from there.
-- Node.js 20+ (career-ops and profile setup — career-ops pins `playwright@1.62.1`, which requires Node 20)
+- Node.js 22.19+ (career-ops and profile setup; career-ops asks for 22.19)
 - An agent CLI, for applying and for `--batch` — see [Choosing an agent CLI](#choosing-an-agent-cli). The default is free and needs no API key, but [choose its model first](#opencodes-free-models-and-your-data): some of the free ones keep or train on your CV.
 - *Optional:* LibreOffice, to render PDFs — `--handoff-tailor`'s per-job résumés, and the upload PDF for a Markdown résumé. On Windows its installer leaves it off PATH; setup and the pipeline look under `C:\Program Files` for it too (or set `SOFFICE_PATH`).
 

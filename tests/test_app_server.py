@@ -3091,6 +3091,27 @@ class TestAddJobLocal:
                         f"{said}), so the score may be off — paste the description and "
                         "evaluate again for a better one.")
 
+    def test_the_addition_is_dated_as_the_cloud_would_date_it(self, adding, monkeypatch):
+        """Not by this machine's clock alone, which in the evening is a day
+        behind the cloud's (`evaluation_day`)."""
+        monkeypatch.setattr(adding.server, "evaluation_day", lambda: "2031-02-03")
+        num = adding.run()["result"]["tracker_num"]
+        written = (adding.co / "batch" / "tracker-additions" / f"manual-{num}.tsv").read_text(
+            encoding="utf-8")
+        assert "\t2031-02-03\t" in written
+        assert "**Evaluation Date:** 2031-02-03" in adding.calls[0]
+
+    def test_a_merge_that_took_the_file_but_not_the_evaluation_says_so(self, adding, monkeypatch):
+        """Nothing is queued any more, so no later merge adds it."""
+        def merge(co):
+            for f in (co / "batch" / "tracker-additions").glob("*.tsv"):
+                f.unlink()
+            return False
+        monkeypatch.setattr(adding.server, "run_merge_tracker", merge)
+        assert adding.run()["result"]["merge_note"] == (
+            "The report was written, but the board did not take this evaluation. The terminal "
+            "running the UI says why and what to do.")
+
     def test_an_unclean_merge_says_where_the_role_waits(self, adding):
         adding.merged = False
         result = adding.run()["result"]

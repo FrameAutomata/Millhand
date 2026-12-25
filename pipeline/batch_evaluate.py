@@ -70,6 +70,7 @@ from pipeline._batch_common import (
     build_user_message,
     env_float,
     eval_system_prompt,
+    evaluation_day,
     has_pending_tracker_additions,
     load_pending,
     load_state,
@@ -1163,7 +1164,7 @@ def _run_eval(
     # `GenerateContentRequest.model: unexpected model name format`. Treat
     # both unset and empty-string as "use the per-provider default".
     model = model or os.environ.get("BATCH_MODEL") or PROVIDER_DEFAULTS[provider]
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = evaluation_day()
 
     batch_input = career_ops / "batch" / "batch-input.tsv"
     state_path = career_ops / BATCH_API_STATE

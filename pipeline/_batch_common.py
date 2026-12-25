@@ -13,7 +13,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import groupby
 from pathlib import Path
 
@@ -261,19 +261,21 @@ LEGAL_SUFFIXES = (
     "incorporated", "inc", "corporation", "corp", "company", "co",
     "limited", "ltd", "llc", "llp", "lp", "plc", "pc", "apc",
     # DE / AT / CH
-    "gmbh", "ag", "kgaa", "mbh", "ug",
+    "gmbh", "ag", "kgaa", "mbh", "ug", "kg", "ohg",
     # FR / BE / CH / LU
-    "sas", "sarl", "eurl", "snc", "scs", "sca", "sa",
+    "sas", "sasu", "sarl", "eurl", "snc", "scs", "sca", "sa",
+    # OHADA
+    "suarl",
     # IT / ES / PT / LATAM
-    "spa", "srl", "ltda", "saa", "sl", "sll", "slu",
+    "spa", "srl", "ltda", "lda", "saa", "sl", "sll", "slu",
     # NL / BE
     "bv", "nv", "cv",
     # Nordics / Baltics
-    "ab", "as", "oy", "oyj", "kf", "sf", "aps", "se",
+    "ab", "as", "asa", "oy", "oyj", "kf", "sf", "aps", "se",
     # Central / Eastern Europe
-    "jsc", "pjsc", "zao", "ooo", "doo", "kft", "rt", "zrt",
+    "jsc", "pjsc", "zao", "ooo", "doo", "kft", "rt", "zrt", "sro",
     # Commonwealth / Asia
-    "pty", "pte", "pvt", "sdn", "bhd",
+    "pty", "pte", "pvt", "sdn", "bhd", "kk", "gk",
 )
 GENERIC_DESCRIPTORS = (
     "group", "holdings", "technologies", "technology", "solutions",
@@ -286,8 +288,7 @@ MIN_STEM_CHARS = 3
 
 
 def _company_tokens(name: str) -> list[str]:
-    """`normalizeTextKey(name, ' ').split(' ').filter(Boolean)`, the tokens
-    upstream compares — joined, they are its `normalizeCompany` key: NFKC,
+    """`normalizeTextKey(name, ' ').split(' ').filter(Boolean)`: NFKC,
     lowercase, the combining dot that lowercasing a Turkish dotted capital
     leaves behind dropped, then each maximal run of letters, marks and numbers —
     of any script, so "Яндекс" is a token where `normalize_company` deletes it.
@@ -305,12 +306,41 @@ def _company_tokens(name: str) -> list[str]:
         folded, lambda ch: unicodedata.category(ch)[0] in "LMN") if keep]
 
 
+_NATIONAL_ASSOCIATION_RE = re.compile(
+    r"(?:(?<=(?a:\b)bank)|(?<=(?a:\b)trust))[,\s]+(?:n\.\s?a\.?|na)[,\s]*\Z", re.I)
+
+
+def _fold_company(name: str) -> str:
+    """tracker-utils.mjs's `foldCompanyText`: the spellings of one employer
+    merge-tracker reads as one since career-ops#8825 (2026-12-11). A Latin-1
+    accent goes ("Nestlé"), then "N.A." after Bank or Trust, then a leading
+    "The" with something after it. The separators left behind are dropped by
+    `_company_tokens`."""
+    text = "".join(unicodedata.normalize("NFD", ch)[0] if "\u00c0" <= ch <= "\u00ff" else ch
+                   for ch in unicodedata.normalize("NFKC", name or "")).strip()
+    text = _NATIONAL_ASSOCIATION_RE.sub("", text)
+    if text[:3].lower() == "the" and len(text) > 4:
+        after = unicodedata.category(text[3])
+        if after[0] not in "LN" and after != "Ps":      # "Theta" and "The(X)" keep it
+            return text[4:]
+    return text
+
+
+def _employer_tokens(name: str) -> list[str]:
+    """The tokens merge-tracker compares a company cell by; joined, its
+    `normalizeCompany` key. For the merge guard only, never `identity_key`,
+    whose keys are saved (role-status.jsonl, the status overrides). A checkout
+    from before the fold gives these spellings a row each, and the guard finds
+    that row too."""
+    return _company_tokens(_fold_company(name))
+
+
 def _company_identity(name: str, tokens: list[str] | None = None) -> tuple[str, str]:
     """What merge-tracker's `companiesMatch` compares a company cell by: its
     `normalizeCompany` key, and — only where that key is empty — the trimmed
     cell itself, so "?" pairs with "?" but not with "" or "—". `tokens` is
-    `_company_tokens(name)` when the caller already has them."""
-    key = "".join(_company_tokens(name) if tokens is None else tokens)
+    `_employer_tokens(name)` when the caller already has them."""
+    key = "".join(_employer_tokens(name) if tokens is None else tokens)
     return key, "" if key else (name or "").strip()
 
 
@@ -366,9 +396,9 @@ def identity_key(name: str | None) -> str:
     is "ibmjapan", not "japan", and "Engineer Ⅱ" is "engineerii", not
     "engineer". A name holding any letter from another script
     (`has_non_latin_letter`) keys by its own letters, marks and numbers in
-    every script — `_company_tokens`, upstream's `normalizeCompany` key — and
-    so does a Latin name with no ASCII letter or digit left. A name with no
-    letter or number in any script ("—", an emoji) keys as "". Read by the ASCII key alone, a name
+    every script (`_company_tokens`), and so does a Latin name with no ASCII
+    letter or digit left. A name with no letter or number in any script ("—",
+    an emoji) keys as "". Read by the ASCII key alone, a name
     with no ASCII letter was "", so every fully non-Latin role was one
     identity: the board's locator refused them all, and handoff wrote an
     outcome for one onto another's row. And a mixed name was its ASCII
@@ -424,7 +454,7 @@ def _corporate_form_tokens_match(ta: list[str], tb: list[str]) -> bool:
 def companies_match_ignoring_corporate_form(a: str, b: str) -> bool:
     """True when two company cells name one employer under a different
     corporate form ("Acme" and "Acme Holdings Inc."), by upstream's
-    `companiesMatchIgnoringCorporateForm` over `_company_tokens`:
+    `companiesMatchIgnoringCorporateForm` over `_employer_tokens`:
 
     - the shorter name's tokens are a prefix of the longer's — never a
       stripped key, which would fold "Acme Solutions" onto "Acme Technologies";
@@ -441,7 +471,7 @@ def companies_match_ignoring_corporate_form(a: str, b: str) -> bool:
 
     A script written without spaces is one token, so its corporate forms never
     match here, as upstream's do not (career-ops#2570)."""
-    return _corporate_form_tokens_match(_company_tokens(a), _company_tokens(b))
+    return _corporate_form_tokens_match(_employer_tokens(a), _employer_tokens(b))
 
 
 def _company_slug(company: str) -> str:
@@ -983,6 +1013,7 @@ ADDITION_LABEL_LINE = "\t".join(ADDITION_LABELS)
 # Every cell the sanitizers below reach for, resolved from that list rather than
 # written as a literal — the guards only check the TOTAL, so a column inserted
 # upstream would leave them silently rewriting the wrong cells.
+_DATE_IDX = ADDITION_COLUMNS.index("date")
 _ROLE_IDX = ADDITION_COLUMNS.index("role")
 _STATUS_IDX = ADDITION_COLUMNS.index("status")
 _SCORE_IDX = ADDITION_COLUMNS.index("score")
@@ -1002,6 +1033,10 @@ _REQUIRED_IDXS = [ADDITION_COLUMNS.index(name) for name in (
 # (`build_system_prompt`), and so what `_fill_required_cells` writes into a PDF
 # cell the model left blank.
 _PDF_CELL = "null"
+
+# The Date cell merge-tracker orders two evaluations of one role by
+# (tracker-parse.mjs's `ISO_DAY_RE`); any other shape orders nothing.
+_ISO_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.A)
 
 # The Report cell is `[N](path)`, and it is the one cell whose shape identifies
 # it — which makes it the anchor for deciding whether a row's nine columns are
@@ -1691,7 +1726,11 @@ def notes_urls(notes: str) -> set[str]:
 # spelling the two read differently. `tests/test_merge_tracker_contract.py`
 # holds the two patterns together, wherever the checkout defines it.
 TRACKER_REQ_RE = re.compile(
-    r"\b(?:job\s*id|posting\s*id|requisition|req|jr|job|posting|ref(?:erence)?|r_)"
+    r"\b(?:job\s*id|posting\s*id"
+    r"|(?:requisition|req|job|posting|ref(?:erence)?)\s*"
+    r"(?:(?:id|number)(?=[\s:#])|no(?:\.|(?=\s*[:#])))"
+    r"(?![\s:#_-]*(?:req|jr|job|posting|ref|r_))"
+    r"|requisition|req|jr|job|posting|ref(?:erence)?|r_)"
     r"(?:[\s:#-]+(?:gh_jid|(?:job|req|requisition|posting)_id)(?=[\s:#-]))?"
     r"[\s:#_-]*([a-z][a-z0-9-]*\d[a-z0-9-]*|\d[a-z0-9-]*)\b", re.I | re.A)
 
@@ -1991,6 +2030,31 @@ def marked_req_ids(notes: str) -> set[str]:
     return {req_identity(m.group(1)) for m in _REQ_MARK_RE.finditer(notes or "")} - {""}
 
 
+def evaluation_day() -> str:
+    """The day an evaluation made now is dated: today here or in UTC, whichever
+    is later. The cloud dates its rows in UTC, and merge-tracker keeps a row
+    over any evaluation dated before it (career-ops#9852), so an evening run
+    west of Greenwich, dated locally, lost to the cloud row it re-evaluated."""
+    return max(datetime.now().date(), datetime.now(timezone.utc).date()).isoformat()
+
+
+def _set_date(tracker_tsv: str, day: str) -> str:
+    """Date the row `day`, the date its report file carries, whatever the model
+    wrote: merge-tracker drops an evaluation dated before the row's.
+
+    Only a cell known to be the Date: it holds a day already, or the Report
+    link is in its own column. Nine cells alone prove nothing here, since a row
+    that left its date out can still count nine."""
+    parts = _row_parts(tracker_tsv)
+    if not day or parts is None or parts[_DATE_IDX].strip() == day:
+        return tracker_tsv
+    if not (_ISO_DAY_RE.fullmatch(parts[_DATE_IDX].strip())
+            or _REPORT_CELL_RE.match(parts[_REPORT_IDX].strip())):
+        return tracker_tsv
+    parts[_DATE_IDX] = day
+    return "\t".join(parts)
+
+
 def _set_report_link(tracker_tsv: str, report_file: str) -> str:
     """Point the Report cell at `report_file`, the report that actually exists.
 
@@ -2113,12 +2177,16 @@ def write_job_result(
     # at (#162): the prompt gives it only the link's shape. Every caller writes
     # into <career-ops>/batch/tracker-additions, so the checkout is two up.
     work_location, decision = _report_marks(report_content)
-    tracker_tsv = sanitize_addition(tracker_tsv, job_meta.get("url", ""),
-                                    job_meta.get("jd_text", ""),
-                                    report_file=report_file,
-                                    work_location=work_location, decision=decision,
-                                    status_from_score=True)
-    addition = _addition_text("", tracker_tsv, tracker_dir.parent.parent)
+    # Split as the merge-time pass splits it: a model may write a label line of
+    # its own, and the chain given both lines at once changes nothing.
+    header, row = _positional_addition(tracker_tsv) or ("", tracker_tsv)
+    row, carried = _chain_cells(header, row)
+    row = sanitize_addition(row, job_meta.get("url", ""), job_meta.get("jd_text", ""),
+                            report_file=report_file,
+                            work_location=work_location, decision=decision,
+                            status_from_score=True, own_url=_carried_url(header, carried),
+                            day=today)
+    addition = _addition_text(header, "\t".join([row, *carried]), tracker_dir.parent.parent)
 
     (reports_dir / report_file).write_text(report_content, encoding="utf-8")
     # Atomic, because a merge's sanitizer in another thread or process reads and
@@ -2466,7 +2534,7 @@ def _set_status_from_score(tracker_tsv: str) -> str:
 def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
                       report_file: str = "", work_location: str = "",
                       decision: str = "", status_from_score: bool = False,
-                      own_url: str = "") -> str:
+                      own_url: str = "", day: str = "") -> str:
     """Turn a model's tracker row into one merge-tracker can read, and read
     correctly. The whole chain, in the one order that works.
 
@@ -2486,9 +2554,10 @@ def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
     and the marks are read by regexes that do not care where they sit. The
     decision goes in first, so the cell reads `req — url — Work location — Decision`.
 
-    `status_from_score` (`_set_status_from_score`) is `write_job_result`'s alone:
-    the merge-time pass and recovery also read rows career-ops' `--batch` agent
-    wrote, whose prompt sets that cell by its own rule.
+    `status_from_score` (`_set_status_from_score`) and `day` (`_set_date`) are
+    `write_job_result`'s alone: the merge-time pass and recovery also read rows
+    career-ops' `--batch` agent wrote, whose prompt sets the status by its own
+    rule, and rows written on another day.
 
     **Idempotent**, which is what lets it run at two points without a second
     mechanism: padding a nine-column row does nothing, the pipe strip has nothing
@@ -2498,7 +2567,9 @@ def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
     row = _restore_trailing_cells(tracker_tsv)
     row = _strip_role_pipe(row)
     row = _normalize_score_cell(row)
-    if status_from_score:       # before the link: it reads the model's own Report cell
+    # Both before the link: they read the model's own Report cell.
+    row = _set_date(row, day)
+    if status_from_score:
         row = _set_status_from_score(row)
     row = _set_report_link(row, report_file)
     row = _inject_decision_into_notes(row, decision)
@@ -2861,7 +2932,7 @@ MERGE_NOT_CLEAN_LINE = "[orchestrate] the tracker merge was not clean"
 def run_merge_tracker(career_ops: Path) -> bool:
     """Merge every pending addition into applications.md. True only for a
     CLEAN merge: merge-tracker exited 0 and every addition pending before it
-    reached the tracker.
+    reached the tracker, or was older than the evaluation already there.
 
     A non-zero exit is not "nothing happened" any more. merge-tracker exits 1
     when it could not apply one addition (its `failedAdditions`), after it has
@@ -3118,7 +3189,10 @@ def _reopen_reposted(closed_before: dict[str, dict], career_ops: Path) -> None:
     """After a merge: a row the liveness re-check had Discarded whose report
     number this merge changed was just re-evaluated — the opening is back under
     a new posting, folded onto the old row by merge-tracker's update tier, which
-    writes score, report, date and notes through but keeps the status. Reset it
+    writes score, report, date and notes through but keeps the status. That is
+    the other board's copy, or a row whose old report is missing: a re-post on
+    the same board gets a row of its own, Evaluated, beside the closed one
+    (`TestARepostWithItsReportsOnDisk`). Reset it
     to Evaluated (the next re-check verifies the new posting; `extract_url`
     reads the newest evaluation's URL) and leave a Reopened mark so a later
     Discard by a person is read as a person's.
@@ -3170,9 +3244,9 @@ def _addition_cells(text: str) -> list[str]:
     reaches merge-tracker exactly as the model wrote it.
 
     The two shapes disagree about columns 5-6 — the pipe form is score-then-status
-    — but agree on every cell read here (company, role, report, notes), and
-    merge-tracker resolves that pair by content rather than position anyway. Do
-    not read `row["score"]` or `row["status"]` off this without fixing that.
+    — but agree on every other cell, and merge-tracker resolves that pair by
+    content rather than position anyway. So a pipe row's `row["score"]` is its
+    status, which reads as no score (`_classify_landing`'s one use of it).
 
     maxsplit on the tab form, as `app/data.py:parse_tracker_additions` reads the
     same file: a tab inside the free-text notes must not become a tenth cell."""
@@ -3198,8 +3272,8 @@ def addition_row(text: str) -> dict[str, str] | None:
 
 def _pending_additions(tracker_dir: Path) -> list[dict]:
     """One record per un-merged addition TSV: the file it came from, and the
-    company, role and report number it carries — the raw cells, with both
-    identities derived at the one place they are compared.
+    company, role, report number, date and score it carries — the raw cells,
+    with both identities derived at the one place they are compared.
 
     One record per FILE, not per key: a re-evaluation of a role already queued
     puts two TSVs under one company::role, and collapsing them would under-report
@@ -3228,17 +3302,20 @@ def _pending_additions(tracker_dir: Path) -> list[dict]:
             "company": row.get("company", ""),
             "role": row.get("role", ""),
             "report": row_report_num(row.get("report", ""), row.get("notes", "")),
+            "date": row.get("date", "").strip(),
+            "score": row.get("score", "").strip(),
         })
     return additions
 
 
 def _classify_landing(
     records: list[dict], career_ops: Path,
-) -> tuple[list[dict], list[tuple[dict, str, str]]]:
-    """(lost, by_report) for every addition record: which of the two readings
-    of "did it land" found it in the tracker, or neither — `by_report` holding
-    (addition, the row's company cell, the row's role) for each one only the
-    second reading found.
+) -> tuple[list[dict], list[tuple[dict, str, str]], list[tuple[dict, dict]]]:
+    """(lost, by_report, superseded) for every addition record: which of the
+    two readings of "did it land" found it in the tracker, or neither —
+    `by_report` holding (addition, the row's company cell, the row's role) for
+    each one only the second reading found, and `superseded` (addition, the
+    row) for each one whose role is there under a later date without it.
 
     **company::role**, and **company + report number**. The first is not stable
     across a merge on its own. merge-tracker matches an addition against the
@@ -3260,6 +3337,13 @@ def _classify_landing(
     row keeps its company::role and never receives the new report number. Each
     reading covers the other's blind spot.
 
+    Found by the first alone, a SCORED addition may have been dropped: since
+    career-ops#9852 merge-tracker keeps a row over any evaluation dated before
+    it, archives that evaluation and exits 0. It is `superseded` when no row
+    of the employer has its report and the role's row carries a later date,
+    which is upstream's own test. One the same merge replaced on the same day
+    is not: the row holds the newer of the two.
+
     The company is compared as merge-tracker's `companiesMatch` compares it
     (`_company_identity`) — and on the report-number reading, failing that, as a
     corporate-form pair, an exact row preferred: the fuzzy tier also folds
@@ -3278,31 +3362,42 @@ def _classify_landing(
     which acts on it — one definition, so the row the guard calls lost is the
     row recovery goes after, never two slightly different sets."""
     if not records:
-        return [], []
+        return [], [], []
     landed, by_report = _tracker_identities(career_ops / "data" / "applications.md")
     lost: list[dict] = []
     found: list[tuple[dict, str, str]] = []
+    superseded: list[tuple[dict, dict]] = []
     for add in records:
-        tokens = _company_tokens(add["company"])
+        tokens = _employer_tokens(add["company"])
         identity = _company_identity(add["company"], tokens)
         # The two readings, side by side. Either one finding the row means the
-        # evaluation is in the tracker.
-        # No identity at all (an unreadable headed file): only the report number
-        # can find it.
-        if (add["company"] or add["role"]) and \
-                (identity, identity_key(add["role"])) in landed:
-            continue
+        # role is in the tracker.
         rows = by_report.get(add["report"], ())
         # Two passes, as merge-tracker's fuzzy tier makes them, so a
         # corporate-form row earlier in the table never stands in for the exact
         # one in what the guard prints.
         row = next(((c, r) for ident, _, c, r in rows if ident == identity), None) or next(
             ((c, r) for _, toks, c, r in rows if _corporate_form_tokens_match(tokens, toks)), None)
-        if row is None:
+        # No identity at all (an unreadable headed file): only the report number
+        # can find it.
+        same_role = landed.get((identity, identity_key(add["role"])), ()) \
+            if add["company"] or add["role"] else ()
+        if same_role:
+            later = next((r for r in same_role if _dated_later(r, add)), None)
+            if later and row is None and add["report"] and score_value(add["score"]) is not None:
+                superseded.append((add, later))
+        elif row is None:
             lost.append(add)
         else:
             found.append((add, *row))
-    return lost, found
+    return lost, found, superseded
+
+
+def _dated_later(row: dict, add: dict) -> bool:
+    """Whether a tracker row's day is after an addition's. ISO days alone have
+    an order, here as in merge-tracker."""
+    ours, theirs = row.get("date", "").strip(), add["date"]
+    return bool(_ISO_DAY_RE.fullmatch(ours) and _ISO_DAY_RE.fullmatch(theirs)) and ours > theirs
 
 
 def _recover_refused_additions(career_ops: Path, tracker_dir: Path) -> None:
@@ -3353,7 +3448,7 @@ def _recover_refused_additions(career_ops: Path, tracker_dir: Path) -> None:
     #5862, which still archives refusals (the pinned cloud daily ran one), and
     for refusals archived before a `git pull` brought it."""
     merged = tracker_dir / "merged"
-    lost, _ = _classify_landing(_pending_additions(merged), career_ops)
+    lost, _, _ = _classify_landing(_pending_additions(merged), career_ops)
     if not lost:
         return
     urls = _batch_input_urls(career_ops / "batch" / "batch-input.tsv")
@@ -3586,7 +3681,7 @@ def _url_rows(text: str) -> tuple[list[dict], Counter]:
 def _warn_on_lost_additions(before: list[dict], queued: set[str], pending: set[str],
                             career_ops: Path, merge_output: str = "") -> int:
     """Report what became of each evaluation pending before the merge, and
-    return how many did NOT reach the tracker. `before` is the parsed snapshot
+    return how many the tracker is missing. `before` is the parsed snapshot
     (`_pending_additions`), and `queued` and `pending` list the queue
     (`queued_additions`) before the merge and after it.
 
@@ -3639,12 +3734,18 @@ def _warn_on_lost_additions(before: list[dict], queued: set[str], pending: set[s
     distinct reqs (a leveled title and its sibling) into one row, and from then
     on only one of them is visible to dedup, the handoff and the UI. So does a
     company spelling the row kept (#272), for the same reason: from then on only
-    the row's spelling is the company everything keys on."""
+    the row's spelling is the company everything keys on.
+
+    **Superseded** (career-ops#9852) gets a line each. Usually the row is right
+    to keep its own, newer evaluation, and the merge is clean. But a row dated
+    after today carries a wrong date, one the model wrote before `_set_date`,
+    and would keep out every evaluation until that day comes: that one is
+    missing, and the line says how to put it back."""
     kept = queued & pending
     identity = {add["name"]: add for add in before}
     refused = [identity.get(name, {"name": name, "company": "", "role": "", "report": ""})
                for name in sorted(kept)]
-    lost, by_report = _classify_landing(
+    lost, by_report, superseded = _classify_landing(
         [add for add in before if add["name"] not in kept], career_ops)
     retitled = [(add, role) for add, _, role in by_report
                 if identity_key(role) != identity_key(add["role"])]
@@ -3672,6 +3773,20 @@ def _warn_on_lost_additions(before: list[dict], queued: set[str], pending: set[s
               "batch/tracker-additions/merged/:")
         _print_additions(lost, merge_output)
 
+    missing = len(refused) + len(lost)
+    for add, row in superseded:
+        misdated = row["date"].strip() > evaluation_day()
+        missing += misdated
+        print(f"[batch] {'WARNING' if misdated else 'note'}: report {add['report']} for "
+              f"{add['company']}, {add['role']} ({add['score']}, dated {add['date']}) is not on "
+              f"the board: row #{row['num']} has a later one (report "
+              f"{row_report_num(row.get('report', ''), row.get('notes', ''))}, "
+              f"{row.get('score', '').strip()}, dated {row['date'].strip()})."
+              + (" That date has not come yet, so it is wrong. To use the new evaluation, "
+                 f"correct the date in applications.md and move {add['name']} from "
+                 "batch/tracker-additions/merged/ back to batch/tracker-additions/ before "
+                 "the next merge." if misdated else ""))
+
     if retitled:
         print(f"[batch] note: {len(retitled)} evaluation(s) merged into an existing "
               "tracker row that kept its own role title — merge-tracker matched them "
@@ -3692,7 +3807,7 @@ def _warn_on_lost_additions(before: list[dict], queued: set[str], pending: set[s
         for add, row_company in respelled:
             print(f'[batch]   {add["name"]}: "{add["company"]}" merged into the row '
                   f'filed as "{row_company}" (report {add["report"]})')
-    return len(refused) + len(lost)
+    return missing
 
 
 def _print_additions(additions: list[dict], merge_output: str) -> None:
@@ -3720,24 +3835,25 @@ _ReportRow = tuple[tuple[str, str], list[str], str, str]
 
 def _tracker_identities(
     applications_md: Path,
-) -> tuple[set[tuple[tuple[str, str], str]], dict[str, list[_ReportRow]]]:
+) -> tuple[dict[tuple[tuple[str, str], str], list[dict]], dict[str, list[_ReportRow]]]:
     """The two identities every tracker data row can be found by, in one walk,
-    each row's company read once: the set of (`_company_identity`, the role's
-    `identity_key`), and {report number: [`_ReportRow`]}, rows in tracker
-    order. The report reading is indexed rather than keyed on the company too,
-    because it also compares the tokens pairwise (`_classify_landing`).
+    each row's company read once: {(`_company_identity`, the role's
+    `identity_key`): [row]}, and {report number: [`_ReportRow`]}, rows in
+    tracker order. The report reading is indexed rather than keyed on the
+    company too, because it also compares the tokens pairwise
+    (`_classify_landing`).
 
     The company and role come back with the report number because they are
     what makes the guard's notes readable — the operator needs to see which
     existing row swallowed the addition to judge whether the pairing was
     right."""
-    landed: set[tuple[tuple[str, str], str]] = set()
+    landed: dict[tuple[tuple[str, str], str], list[dict]] = {}
     by_report: dict[str, list[_ReportRow]] = {}
     for row in _tracker_rows(applications_md):
         company, role = row["company"], row["role"]
-        tokens = _company_tokens(company)
+        tokens = _employer_tokens(company)
         identity = _company_identity(company, tokens)
-        landed.add((identity, identity_key(role)))
+        landed.setdefault((identity, identity_key(role)), []).append(row)
         num = row_report_num(row.get("report", ""), row.get("notes", ""))
         if num:
             by_report.setdefault(num, []).append((identity, tokens, company, role.strip()))

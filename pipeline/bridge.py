@@ -92,9 +92,9 @@ def _parse_applications_md(
     The pairs are what stage-2 dedup drops a new URL for, so they exclude the
     rows whose Discard was the liveness re-check's (#163): that Discard means
     the POSTING died, and a same-titled re-post of the opening is exactly the
-    row that should be evaluated again — its re-eval lands on the old row, and
-    the merge reopens it. A Discard a person made carries no mark and stays a
-    decision, as does every other status."""
+    row that should be evaluated again — its re-eval lands on the old row, which
+    the merge reopens, or on a row of its own. A Discard a person made carries
+    no mark and stays a decision, as does every other status."""
     urls: set[str] = set()
     roles: set[str] = set()
 
