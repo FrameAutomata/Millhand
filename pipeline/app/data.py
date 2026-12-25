@@ -308,9 +308,10 @@ def _two_openings(url_a: str, req_a: str, url_b: str, req_b: str) -> bool:
     only a board's key: a careers page several openings of one employer
     share names no one posting, so two reqs behind it stay two, as
     merge-tracker keeps them. Only agreement counts: two postings that differ
-    do not make two openings, since a re-post and the other board's copy of a
-    role are postings of their own and the merge folds them on purpose (any
-    per-posting key splits them)."""
+    do not make two openings, since the other board's copy of a role is a
+    posting of its own and the merge folds it on purpose (any per-posting key
+    splits them). A re-post on the same board is one role here too, though
+    merge-tracker gives it a row of its own."""
     if not (req_a and req_b) or req_a == req_b:
         return False
     board = board_posting_key(url_a)

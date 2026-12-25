@@ -9,6 +9,7 @@ import sys
 import textwrap
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,7 @@ from pipeline._batch_common import (
     build_system_prompt,
     build_user_message,
     eval_system_prompt,
+    evaluation_day,
     extract_req_id,
     tracker_req_id,
     extract_tag,
@@ -702,6 +704,29 @@ class TestWriteJobResult:
         cells = _data_cells(tracker / "42.tsv")
         assert cells[7] == "[271](reports/271-baylor-scott-white-health-2026-09-03.md)"
         assert (reports / "271-baylor-scott-white-health-2026-09-03.md").exists()
+
+    @pytest.mark.parametrize("model_date, link", [
+        ("2025-12-25", "[001](reports/001-acme.md)"),        # the wrong year
+        ("2026-12-20", "see the report"),                    # known by the day itself
+        ("Dec 25, 2026", "[001](reports/001-acme.md)"),      # known by the link's place
+        ("", "[001](reports/001-acme.md)"),
+    ])
+    def test_the_row_is_dated_the_day_it_was_given(self, tmp_path, model_date, link):
+        """merge-tracker drops an evaluation dated before the row's
+        (career-ops#9852), and the model writes that cell. A row that left its
+        date out has its company there, and keeps it, though its trailing URL
+        makes nine cells all the same."""
+        reports, tracker = tmp_path / "reports", tmp_path / "tracker"
+        reports.mkdir()
+        tracker.mkdir()
+        rest = f"Acme\tEng\tEvaluated\t4.0/5\tnull\t{link}\tAPPLY"
+        for job, row in (("42", f"1\t{model_date}\t{rest}"), ("43", f"1\t{rest}\thttps://x/j/1")):
+            out = write_job_result(self._make_response(tracker=row),
+                                   {"id": job, "report_num": "001", "company": "Acme"},
+                                   reports, tracker, "2026-12-25")
+            assert out["report_file"] == "001-acme-2026-12-25.md"
+        assert _data_cells(tracker / "42.tsv")[1:4] == ["2026-12-25", "Acme", "Eng"]
+        assert "1\tAcme\tEng\t" in (tracker / "43.tsv").read_text(encoding="utf-8")
 
     def test_url_spliced_into_notes_cell(self, tmp_path):
         # The UI's "Open posting" link reads the URL out of the notes cell.
@@ -1982,6 +2007,9 @@ class TestCorporateFormMatch:
         ("ACME Technologies, Inc.", "acme"),
         ("Acme Holdings", "Acme Holdings Inc."),     # the stem may hold a form word
         ("Société Générale S.A.", "Société Générale"),
+        ("Dachser GmbH & Co. KG", "Dachser"),
+        ("Avast s.r.o.", "Avast"),
+        ("The Acme Group", "Acme"),
         ("Яндекс LLC", "Яндекс"),                    # any script's letters are a token
         ("İstanbul Tekstil AS", "Istanbul Tekstil"),  # the dotted capital's dot dropped
         ("Ａｃｍｅ Inc", "Acme"),                    # NFKC
@@ -2012,6 +2040,23 @@ class TestCorporateFormMatch:
         assert _batch_common.companies_match_ignoring_corporate_form(a, b) is False
 
 
+@pytest.mark.parametrize("utc, offset, day", [
+    ("2026-12-26T02:00", -6, "2026-12-26"),    # 8 PM on the 25th in Chicago
+    ("2026-12-25T18:00", -6, "2026-12-25"),    # noon there
+    ("2026-12-25T18:00", 13, "2026-12-26"),    # already the 26th in Auckland
+    ("2026-12-25T18:00", 0, "2026-12-25"),     # the cloud
+])
+def test_an_evaluation_is_never_dated_behind_the_cloud_or_the_wall(monkeypatch, utc, offset, day):
+    now = datetime.fromisoformat(utc).replace(tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz else (now + timedelta(hours=offset)).replace(tzinfo=None)
+    monkeypatch.setattr(_batch_common, "datetime", Clock)
+    assert evaluation_day() == day
+
+
 class TestSameEmployer:
     """`_same_employer` is merge-tracker's `companiesMatch`, the exact half the
     loss guard compares every company by: the script-preserving key, and an
@@ -2025,15 +2070,37 @@ class TestSameEmployer:
         ("?", "?"),
         (" ? ", "?"),                                # trimmed
         ("", ""),
+        # career-ops#8825: a leading The, a Latin-1 accent, N.A. after a bank.
+        ("The Home Depot", "Home Depot"),
+        ("Nestlé", "NESTLE"),
+        ("Wells Fargo Bank, N.A.", "Wells Fargo Bank"),
+        ("The Northern Trust NA", "Northern Trust"),
     ])
     def test_the_same_company(self, a, b):
         assert _batch_common._same_employer(a, b) is True
+
+    @pytest.mark.parametrize("a,b", [
+        ("The Home Depot", "Home Depot"),
+        ("Wells Fargo Bank, N.A.", "Wells Fargo Bank"),
+        ("Caféテスト", "Cafeテスト"),
+        ("The テスト", "テスト"),
+    ])
+    def test_the_fold_is_the_merge_guards_alone(self, a, b):
+        """Saved statuses and role-status.jsonl are keyed by `identity_key`:
+        folded there too, every saved one of these names would lose its row."""
+        assert _batch_common._same_employer(a, b)
+        assert _batch_common.identity_key(a) != _batch_common.identity_key(b)
 
     @pytest.mark.parametrize("a,b", [
         ("?", ""),
         ("?", "—"),
         ("Яндекс", "アクメ"),                         # "" == "" by `normalize_company`
         ("Acme", "Acme Inc."),                       # the corporate-form half's business
+        ("Theta Health", "ta Health"),
+        ("The", ""),
+        ("Bank of America, N.A.", "Bank of America"),    # not straight after "Bank"
+        ("Groupe NA", "Groupe"),
+        ("Żubr", "Zubr"),                            # outside Latin-1
     ])
     def test_another_company(self, a, b):
         assert _batch_common._same_employer(a, b) is False
@@ -2166,6 +2233,44 @@ class TestLostAdditionGuard:
             assert unapplied == 1 and "WARNING: 1 evaluation(s)" in out
         else:
             assert (out, unapplied) == ("", 0)
+
+    def _dated(self, tmp_path, row_day, day="2026-09-01", score="4.7/5", report="200"):
+        """A row dated `row_day`, and an addition for the same role merge-tracker
+        has archived without its report reaching the row."""
+        career_ops, tracker_dir = self._setup(tmp_path, self._row(
+            "Acme Corp", "SRE", report=report, score="4.0/5").replace("2026-09-01", row_day))
+        self._addition(tracker_dir, "7.tsv", "Acme Corp", "SRE")
+        path = tracker_dir / "7.tsv"
+        path.write_text(path.read_text(encoding="utf-8").replace("\t2026-09-01\t", f"\t{day}\t")
+                        .replace("4.7/5", score), encoding="utf-8")
+        return career_ops, tracker_dir
+
+    @pytest.mark.parametrize("dated, named", [
+        (dict(row_day="2026-09-02"), True),
+        (dict(row_day="2026-09-02", score="N/A"), False),     # it had no score to give the row
+        (dict(row_day="2026-09-01"), False),                  # a later file of the same merge
+        (dict(row_day="2026-08-01"), False),                  # not the date rule's doing
+        (dict(row_day="2026-09-02", day="Sept 1"), False),    # nothing to order by
+        (dict(row_day="2026-09-02", report="229"), False),    # it is on the row
+    ], ids=["later-row", "unscoreable", "same-day", "earlier-row", "no-day", "landed"])
+    def test_an_evaluation_a_later_one_kept_out_is_named_in_one_line(
+            self, tmp_path, capsys, dated, named):
+        """career-ops#9852 archives an evaluation dated before the row's and
+        exits 0. The role is on the board, so this read as landed. The merge is
+        clean all the same: the row holds the newer evaluation."""
+        out, unapplied = self._run(*self._dated(tmp_path, **dated), capsys)
+        assert out == ("[batch] note: report 229 for Acme Corp, SRE (4.7/5, dated 2026-09-01) is "
+                       "not on the board: row #10 has a later one (report 200, 4.0/5, dated "
+                       "2026-09-02).\n" if named else "")
+        assert unapplied == 0
+
+    def test_a_row_dated_in_the_future_is_a_loss_with_its_remedy(self, tmp_path, capsys):
+        """No evaluation is made tomorrow: the row's date is wrong, and the one
+        it kept out is the newer."""
+        out, unapplied = self._run(*self._dated(tmp_path, "2999-01-01"), capsys)
+        assert unapplied == 1 and out.startswith("[batch] WARNING: report 229 for Acme Corp, SRE")
+        assert "correct the date in applications.md and move 7.tsv from" in out
+        assert out.count("\n") == 1
 
     def test_a_company_that_is_not_a_corporate_form_pair_is_still_lost(self, tmp_path, capsys):
         """The fold is the only widening: the same role AND the same report
@@ -2389,8 +2494,10 @@ class TestLostAdditionGuard:
             "Globex\tSRE\t12\t2026-09-01\t4.2/5\tEvaluated\tnull\t[230](reports/230-x.md)\tnote\n",
             encoding="utf-8")
         assert _pending_additions(tracker_dir) == [
-            {"name": "7.tsv", "company": "Acme Corp", "role": "Platform Engineer", "report": "229"},
-            {"name": "8.tsv", "company": "Globex", "role": "SRE", "report": "230"},
+            {"name": "7.tsv", "company": "Acme Corp", "role": "Platform Engineer", "report": "229",
+             "date": "2026-09-01", "score": "4.7/5"},
+            {"name": "8.tsv", "company": "Globex", "role": "SRE", "report": "230",
+             "date": "2026-09-01", "score": "4.2/5"},
         ]
 
     def test_a_headed_file_with_no_single_row_is_still_reported(self, tmp_path, capsys):
@@ -2525,6 +2632,16 @@ class TestTrackerReqId:
         assert tracker_req_id("req R-2291 — https://x/j — APPLY") == "R-2291"
         assert tracker_req_id("Job ID: 88214, applied via site") == "88214"
         assert tracker_req_id("first req a12, then req b34") == "A12"
+
+    @pytest.mark.parametrize("notes, req", [
+        ("Req ID: 2422", "2422"), ("Requisition Number 1311", "1311"), ("Job No. 991", "991"),
+        ("Req ID: JR25919", "25919"),                  # an id with a label of its own
+        ("Posting: no H1B sponsorship", ""),           # "no" the word
+    ])
+    def test_a_label_spelled_out(self, notes, req):
+        """career-ops#8296. Unread, two such openings are one role to a Refresh,
+        which then keeps only the cloud's."""
+        assert tracker_req_id(notes) == req
 
     def test_none_where_merge_tracker_reads_none(self):
         assert tracker_req_id("") == ""

@@ -153,8 +153,9 @@ WORK_LOCATION_RE = re.compile(
     # "; Re-eval" too: the label trips mergeNotes' location rule
     # (/\blocation:[^;]*$/i), so a re-evaluation of a row whose cell ENDS with
     # this mark is joined with "; " rather than ". " — read past it and the
-    # value swallows the whole re-eval clause, losing the state (#180).
-    rf"(?=—|\||;\s*Re-eval\b|$)", re.I)
+    # value swallows the whole re-eval clause, losing the state (#180). So is
+    # the clause for an older evaluation the row kept out (career-ops#9852).
+    rf"(?=—|\||;\s*(?:Re-eval|Superseded report)\b|$)", re.I)
 
 _MODE_WORDS = {MODE_ONSITE: "On-site", MODE_HYBRID: "Hybrid", MODE_REMOTE: "Remote"}
 

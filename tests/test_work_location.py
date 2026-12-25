@@ -350,7 +350,8 @@ class TestAMarkThatOpensAReEvaluation:
     @pytest.mark.parametrize("tail", [
         "; Re-eval 2026-11-01 (3.0→4.0): req 1 — https://x.example/2 — APPLY",
         "; Re-eval 2026-11-01 (3.0→3.0)",
-    ], ids=["with-notes", "bare"])
+        "; Superseded report [229] (older evaluation, 2026-12-10, 4.6/5)",
+    ], ids=["with-notes", "bare", "superseded"])
     def test_a_mark_that_ends_the_cell_keeps_its_place_after_a_re_eval(self, tail):
         """The label trips mergeNotes' location rule, so a cell that ENDS with
         the mark is joined with "; " — the value must stop there, or it

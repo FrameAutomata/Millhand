@@ -24,7 +24,7 @@ which does both; `tests.yml` installs neither and skips it. Read-only with respe
 checkout — the tracker, the additions dir and batch-state all live in tmp_path
 via merge-tracker's own env overrides.
 
-It has to hold on both sides of two upstream changes, because the cloud daily
+It has to hold on both sides of three upstream changes, because the cloud daily
 runs the pinned commit while a person's checkout tracks upstream `main`, and the
 pin cannot move until this module passes on the candidate:
 
@@ -40,6 +40,12 @@ pin cannot move until this module passes on the candidate:
   read off the checkout's own script (`KEEPS_REFUSALS`), the way headed support
   always was, so each release is held to what it says it does rather than
   either being let off.
+- **career-ops#9852** (2026-12-24) keeps a row over an evaluation dated before
+  it, and archives that evaluation with exit 0 (`KEEPS_THE_LATER`).
+
+merge-tracker reads a row's posting from its report, so a merge over a row with
+no report on disk is not the one production gets. A test about WHICH row an
+evaluation reaches puts the reports there (`_reevaluated`).
 """
 
 import contextlib
@@ -49,17 +55,19 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 
+from pipeline import _batch_common
 from pipeline._batch_common import (
     ADDITION_COLUMNS, ADDITION_LABEL_LINE, ADDITION_LABELS, APPLICATIONS_HEADER,
     GENERIC_DESCRIPTORS, LEGAL_SUFFIXES, MIN_STEM_CHARS,
-    _REFUSES_HEADERLESS_MARKER, _REQUIRED_IDXS, _company_tokens, _liveness_closed_rows,
+    _REFUSES_HEADERLESS_MARKER, _REQUIRED_IDXS, _employer_tokens, _liveness_closed_rows,
     _pending_additions, _reopen_reposted, _same_employer, _sanitize_pending_additions,
     _warn_on_lost_additions, DECISION_SKIP_MARK, by_hand_mark, closed_by_recheck,
-    companies_match_ignoring_corporate_form, jd_cache_path, labelled_addition,
+    companies_match_ignoring_corporate_form, evaluation_day, jd_cache_path, labelled_addition,
     liveness_closed_mark, queued_additions, reads_labelled_additions, report_header_url,
     run_merge_tracker, sanitize_addition, write_job_result, TRACKER_REQ_RE,
 )
@@ -145,6 +153,7 @@ _SOURCE = _merge_tracker_source()
 # so a probe that went stale fails a test rather than excusing one.
 KEEPS_REFUSALS = "refusedAdditions" in _SOURCE              # career-ops#5862, 2026-10-26
 REFUSES_HEADERLESS = _REFUSES_HEADERLESS_MARKER in _SOURCE    # career-ops#6062, 2026-11-09
+KEEPS_THE_LATER = "holds a newer evaluation" in _SOURCE       # career-ops#9852, 2026-12-24
 
 
 # A refused addition is in exactly one place: kept in the queue since
@@ -466,10 +475,15 @@ process.stdout.write(JSON.stringify({
 _CF_STEMS = ["Acme", "ACME", "acme", "Abc", "Ab", "A", "Meta", "Metaphor", "Acme Robotics",
              "Société Générale", "Яндекс", "アクメ", "İstanbul Tekstil", "Istanbul Tekstil",
              "ΑΘΗΝΑΣ", "Ａｃｍｅ", "\U00020000", "\U00020000\U00020000", "AT&T", "3M", "X Y",
-             "Acme (US)", "Initech-Labs", "?", "", "—", " ? ", "Holdings", "Inc"]
+             "Acme (US)", "Initech-Labs", "?", "", "—", " ? ", "Holdings", "Inc",
+             # The folded spellings, and the ones beside them that are not (`_fold_company`).
+             "The Acme", "THE  Acme", "The-Acme", "The(Acme)", "The Ａｃｍｅ", "The", "The ", "The A",
+             "The The Acme", "Theta", "The_Acme", "Nestlé", "Nestle", "ÅÇ×÷ß", "Żubr", "Zubr",
+             "Acme Bank", "Acme Trust", "Acmebank", "ébank", "Caféテスト", "Cafeテスト"]
 _CF_TAILS = ["", " Inc.", ", Inc.", " INC", " L.L.C.", " S.A.", " G.m.b.H.", " GmbH Holdings",
              " Holdings Inc.", " Group", " Canada", " Robotics", " X Y", " ООО",
-             " Inc Robotics", " & Co.", " (Holdings)", " Pty Ltd", " A.Ş.", " 株式会社"]
+             " Inc Robotics", " & Co.", " (Holdings)", " Pty Ltd", " A.Ş.", " 株式会社",
+             " N.A.", ", N.A.", " NA", " n. a.", " N.A., ", " N.A. Inc.", " s.r.o.", " & Co. KG"]
 
 
 def _corporate_form_pairs():
@@ -519,7 +533,7 @@ def _disagreements(pairs, ours, theirs):
 
 def test_the_company_key_is_the_checkouts(upstream_corporate_form):
     pairs, upstream = upstream_corporate_form
-    ours = [["".join(_company_tokens(a)), "".join(_company_tokens(b))] for a, b in pairs]
+    ours = [["".join(_employer_tokens(a)), "".join(_employer_tokens(b))] for a, b in pairs]
     disagree = _disagreements(pairs, ours, upstream["keys"])
     assert not disagree, f"{len(disagree)} key(s) differ, e.g. {disagree[:5]}"
 
@@ -580,6 +594,22 @@ class TestACorporateFormFoldIsALanding:
         assert "WARNING" not in f.printed
         assert '123.tsv: "Acme Inc." merged into the row filed as "Acme" (report 229)' in f.printed
         assert (f'"{role}" merged into "{BASE}"' in f.printed) == (role != BASE)
+
+
+@pytest.mark.parametrize("company, score", [
+    ("Acme s.r.o.", "4.7/5"), ("Acme GmbH & Co. KG", "4.7/5"), ("The Acme Group", "4.7/5"),
+    ("The Acme", "N/A"), ("Acmé", "N/A"),
+])
+def test_a_spelling_only_some_releases_fold_is_no_loss_on_any(tmp_path, company, score):
+    """Upstream's December forms and fold, end to end: a checkout that has them
+    puts the evaluation on the row filed as "Acme", one that has not gives it a
+    row of its own, and the guard finds it either way. An unscored one leaves
+    the row as it was, which is no loss either."""
+    addition = _addition(BASE, 229, company=company).replace("4.7/5", score)
+    career_ops, _, state = _stage(tmp_path, _tracker(BASE, 200, company="Acme"),
+                                  {"123.tsv": addition})
+    ok, printed = _run_merge_tracker_for_real(career_ops, state)
+    assert ok is True and "WARNING" not in printed, printed
 
 
 # A row shaped the way an agent CLI wrote one on the `--batch` path before
@@ -1335,7 +1365,8 @@ class TestRecheckDiscardIsReopenedOnRepost:
     re-check's mark) to Evaluated, and `extract_url` then reads the new
     posting's URL — the one the next re-check must verify. A higher score is
     used so the case holds on a checkout on either side of upstream's #2411
-    (the older script skips a lower one)."""
+    (the older script skips a lower one). The row's report is not on disk here;
+    `TestARepostWithItsReportsOnDisk` is the case where it is."""
 
     @pytest.fixture
     def reopened(self, tmp_path):
@@ -1367,6 +1398,160 @@ class TestRecheckDiscardIsReopenedOnRepost:
         assert data.extract_url(row["notes"]) == "https://indeed.com/viewjob?jk=new"
         assert not closed_by_recheck(row["notes"])          # a later Discard is a person's
 
+
+# ── With the reports on disk ─────────────────────────────────────────────────
+#
+# merge-tracker reads a row's posting from the report it links, and what it
+# makes of an evaluation turns on that posting: two postings of one board are
+# two openings, a second board's copy is the same one. The daily has every
+# report its tracker links in its cache, so this is the merge production gets.
+ROLE = "Patient Access Representative"
+INDEED, INDEED_REPOST = (f"https://www.indeed.com/viewjob?jk={jk}" for jk in
+                         ("aaaa1111bbbb2222", "cccc3333dddd4444"))
+LINKEDIN, LINKEDIN_REPOST = (f"https://www.linkedin.com/jobs/view/{n}" for n in
+                             ("4100000001", "4200000002"))
+CLOSED = liveness_closed_mark("2026-12-20", "HTTP 404")
+
+
+def _reevaluated(tmp_path, *, was=INDEED, now=INDEED, role=ROLE, score="4.6/5", day="2026-12-25",
+                 row_day="2026-12-01", row_status="Evaluated", notes="", jd="",
+                 model_date=None, raw=False):
+    """Row 10, evaluated on `row_day` from the posting `was`, its report on disk;
+    then an evaluation of `role` from the posting `now`, written on `day` by
+    `write_job_result` (`model_date` is what the model put in its Date cell) and
+    merged by `run_merge_tracker` against the real script. `raw` keeps the
+    model's date, as a row another writer left in the queue would. `row` is row
+    10 afterwards, `added` any row below it."""
+    from pipeline.app import data
+    career_ops, additions, state = _stage(tmp_path, HEADER + (
+        f"| 10 | {row_day} | Birch Clinic | {ROLE} | 2.5/5 | {row_status} | ❌ "
+        f"| [200](../reports/200-birch-clinic.md) | {was}{notes} |\n"), {})
+    _batch_report(career_ops, "200-birch-clinic.md", was)
+    dated = model_date or day
+    write_job_result(
+        f"<evaluation><report># Birch Clinic: {role}\n\n**URL:** {now}\n\n---\n</report>"
+        f"<tracker_tsv>11\t{dated}\tBirch Clinic\t{role}\tEvaluated\t{score}\tnull\t"
+        "[229](reports/229-x.md)\tone sentence</tracker_tsv></evaluation>",
+        {"id": "7", "report_num": "229", "company": "Birch Clinic", "url": now, "jd_text": jd},
+        career_ops / "reports", additions, dated if raw else day)
+    ok, printed = _run_merge_tracker_for_real(career_ops, state)
+    row, *added = data.parse_applications_text(_tracker_after(career_ops))
+    return SimpleNamespace(ok=ok, printed=printed, career_ops=career_ops, additions=additions,
+                           state=state, row=row, added=added)
+
+
+def _shows(row):
+    return row["date"], row["score"], row["report_num"], row["status"]
+
+
+class TestAnEvaluationIsNotLostToItsDate:
+    """career-ops#9852: a row keeps its evaluation over one dated before it, the
+    file is archived and the exit is 0. So the date has to be right, and a row
+    that keeps another one has to be said."""
+
+    @pytest.mark.parametrize("model_date", ["2026-11-30", "2025-12-25", "Dec 25, 2026"])
+    def test_a_date_the_model_got_wrong_does_not_cost_the_evaluation(self, tmp_path, model_date):
+        m = _reevaluated(tmp_path, model_date=model_date)
+        assert _shows(m.row) == ("2026-12-25", "4.6/5", "229", "Evaluated")
+        assert m.ok is True and "WARNING" not in m.printed, m.printed
+
+    def test_nor_does_an_evening_run_behind_the_clouds_date(self, tmp_path, monkeypatch):
+        """8 PM on the 25th in Chicago, and the row the cloud wrote an hour ago
+        is dated the 26th, in UTC."""
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 26, 2, tzinfo=tz) if tz else cls(2026, 12, 25, 20)
+        monkeypatch.setattr(_batch_common, "datetime", Clock)
+        m = _reevaluated(tmp_path, row_day="2026-12-26", day=evaluation_day())
+        assert _shows(m.row) == ("2026-12-26", "4.6/5", "229", "Evaluated")
+        assert m.ok is True, m.printed
+
+    @pytest.mark.parametrize("score", ["4.6/5", "N/A"])
+    def test_an_older_one_the_row_kept_out_is_said_in_one_line(self, tmp_path, score):
+        """One still queued from an earlier day. With no score it had nothing to
+        give the row on any release, and nothing is said. The clause upstream
+        leaves in the row's Notes does not run into a mark that ended them."""
+        m = _reevaluated(tmp_path, row_day="2026-12-20", model_date="2026-12-10", raw=True,
+                         score=score, notes=" — Work location: On-site Chicago, IL")
+        kept = KEEPS_THE_LATER or score == "N/A"
+        assert (m.row["report_num"], m.row["score"]) == (
+            ("200", "2.5/5") if kept else ("229", "4.6/5"))
+        assert not list(m.additions.glob("*.tsv"))                # archived either way
+        assert m.ok is True, m.printed
+        assert work_location_from_notes(m.row["notes"]).state == "IL"
+        said = [l for l in m.printed.splitlines() if "is not on the board" in l]
+        assert said == ([
+            f"[batch] note: report 229 for Birch Clinic, {ROLE} (4.6/5, dated 2026-12-10) is not "
+            "on the board: row #10 has a later one (report 200, 2.5/5, dated 2026-12-20)."]
+            if KEEPS_THE_LATER and score != "N/A" else [])
+
+    def test_a_row_dated_in_the_future_is_said_and_its_remedy_works(self, tmp_path):
+        """A date an earlier version let the model write. It would keep out
+        every evaluation until that day."""
+        m = _reevaluated(tmp_path, row_day="2999-01-01")
+        assert (m.row["report_num"] == "200") == KEEPS_THE_LATER
+        assert m.ok is not KEEPS_THE_LATER
+        assert ("That date has not come yet, so it is wrong" in m.printed) == KEEPS_THE_LATER
+        if not KEEPS_THE_LATER:
+            return
+        tracker = m.career_ops / "data" / "applications.md"
+        tracker.write_text(_tracker_after(m.career_ops).replace("2999-01-01", "2026-12-01"),
+                           encoding="utf-8")
+        (m.additions / "merged" / "7.tsv").rename(m.additions / "7.tsv")
+        ok, printed = _run_merge_tracker_for_real(m.career_ops, m.state)
+        assert ok is True, printed
+        assert _shows(tracker_row(_tracker_after(m.career_ops), "10")) == (
+            "2026-12-25", "4.6/5", "229", "Evaluated")
+
+
+class TestARepostWithItsReportsOnDisk:
+    """A role the liveness re-check Discarded, posted again (#163)."""
+
+    @pytest.mark.parametrize("was, now, role, score", [
+        (INDEED, INDEED_REPOST, ROLE, "4.6/5"),
+        (LINKEDIN, LINKEDIN_REPOST, ROLE, "4.6/5"),
+        (INDEED, INDEED_REPOST, f"{ROLE} (Remote)", "4.6/5"),
+        (INDEED, INDEED_REPOST, ROLE, "2.1/5"),
+    ], ids=["indeed", "linkedin", "re-worded", "lower-score"])
+    def test_on_the_same_board_it_is_a_new_row(self, tmp_path, was, now, role, score):
+        """Another posting of one board is another opening, so the closed row
+        stays closed and there is nothing to reopen."""
+        from pipeline.app import data
+        m = _reevaluated(tmp_path, was=was, now=now, role=role, score=score,
+                         row_status="Discarded", notes=f" — {CLOSED}")
+        assert m.ok is True, m.printed
+        assert _shows(m.row) == ("2026-12-01", "2.5/5", "200", "Discarded")
+        assert closed_by_recheck(m.row["notes"])
+        assert [(r["role"], *_shows(r), data.extract_url(r["notes"])) for r in m.added] == [
+            (role, "2026-12-25", score, "229", "SKIP" if score == "2.1/5" else "Evaluated", now)]
+
+    @pytest.mark.parametrize("was, now, role, score", [
+        (INDEED, LINKEDIN, ROLE, "4.6/5"),
+        (LINKEDIN, INDEED, ROLE, "4.6/5"),
+        (INDEED, LINKEDIN, f"{ROLE} (Remote)", "4.6/5"),
+        (INDEED, LINKEDIN, ROLE, "2.1/5"),
+        (INDEED, INDEED, ROLE, "4.6/5"),
+    ], ids=["linkedin-copy", "indeed-copy", "re-worded", "lower-score", "the-same-posting"])
+    def test_on_another_board_it_reopens_the_row(self, tmp_path, was, now, role, score):
+        """The other board's copy is the same opening: the row takes the
+        evaluation, and only `_reopen_reposted` brings it back into view."""
+        from pipeline.app import data
+        m = _reevaluated(tmp_path, was=was, now=now, role=role, score=score,
+                         row_status="Discarded", notes=f" — {CLOSED}")
+        assert m.added == [] and m.ok is True, m.printed
+        assert _shows(m.row) == ("2026-12-25", score, "229", "Evaluated")
+        assert m.row["role"] == (role if was == now else ROLE)
+        assert data.extract_url(m.row["notes"]) == now
+        assert not closed_by_recheck(m.row["notes"])
+
+    def test_a_req_id_does_not_fold_two_postings_of_one_board(self, tmp_path):
+        """`test_the_same_id_still_folds` holds for the other board's copy, and
+        where the row's report is missing."""
+        kw = dict(role=f"{ROLE} (Remote)", notes=" — req 5001", jd="Job ID: 5001")
+        (new,) = _reevaluated(tmp_path / "same", now=INDEED_REPOST, **kw).added
+        assert "req 5001" in new["notes"]
+        assert _reevaluated(tmp_path / "other", now=LINKEDIN, **kw).added == []
 
 
 # ── #183: the Skip decision mark through the update tier ─────────────────────

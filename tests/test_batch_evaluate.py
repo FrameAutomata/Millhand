@@ -924,6 +924,14 @@ class TestFailureAllowance:
         h.answers = {}
         return h
 
+    def test_a_runs_rows_carry_its_own_day_not_the_models(self, h, monkeypatch):
+        """The day comes from `evaluation_day`, so a local evening run is not
+        dated behind the cloud's rows, which merge-tracker would then keep."""
+        monkeypatch.setattr(eval_mod, "evaluation_day", lambda: "2031-02-03")
+        h.run()
+        row = (h.career_ops / "batch" / "tracker-additions" / "2.tsv").read_text(encoding="utf-8")
+        assert "\t2031-02-03\tGlobex\t" in row and "2026-11-22" not in row
+
     def test_a_countable_failure_is_abandoned_on_the_third_run(self, h, capsys):
         # Acme has failed before (a run that did not count). In this two-job
         # queue a FRESH failure is half the run and would be read as the run's

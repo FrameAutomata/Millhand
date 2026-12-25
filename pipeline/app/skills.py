@@ -707,7 +707,7 @@ Short, practical notes. Lead with the format the candidate's notes name; when \
 they name none, a few lines for each of the three."""
 
 # career-ops' interview-prep mode's own Rules, as they read at the commit
-# career-ops.ref pins (1ef2ea0d), for a checkout with no mode file; the mode
+# career-ops.ref pins (9f657a7a), for a checkout with no mode file; the mode
 # file's own section wins whenever there is one (prep_rules). Held to the
 # checkout by tests/test_batch_runner_contract.py, which the contract gate runs
 # against the pin on every pull request and against upstream's branch weekly.

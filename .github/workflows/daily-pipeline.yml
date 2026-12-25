@@ -172,9 +172,9 @@ jobs:
       # `node-version: 24`, not the 20 this pinned before. Node 20 is EOL, and
       # this is the runtime career-ops' merge-tracker.mjs runs under here — so
       # it tracks flake.nix's `nodejs_24`, and the cloud runs that script on the
-      # same major the dev shell does. (The "Node.js 20+" floor in README is
-      # about the user's own machine, is a different question, and is unchanged:
-      # 24 satisfies it.) Node 20 is also absent from the runner's tool cache,
+      # same major the dev shell does. (The "Node.js 22.19+" floor in README
+      # is about the user's own machine and is a different question: 24
+      # satisfies it.) Node 20 is also absent from the runner's tool cache,
       # which 24 is in, so this stops paying for a tarball download every run.
       #
       # `package-manager-cache: false`: setup-node v5 turned caching ON by

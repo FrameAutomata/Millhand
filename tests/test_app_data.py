@@ -1250,6 +1250,16 @@ class TestTwoReqsOneTitle:
         assert [(r["num"], r["req_id"], r["status"]) for r in rows] == [
             ("1", "R-100", "Evaluated"), ("2", "R-200", "Applied")]
 
+    def test_the_merge_keeps_a_req_whose_label_is_spelled_out(self):
+        """"Req ID: 2422" read as no req id, so the Refresh took this board's
+        opening for the cloud's 1311 and dropped it."""
+        cloud = _apps((1, "Mercy", "Rep", "Evaluated", "Req ID: 1311"))
+        local = _apps((1, "Mercy", "Rep", "Evaluated", "Req ID: 1311"),
+                      (2, "Mercy", "Rep", "Applied", "Req ID: 2422"))
+        rows = data.parse_applications_text(data.reconcile_trackers(cloud, local, set())[0])
+        assert [(r["req_id"], r["status"]) for r in rows] == [
+            ("1311", "Evaluated"), ("2422", "Applied")]
+
     def test_a_pushed_entry_on_another_req_is_off_its_row(self):
         local = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-200")))
         cloud = data.parse_applications_text(_apps((2, "Mercy", "Rep", "Evaluated", "req R-100")))
