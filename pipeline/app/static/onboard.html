@@ -303,9 +303,11 @@
         <label class="chk" style="margin-top:10px">
           <input type="checkbox" name="auto_update_weekly" checked />
           Keep my copy updated weekly (merge the template's improvements every Monday
-          — the merged code, workflows included, then runs in your next daily with
-          your API keys and digest secrets, so leave this off if you would rather
-          read each update first)
+          — the merged code then runs in your next daily with your API keys and
+          digest secrets, so leave this off if you would rather read each update
+          first). GitHub blocks an update that changes the copy's workflow files unless
+          you give the copy a token (see the README): nothing is updated, and that
+          run, in the copy's Actions tab, says what to do.
         </label>
       </section>
 
