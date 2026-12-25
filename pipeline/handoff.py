@@ -1853,28 +1853,38 @@ def _cv_section_body(cv_md: str, name: str) -> str:
 # How a résumé writes a date of birth, an age and a marital status: the same
 # patterns as setup-profile.mjs, which says what each is for.
 # tests/test_resume_to_cv.py holds the two to one list of lines.
-_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
-          r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])")
-_DAY = r"['’]?\d\d?(?:st|nd|rd|th)?"
-_DATE = (r"(?:\d{1,4}(?:\s?[./-]\s?|\s)\d\d?(?:\s?[./-]\s?|\s)\d{2,4}|\d\d?[./-]\d{4}|\d{8}|"
-         r"(?:\d{4}|" + _DAY + r"(?:\s+of)?)[\s.,/-]*" + _MONTH + r"(?:[\s.,/-]*(?:\d{4}|" + _DAY + r"))?|"
-         + _MONTH + r"[\s.,/-]*(?:\d{4}|" + _DAY + r"(?:[\s.,-]+(?:\d{4}|['’]\d\d))?))(?!\w)")
-_YEAR = r"(?:19\d\d|200\d)(?!\w)"
-_BIRTH = (r"(?:(?:date|year)\s+of\s+birth|birth\s*(?:date|year)|d\.?o\.?b)\b"
-          r"(?:\s*\([^()|]{0,30}\))?")
-_MARITAL = r"(?:mar(?:it|ti)al|civil|family|relationship)\s+status"
-_AGE = (r"(?:aged?[\s*_:=|-]*(?:1[89]|[2-9]\d)(?:[\s-]*(?:years?|yrs?)(?:[\s-]*old)?)?|"
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}"
+_DAY = r"\d\d?(?:st|nd|rd|th)?"
+_YEAR = r"(?:19[3-9]\d|200\d)"
+_GAP = r"[\s.,/-]*"
+_DATE = (r"(?:\d{1,4}(?:\s?[./-]\s?|\s)\d\d?(?:\s?[./-]\s?|\s)\d{2,4}|\d{8}|"
+         rf"{_DAY}(?:\s+of)?{_GAP}{_MONTH}{_GAP}['’]?(?:\d{{4}}|\d\d)|\d{{4}}{_GAP}{_MONTH}{_GAP}{_DAY}|"
+         rf"{_MONTH}{_GAP}{_DAY}[\s.,-]+(?:\d{{4}}|['’]\d\d))(?!\w)")
+_PART_DATE = (rf"(?:{_YEAR}|\d\d?[./-](?:{_YEAR}|\d\d?)|{_MONTH}{_GAP}(?:{_YEAR}|{_DAY})|"
+              rf"{_DAY}{_GAP}{_MONTH})(?!\w)")
+_BIRTH = (r"(?:(?:(?:date|year)[\s-]+of[\s-]+birth|birth\s*(?:date|day|year)|d[./]?\s?o[./]?\s?b)\b|"
+          r"(?:birth|born)(?=[\s*_]*:))"
+          r"(?:\s*(?:[/&]|and)\s*(?:age|sex|gender|place(?:\s+of\s+birth)?)\b)?(?:\s*\([^()|]{0,30}\))?")
+_BIRTH_AND_PLACE = r"(?:date\s*(?:[/&]|and)\s*place|place\s*(?:[/&]|and)\s*date)\s+of\s+birth"
+_MARITAL = r"(?:mar(?:it|ti|iti)al|civil|family|relationship)\s+status"
+_AGE = (r"(?:aged?[\s*_:=|–-]*(?:1[89]|[2-9]\d)(?:[\s-]*(?:years?|yrs?)(?:[\s-]*old)?)?|"
         r"(?:1[89]|[2-9]\d)[\s-]*(?:years?|yrs?)[\s-]*old)")
-_ANSWER = (r"(?:(?:(?:happily|never)\s+)?(?:un)?married|divorced|widow(?:ed|er)?|" + _AGE
-           + r"|born(?:\s+(?:in|on))?[\s*_:-]*(?:" + _DATE + "|" + _YEAR + r"))\b")
-_BESIDE = (r"(?:single|separated|engaged|(?:(?:\d|no|one|two|three|four|five|six)\s+)?"
-           r"(?:child(?:ren)?|kids?|sons?|daughters?))\b")
+_BIRTH_VALUE = rf"(?:{_DATE}|{_PART_DATE})(?:\s+in\s+[^|;•·,\d]{{1,30}})?"
+_BORN = rf"born(?:\s+(?:in|on))?[\s*_:-]*{_BIRTH_VALUE}"
+_STATUS = (r"(?:single|separated|(?:(?:happily|newly|never)\s+)?(?:un-?)?married(?:\s+since\s+\d{4})?|"
+           r"divorced|widow(?:ed|er)?|(?:civil|domestic)\s+partner(?:ship)?)\b"
+           r"(?![\s,./&|;•·-]+(?:(?:and|or)\s+)?(?:single|married|divorced|widow|separated))")
 _JOIN = r"[\s,./&+()*_–—-]+(?:(?:and|with)\s+)?"
-_MORE = r"(?:" + _JOIN + r"(?:" + _ANSWER + "|" + _BESIDE + r"))*"
+_BESIDE = (rf"{_JOIN}(?:{_STATUS}|{_AGE}|{_BORN}|(?:(?:\d|no|one|two|three|four|five|six)\s+)?"
+           r"(?:child(?:ren)?|kids?|sons?|daughters?)|\d\d(?:\s*(?:years?|yrs?))?)\b")
 _START = r"(?:^|(?<=[|;•·,\t]))[ \xa0\u2000-\u200a>*_(–-]*"
-_END = r"[\s*_).]*(?=$|[|;•·,\t]|\b\w[\w ]{0,30}:)"
-_FIELD = r"(?:^|(?<=[|;•·]))[\s>*_(–-]*"
-_FIELD_END = r"[\s*_).,]*(?=$|[|;•·])"
+_END = rf"(?:{_BESIDE})*[\s*_).]*(?=$|[|;•·,\t]|\s[^|;•·,:]{{1,30}}:)"
+_FILL = r"[\s*_:.=|–—-]*"
+
+
+def _labelled(label: str) -> str:
+    return rf"(?:{_START}| ?\(| ?\b(?={label}[\s*_.]*:)){label}{_FILL}"
+
 
 # A self-identification answer, a date of birth, an age, a marital status or
 # pronouns above a Markdown résumé's first job (setup-profile.mjs takes them out of
@@ -1882,31 +1892,42 @@ _FIELD_END = r"[\s*_).,]*(?=$|[|;•·])"
 # bank is read by the model that scores the candidate (#165), and
 # redact_profile_master keeps everything there but a bold-labelled bullet.
 _SELF_ID_RE = re.compile("|".join((
-    _FIELD + r"(?:" + _ANSWER + r"|(?:single|separated|engaged)(?=" + _JOIN + r"(?:" + _ANSWER + "|" + _BESIDE
-    + r")))" + _MORE + _FIELD_END,
-    r"(?:" + _START + r"| ?\(?\b)" + _BIRTH + r"[\s*_:.=|–—-]*(?:(?:" + _DATE + "|" + _YEAR + r")" + _MORE + _END
-    + "|" + _DATE + r"(?:\s*\(\d\d\))?[*_).]*)",
-    _FIELD + r"(?:birthday[\s*_:.–—-]*|born\s+(?:on\s+)?)" + _DATE + r"[*_).]*",
-    r"(?:" + _START + r"| ?\(?\b)" + _MARITAL + r"[\s*_:.=|–—-]*(?:" + _ANSWER + "|" + _BESIDE + r")" + _MORE + _END,
-    _START + r"(?=aged?[\s*_]*:)" + _AGE + _END,
+    rf"{_labelled(_BIRTH)}(?:{_BIRTH_VALUE}{_END}|{_DATE}[*_).]*)",
+    rf"{_START}{_BIRTH_AND_PLACE}{_FILL}(?:[^|;•·:\d]{{0,40}}[\s,])?{_DATE}",
+    rf"{_labelled(_MARITAL)}{_STATUS}{_END}",
     _START + r"(?:gender(?: identity)?|sex|race(?:\s*(?:/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|"
-    r"disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b)|"
-    + _MARITAL + r"|(?:" + _BIRTH + r"|birthday|born|(?:date|place)\s*(?:and|&|/)\s*(?:date|place)\s+of\s+birth)"
-    r"(?=[\s*_.]*:[^|;•·]{0,40}?(?:\d{4}|\d[./-]\d)))[\s*_.]*:(?:(?!,[\s*]*\w[\w /]*:)[^|;•·])*",
+    r"disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b))"
+    r"[\s*_.]*:(?:(?!,[\s*]*\w[\w /]*:)[^|;•·])*",
 )), re.IGNORECASE)
 _PRONOUNS_RE = re.compile(r" ?\(?\b(?:she|he|they)\s*/\s*(?:her|him|them)s?(?:\s*/\s*\w+)?\b\)?", re.IGNORECASE)
-_BESIDE_RE = re.compile(
-    _START + r"(?!child|kid|son|daughter)(?:" + _ANSWER + "|" + _BESIDE + r")" + _MORE + _END, re.IGNORECASE)
+_PERSONAL_RE = re.compile("|".join((
+    rf"{_START}(?:{_AGE}|{_BORN})\b{_END}",
+    rf"(?:^|(?<=[|;•·]))[\s>*_(–-]*(?!(?:single|separated)\b(?!{_BESIDE})){_STATUS}{_END}(?=$|[|;•·,\t])",
+    rf"{_START}(?:(?:[a-z]{{1,20}}\s*[/&]\s*)?{_MARITAL}[\s*_]*:[^|;•·,:\d]{{0,30}}(?!,)|status[\s*_]*:[\s*_]*{_STATUS}){_END}",
+)), re.IGNORECASE)
+_PERSONAL_HEADING_RE = re.compile("personal|contact|about|information|details", re.IGNORECASE)
+_BESIDE_RE = re.compile(rf"{_START}(?:{_STATUS}|{_AGE}|{_BORN})\b{_END}", re.IGNORECASE)
+_LABEL_LINE_RE = re.compile(
+    rf"^([^\S\n]*[*_]*(?:{_BIRTH_AND_PLACE}|{_BIRTH}|{_MARITAL}|age|gender|sex))[ \t.:*_]*\n[\s:]*"
+    rf"(?={_DATE}|(?:{_PART_DATE}|{_STATUS}|\d\d|(?:fe)?male)(?:{_BESIDE})*[^\S\n]*$)", re.IGNORECASE | re.MULTILINE)
 
 
-def _without_self_id(line: str) -> str:
-    """A résumé line without those answers, as setup-profile.mjs's withoutSelfId."""
-    rest = _PRONOUNS_RE.sub("", _SELF_ID_RE.sub("", line))
-    if rest == line:
-        return line
-    rest = _BESIDE_RE.sub("", _SELF_ID_RE.sub("", rest))
-    rest = re.sub(r"([|;•·,])(?:\s*[|;•·,])+", r"\1", rest).strip(" \t\xa0|;•·,")
-    return rest if re.search(r"[^\W_]", rest) else ""
+def _without_self_id(text: str) -> str:
+    """The top of a Markdown résumé, its title line first, without those answers, as
+    setup-profile.mjs's withoutSelfId."""
+    out, personal = [], True
+    for i, line in enumerate(_LABEL_LINE_RE.sub(r"\1: ", text).split("\n")):
+        if i and re.match(r"\s*#", line):
+            personal = bool(_PERSONAL_HEADING_RE.search(line))
+        rest = _PRONOUNS_RE.sub("", _SELF_ID_RE.sub("", line))
+        if personal:
+            rest = _PERSONAL_RE.sub("", rest)
+        if rest != line:
+            rest = _BESIDE_RE.sub("", _SELF_ID_RE.sub("", rest))
+            rest = re.sub(r"([|;•·,])(?:\s*[|;•·,])+", r"\1", rest).strip(" \t\xa0|;•·,")
+            rest = rest if re.search(r"[^\W_]", rest) else ""
+        out.append(rest)
+    return "\n".join(out)
 
 
 def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str]) -> str:
@@ -1930,8 +1951,8 @@ def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str
     for i, ln in enumerate(above.splitlines()):
         parts = re.split(r"[|·•]", re.sub(r"\[[^][]*\]\((?:https?://)?([^()]*)\)", r"\1", ln))
         if i not in skip and not (ln.strip() and contact.issuperset(p.strip() for p in parts)):
-            out.append(_without_self_id(ln))
-    return _strip_h1("\n".join(out))
+            out.append(ln)
+    return _strip_h1(_without_self_id("\n".join(out).strip()))
 
 
 def _cv_experience_body(cv_md: str) -> str:

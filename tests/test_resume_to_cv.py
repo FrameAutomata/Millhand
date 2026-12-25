@@ -42,9 +42,9 @@ def setup(tmp_path, monkeypatch):
     co, out = work / "career-ops", tmp_path / "handoff"
     monkeypatch.setenv("HANDOFF_OUT_DIR", str(out))
 
-    def run(resume, markdown=""):
+    def run(resume, markdown="", **form):
         text = resume if isinstance(resume, str) else "\n".join(resume)
-        result = onboard.run_generation(work, onboard.build_onboarding_json(FORM, text, markdown))
+        result = onboard.run_generation(work, onboard.build_onboarding_json({**FORM, **form}, text, markdown))
         handoff.bootstrap_handoff_dir(out, career_ops=co)
         return SimpleNamespace(
             cv=(co / "cv.md").read_text(encoding="utf-8"),
@@ -53,6 +53,17 @@ def setup(tmp_path, monkeypatch):
             profile=(co / "config" / "profile.yml").read_text(encoding="utf-8"),
             warnings=result.get("warnings"), work=work)
     return run
+
+
+def _in_a_terminal(work: Path, lines: list[str]) -> str:
+    """What `node setup-profile.mjs --auto` prints for a résumé in `work`."""
+    shutil.copy(work / "config" / "search.example.yml", work / "config" / "search.yml")
+    (work / "resume.txt").write_text("\n".join(lines), encoding="utf-8")
+    r = subprocess.run(
+        ["node", str(ROOT / "setup-profile.mjs"), "--auto", "--force", "--resume", "resume.txt"],
+        cwd=work, capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
 
 
 def _sections(cv: str) -> dict[str, list[str]]:
@@ -233,38 +244,52 @@ class TestABodyLineIsNoHeading:
 # A line that gives away a date of birth, an age or a marital status, with what is
 # left of it. setup-profile.mjs takes these out of a PDF, Word or ODT résumé and
 # pipeline/handoff.py out of a Markdown one, with a copy of the patterns each, so
-# both are held to this list and the next.
+# both are held to these lists. This one holds wherever the line stands.
 LEFT_OUT = [
     ("Date of Birth: March 12, 1961", ""), ("DATE OF BIRTH - 12 MARCH 1961", ""), ("Date of birth 12/03/1961", ""),
     ("DOB 03/12/1961", ""), ("D.O.B.: 12th of March, 1961", ""), ("DOB: 12-Mar-61.", ""), ("DOB: 12 / 3 / 1961", ""),
     ("DOB: 1961, March 12", ""), ("DOB: 12 mars 1961", ""), ("DOB: 3/12", ""), ("Birth date: 1961-03-12", ""),
-    ("Birthdate: Mar 12 1961", ""), ("Birthday: March 12", ""), ("Year of birth: 1961", ""),
+    ("Birthdate: Mar 12 1961", ""), ("Birthday: March 12", ""), ("Year of birth: 1961", ""), ("Birth: 12 March 1961", ""),
+    ("Date-of-Birth: 12/03/1961", ""), ("D/O/B: 12/03/1961", ""), ("Date of Birth ....... 12/03/1961", ""),
     ("Date of Birth (dd/mm/yyyy): 12/03/1961", ""), ("Date and place of birth: Lyon, 12 March 1961", ""),
+    ("Date of Birth & Age: 12/03/1961, 64 years", ""), ("Date of Birth/Age: 12-03-1961 / 64", ""),
     ("Date  of\u00a0birth:\t12 March 1961", ""), ("Date of birth | 12 March 1961", ""),
-    ("Born: 12 March 1961 in Lyon", ""), ("Born 12 March 1961", ""), ("Born in 1961, married, two children", ""),
-    ("Age: 64", ""), ("Age 64, married", ""), ("64 years old", ""),
+    ("Born: 12 March 1961 in Lyon", ""),
     ("Marital status: Married", ""), ("MARITAL STATUS SINGLE", ""), ("Martial status - divorced", ""),
     ("Marital status: domestic partnership", ""), ("Marital status: Married since 1985", ""),
+    ("Marital status: Single, never married", ""),
     ("Civil status: Widowed", ""), ("Family status: Married with 2 children", ""),
-    ("Married", ""), ("Married, two children", ""), ("Married. Two children.", ""), ("Single, no children", ""),
     # On a line that says other things too.
     ("Plano, TX | DOB: 03/12/1961 | Married", "Plano, TX"),
     ("Plano, TX | DOB: March 12, 1961 | Single | Notary public", "Plano, TX | Notary public"),
     ("Single | DOB: 03/12/1961 | Plano, TX", "Plano, TX"), ("Gender: Female | Single | Plano, TX", "Plano, TX"),
-    ("Plano, TX | Age 64 | Notary public", "Plano, TX | Notary public"),
     ("Plano, TX | DOB: 03/12/1961 – Married", "Plano, TX"),
     ("Plano, TX DOB: 03/12/1961", "Plano, TX"), ("Plano, TX\tDOB:\t03/12/1961", "Plano, TX"),
-    ("Pat Example (DOB: 03/12/1961), RN", "Pat Example, RN"),
+    ("Pat Example (DOB: 03/12/1961), RN", "Pat Example, RN"), ("Pat Example (DOB 03/12/1961)", "Pat Example"),
     ("DOB: March 12, 1961, Registered Nurse, CDL-A", "Registered Nurse, CDL-A"),
     ("DOB: 03/12/1961 (64 years old), Married, 2 children, Registered Nurse", "Registered Nurse"),
     ("Plano, TX, Married, DOB: 03/12/1961", "Plano, TX"),
     ("Nationality: Canadian, Date of Birth: 12 March 1961, Marital Status: Single, Phone: 555-0142",
      "Nationality: Canadian, Phone: 555-0142"),
     ("Date of Birth: 12 March 1961 Marital Status: Married Nationality: Canadian", "Nationality: Canadian"),
+    ("Nationality: Canadian DOB: 03/12/1961 Address: 12 Oak Street", "Nationality: Canadian Address: 12 Oak Street"),
+    ("Marital status: Domestic partnership, open to relocation, CDL-A", "open to relocation, CDL-A"),
+    ("Marital status: Civil partnership Phone: 555-0142", "Phone: 555-0142"),
     ("DOB: 03/12/1961 Age: 64 Sex: F", ""), ("DOB: 03/12/1961 Registered Nurse", "Registered Nurse"),
     # Markdown's bold and bullets.
     ("**Date of Birth:** March 12, 1961", ""), ("- **Marital status:** Married", ""), ("**DOB** 03/12/1961", ""),
     ("Plano, TX | **DOB:** 03/12/1961 | **Married**", "Plano, TX"),
+]
+# With no label, or an unusual answer: only above the headings and under a personal one.
+LEFT_OUT_OF_PERSONAL_DETAILS = [
+    ("Born 12 March 1961", ""), ("Born in 1961, married, two children", ""),
+    ("Born 12.03.1961 in Lyon, Canadian citizen", "Canadian citizen"),
+    ("Age: 64", ""), ("Age 64, married", ""), ("64 years old", ""),
+    ("Married", ""), ("Married, two children", ""), ("Married. Two children.", ""), ("Single, no children", ""),
+    ("Married, 2 children, Canadian citizen", "Canadian citizen"),
+    ("64 years old, single, Canadian", "Canadian"), ("Canadian, 64 years old, married", "Canadian"),
+    ("Plano, TX | Age 64 | Notary public", "Plano, TX | Notary public"),
+    ("Marital status: In a relationship", ""), ("Status: Single", ""), ("Sex/Civil status: Female/Single", ""),
 ]
 # Work, or something else about the person, in the same words.
 KEPT = [
@@ -277,11 +302,37 @@ KEPT = [
     "Ages 2 to 5", "Age groups: toddlers", "Age: 2-5 years", "Age 65 and over", "Average age: 64",
     "Taught children, 5 years old", "Aged 30 days receivables", "64 years",
     "Single point of contact", "Single", "Single | Double | Triple endorsements", "Single, twin and queen beds made",
-    "Married filing jointly returns", "Prepared returns for single, married, and joint filers",
+    "Married filing jointly returns", "Married name changes: 40 a week",
+    "Prepared returns for single, married, and joint filers",
     "Marital status, dependents and income reviewed for 40 applicants", "Updated marital status: single to married",
     "Marital status changes processed in HRIS", "Recorded marital status (single, married, divorced)",
+    "Recorded marital status: single, married, divorced",
     "Family status, housing and income interviews", "Separated 40 patient files a day", "Two children",
     "Mercy Hospital, RN, 03/2019 to 12/2025",
+    # The Department of Buildings, in New York.
+    "Permit Expediter, NYC DOB | March 2005 – August 2009", "Plan Examiner, NYC DOB\t06/2015 - 08/2019",
+    "NYC DOB 03/2012 - 05/2015, Permit Clerk", "Office Aide, NYC DOB 2003 | Brooklyn, NY",
+    "Plan Examiner | DOB | 03/2005 - 12/2009", "Site Safety Training card, NYC DOB 05/2023",
+    # "Label: what I did."
+    "Marital status: processed 900 changes a year in Workday",
+    "Marital status: updated for 900 employees, new hires onboarded, I-9s checked",
+    "Family status: reviewed under Fair Housing rules for 200 applications",
+    "DOB: 99.8% match rate on 500 charts a day", "DOB: checked 24/7 at the ER front desk",
+    "DOB: matched for 1200 patients a week", "Date of birth: 100% two-identifier compliance, 2019 to 2022",
+    "Birthday: planned 40 parties a month in 2019, trained 6 hosts", "Status: Active Top Secret clearance",
+    "Civil status: married, single, and widowed records indexed at the registry",
+    "Intake fields: name | marital status | children | income | rent",
+    "Found duplicate charts (same DOB 01/01/1900) and merged 300",
+    "Fixed 300 charts with the placeholder date of birth 01/01/1900 in Epic",
+]
+# In a job these are the end of a line the PDF wrapped, or a list of clients.
+KEPT_IN_A_JOB = [line for line, _ in LEFT_OUT_OF_PERSONAL_DETAILS] + [
+    "Gave medication reminders to a woman with dementia who was", "87 years old",
+    "Led evening groups for people who were newly separated, engaged,", "married and divorced",
+    "Counseled clients on benefits after a change to", "marital status: married, divorced, widowed",
+    "Private client • 92 years old • hospice", "Filing statuses handled: Single | Married | Head of Household",
+    "A/R follow-up | Aged 30 | Aged 60 | Aged 90 | Denials", "Age: 18, 24 and 36 month rooms",
+    "Status: single, double and triple shifts covered",
 ]
 
 
@@ -335,26 +386,55 @@ class TestSelfIdentificationStaysOut:
         assert "not about your own gender, race, veteran status, disability, pronouns, date of birth, age or " \
             "marital status, reword it" in warning
 
+    @pytest.mark.parametrize("first", ["Pat Example (she/her)", "Pat Example (DOB: 03/12/1961)",
+                                       "Pat Example, born 12 March 1961"])
+    def test_an_answer_beside_the_name_is_not_kept_as_the_name(self, setup, tmp_path, first):
+        """The résumé's first line is the name the wizard's form opens with, and the
+        command line takes it as it stands."""
+        lines = [first, *TOP[1:], "Work Experience", "Acme"]
+        got = setup(lines, name=onboard.parse_resume_info("\n".join(lines))["name"])
+        assert got.cv.startswith("# Pat Example\n") and "full_name: Pat Example\n" in got.profile
+        assert not re.search("she/her|1961|## About", got.cv + got.prompt)
+        assert "Left out of your CV" in got.warnings[0]
+        assert "Left out of your CV" in _in_a_terminal(got.work, lines)
+        co = got.work / "career-ops"
+        assert (co / "cv.md").read_text(encoding="utf-8").startswith("# Pat Example\n")
+        assert "full_name: Pat Example\n" in (co / "config" / "profile.yml").read_text(encoding="utf-8")
+
     @staticmethod
     def _through(setup, route, lines):
-        """What is left of `lines` in cv.md, or for Markdown in the fact bank."""
-        if route == "text":
+        """What is left of `lines` in cv.md, in a job or under a personal heading, or
+        for Markdown in the fact bank."""
+        if route == "job":
             return _sections(setup([*TOP, "Work Experience", *lines]).cv)["Professional Experience"]
+        if route == "personal":
+            return _sections(setup([*TOP, "Work Experience", "Acme", "Personal Details", *lines]).cv)["Personal Details"]
         md = "\n\n".join(["# Pat Example", "Notary public", *lines, "## Experience\n- Acme\n"])
         got = setup("Pat Example", markdown=md)
         assert got.cv == md                      # copied as written, answers and all
         bank = got.master.split("Notary public\n", 1)[1].split("## Experience")[0]
         return [line for line in bank.split("\n") if line.strip()]
 
-    @pytest.mark.parametrize("route", ["text", "markdown"])
+    @pytest.mark.parametrize("route", ["job", "personal", "markdown"])
     def test_a_birth_date_an_age_and_a_marital_status_are_left_out(self, setup, route):
-        got = self._through(setup, route, [line for line, _ in LEFT_OUT])
-        assert got == [rest for _, rest in LEFT_OUT if rest]
+        lines = LEFT_OUT + (LEFT_OUT_OF_PERSONAL_DETAILS if route != "job" else [])
+        got = self._through(setup, route, [line for line, _ in lines])
+        assert got == [rest for _, rest in lines if rest]
 
-    @pytest.mark.parametrize("route, bullet", [("text", ""), ("text", "• "), ("markdown", ""), ("markdown", "- ")])
+    @pytest.mark.parametrize("route, bullet", [("job", ""), ("job", "• "), ("personal", ""),
+                                               ("markdown", ""), ("markdown", "- ")])
     def test_work_that_names_one_is_kept(self, setup, route, bullet):
-        lines = [bullet + line for line in KEPT]
+        lines = [bullet + line for line in KEPT + (KEPT_IN_A_JOB if route == "job" else [])]
         assert self._through(setup, route, lines) == lines
+
+    def test_a_markdown_section_above_the_jobs_is_not_personal_details(self, setup):
+        """The fact bank keeps it, and nothing says what it lost."""
+        def bank(heading):
+            got = setup("Pat Example", markdown=f"# Pat Example\n\nMarried\n\n## {heading}\n\n- Caregiver for a man\n"
+                                                "  87 years old\n\n## Experience\n- Acme\n")
+            return got.master
+        assert "87 years old" in bank("Volunteer Work") and "Married" not in bank("Volunteer Work")
+        assert "87 years old" not in bank("Personal Details")
 
     def test_a_birth_date_does_not_reach_the_derived_headline(self, setup):
         got = setup([*TOP, "Summary", "DOB: March 12, 1961, Married, two children",
@@ -367,20 +447,27 @@ class TestSelfIdentificationStaysOut:
         doc = Document()
         for line in [*TOP, "Personal Details"]:
             doc.add_paragraph(line)
-        rows = [("Date of birth", "12 March 1961"), ("Marital status:", "Single"), ("Age", "64"),
-                ("Date of birth", "checked at intake")]
-        table = doc.add_table(rows=len(rows), cols=2)
-        for row, cells in zip(table.rows, rows):
-            row.cells[0].text, row.cells[1].text = cells
+        rows = [("Date of birth", "12 March 1961"), ("Marital status:", "Single"), ("Age", "64"), ("Gender", "Female"),
+                ("Date and place of birth", "12 March 1961, Lyon"), ("Date of birth", "checked at intake")]
+        colons = [("Date of Birth", ":", "12 March 1961"), ("Marital Status", ":", "Single"),
+                  ("Nationality", ":", "Canadian")]
+        for cells in (rows, colons):                    # a cell of its own for the colon is common
+            table = doc.add_table(rows=len(cells), cols=len(cells[0]))
+            for row, texts in zip(table.rows, cells):
+                for cell, text in zip(row.cells, texts):
+                    cell.text = text
         doc.save(str(tmp_path / "r.docx"))
         got = setup(extract_resume_text(tmp_path / "r.docx"))
-        assert _sections(got.cv)["Personal Details"] == ["Date of birth", "checked at intake"]
+        assert _sections(got.cv)["Personal Details"] == [
+            "Lyon", "Date of birth", "checked at intake", "Nationality", ":", "Canadian"]
+        md = "# Pat Example\n\n**Date of birth**\n12 March 1961\n\n**Marital status**\n\nMarried\n\n## Experience\n- Acme\n"
+        assert not re.search("1961|Married", setup("Pat Example", markdown=md).prompt.split("# Pat Example", 1)[1])
 
-    @pytest.mark.parametrize("route", ["text", "markdown"])
+    @pytest.mark.parametrize("route", ["personal", "markdown"])
     def test_a_very_long_line_is_read_in_linear_time(self, setup, route):
         """One pattern that reads a blank run again from each of its spaces takes
         minutes on a line this long, and the wizard's Save stops waiting at two."""
-        lines = [f"Plano{unit * (200_000 // len(unit))}, TX" for unit in (" ", "\t", " \t", "a", "DOB: ", "married, ")]
+        lines = [f"Plano{unit * (200_000 // len(unit))}, TX" for unit in (" ", "\t", " \t", "_", "a", "DOB: ", "married, ")]
         start = time.monotonic()
         assert len(self._through(setup, route, lines)) == len(lines)
         assert time.monotonic() - start < 30
@@ -449,13 +536,8 @@ class TestWarnings:
     @pytest.mark.parametrize("heading, said", [("Things I did", True), ("Work Experience", False)])
     def test_the_command_line_says_it_last(self, setup, tmp_path, heading, said):
         work = setup(TOP).work
-        shutil.copy(work / "config" / "search.example.yml", work / "config" / "search.yml")
-        (work / "resume.txt").write_text("\n".join([*TOP, heading, "Acme, 2020"]), encoding="utf-8")
-        r = subprocess.run(
-            ["node", str(ROOT / "setup-profile.mjs"), "--auto", "--force", "--resume", "resume.txt"],
-            cwd=work, capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
-        assert r.returncode == 0, r.stderr
+        out = _in_a_terminal(work, [*TOP, heading, "Acme, 2020"])
         assert "Acme, 2020" in (work / "career-ops" / "cv.md").read_text(encoding="utf-8")
-        assert (NO_JOBS in r.stdout) is said
+        assert (NO_JOBS in out) is said
         if said:
-            assert NO_JOBS in r.stdout.strip().splitlines()[-1]
+            assert NO_JOBS in out.strip().splitlines()[-1]
