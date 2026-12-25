@@ -780,6 +780,13 @@ async function promptForSearchSettings(autoMode) {
   );
   settings.includeEasyApply = /^y/i.test(easyInput);
 
+  // ── career-ops Map ─────────────────────────────────────────────────────
+  console.log('\nThe career-ops Map lists jobs from employers\' own hiring pages.');
+  console.log('   Searching it sends your job titles, your country and a date to');
+  console.log('   career-ops\' server, and never your résumé, name or city.');
+  const mapInput = await prompt('Search the career-ops Map too? [y/N]\n→ ');
+  settings.careerOpsMap = /^y/i.test(mapInput);
+
   return settings;
 }
 
@@ -1667,6 +1674,12 @@ function updateSearchConfig(targetRoles, negativeRoles, searchSettings) {
   // Remove the legacy single-pass shorthand if it was in the file.
   delete config.search;
 
+  // ── career_ops_map: ────────────────────────────────────────────────────
+  // pipeline/career_ops_map.py. Left alone when nobody was asked.
+  if (typeof searchSettings.careerOpsMap === 'boolean') {
+    config.career_ops_map = { ...(config.career_ops_map || {}), enabled: searchSettings.careerOpsMap };
+  }
+
   // ── filter: ────────────────────────────────────────────────────────────
   // Title fragments, not the board queries: see titleFragments (#160).
   if (!config.filter) config.filter = {};
@@ -1812,6 +1825,7 @@ async function runFromJson(jsonPath) {
     // retired boards (glassdoor/zip_recruiter/google).
     sites: supportedSitesOrDefault(s.sites),
     includeEasyApply: !!s.includeEasyApply,
+    careerOpsMap: s.careerOpsMap,
   };
 
   const n = payload.narrative || {};
@@ -1997,6 +2011,7 @@ async function main() {
   console.log(`  - results_wanted: ${searchSettings.resultsWanted}`);
   console.log(`  - sites: ${searchSettings.sites.join(', ')}`);
   console.log(`  - easy-apply pass: ${searchSettings.includeEasyApply ? 'yes' : 'no'}`);
+  if (searchSettings.careerOpsMap) console.log('  - career-ops Map: yes');
   console.log(`\n📚 Next Steps:\n`);
   console.log(`Step 1️⃣  — Review your setup:`);
   console.log(`  • Profile: ${profileFile}`);

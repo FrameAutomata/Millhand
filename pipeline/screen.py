@@ -1360,8 +1360,16 @@ def run(config_path: Path, career_ops_path: Path | None = None) -> int:
     # at this point in the chain (its rows arrive with descriptions, where
     # LinkedIn's arrive empty and are backfilled here), so the silent loss was
     # the larger half of the funnel.
-    for job, result, reason, body in classify_liveness_each(
-        jobs, lambda j: j.get("job_url") or "", timeout=liveness_timeout
+    #
+    # A career-ops Map job is on its employer's own site, which this page fetch
+    # mostly cannot read, so career-ops reads it (career_ops_map.classify_each).
+    from pipeline import career_ops_map      # it imports _batch_common, which imports this
+    from_map = [j for j in jobs if career_ops_map.is_map_row(j)]
+    from_boards = [j for j in jobs if not career_ops_map.is_map_row(j)]
+    for job, result, reason, body in itertools.chain(
+        classify_liveness_each(
+            from_boards, lambda j: j.get("job_url") or "", timeout=liveness_timeout),
+        career_ops_map.classify_each(from_map, career_ops_path),
     ):
         title = (job.get("title") or "?")[:60]
         if result == "expired":

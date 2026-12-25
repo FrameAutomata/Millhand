@@ -123,7 +123,7 @@ If you're maintaining this template (rather than using it for a job search), no 
 
 A local, fully automated pipeline that runs the complete job-search loop end to end:
 
-1. **Scrape** — [JobSpy](https://github.com/speedyapply/JobSpy) pulls postings from Indeed and LinkedIn into `output/jobs.csv`. These are the only two supported boards: Glassdoor and ZipRecruiter sit behind a Cloudflare wall that 403s every scripted request (zero rows contributed), and Google Jobs drops connections mid-response in a way that crashes JobSpy's scraper. Unsupported sites in a config are stripped at load time with a warning.
+1. **Scrape** — [JobSpy](https://github.com/speedyapply/JobSpy) pulls postings from Indeed and LinkedIn into `output/jobs.csv`. These are the only two supported boards: Glassdoor and ZipRecruiter sit behind a Cloudflare wall that 403s every scripted request (zero rows contributed), and Google Jobs drops connections mid-response in a way that crashes JobSpy's scraper. Unsupported sites in a config are stripped at load time with a warning. A third source, [the career-ops Map](#the-career-ops-map-a-third-source-off-by-default), can be turned on.
 2. **Filter** — keywords are extracted *from your resume* (YAKE statistical extraction — works for nursing, marketing, trades, finance, tech, any field). Each job is scored by keyword + target-title matches; negative titles hard-exclude. Output: `output/filtered_jobs.csv`.
 3. **Screen** *(opt-in)* — for jobs that survived the filter, runs an HTTP liveness check (drops expired/filled postings), backfills each LinkedIn description via LinkedIn's public guest job-posting endpoint (reliable full JD, so `linkedin_fetch_description: false` is safe at scrape time), and dedupes against `scan-history.tsv` *before* the fetch so previously-seen URLs cost nothing.
 4. **Bridge** — surviving postings are appended to [career-ops](https://github.com/career-ops-hq/career-ops)'s `data/pipeline.md` queue. Second dedup pass against scan-history, pipeline.md, and `company::role` pairs in applications.md. Two openings with one title are both kept when each states its own requisition id; anything else left out as a repeat is named in the log.
@@ -178,6 +178,43 @@ For unattended cloud runs, see [Using this template](#using-this-template) above
 | `SKILL_PATH_DEFAULT` | `ask` | Default path for career-ops skills run from the UI: `ask` (choose each time), `api`, or `cli`. |
 | `UI_LAN` / `UI_PASSWORD` / `UI_ALLOWED_HOSTS` | off | Serve the triage UI to your home network. See [Triaging from your phone](#triaging-from-your-phone-lan-mode). |
 | `DIGEST_*` | — | Where the daily digest is delivered and how much of it. See [The daily digest](#the-daily-digest). In the cloud these are repository secrets and variables, not `.env`. |
+
+## The career-ops Map: a third source, off by default
+
+career-ops keeps an index of jobs posted on employers' own hiring pages. Millhand
+can search it beside LinkedIn and Indeed. To turn it on, tick **Also search the
+career-ops Map** on the Setup wizard's Search step, or set it in `config/search.yml`:
+
+```yaml
+career_ops_map:
+  enabled: true
+  per_company: 5      # most jobs used from one employer in a run
+```
+
+**What is sent.** Each run sends your job titles (`target_titles`), your country
+and a date to career-ops' server. Your résumé, name and city are never sent.
+
+**What is kept.** The Map can only be narrowed to a country, so Millhand does the rest:
+
+- **Place:** a job is kept when its town is within a search's `distance` of its
+  `location`. A remote search takes the jobs marked remote.
+- **Date:** the employer's posting date must be within your longest `hours_old`, or
+  the last 7 days if that is longer, because the Map runs a few days behind.
+- **Employer:** at most `per_company` jobs per employer are used in a run, so one
+  large hospital group cannot fill the list. The others wait for the next runs.
+
+The Map has no descriptions, so each one is read from the employer's page. A job
+whose description cannot be read is tried on three runs, then named in the log. It
+is never scored without one.
+
+The scrape log and the daily digest say how many jobs the Map brought that were not
+on LinkedIn, Indeed or your board already. After a week or two, that number tells
+you whether it is worth keeping on.
+
+It needs Node.js and a career-ops from December 2026 or later. The cloud run has
+both. To update your own copy: `cd career-ops && git pull && npm install --ignore-scripts`.
+The liveness re-check cannot check employers' own pages, so open an older Map job
+before you apply. A browser agent finds these in `next-roles-other.jsonl`.
 
 ## Screening (opt-in)
 
@@ -836,6 +873,8 @@ end to end.
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE) for the full text.
+
+Town names and coordinates in `pipeline/places.tsv.gz` come from [GeoNames](https://www.geonames.org), under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 Copyright (C) 2026 FrameAutomata
 

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from pipeline._batch_common import atomic_write_text, node_env
 from pipeline.batch_evaluate import _PROVIDER_KEYS
+from pipeline.career_ops_map import enabled as map_enabled
 from pipeline.daily_digest import SECRET_VARS as _DIGEST_SECRET_VARS
 # Borrowed from handoff, which reads the same career-ops/config/profile.yml for
 # the browser agent's standing answers: how to tolerate a half-written file
@@ -416,6 +417,7 @@ def derive_from_search(cfg: dict) -> dict:
         out["sites"] = [s for s in SUPPORTED_SITES if s in sites]
     # Both values are answers, and there is a pass list to judge it against.
     out["include_easy_apply"] = any(p.get("easy_apply") for p in passes)
+    out["career_ops_map"] = map_enabled(cfg)
     return out
 
 
@@ -732,6 +734,9 @@ def build_onboarding_json(form: dict, resume_text: str, resume_markdown: str = "
             # hand-crafted POST) may still carry retired boards.
             "sites": keep_supported(_split_csv(form.get("sites"))) or list(SUPPORTED_SITES),
             "includeEasyApply": bool(form.get("include_easy_apply")),
+            # Only when the form asked: a page opened before the box existed
+            # must not switch off a Map someone turned on by hand.
+            **({"careerOpsMap": form["career_ops_map"] is True} if "career_ops_map" in form else {}),
         },
         "narrative": {
             "headline": form.get("headline") or "",

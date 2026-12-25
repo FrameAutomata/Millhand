@@ -75,7 +75,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
-from pipeline import run_artifact
+from pipeline import career_ops_map, run_artifact
 from pipeline._batch_common import (
     ABANDONED,
     APPLY_MIN_SCORE,
@@ -126,12 +126,12 @@ RUN_VARS = ("RUN_URL", "RUN_OUTCOME", "RUN_STARTED_AT")
 DELTA = "reports"
 # The tracker, relative to `--root`.
 TRACKER = "data/applications.md"
-# Every cached path this module reads, the batch state (#206) included. All
-# three are restored from the daily's state cache, and the YAML comment above
+# Every cached path this module reads, the batch state (#206) and what the
+# career-ops Map found included. All four are restored from the daily's state cache, and the YAML comment above
 # the digest step names each of them as read-only: tests/test_workflow_env.py
-# holds this tuple to that comment and to the cache's path set, so a fourth
+# holds this tuple to that comment and to the cache's path set, so a fifth
 # read cannot arrive unsaid.
-CACHED_READS = (DELTA, TRACKER, BATCH_API_STATE)
+CACHED_READS = (DELTA, TRACKER, BATCH_API_STATE, career_ops_map.STATE)
 # How an abandoned job comes back, named in the line `Digest.content` adds
 # beneath the health line. A digest names only the route that clears ITS
 # count: the cloud's batch state lives in the Actions cache and a local run's
@@ -457,6 +457,16 @@ def run_failure(root: Path, run_started_at: str) -> str:
         return ""
 
 
+def map_summary(root: Path, run_started_at: str) -> str:
+    """What the career-ops Map brought to THIS run, or "" when it is off. Dated
+    like `run_failure`, since the file is cached; never a reason not to send."""
+    try:
+        return career_ops_map.summary(Path(root), float(run_started_at or "nan"))
+    except Exception as exc:
+        _log(f"career-ops Map state unreadable ({exc!r}); leaving it out")
+        return ""
+
+
 # ── The digest itself ────────────────────────────────────────────────────────
 
 @dataclass
@@ -481,6 +491,7 @@ class Digest:
     attachment_text: str = ""
     abandoned: int = 0          # `abandoned_count` at digest time
     eval_failure: str = ""      # `run_failure`: "" unless every evaluation failed
+    map_line: str = ""          # `career_ops_map.summary`: "" unless this run searched it
 
     @property
     def evaluated_text(self) -> str:
@@ -557,6 +568,8 @@ class Digest:
         else:
             lines.append(self.heartbeat)
         lines.append(self.health)
+        if self.map_line:
+            lines.append(self.map_line)
         if self.abandoned_line:
             lines.append(self.abandoned_line)
         if self.run_url and not self.failed:
@@ -645,6 +658,7 @@ def build_digest(root: Path, manifest: Path, *, min_score: float, limit: int,
         next_step=(next_step or "").strip() or DEFAULT_NEXT_STEP,
         abandoned=abandoned_count(root),
         eval_failure=run_failure(root, run_started_at),
+        map_line=map_summary(root, run_started_at),
     )
     if attach and shown:
         digest.attachment_name, digest.attachment_text = build_attachment(shown, root, date)
@@ -652,6 +666,8 @@ def build_digest(root: Path, manifest: Path, *, min_score: float, limit: int,
     if digest.eval_failure:
         _log(digest.eval_failure)
     _log(digest.health)
+    if digest.map_line:
+        _log(digest.map_line)
     if digest.abandoned_line:
         _log(digest.abandoned_line)
     for item in shown:

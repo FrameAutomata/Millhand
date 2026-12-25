@@ -395,9 +395,10 @@ jobs:
       # notice when the step above did not succeed; a heartbeat otherwise.
       #
       # This step only READS cached paths (career-ops/reports,
-      # career-ops/data/applications.md and, for the count of abandoned
-      # evaluations, career-ops/batch/batch-api-state.json) and writes nothing
-      # under them; the artifact guard in tests/test_workflow_artifacts.py
+      # career-ops/data/applications.md, career-ops/batch/batch-api-state.json
+      # for the count of abandoned evaluations and
+      # career-ops/batch/jds/career-ops-map.json for what the career-ops Map
+      # found) and writes nothing under them; the artifact guard in tests/test_workflow_artifacts.py
       # forbids a scheduled UPLOAD of cached state, and a read is not that.
       # The list is daily_digest.CACHED_READS, held to this comment by
       # tests/test_workflow_env.py. `if: always()` because a failed

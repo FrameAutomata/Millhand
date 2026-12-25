@@ -179,7 +179,8 @@ class TestDigestStep:
                         for l in _digest_note().strip().splitlines())
         for rel in daily_digest.CACHED_READS:
             path = f"{root}/{rel}"
-            assert path in CACHED_PATHS, f"{path} is not one of the daily's cached paths"
+            assert any(path == p or path.startswith(f"{p}/") for p in CACHED_PATHS), \
+                f"{path} is not one of the daily's cached paths"
             assert path in note, f"the note above the digest step does not name {path}"
 
     def test_the_abandoned_hint_names_what_the_daily_offers(self):

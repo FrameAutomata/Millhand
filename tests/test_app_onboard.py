@@ -263,6 +263,26 @@ class TestNodeRoundTrip:
         assert wa["eligible_countries"] == ["Canada", "United States"]
         assert wa["work_permit_type"] == "Needs sponsorship"
 
+    @pytest.mark.parametrize("ticked", [True, False])
+    def test_the_career_ops_map_box_round_trips(self, tmp_path, ticked):
+        work = _node_workdir(tmp_path)
+        form = {"name": "Jane", "target_roles": "Patient Access Rep", "locations": "Dallas, TX",
+                "career_ops_map": ticked}
+        onboard.run_generation(work, onboard.build_onboarding_json(form, resume_text="Jane\nx"))
+        path = work / "config" / "search.yml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert config["career_ops_map"]["enabled"] is ticked
+        assert onboard.derive_from_search(config)["career_ops_map"] is ticked
+
+        # A page opened before the box existed says nothing about it, so a Save
+        # from one leaves the setting, and a hand-set limit beside it, alone.
+        config["career_ops_map"]["per_company"] = 2
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        del form["career_ops_map"]
+        onboard.run_generation(work, onboard.build_onboarding_json(form, resume_text="Jane\nx"))
+        assert yaml.safe_load(path.read_text(encoding="utf-8"))["career_ops_map"] == {
+            "enabled": ticked, "per_company": 2}
+
     def test_derive_form_reads_back_what_the_generator_wrote(self, tmp_path):
         """The drift guard for derive_form.
 
