@@ -1283,6 +1283,13 @@ class TestFreeModelsSayWhatTheyDoWithACv:
         assert "keep or train on" in row and self.URL in row, name
         assert self.SECTION in row, name
 
+    @pytest.mark.parametrize("name", TestDocsMirror.DOCS)
+    def test_the_settings_row_says_what_agent_model_does_not_reach(self, name):
+        row = re.search(rf"^\| `{AGENT_MODEL_ENV}` \|.*$", TestDocsMirror._text(name), re.M)
+        assert row, name
+        assert "not in a session you start yourself" in row.group(0), name
+        assert self.SECTION in row.group(0), name
+
     def test_the_readme_section_says_how_to_choose_and_dates_every_model(self):
         text = TestDocsMirror._text("README.md")
         heading = "#### OpenCode's free models and your data\n"
@@ -1292,7 +1299,7 @@ class TestFreeModelsSayWhatTheyDoWithACv:
         # Neither covers the other: AGENT_MODEL never reaches a session the
         # person starts, where a Hand off prompt is pasted, and OpenCode 2's
         # `run` (--batch) does not read a /models choice.
-        assert "`/models`" in section
+        assert "type `/models`" in section
         assert f"{AGENT_MODEL_ENV}=opencode/<model> ./run.sh --batch" in section
         # A model is named only beside the date its terms were read.
         named = [p for p in section.split("\n\n")
@@ -1307,7 +1314,8 @@ class TestFreeModelsSayWhatTheyDoWithACv:
         text = TestEnvExampleMirror.text
         block = text[:text.index(f"# {AGENT_MODEL_ENV}=")].rsplit("\n\n", 1)[-1]
         assert "keep or train on" in block and self.URL in block
-        assert "/models" in block
+        # "type", because the URL ends in /models too.
+        assert "type /models" in block and "session you start yourself" in block
 
 
 class TestNoKeyStrippingAnywhere:
