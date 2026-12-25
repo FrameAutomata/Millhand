@@ -18,9 +18,9 @@ Two moving parts:
 2. A work-order per job site (``next-roles-<board>.jsonl`` + ``.md``) — the scored
    queue minus everything already in the tracker, partitioned by the site each
    posting URL belongs to and ranked best-first within each site, every row
-   carrying a suggested resume base and an empty ``status`` column the agent
-   writes back. One session per site lets the agent log into each site once and
-   work its roles, then move on. The tracker (1) is shared across all sessions.
+   carrying an empty ``status`` column the agent writes back. One session per
+   site lets the agent log into each site once and work its roles, then move on.
+   The tracker (1) is shared across all sessions.
    One tracked status is NOT subtracted: ``ready-to-submit`` (the form is filled
    and the agent stopped before Submit, per the submit policy) comes back at the
    TOP of its site's session, status pre-filled, until the person records
@@ -248,8 +248,6 @@ def policy_line(policy: str | None = None) -> str:
     policy = _resolve_policy(policy)
     return f"Submit policy: `{policy}` — {SUBMIT_POLICIES[policy]}."
 
-RESUME_BASE_AI = "content_adhoc"       # AI / agentic / backend / full-stack / general SWE
-RESUME_BASE_STANDARD = "content_standard"  # production-support / SRE / mainframe / devops / pure-frontend
 
 # A row is actionable ONLY while still "Evaluated" — an allowlist, matching
 # role_select._PENDING_STATUSES. A denylist here failed OPEN: it silently
@@ -307,7 +305,6 @@ class WorkOrderItem:
     role: str
     board: str
     url: str
-    resume_base: str
     status: str = ""         # agent writes back: claimed | ready-to-submit | applied | handoff | skip:<reason>
     resume_pdf: str = ""     # optional: pre-tailored resume file (--tailor enrichment)
     report: str = ""         # career-ops-relative eval report path (proof-points for tailoring)
@@ -1250,21 +1247,6 @@ def _writeback_row(rows: list[dict], url: str, status: str):
 
 
 # ── Work-order ─────────────────────────────────────────────────────────────────
-# Titles routed to the non-AI base per RUN_BOOK Step 5: production-support /
-# SRE / mainframe / devops / pure-frontend. Everything else uses the AI base.
-_STANDARD_BASE_RE = re.compile(
-    r"production\s*support|prod\s*support|site\s*reliability|\bsre\b|mainframe|"
-    r"dev\s*ops|devops|front[\s-]*end|frontend",
-    re.IGNORECASE,
-)
-
-
-def suggest_resume_base(role: str) -> str:
-    """RUN_BOOK Step 5 base picker: content_standard for production-support /
-    SRE / mainframe / devops / pure-frontend titles, else content_adhoc."""
-    return RESUME_BASE_STANDARD if _STANDARD_BASE_RE.search(role or "") else RESUME_BASE_AI
-
-
 def build_work_order(
     queue: list[QueueRole],
     tracker: list[TrackedRole],
@@ -1274,7 +1256,7 @@ def build_work_order(
     skipped: list[QueueRole] | None = None,
 ) -> list[WorkOrderItem]:
     """The scored queue minus every key already in the tracker, board-filtered,
-    ranked by score descending, numbered from 1, each with a resume-base hint.
+    ranked by score descending, numbered from 1.
 
     One tracked status is re-emitted rather than subtracted: a queue role whose
     tracker key carries READY_STATUS (the agent filled and reviewed the form
@@ -1371,7 +1353,7 @@ def build_work_order(
     return [
         WorkOrderItem(
             rank=i + 1, num=q.num, score=q.score, company=q.company, role=q.role,
-            board=q.board, url=q.url, resume_base=suggest_resume_base(q.role),
+            board=q.board, url=q.url,
             status=resume_from, report=q.report, report_num=q.report_num,
             easy_apply=q.easy_apply, resume_from=resume_from, area=q.area,
         )
@@ -1586,8 +1568,8 @@ READY_AGENT_NOTE = (
 READY_HEADING = "## Waiting for you: form filled — open it, check it, click Submit"
 EASY_APPLY_TAG = "Easy Apply"
 _MD_TABLE_HEAD = (
-    "| # | Score | Company | Role | Board | Apply | Where | Resume base | URL |",
-    "|---|-------|---------|------|-------|-------|-------|-------------|-----|",
+    "| # | Score | Company | Role | Board | Apply | Where | URL |",
+    "|---|-------|---------|------|-------|-------|-------|-----|",
 )
 
 
@@ -1597,7 +1579,7 @@ def _md_row(i: WorkOrderItem) -> str:
     # most rows is wallpaper, and these sort last anyway.
     where = f"{OUT_OF_AREA_TAG} — {i.area}" if i.area else ""
     return (f"| {i.rank} | {i.score:g} | {i.company} | {i.role} | {i.board} | {tag} | "
-            f"{where} | {i.resume_base} | {i.url} |")
+            f"{where} | {i.url} |")
 
 
 def _out_of_area_note(fresh: list[WorkOrderItem]) -> list[str]:
@@ -1640,9 +1622,9 @@ def render_work_order_md(items: list[WorkOrderItem], *, board: str = "both",
         *_out_of_area_note(fresh),
         policy_line(policy),
         "",
-        "For each role: open the URL, qualify it against the profile, tailor the resume",
-        f"(suggested base in the `resume base` column), apply per the submit policy, then record",
-        f"the outcome in `{jsonl_name}` by setting that row's `status` field:",
+        "For each role: open the URL, qualify it against the profile, tailor the resume,",
+        f"apply per the submit policy, then record the outcome in `{jsonl_name}` by setting",
+        "that row's `status` field:",
         "",
         *_status_legend_md(),
         "",
@@ -2431,7 +2413,7 @@ def kickoff_prompt(work_order: Path, board: str = "", *, policy: str | None = No
         "posting has changed.\n\n"
         "Go top to bottom. For each row: open its url, judge fit from the live "
         "posting (the score only sets reading order), tailor the resume "
-        "(resume_base names a base; a non-empty resume_pdf is pre-tailored), "
+        "(a non-empty resume_pdf is pre-tailored), "
         "fill the application through the browser, and submit or stop per the "
         "policy above (easy_apply marks a board-hosted one-click application).\n\n"
         f"For a row whose resume_pdf is empty, "
