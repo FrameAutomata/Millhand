@@ -1445,8 +1445,8 @@ class TestEvalSystemPrompt:
     def test_target_roles_come_from_profile_yml_under_a_master(self, tmp_path, monkeypatch):
         """PROFILE.md supersedes profile.yml as the candidate profile, but a master
         seeded before #209 names only two target roles, so the list still comes
-        from profile.yml (#209). The one level setup guesses for every role is
-        not stated."""
+        from profile.yml (#209). The one level setup guessed for every role
+        before #212 is not stated."""
         co = self._career_ops(tmp_path, (
             "target_roles:\n  primary: [Outreach, Translation]\n  archetypes:\n"
             "    - {name: Outreach, level: staff/principal, fit: primary}\n"

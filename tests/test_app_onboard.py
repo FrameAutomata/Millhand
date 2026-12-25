@@ -531,6 +531,65 @@ class TestNarrativeDefaults:
                                   "Sam\nSKILLS\nGo")
         assert "Backend Engineer" in md and "APIs, databases" in md
 
+    # What the generator writes only for an engineering role, from each of its
+    # three tables and the level, for the keys that are ordinary words elsewhere.
+    ENGINEERING_TEXT = ("Technical Lead", "System design", "through technical leadership",
+                        "Mobile/Cross-Platform", "Modern mobile tooling", "React Native",
+                        "Backend Engineer", "Scalable APIs", "Principal/Staff Engineer",
+                        "staff/principal", "senior/staff")
+
+    @pytest.mark.parametrize("roles", [
+        ("Community Outreach Lead", "Mobile Phlebotomist", "Staff Assistant"),
+        # An engineering word is not enough by itself: these are other trades.
+        ("Lead Business Developer", "Mobile Maintenance Engineer", "Backend Billing Specialist"),
+        ("Assistant Principal", "Leadership Trainer", "Staff Development Coordinator"),
+    ])
+    def test_a_role_outside_engineering_gets_no_engineering_text(self, tmp_path, monkeypatch, roles):
+        """"Lead", "Mobile" and "Staff" are ordinary words, and the generator read
+        them as engineering wherever they stood in a title (#212). Followed to
+        the evaluation prompt, by both ways it gets there: the seed files, and
+        the PROFILE.md setup seeds from them."""
+        from pipeline._batch_common import eval_system_prompt
+        from pipeline.handoff import bootstrap_handoff_dir
+        work, _, md = self._generate(tmp_path, {**self.FORM, "target_roles": ", ".join(roles)}, self.RESUME)
+        co = work / "career-ops"
+        handoff = tmp_path / "handoff"
+        monkeypatch.setenv("HANDOFF_OUT_DIR", str(handoff))
+        seeds = eval_system_prompt(co)
+        bootstrap_handoff_dir(handoff, career_ops=co)
+        master = eval_system_prompt(co)
+        assert "User Customizations (_profile.md)" in seeds and "the living master" in master
+        for prompt in (seeds, master):
+            assert roles[0] in prompt
+            assert [t for t in self.ENGINEERING_TEXT if t in prompt] == []
+
+        profile = yaml.safe_load((co / "config" / "profile.yml").read_text(encoding="utf-8"))
+        assert not any("level" in a for a in profile["target_roles"]["archetypes"])
+        for role in roles:
+            assert f"| **{role}** | The strengths your résumé shows for this work |" in md
+            assert f"| {role} | Your unique strengths and experience |" in md
+            assert f'- **For {role} roles:** "I bring a proven track record to {role} work."' in md
+
+    def test_only_the_engineering_role_in_a_mixed_list_reads_as_engineering(self, tmp_path):
+        # "Staff" in the assistant's title says nothing about the engineer's level.
+        work, _, md = self._generate(
+            tmp_path, {**self.FORM, "target_roles": "Staff Assistant, Lead Software Engineer"}, self.RESUME)
+        profile = yaml.safe_load((work / "career-ops" / "config" / "profile.yml").read_text(encoding="utf-8"))
+        assert [a.get("level") for a in profile["target_roles"]["archetypes"]] == [None, "staff/principal"]
+        assert "| **Staff Assistant** |" in md and "| **Technical Lead** |" in md
+
+    def test_the_ways_an_engineering_title_is_written(self, tmp_path):
+        roles = {"Senior Full-Stack Engineer": "Full-Stack Engineer",
+                 "Mobile App Developer": "Mobile/Cross-Platform Engineer",
+                 "Backend Go Developer": "Backend Engineer",
+                 "Frontend Engineering Manager": "Frontend Engineer",
+                 "DevOps Lead": "Cloud/DevOps Engineer",
+                 "Lead Engineer": "Technical Lead", "Engineering Lead": "Technical Lead",
+                 "Principal Software Engineer": "Principal/Staff Engineer"}
+        _, _, md = self._generate(tmp_path, {**self.FORM, "target_roles": ", ".join(roles)}, self.RESUME)
+        rows = md.split("## Your Target Roles")[1].split("## ")[0]
+        assert re.findall(r"^\| \*\*(.+?)\*\* \|", rows, re.M) == list(roles.values())
+
 
 class TestRunGenerationErrors:
     def test_node_missing_raises_clear_error(self, tmp_path, mocker):

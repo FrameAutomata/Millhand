@@ -4409,10 +4409,10 @@ def _score_band_table() -> str:
 def _target_roles_block(target_roles) -> str:
     """The candidate's own role families (handoff.target_roles), for archetype
     detection and North Star; they replaced career-ops' six AI-engineering
-    archetypes (#209). Names and `fit` only: the `level` setup-profile.mjs writes
-    is one guess for every role, read off an engineering ladder ("Outreach Lead"
-    becomes staff/principal), so stating it here would put a wrong seniority in
-    front of the model."""
+    archetypes (#209). Names and `fit` only: `level` is setup-profile.mjs's one
+    guess for the list, off an engineering ladder, and a profile.yml from before
+    #212 has it on every role (staff/principal for an "Outreach Lead"), so
+    stating it here would put a wrong seniority in front of the model."""
     roles = list(target_roles or ())
     if not roles:
         return ("The candidate profile above states their target roles; if it names none, "
