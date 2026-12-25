@@ -551,9 +551,12 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
         jd = ""
         if make_resume or make_cover:
             step(STEP_DESCRIPTION)
-            jd, source = cover_letters.jd_for_job(co, None, job, public_only=public_only)
+            jd, source = cover_letters.jd_for_job(co, None, job, public_only=public_only,
+                                                  limit=None)
             if source == cover_letters.JD_FETCHED:
+                # Kept whole: the second look reads all of it (#299).
                 kit_files.save_jd(co, job.url, job.role, jd)
+            jd = jd[:cover_letters._JD_MAX]
             jd_source = source or JD_REPORT
 
         step(STEP_RESUME)
