@@ -728,6 +728,25 @@ class TestWriteJobResult:
         assert _data_cells(tracker / "42.tsv")[1:4] == ["2026-12-25", "Acme", "Eng"]
         assert "1\tAcme\tEng\t" in (tracker / "43.tsv").read_text(encoding="utf-8")
 
+    @pytest.mark.parametrize("labels, row", [
+        (ADDITION_LABEL_LINE, "1\t2025-12-25\tAcme\tEng\tNO APLICAR\t4.0/5\tnull\t{}\tAPPLY\thttps://x/j/1"),
+        ("num\tdate\tcompany\tvia\trole\tscore\tstatus\tpdf\treport\tnotes\turl",
+         "1\t2025-12-25\tAcme\tHays\tEng\t4.0/5\tNO APLICAR\tnull\t{}\tAPPLY\thttps://x/j/1"),
+    ], ids=["prompt-order", "other-order"])
+    def test_a_row_under_the_models_own_label_line_is_dated_too(self, tmp_path, labels, row):
+        """The prompt asks for no label line and a model writes one anyway. The
+        merge reads that row, so every repair the writer owes it must reach it."""
+        reports, tracker = tmp_path / "reports", tmp_path / "tracker"
+        reports.mkdir()
+        tracker.mkdir()
+        write_job_result(
+            self._make_response(tracker=f"{labels}\n{row.format('[001](reports/001-acme.md)')}"),
+            {"id": "42", "report_num": "001", "company": "Acme"}, reports, tracker, "2026-12-25")
+        filed = headed_addition_row(read_addition(tracker / "42.tsv"))
+        assert (filed["date"], filed["status"]) == ("2026-12-25", "Evaluated")
+        assert filed["report"] == "[001](reports/001-acme-2026-12-25.md)"
+        assert filed["notes"] == "https://x/j/1 — APPLY" and filed.get("via", "Hays") == "Hays"
+
     def test_url_spliced_into_notes_cell(self, tmp_path):
         # The UI's "Open posting" link reads the URL out of the notes cell.
         # Per our prompt, the LLM writes a freeform one-sentence summary there
@@ -2247,12 +2266,13 @@ class TestLostAdditionGuard:
 
     @pytest.mark.parametrize("dated, named", [
         (dict(row_day="2026-09-02"), True),
+        (dict(row_day=evaluation_day()), True),               # not a wrong date: no loss
         (dict(row_day="2026-09-02", score="N/A"), False),     # it had no score to give the row
         (dict(row_day="2026-09-01"), False),                  # a later file of the same merge
         (dict(row_day="2026-08-01"), False),                  # not the date rule's doing
-        (dict(row_day="2026-09-02", day="Sept 1"), False),    # nothing to order by
+        (dict(row_day="Sept 2"), False),                      # nothing to order by
         (dict(row_day="2026-09-02", report="229"), False),    # it is on the row
-    ], ids=["later-row", "unscoreable", "same-day", "earlier-row", "no-day", "landed"])
+    ], ids=["later-row", "todays-row", "unscoreable", "same-day", "earlier-row", "no-day", "landed"])
     def test_an_evaluation_a_later_one_kept_out_is_named_in_one_line(
             self, tmp_path, capsys, dated, named):
         """career-ops#9852 archives an evaluation dated before the row's and
@@ -2261,7 +2281,7 @@ class TestLostAdditionGuard:
         out, unapplied = self._run(*self._dated(tmp_path, **dated), capsys)
         assert out == ("[batch] note: report 229 for Acme Corp, SRE (4.7/5, dated 2026-09-01) is "
                        "not on the board: row #10 has a later one (report 200, 4.0/5, dated "
-                       "2026-09-02).\n" if named else "")
+                       f"{dated['row_day']}).\n" if named else "")
         assert unapplied == 0
 
     def test_a_row_dated_in_the_future_is_a_loss_with_its_remedy(self, tmp_path, capsys):

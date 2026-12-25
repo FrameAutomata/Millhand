@@ -2159,12 +2159,16 @@ def write_job_result(
     # at (#162): the prompt gives it only the link's shape. Every caller writes
     # into <career-ops>/batch/tracker-additions, so the checkout is two up.
     work_location, decision = _report_marks(report_content)
-    tracker_tsv = sanitize_addition(tracker_tsv, job_meta.get("url", ""),
-                                    job_meta.get("jd_text", ""),
-                                    report_file=report_file,
-                                    work_location=work_location, decision=decision,
-                                    status_from_score=True, day=today)
-    addition = _addition_text("", tracker_tsv, tracker_dir.parent.parent)
+    # Split as the merge-time pass splits it: a model may write a label line of
+    # its own, and the chain given both lines at once changes nothing.
+    header, row = _positional_addition(tracker_tsv) or ("", tracker_tsv)
+    row, carried = _chain_cells(header, row)
+    row = sanitize_addition(row, job_meta.get("url", ""), job_meta.get("jd_text", ""),
+                            report_file=report_file,
+                            work_location=work_location, decision=decision,
+                            status_from_score=True, own_url=_carried_url(header, carried),
+                            day=today)
+    addition = _addition_text(header, "\t".join([row, *carried]), tracker_dir.parent.parent)
 
     (reports_dir / report_file).write_text(report_content, encoding="utf-8")
     # Atomic, because a merge's sanitizer in another thread or process reads and
