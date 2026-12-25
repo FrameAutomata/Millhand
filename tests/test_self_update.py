@@ -88,6 +88,11 @@ class Copy:
         # A file:// URL, so a command quoted from an error survives a split.
         return self_update.apply_update(self.clone, template_url=self.template.as_uri())
 
+    def follow(self, error):
+        """Run what an error says to run, as it stands: no identity slipped in."""
+        for command in error[error.index(": git ") + 2:].split("; "):
+            subprocess.run(command.split(), cwd=self.clone, check=True, capture_output=True)
+
     def state(self):
         """What an update that changes nothing must leave alone."""
         files = {p.name: p.read_bytes() for p in self.clone.iterdir() if p.is_file()}
@@ -214,6 +219,15 @@ class TestUpdateAvailableForTheClone:
         assert not copy.press()["ok"]
         assert available()
 
+    def test_the_button_stays_after_a_failed_merge(self, copy, available):
+        """The press fetched the template's commit and could not merge it."""
+        copy.change_template({"lib.py": "new\n"})
+        copy.change_cloud()
+        copy.change_cloud({"app.py": "cloud\n"})
+        _commit(copy.clone, {"app.py": "clone\n"})
+        assert copy.press()["conflict"] is True
+        assert available()
+
     def test_without_git_only_the_cloud_copy_counts(self, copy, tmp_path, mocker, monkeypatch):
         mocker.patch.object(gh, "_run", return_value="tpl-sha-123\n")
         monkeypatch.setenv("PATH", str(tmp_path / "nothing"))
@@ -258,6 +272,7 @@ class TestApplyUpdate:
         assert r["ok"] is False and r.get("conflict") is not True
         assert "push failed" in r["error"] and "Press Update again" in r["error"]
         assert "[remote rejected]" in r["error"]    # git's own reason, not its last line
+        assert "restart the UI" in r["error"]       # the new code is on disk all the same
         assert _contains(copy.clone, copy.template_head)
 
         copy.unblock_push()
@@ -296,16 +311,22 @@ class TestApplyUpdate:
     def test_merge_conflict_aborts_and_does_not_push(self, copy):
         """The person's own edit is in the cloud copy and not in this clone, so
         by the time the template conflicts the clone has already moved: it goes
-        back all the same."""
+        back all the same, and the commands bring the edit in before settling it."""
         copy.change_cloud({"app.py": "mine\n", "extra.py": "mine\n"})
         copy.change_template({"app.py": "two\n"})
         (copy.clone / "notes.txt").write_text("notes\n", encoding="utf-8")
         before = copy.state()
         r = copy.press()
         assert r["ok"] is False and r["conflict"] is True
-        assert "the template have different versions of app.py" in r["error"]
+        assert "your copy and the template have different versions of app.py" in r["error"]
         assert "Nothing was changed" in r["error"]
         assert copy.state() == before
+
+        copy.follow(r["error"])
+        assert copy.press() == {"ok": True, "updated": True}
+        copy.assert_updated()
+        assert (copy.clone / "app.py").read_text(encoding="utf-8") == "two\n"
+        assert (copy.clone / "extra.py").read_text(encoding="utf-8") == "mine\n"
 
     def test_a_conflict_with_the_cloud_copy_says_so(self, copy):
         copy.change_cloud({"app.py": "cloud\n"})
@@ -313,7 +334,7 @@ class TestApplyUpdate:
         before = copy.state()
         r = copy.press()
         assert r["conflict"] is True
-        assert "your copy on GitHub have different versions of app.py" in r["error"]
+        assert "this Millhand folder and your copy on GitHub have different versions of app.py" in r["error"]
         assert r["error"].endswith("-X theirs origin main")
         assert copy.state() == before
 
@@ -338,35 +359,60 @@ class TestApplyUpdate:
 
     def test_a_fresh_copys_conflict_names_a_command_that_works(self, fresh_copy):
         """With no shared ancestor every file the template changed conflicts,
-        though the person edited none of them."""
+        though the person edited none of them. The command has to work for someone
+        with no git identity too, or they go round in a circle."""
+        _git(fresh_copy.clone, "config", "user.useConfigOnly", "true")
         fresh_copy.change_template({"app.py": "two\n", "lib.py": "a\nB\nc\nd\n"})
         r = fresh_copy.press()
         assert r["conflict"] is True
         assert "different versions of app.py, lib.py" in r["error"]
-        command = r["error"].partition("git pull ")[2].split()
-        _git(fresh_copy.clone, "pull", *command)
+        fresh_copy.follow(r["error"])
         assert fresh_copy.press() == {"ok": True, "updated": True}
         fresh_copy.assert_updated()
         assert _git(fresh_copy.clone, "diff", "HEAD", fresh_copy.template_head) == ""
 
+    @pytest.mark.parametrize("settled", [False, True])
+    def test_a_merge_the_person_has_not_finished_is_left_alone(self, copy, settled):
+        """Once its files are settled `git status` calls the folder clean, and our
+        own `merge --abort` would throw their work away."""
+        _commit(copy.clone, {"app.py": "mine\n"})
+        copy.change_template({"app.py": "two\n"})
+        with pytest.raises(AssertionError, match="CONFLICT"):
+            copy._merge_template(copy.clone)
+        if settled:
+            (copy.clone / "app.py").write_text("mine\n", encoding="utf-8")
+            _git(copy.clone, "add", "app.py")
+        before = copy.state()
+        r = copy.press()
+        assert r["ok"] is False and r.get("conflict") is not True
+        assert "git commit" in r["error"] and "git merge --abort" in r["error"]
+        assert copy.state() == before
+        assert _git(copy.clone, "rev-parse", "MERGE_HEAD") == copy.template_head
+
     def test_refuses_dirty_working_tree(self, copy):
         copy.change_template({"new.py": "new\n"})
-        for name in ("app.py", "package-lock.json"):
+        _commit(copy.clone, {"Résumé.txt": "mine\n"})
+        for name in ("Résumé.txt", "app.py", "package-lock.json"):
             (copy.clone / name).write_text("edited\n", encoding="utf-8")
         before = copy.state()
         r = copy.press()
         assert r["ok"] is False and r.get("conflict") is not True
-        assert "app.py, package-lock.json" in r["error"]
-        assert "commit" in r["error"].lower()
+        assert "changes to Résumé.txt, app.py, package-lock.json. Commit them" in r["error"]
         assert copy.state() == before
 
-    def test_a_lockfile_changed_by_setup_has_one_command(self, copy):
+    def test_a_long_list_of_files_is_cut(self):
+        assert self_update._names(list("abcdefg")) == "a, b, c, d, e and 2 more"
+
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_a_lockfile_changed_by_setup_has_one_command(self, copy, staged):
         copy.change_template({"new.py": "new\n"})
         (copy.clone / "package-lock.json").write_text("{ }\n", encoding="utf-8")
+        if staged:
+            _git(copy.clone, "add", "package-lock.json")
         r = copy.press()
         assert r["ok"] is False
-        assert r["error"].endswith(": git checkout package-lock.json")
-        _git(copy.clone, "checkout", "package-lock.json")
+        assert r["error"].endswith(": git checkout HEAD package-lock.json")
+        copy.follow(r["error"])
         assert copy.press() == {"ok": True, "updated": True}
 
     def test_an_untracked_file_does_not_block_an_update(self, copy):
@@ -376,9 +422,15 @@ class TestApplyUpdate:
         assert (copy.clone / "notes.txt").read_text(encoding="utf-8") == "notes\n"
         assert _git(copy.clone, "status", "--porcelain") == "?? notes.txt"
 
-    def test_an_untracked_file_in_the_way_is_named_and_kept(self, copy):
+    @pytest.mark.parametrize("ignored", [False, True])
+    @pytest.mark.parametrize("arrives", ["change_template", "change_cloud"])
+    def test_an_untracked_file_in_the_way_is_named_and_kept(self, copy, arrives, ignored):
+        """git itself overwrites an ignored one, and those are the person's own: a
+        resume or a search config, if the cloud copy ever got one."""
         (copy.clone / "notes.txt").write_text("mine\n", encoding="utf-8")
-        copy.change_template({"notes.txt": "theirs\n"})
+        if ignored:
+            (copy.clone / ".git" / "info" / "exclude").write_text("notes.txt\n", encoding="utf-8")
+        getattr(copy, arrives)({"notes.txt": "theirs\n"})
         before = copy.state()
         r = copy.press()
         assert r["ok"] is False and r.get("conflict") is not True
@@ -399,6 +451,15 @@ class TestApplyUpdate:
         r = copy.press()
         assert r["ok"] is False
         assert "your copy on GitHub" in r["error"] and "origin" in r["error"]
+        assert "press Update again" in r["error"] and "gh auth setup-git" in r["error"]
+
+    def test_git_never_waits_for_a_sign_in(self, copy, mocker):
+        """It would ask in the terminal behind the browser, and the page would
+        stay on "Updating from the template" for as long as nobody looked there."""
+        copy.change_template({"app.py": "two\n"})
+        run = mocker.spy(subprocess, "run")
+        assert copy.press()["ok"]
+        assert {c.kwargs["env"]["GIT_TERMINAL_PROMPT"] for c in run.call_args_list} == {"0"}
 
     def test_refuses_when_not_on_main(self, copy):
         # On a feature branch, merging+pushing would pollute it and miss main.
