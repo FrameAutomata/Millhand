@@ -4489,6 +4489,89 @@ class TestReopenRepostedDiscards:
         assert set(closed) == {"1", "2"}
         assert closed["1"] == {"company": "Acme", "role": "Nurse", "report": "10"}   # row_report_num int-normalizes
 
+    # ── a status the person set on the board and the file does not hold (#316)
+
+    def _set_on_the_board(self, co, status, pushed=False):
+        """As the board's own write records it, and as a Push leaves it."""
+        from pipeline import state_sync
+        from pipeline.app import data
+        row = self._row(co, "5")
+        data.record_row_status([row], row, status,
+                               note=data.by_hand_note_for(row["notes"], status, today="2026-09-07"))
+        if pushed:
+            waiting = data.load_status_overrides()
+            data.save_status_overrides({})
+            data.save_status_overrides({k: data.pushed_overlay_value(v) for k, v in waiting.items()},
+                                       state_sync.PUSHED_OVERRIDES_FILE)
+
+    @staticmethod
+    def _shown(co):
+        from pipeline import state_sync
+        (row,) = state_sync.board_rows(co / "data" / "applications.md")
+        return row["status_canonical"], row["posting_url"]
+
+    @pytest.fixture
+    def closed_role(self, tmp_path, monkeypatch):
+        """One role the re-check Discarded, on the tracker the board serves."""
+        co, _ = _career_ops(tmp_path, [_apps_row(5, "Discarded", "050", f"https://old — APPLY — {self.CLOSED}")])
+        monkeypatch.setenv("CAREER_OPS_PATH", str(co))
+        return co
+
+    @pytest.mark.parametrize("status, pushed", [("Applied", False), ("Applied", True),
+                                                ("Discarded", False), ("Discarded", True)])
+    def test_a_status_set_on_the_board_is_not_reopened_over(self, closed_role, mocker, capsys,
+                                                            status, pushed):
+        """The file says the re-check Discarded it; the person has since marked
+        it Applied, or confirmed the Discard. The reopen replaced that change,
+        so a role they had applied to was offered again."""
+        self._set_on_the_board(closed_role, status, pushed)
+        _fake_merge(mocker, closed_role, rewrite=self._merge_update)
+        assert run_merge_tracker(closed_role)
+        assert self._shown(closed_role) == (status, "https://new")
+        assert "Reopened" not in self._row(closed_role, "5")["notes"]
+        out = capsys.readouterr().out
+        assert "reopened" not in out
+        assert ("#5 Acme — Nurse was posted again and evaluated; it stays at "
+                f"{status}, the status the board shows.") in out
+
+    def test_nor_over_a_card_dragged_while_the_merge_ran(self, closed_role, mocker, monkeypatch):
+        """Read before the drag landed, the board had nothing waiting: the
+        write asks again under the lock the drag was made under."""
+        from pipeline.app import data
+        record = data.record_status_changes
+
+        def drag_first(*a, **k):
+            self._set_on_the_board(closed_role, "Applied")
+            return record(*a, **k)
+        monkeypatch.setattr(data, "record_status_changes", drag_first)
+        _fake_merge(mocker, closed_role, rewrite=self._merge_update)
+        assert run_merge_tracker(closed_role)
+        assert self._shown(closed_role) == ("Applied", "https://new")
+
+    @pytest.mark.parametrize("waiting", ["nothing", "the re-check's own Discard", "Evaluated by hand"])
+    def test_guard_any_other_role_is_still_reopened(self, closed_role, mocker, waiting):
+        """Guard, as on main: a Discard the re-check left waiting is what the
+        reopen is for, and it leaves one change waiting, not two."""
+        from pipeline.app import data
+        if waiting == "Evaluated by hand":
+            self._set_on_the_board(closed_role, "Evaluated")
+        elif waiting != "nothing":
+            data.save_status_overrides({"5": data._override_value(
+                "Discarded", "Acme", "Nurse", self.CLOSED, url="https://old")})
+        _fake_merge(mocker, closed_role, rewrite=self._merge_update)
+        assert run_merge_tracker(closed_role)
+        assert self._row(closed_role, "5")["status_canonical"] == "Evaluated"
+        assert self._shown(closed_role) == ("Evaluated", "https://new")
+        assert [data.override_status(v) for v in data.load_status_overrides().values()] == ["Evaluated"]
+
+    def test_guard_another_folders_role_is_reopened(self, closed_role, mocker, monkeypatch, tmp_path):
+        """Guard, as on main: the board's changes are about its own tracker."""
+        self._set_on_the_board(closed_role, "Applied")
+        monkeypatch.setenv("CAREER_OPS_PATH", str(tmp_path / "another"))
+        _fake_merge(mocker, closed_role, rewrite=self._merge_update)
+        assert run_merge_tracker(closed_role)
+        assert self._row(closed_role, "5")["status_canonical"] == "Evaluated"
+
     def test_reopen_is_a_no_op_without_a_snapshot(self, tmp_path):
         co, _ = _career_ops(tmp_path, [_apps_row(5, "Discarded", "050", "x")])
         _reopen_reposted({}, co)

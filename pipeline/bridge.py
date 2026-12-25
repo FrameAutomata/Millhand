@@ -83,7 +83,7 @@ def _find_section(text: str, markers: tuple[str, ...]) -> re.Match | None:
 
 
 def _parse_applications_md(
-    text: str, req_ids: dict[str, set[str]] | None = None,
+    text: str, req_ids: dict[str, set[str]] | None = None, set_on_the_board=(),
 ) -> tuple[set[str], set[str]]:
     """Walk applications.md once. Return (urls, company::role pairs). `req_ids`,
     when given, is filled with each pair's req ids, "" among them for a row
@@ -94,7 +94,10 @@ def _parse_applications_md(
     the POSTING died, and a same-titled re-post of the opening is exactly the
     row that should be evaluated again — its re-eval lands on the old row, which
     the merge reopens, or on a row of its own. A Discard a person made carries
-    no mark and stays a decision, as does every other status."""
+    no mark and stays a decision, as does every other status — and so does one
+    the person has since set on the board and this file does not say yet:
+    `set_on_the_board` holds those rows' numbers
+    (`state_sync.statuses_set_on_the_board`)."""
     urls: set[str] = set()
     roles: set[str] = set()
 
@@ -112,7 +115,8 @@ def _parse_applications_md(
         company, role = row.get("company", "").lower(), row.get("role", "").lower()
         if not (company and role):
             continue
-        if recheck_discarded(row.get("status", ""), row.get("notes", ""), vocabulary):
+        if (recheck_discarded(row.get("status", ""), row.get("notes", ""), vocabulary)
+                and row.get("num", "").strip() not in set_on_the_board):
             continue
         roles.add(f"{company}::{role}")
         if req_ids is not None:
@@ -181,7 +185,9 @@ def load_seen(
     apps = career_ops / APPLICATIONS_MD
     if apps.exists():
         text = apps.read_text(encoding="utf-8")
-        app_urls, app_roles = _parse_applications_md(text, req_ids)
+        from pipeline import state_sync     # lazy: only this read needs the board's side
+        app_urls, app_roles = _parse_applications_md(
+            text, req_ids, state_sync.statuses_set_on_the_board(apps))
         urls.update(app_urls)
         roles.update(app_roles)
 

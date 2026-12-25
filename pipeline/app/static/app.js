@@ -512,6 +512,9 @@ refreshBtn.addEventListener("click", async () => {
              "earlier didn't stick and " + (r.requeued === 1 ? "is" : "are") +
              " pending again — press Push to send " + (r.requeued === 1 ? "it." : "them.");
     }
+    // A card added here for a job the cloud has another card for: the server's
+    // sentence names what this pull took off the board, or nothing would.
+    if (r.taken_off) msg += ` ${r.taken_off}`;
     if (r.warning) msg += ` ${r.warning}`;
     showAction(msg, r.warning ? "error" : "ok");
   } catch (e) {
@@ -1017,14 +1020,20 @@ function pushDoneText(r) {
                "on this board — kept; press Push again.");
   }
   let msg = parts.join(" ") ||
-    "Nothing pushed — none of the pending changes matched a row in the current cloud tracker.";
+    "Nothing pushed — none of the waiting changes fits a card in the cloud tracker any more.";
   if (r.unresolved) {
     msg += ` (${r.unresolved} couldn't be matched to a current row and were kept for a later push.)`;
+  }
+  if (r.left) {
+    msg += ` ${r.left} more ${r.left === 1 ? "is" : "are"} left for the next Push: ` +
+           "one Push can only carry so many.";
   }
   // Sent while a run of the group is going, the Edit Tracker waits behind
   // it, where a run started from outside this board cancels it — and this
   // board would keep showing the changes, so only this sentence says.
   if (r.queued_behind) msg += ` ${r.queued_behind}`;
+  // Push pulls first, so it can take a card off the board as a Refresh does.
+  if (r.taken_off) msg += ` ${r.taken_off}`;
   if (r.warning) msg += ` ${r.warning}`;
   return { text: msg,
            kind: r.save_failed > 0 || r.warning ? "error"

@@ -757,6 +757,34 @@ class TestRecheckDiscardsAreProvisional:
         monkeypatch.setattr(bridge_mod, "FILTERED_PATH", filtered)
         assert [o["url"] for o in bridge_mod.run(career_ops_dir)] == ["https://a/new"]
 
+    @pytest.mark.parametrize("status, pushed, seen", [
+        ("Applied", False, True), ("Applied", True, True), ("Discarded", False, True),
+        ("Evaluated", False, False), (None, False, False),
+    ], ids=["applied", "applied-pushed", "discarded-by-hand", "guard-evaluated", "guard-nothing"])
+    def test_a_status_set_on_the_board_is_a_decision(self, career_ops_dir, monkeypatch, status,
+                                                     pushed, seen):
+        """Applied set on such a card waits outside the file until a pull brings
+        it back, so the re-post was evaluated, and paid for, again (#316). The
+        guard cases are as on main."""
+        from pipeline import state_sync
+        from pipeline.app import data
+        apps = career_ops_dir / "data" / "applications.md"
+        apps.write_text(self._md("Discarded", "https://a/old — APPLY — " + self._closed()),
+                        encoding="utf-8")
+        monkeypatch.setenv("CAREER_OPS_PATH", str(career_ops_dir))
+        if status:
+            rows = data.parse_applications(apps)
+            data.record_row_status(rows, rows[0], status, note=data.by_hand_note_for(
+                rows[0]["notes"], status, today="2026-09-07"))
+        if pushed:
+            sent = data.load_status_overrides()
+            data.save_status_overrides({})
+            data.save_status_overrides({k: data.pushed_overlay_value(v) for k, v in sent.items()},
+                                       state_sync.PUSHED_OVERRIDES_FILE)
+        assert (("acme::nurse" in bridge_mod.load_seen(career_ops_dir)[1]) is seen)
+        monkeypatch.setenv("CAREER_OPS_PATH", str(career_ops_dir.parent / "another"))
+        assert "acme::nurse" not in bridge_mod.load_seen(career_ops_dir)[1]
+
 
 class TestSameTitleOpenings:
     """One employer, one title: another opening when each posting states a

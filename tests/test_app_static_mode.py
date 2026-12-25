@@ -1950,6 +1950,35 @@ class TestPushSays:
                                 "changes wait on GitHub until the search running there now "
                                 "finishes.", "kind": "ok"}
 
+    def test_it_says_which_card_the_pull_took_off_the_board(self):
+        """Push pulls first, and that can take a card off as a Refresh does
+        (#328). The server words it; the page only sets it as text."""
+        (said,) = _push_text('{pushed: 0, saved_locally: 1, unresolved: 0, save_failed: 0, '
+                             'taken_off: "Took <b>Acme</b> — Eng off the board."}')
+        assert said == {"text": "Saved 1 change on this board — roles the cloud tracker doesn't "
+                                "have yet. Took <b>Acme</b> — Eng off the board.", "kind": "ok"}
+
+    def test_and_so_does_a_refresh(self):
+        js = _js()
+        handler = js[js.index('refreshBtn.addEventListener("click"'):]
+        said = _run_node(
+            "let refresh; const refreshBtn = { addEventListener: (_, f) => { refresh = f; } };\n"
+            'const postAction = async () => ({ run_id: 7, taken_off: "Only <b>Acme</b> is kept." });\n'
+            "const loadJobs = async () => {}, showAction = (...said) => __out.push(said);\n"
+            + handler[:handler.index("\n});\n") + 5], "await refresh();")
+        assert said[-1] == ["Loaded results from run #7. Only <b>Acme</b> is kept.", "ok"]
+
+    def test_it_says_how_many_did_not_fit(self):
+        (said,) = _push_text('{pushed: 366, saved_locally: 0, unresolved: 0, save_failed: 0, left: 84}')
+        assert "84 more are left for the next Push" in said["text"]
+
+    def test_nothing_sent_does_not_say_the_card_is_missing(self):
+        """The change was dropped because the job is open again: its card is
+        there, and the page said no row matched."""
+        (said,) = _push_text('{pushed: 0, saved_locally: 0, unresolved: 0, save_failed: 0}')
+        assert said == {"kind": "", "text": "Nothing pushed — none of the waiting changes fits a "
+                                            "card in the cloud tracker any more."}
+
     def test_a_push_with_nothing_ahead_says_nothing_more(self):
         (said,) = _push_text('{pushed: 1, saved_locally: 0, unresolved: 0, save_failed: 0}')
         assert said["text"] == ("Pushed 1 change to the cloud tracker. They stay shown here and "
