@@ -417,6 +417,45 @@ class TestReqIdOverridesTheFuzzyTitleMatch:
         assert added and "req 5002" in added[0]
 
 
+def test_openings_bridge_keeps_apart_become_rows_of_their_own(tmp_path, monkeypatch):
+    """bridge queues several openings of one title when each posting states its
+    own req id. That is worth an evaluation each only if the real merge keeps
+    them apart too, and still folds a re-post of one of them."""
+    from pipeline import batch_prep, bridge
+    from pipeline.app.data import parse_applications_text
+
+    career_ops, additions, state = _stage(tmp_path, HEADER, {})
+    reports = career_ops / "reports"
+    reports.mkdir()
+
+    def day(start, postings):
+        """Bridge, queue, evaluate and merge {posting id: req id}."""
+        filtered = tmp_path / "filtered_jobs.csv"
+        filtered.write_text("job_url,title,company,description\n" + "".join(
+            f"https://www.linkedin.com/jobs/view/{i}/,{BASE},Birch Health,Job ID: {req}\n"
+            for i, req in postings.items()), encoding="utf-8")
+        monkeypatch.setattr(bridge, "FILTERED_PATH", filtered)
+        offers = bridge.run(career_ops)
+        batch_prep.run(career_ops, offers)
+        for n, offer in enumerate(offers, start):
+            write_job_result(
+                f"<report># E\n\n**URL:** {offer['url']}\n\n---\n</report>"
+                f"<tracker_tsv>{n}\t2026-09-01\tBirch Health\t{BASE}\tEvaluated\t4.2/5\tnull\t"
+                f"[{n}](reports/x.md)\tAPPLY</tracker_tsv>",
+                {"id": str(n), "report_num": f"{n:03d}", "company": "Birch Health",
+                 "url": offer["url"], "jd_text": offer["description"]},
+                reports, additions, "2026-09-01")
+        clean, _ = _run_merge_tracker_for_real(career_ops, state)
+        assert clean or not offers
+        return sorted(row["notes"].split(" — ")[0]
+                      for row in parse_applications_text(_tracker_after(career_ops)))
+
+    assert day(1, {410000001: 7001, 410000002: 7002, 410000003: 7003}) == [
+        "req 7001", "req 7002", "req 7003"]
+    assert day(4, {410000004: 7002, 410000005: 7004}) == [
+        "req 7001", "req 7002", "req 7003", "req 7004"]
+
+
 def test_the_req_id_reader_is_the_checkouts():
     """`TRACKER_REQ_RE` is a verbatim port of the REQ_NUMBER_RE merge-tracker
     keeps two same-titled rows apart by; the UI places a status and the pull

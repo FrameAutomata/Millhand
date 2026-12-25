@@ -15,9 +15,11 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from pipeline._batch_common import (
-    board_meta_from_row, parse_date_posted, read_url_set, recheck_discarded,
+    board_meta_from_row, extract_req_id, marked_req_ids, parse_date_posted, read_url_set,
+    recheck_discarded, req_identity,
 )
 from pipeline.app.data import _load_states
+from pipeline.remote_signal import _LOG_LIMIT, describe_dropped
 from pipeline.rowio import read_rows
 from pipeline.tracker_layout import data_rows
 from pipeline.stdio import line_buffer_stdout
@@ -72,8 +74,12 @@ def _find_section(text: str, markers: tuple[str, ...]) -> re.Match | None:
                               for m in markers)), None)
 
 
-def _parse_applications_md(text: str) -> tuple[set[str], set[str]]:
-    """Walk applications.md once. Return (urls, company::role pairs).
+def _parse_applications_md(
+    text: str, req_ids: dict[str, set[str]] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Walk applications.md once. Return (urls, company::role pairs). `req_ids`,
+    when given, is filled with each pair's req ids, "" among them for a row
+    marked with none.
 
     The pairs are what stage-2 dedup drops a new URL for, so they exclude the
     rows whose Discard was the liveness re-check's (#163): that Discard means
@@ -101,6 +107,9 @@ def _parse_applications_md(text: str) -> tuple[set[str], set[str]]:
         if recheck_discarded(row.get("status", ""), row.get("notes", ""), vocabulary):
             continue
         roles.add(f"{company}::{role}")
+        if req_ids is not None:
+            req_ids.setdefault(f"{company}::{role}", set()).update(
+                marked_req_ids(row.get("notes", "")) or {""})
 
     return urls, roles
 
@@ -128,6 +137,7 @@ def load_seen(
     expire_days: dict[str, int] | None = None,
     *,
     today: date | None = None,
+    req_ids: dict[str, set[str]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Return (seen_urls, seen_company_roles) merged across all dedup sources.
 
@@ -135,7 +145,7 @@ def load_seen(
     its lines stop counting as seen — default SCAN_HISTORY_EXPIRY, so an
     off-site drop is re-fetched once after sixty days while `added` and
     `screened-dead` stay permanent. Pass {} for the older read-everything
-    behaviour. `today` is for tests."""
+    behaviour. `today` is for tests. `req_ids` is `_parse_applications_md`'s."""
     urls: set[str] = set()
     roles: set[str] = set()
     expire = SCAN_HISTORY_EXPIRY if expire_days is None else expire_days
@@ -159,7 +169,7 @@ def load_seen(
     apps = career_ops / APPLICATIONS_MD
     if apps.exists():
         text = apps.read_text(encoding="utf-8")
-        app_urls, app_roles = _parse_applications_md(text)
+        app_urls, app_roles = _parse_applications_md(text, req_ids)
         urls.update(app_urls)
         roles.update(app_roles)
 
@@ -284,6 +294,26 @@ def append_easy_apply_urls(career_ops: Path, urls) -> None:
             f.write(u + "\n")
 
 
+def _is_repeat(req: str, known: set[str]) -> bool:
+    """Whether a posting stating `req` ("" for none) repeats a role whose
+    postings state `known`. Only an employer's own id on every one of them, and
+    a different one here, makes it another opening: the other board's copy and a
+    re-post share the title too, and most postings state no id."""
+    return bool(known) and (not req or "" in known or req in known)
+
+
+def _report_repeats(rows: list[dict]) -> None:
+    """Name the postings left out as repeats: nothing else records them."""
+    if not rows:
+        return
+    print(f"[bridge] left out {len(rows)} posting(s) as repeats of a role with the same company "
+          "and title. Two are kept only when each states a requisition id of its own:")
+    for row in rows[:_LOG_LIMIT]:
+        print(f"[bridge]   {describe_dropped(row)} · {(row.get('job_url') or '').strip()}")
+    if len(rows) > _LOG_LIMIT:
+        print(f"[bridge]   … and {len(rows) - _LOG_LIMIT} more")
+
+
 def run(career_ops_path: Path) -> list[dict]:
     # Checked before the rows, deliberately: a misconfigured CAREER_OPS_PATH is
     # the user's .env, not their scrape, and the no-rows branch below returns
@@ -301,9 +331,11 @@ def run(career_ops_path: Path) -> list[dict]:
         print("[bridge] no filtered_jobs.csv — run filter first (or nothing passed the threshold)")
         return []
 
-    seen_urls, seen_roles = load_seen(career_ops_path)
+    known: dict[str, set[str]] = {}         # company::title -> the req ids stated for it
+    seen_urls, _ = load_seen(career_ops_path, req_ids=known)
 
-    new_offers = []
+    new_postings = []
+    ids_here: dict[str, set[str]] = {}      # the same, for this run's postings alone
     easy_apply_urls = []
     for row in rows:
         url = (row.get("job_url") or "").strip()
@@ -319,13 +351,24 @@ def run(career_ops_path: Path) -> list[dict]:
             continue
         if url in seen_urls:
             continue
-        key = f"{company.lower()}::{title.lower()}"
-        if key in seen_roles:
-            continue
         seen_urls.add(url)
-        seen_roles.add(key)
-
+        key = f"{company.lower()}::{title.lower()}"
         description = (row.get("description") or "").strip()
+        req = req_identity(extract_req_id(description))
+        if req:
+            ids_here.setdefault(key, set()).add(req)
+        new_postings.append((row, url, title, company, key, description, req))
+
+    new_offers = []
+    repeats = []
+    for row, url, title, company, key, description, req in new_postings:
+        # One stating no id is left to the openings that do, when this run has
+        # two: queued first, it would fold them both into itself.
+        if (_is_repeat(req, known.get(key, set()))
+                or (not req and len(ids_here.get(key, ())) > 1)):
+            repeats.append(row)
+            continue
+        known.setdefault(key, set()).add(req)
         date_posted_str = (row.get("date_posted") or "").strip()
 
         new_offers.append({
@@ -340,6 +383,7 @@ def run(career_ops_path: Path) -> list[dict]:
         })
 
     append_easy_apply_urls(career_ops_path, easy_apply_urls)
+    _report_repeats(repeats)
 
     if not new_offers:
         print("[bridge] no new offers to add (all duplicates)")

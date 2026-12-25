@@ -1298,6 +1298,99 @@ class TestTrackerStatusSync:
             [self._wb("Acme", "AI Engineer", "applied")], tmp_path / "nope.md") == 0
 
 
+class TestSeveralOpeningsOfOneTitle:
+    """Three openings of one employer share a role_key, so one is offered at a
+    time. The others are named, never offered, and each outcome the agent
+    writes back reaches its own row."""
+
+    HEADER = ("| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+              "|---|------|---------|------|-------|--------|-----|--------|-------|\n")
+
+    @staticmethod
+    def _url(n):
+        return f"https://www.linkedin.com/jobs/view/41000000{n}/"
+
+    def _setup(self, tmp_path, scores):
+        co, out = tmp_path / "co", tmp_path / "handoff"
+        (co / "data").mkdir(parents=True)
+        out.mkdir()
+        (co / "data" / "applications.md").write_text(self.HEADER + "".join(
+            f"| {n} | 2026-12-01 | Birch Health | Patient Access Representative | {score}/5 "
+            f"| Evaluated | X | [{n}](reports/{n}.md) | req 700{n} — {self._url(n)} — ok |\n"
+            for n, score in scores.items()), encoding="utf-8")
+        return co, out
+
+    def _build(self, co, out):
+        assert handoff.run(queue_path=co / "none.jsonl", out_dir=out, career_ops=co) == 0
+        return [(r["url"], r["status"]) for r in self._rows(out)]
+
+    @staticmethod
+    def _rows(out):
+        path = handoff.work_order_paths(out, "linkedin")[0]
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()]
+
+    def _write_back(self, out, statuses):
+        """The agent's work-order file: a line per {opening: status}."""
+        handoff.work_order_paths(out, "linkedin")[0].write_text("".join(json.dumps({
+            "company": "Birch Health", "role": "Patient Access Representative",
+            "url": self._url(n), "status": status}) + "\n" for n, status in statuses.items()),
+            encoding="utf-8")
+
+    def _board(self, co):
+        return {r["num"]: r["status_canonical"] for r in app_data.parse_applications(
+            co / "data" / "applications.md")}
+
+    def test_one_is_offered_and_the_others_are_named(self, tmp_path, capsys):
+        co, out = self._setup(tmp_path, {1: 4.1, 2: 4.6, 3: 4.3})
+        # The best of them, not the first the tracker lists.
+        assert self._build(co, out) == [(self._url(2), "")]
+        said = capsys.readouterr().out
+        assert "[handoff] not offered: 2 role(s) with the same company and title" in said
+        for n in (1, 3):
+            assert f"(row {n}, " in said and self._url(n) in said
+        assert self._url(2) not in said
+        # Applied to: the others stay out of the work-order, and are named still.
+        self._write_back(out, {2: "applied"})
+        assert self._build(co, out) == []
+        said = capsys.readouterr().out
+        assert "not offered: 2 role(s)" in said and self._url(2) not in said
+        assert self._board(co) == {"1": "Evaluated", "2": "Applied", "3": "Evaluated"}
+
+    def test_a_filled_form_stays_with_its_own_opening(self, tmp_path):
+        """A better-scored opening evaluated since must not take the pre-fill:
+        nobody filled its form."""
+        co, out = self._setup(tmp_path, {2: 4.6, 1: 4.1})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        for _ in range(2):
+            assert self._build(co, out) == [(self._url(1), handoff.READY_STATUS)]
+
+    @pytest.mark.parametrize("first, second, board", [
+        ("applied", "applied", ["Applied", "Applied"]),
+        ("applied", "skip: too far", ["Applied", "SKIP"]),
+        ("handoff", "skip: closed", ["Evaluated", "SKIP"]),
+    ])
+    def test_every_opening_gets_its_own_outcome(self, tmp_path, capsys, first, second, board):
+        """The ledger keeps one status for the key, and the build rewrites the
+        file, so an outcome that missed its row here was gone."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: first, 2: second})
+        self._build(co, out)
+        assert list(self._board(co).values()) == board
+        assert "not offered" not in capsys.readouterr().out      # both were just worked
+
+    def test_two_copies_of_one_role_still_take_one_outcome(self, tmp_path):
+        """Only an outcome whose posting is another row's own is added: with one
+        row for the title, the stronger status stands for it as before."""
+        apps = tmp_path / "applications.md"
+        co, _ = self._setup(tmp_path, {1: 4.6})
+        apps.write_text((co / "data" / "applications.md").read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        blocked, skipped = (_tracked("Birch Health", "Patient Access Representative", status, url)
+                            for status, url in (("handoff", "https://www.indeed.com/viewjob?jk=1"),
+                                                ("skipped", self._url(1))))
+        assert handoff.sync_tracker_statuses([blocked], apps, every=[blocked, skipped]) == 0
+
+
 class TestRolesWithNoLatinName:
     """A company or role with no ASCII letter or digit used to key as "" in
     role_key, so every fully non-Latin role was "::": the work-order emitted

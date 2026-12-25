@@ -1973,6 +1973,24 @@ def _inject_req_id_into_notes(tracker_tsv: str, req_id: str) -> str:
                           for m in _NOTES_REQ_ID_RE.finditer(notes)))
 
 
+def req_identity(req_id: str) -> str:
+    """`extract_req_id`'s id as every later step reads the `req <id>` mark made
+    of it, "" when none can. merge-tracker and the board tell two openings
+    apart by that reading, so bridge keeps no pair they would fold."""
+    return tracker_req_id(f"req {req_id}") if req_id else ""
+
+
+# The mark above as a whole clause. `tracker_req_id` also reads an id out of
+# the model's own sentence ("job 2 of 3"), which is no employer's.
+_REQ_MARK_RE = re.compile(rf"{NOTES_CLAUSE_START}req (\S+)(?=\s+—|\s*$)")
+
+
+def marked_req_ids(notes: str) -> set[str]:
+    """The employer's req ids a tracker Notes cell was marked with, each as
+    `req_identity` spells it; empty when it carries none."""
+    return {req_identity(m.group(1)) for m in _REQ_MARK_RE.finditer(notes or "")} - {""}
+
+
 def _set_report_link(tracker_tsv: str, report_file: str) -> str:
     """Point the Report cell at `report_file`, the report that actually exists.
 

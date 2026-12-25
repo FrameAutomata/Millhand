@@ -43,7 +43,7 @@ import math
 import os
 import re
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date as _date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -56,6 +56,7 @@ from pipeline._batch_common import (
     notes_urls, read_text,
 )
 from pipeline.app import data as _data
+from pipeline.remote_signal import _LOG_LIMIT
 from pipeline.resume_text import upload_resume_path
 from pipeline.work_location import OUT_OF_AREA_TAG, commutable_area
 from pipeline.tracker_layout import SEPARATOR_RE, split_row
@@ -982,12 +983,16 @@ def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None,
 
 
 def load_all_writeback(out_dir, *, now: datetime | None = None,
-                       ready_keys: frozenset[str] | None = None) -> list[TrackedRole]:
+                       ready_keys: frozenset[str] | None = None,
+                       every: list[TrackedRole] | None = None) -> list[TrackedRole]:
     """Harvest agent-written statuses from EVERY work-order file in out_dir: each
     per-site next-roles-<board>.jsonl plus the legacy combined next-roles.jsonl
     (an agent may still be finishing one written before the per-site upgrade).
-    Deduped by key via merge_tracked."""
+    Deduped by key via merge_tracked; `every`, when given, is filled with the
+    rows as written, before that (sync_tracker_statuses)."""
     groups = [load_writeback(p, now=now, ready_keys=ready_keys) for p in _work_order_jsonls(out_dir)]
+    if every is not None:
+        every += [replace(t) for g in groups for t in g]      # merge_tracked edits its own
     return merge_tracked(*groups) if groups else []
 
 
@@ -1147,7 +1152,8 @@ _TRACKER_STATUS = {"applied": "Applied", "skipped": "SKIP"}
 
 
 def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
-                          recorded: dict[str, str] | None = None) -> int:
+                          recorded: dict[str, str] | None = None,
+                          every: list[TrackedRole] = ()) -> int:
     """Reflect newly-actioned agent outcomes into career-ops' applications.md —
     the tracker the UI renders and the cloud maintains: applied -> Applied,
     skip -> SKIP. Only a role whose row is still ACTIONABLE (Evaluated) as the
@@ -1176,13 +1182,16 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
     nothing is written or said. Where none of that decides, nothing is written
     and the outcome is named, where it once went onto whichever such row the
     tracker listed last.
-    role-status.jsonl records it either way. Returns the number of tracker
-    rows updated."""
+    role-status.jsonl records it either way. `harvested` holds one outcome per
+    role_key, so with `every` (the rows it was merged from) an outcome written
+    back for another opening of the same title also reaches its row, when its
+    posting names one. Returns the number of tracker rows updated."""
     applications_md = Path(applications_md)
     if not applications_md.exists():
         return 0
     pending = [t for t in harvested if t.status in _TRACKER_STATUS]
-    if not pending:
+    folded = _folded_outcomes(harvested, every)
+    if not pending and not folded:
         return 0
     # Index the tracker by role_key -> row, reading each row's CURRENT status so
     # the write is gated on it (never trust role-status.jsonl, which non-handoff
@@ -1193,8 +1202,13 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
     # And each Status cell as the file has it, to tell a card moved back.
     in_file = {r["num"]: r["status_canonical"] for r in _data.parse_applications(applications_md)}
     changes, unplaced = [], []
-    for t in pending:
-        row = _writeback_row(tracker.get(t.key, []), t.url, _TRACKER_STATUS[t.status])
+    for i, t in enumerate(pending + folded):
+        rows = tracker.get(t.key, [])
+        if i >= len(pending):              # one of several openings: its own row or none
+            marked = {num for num, *_ in changes}
+            rows = [r for r in rows if len(rows) > 1 and r["num"] not in marked
+                    and _data._posting(_data._row_url(r)) == _data._posting(t.url)]
+        row = _writeback_row(rows, t.url, _TRACKER_STATUS[t.status])
         if isinstance(row, list):
             unplaced.append((t, row))
             continue
@@ -1219,6 +1233,20 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
               "several Evaluated rows share the role and the posting written back names none "
               f"of them, or several; set each on the board: {said}")
     return len(changes)
+
+
+def _folded_outcomes(harvested: list[TrackedRole],
+                     every: list[TrackedRole]) -> list[TrackedRole]:
+    """The outcomes in `every` that `merge_tracked` folded into another
+    posting's under one role_key, one for each posting."""
+    kept = {(t.key, _data._posting(t.url)) for t in harvested}
+    apart: dict[tuple[str, str], list[TrackedRole]] = {}
+    for t in every:
+        at = (t.key, _data._posting(t.url))
+        if at[1] and at not in kept:
+            apart.setdefault(at, []).append(t)
+    merged = [merge_tracked(ts)[0] for ts in apart.values()]
+    return [t for t in merged if t.status in _TRACKER_STATUS]
 
 
 def _writeback_row(rows: list[dict], url: str, status: str):
@@ -1311,7 +1339,12 @@ def build_work_order(
     ready: list[QueueRole] = []
     fresh: list[QueueRole] = []
     seen: set[str] = set()
-    for q in queue:
+    # One role per key, so of several openings sharing a title it is the one
+    # whose form is filled, else the best-ranked, never the first in the tracker.
+    filled = {(t.key, _data._posting(t.url)) for t in tracker if t.status == READY_STATUS and t.url}
+    for q in sorted(queue, key=lambda q: (
+            (role_key(q.company, q.role), _data._posting(q.url)) not in filled,
+            bool(q.area), -q.score)):
         if not q.company or not q.role:
             continue
         # The queue's own status column is a second signal (rows can carry
@@ -1365,6 +1398,28 @@ def build_work_order(
         )
         for i, (q, resume_from) in enumerate(ordered)
     ]
+
+
+def other_openings(queue: list[QueueRole], tracker: list[TrackedRole],
+                   offered: list[WorkOrderItem]) -> list[QueueRole]:
+    """The queue rows left out of the work-orders because another posting has
+    their role_key and is `offered`, or in the ledger. That key cannot tell two
+    openings of one title from two copies of one, and a second application is
+    the worse mistake, so none is offered; but each may be a separate opening
+    nobody has applied to, so `run` names them."""
+    named: dict[str, set[str]] = {}
+    for key, url in [*((role_key(i.company, i.role), i.url) for i in offered),
+                     *((t.key, t.url) for t in tracker)]:
+        if posting := _data._posting(url):
+            named.setdefault(key, set()).add(posting)
+    out = []
+    for q in queue:
+        postings = named.get(role_key(q.company, q.role))
+        status = _data.canonical_status(q.status) or _ACTIONABLE_STATUS
+        if (postings and _data._posting(q.url) not in postings
+                and not q.skip_decided and status == _ACTIONABLE_STATUS):
+            out.append(q)
+    return out
 
 
 def build_sessions(
@@ -2760,6 +2815,7 @@ def run(
         print(f"[handoff] evaluator Skip: {len(skipped)} of {len(queue)} queued roles not "
               "offered as fresh roles (tagged in the UI, where dropping the card on "
               "Evaluated overrules it, for the next build)")
+    offered = [i for items in sessions.values() for i in items]
     if not _is_combined(board):
         sessions = {board: sessions.get(board, [])}
 
@@ -2797,7 +2853,8 @@ def run(
     # than re-judging it: the first pass aged it by the ledger's first-seen
     # stamp, which this read cannot see.
     pruned = {t.key for t in stale}
-    late = [t for t in load_all_writeback(out_dir, now=now, ready_keys=ready_keys)
+    every: list[TrackedRole] = []
+    late = [t for t in load_all_writeback(out_dir, now=now, ready_keys=ready_keys, every=every)
             if not (t.status == "claimed" and t.key in pruned)]
     for b in list(sessions):
         sessions[b], _ = drop_late_writeback(sessions[b], out_dir, late=late)
@@ -2811,9 +2868,18 @@ def run(
     # surface in the UI Kanban and, via the queued override -> edit-tracker push,
     # the cloud. Gated on the row still being Evaluated on the board (never clobbers
     # a further-along status); role-status.jsonl stays the dedup ledger regardless.
-    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded)
+    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded,
+                                   every=every)
     if synced:
         print(f"[handoff] applications.md: marked {synced} role(s) from agent writeback")
+    if held := other_openings(queue, [*tracked, *every], offered):
+        print(f"[handoff] not offered: {len(held)} role(s) with the same company and title as one "
+              "already offered or recorded, so that nobody applies to one job twice. If one is a "
+              "separate opening, use Hand off or Apply kit on its card:")
+        for q in held[:_LOG_LIMIT]:
+            print(f"[handoff]   {q.company} - {q.role} (row {q.num}, {q.score:g}/5): {q.url}")
+        if len(held) > _LOG_LIMIT:
+            print(f"[handoff]   and {len(held) - _LOG_LIMIT} more")
 
     # Write one next-roles-<site>.{jsonl,md} per session. The md's "excluded"
     # counter is the tracked roles NOT in a session — every status but
