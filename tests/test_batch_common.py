@@ -63,7 +63,7 @@ from pipeline._batch_common import (   # the #163 marks, a separate block on pur
     liveness_closed_mark, reopened_mark,
 )
 from pipeline._batch_common import (   # the #183 mark
-    DECISION_SKIP_MARK, _report_marks, is_skip_decision, skip_decided,
+    DECISION_SKIP_MARK, _report_marks, is_skip_decision, SKIP_BELOW, skip_decided,
 )
 from pipeline import _batch_common
 from tests.conftest import (
@@ -770,6 +770,85 @@ class TestWriteJobResult:
                          reports, tracker, "2026-01-01")
         assert _label_line(tracker / "42.tsv") == ADDITION_LABEL_LINE
         assert _data_cells(tracker / "42.tsv")[5:7] == ["N/A", _PROMPT_PDF_CELL]
+
+
+class TestStatusFollowsTheScore:
+    """#219: what `write_job_result` files a row under is decided by its score,
+    so SKIP means "scored below SKIP_BELOW" and nothing else. The model writes
+    both cells and can contradict itself; a 3.8 it marked NO APLICAR never
+    reached the work-order, the digest or a letter, because each of those takes
+    only Evaluated rows."""
+
+    def _written(self, tmp_path, row, report="report content"):
+        reports, tracker = tmp_path / "reports", tmp_path / "tracker"
+        reports.mkdir()
+        tracker.mkdir()
+        write_job_result(TestWriteJobResult()._make_response(report=report, tracker=row),
+                         {"id": "42", "report_num": "001", "company": "Acme"},
+                         reports, tracker, "2026-01-01")
+        return headed_addition_row(read_addition(tracker / "42.tsv"))
+
+    @pytest.mark.parametrize("status, score, filed", [
+        pytest.param("NO APLICAR", "3.8/5", "Evaluated", id="skip-above-the-line"),
+        pytest.param("Evaluada", "1.5/5", "SKIP", id="evaluated-below-it"),
+        pytest.param("NO APLICAR", f"{SKIP_BELOW}/5", "Evaluated", id="on-the-line"),
+        pytest.param("Evaluada", "2.9", "SKIP", id="a-score-the-chain-repaired"),
+        pytest.param("CONSIDER", "3.4/5", "Evaluated", id="not-a-tracker-state"),
+        pytest.param("—", "4.2/5", "Evaluated", id="a-dash"),
+    ])
+    def test_a_status_that_contradicts_the_score_is_rewritten(self, tmp_path, status, score, filed):
+        assert self._written(tmp_path, _tracker_row(score=score, status=status))["status"] == filed
+
+    @pytest.mark.parametrize("status, score", [("Evaluada", "4.0/5"), ("NO APLICAR", "1.5/5")])
+    def test_one_that_agrees_stays_in_the_models_word(self, tmp_path, status, score):
+        assert self._written(tmp_path, _tracker_row(score=score, status=status))["status"] == status
+
+    @pytest.mark.parametrize("score", ["unknown", "8/10", "N/A", "—", ""])
+    def test_with_no_score_the_status_is_the_models(self, tmp_path, score):
+        assert self._written(tmp_path, _tracker_row(score=score, status="NO APLICAR"))[
+            "status"] == "NO APLICAR"
+
+    def test_a_pair_written_the_other_way_round(self, tmp_path):
+        """`labelled_addition` puts the pair into label order afterwards, so the
+        status to correct is the one in the score cell."""
+        row = self._written(tmp_path, _tracker_row(score="NO APLICAR", status="4.2/5"))
+        assert (row["status"], row["score"]) == ("Evaluated", "4.2/5")
+
+    def test_two_scores_name_neither_as_the_status(self, tmp_path):
+        row = self._written(tmp_path, _tracker_row(score="3/5", status="4.2/5"))
+        assert (row["status"], row["score"]) == ("4.2/5", "3/5")
+
+    def test_a_row_whose_columns_are_not_in_place_is_left_for_merge_tracker_to_refuse(self):
+        # The location in two extra cells, and no PDF or Notes: nine cells, and
+        # the role's "3D" where the score belongs.
+        shifted = ("11\t2026-09-01\tAcme\tDallas\tTX\t3D Artist\tEvaluada\t4.2/5\t"
+                   "[229](reports/229-acme.md)")
+        out = sanitize_addition(shifted, report_file="229-acme.md", status_from_score=True)
+        assert out.split("\t")[4] == "TX"
+
+    def test_the_evaluators_own_skip_still_travels_as_the_mark(self, tmp_path):
+        """A Skip above the line is the report's `final_decision`, which every
+        reader takes from the mark (#183), so nothing is lost by the status."""
+        row = self._written(tmp_path, _tracker_row(score="3.8/5", status="NO APLICAR"),
+                            report="# R\n\n## Machine Summary\n\n```yaml\nfinal_decision: Skip\n```\n")
+        assert row["status"] == "Evaluated" and skip_decided(row["notes"])
+
+    def test_only_the_writer_does_it(self, tmp_path):
+        """The merge-time pass also reads rows `--batch`'s agent wrote, whose
+        prompt sets that cell by its own rule, so their status stands."""
+        row = _tracker_row(score="3.8/5", status="NO APLICAR")
+        assert sanitize_addition(row) == row
+        additions = tmp_path / "batch" / "tracker-additions"
+        additions.mkdir(parents=True)
+        (additions / "7.tsv").write_text(row, encoding="utf-8")
+        _sanitize_pending_additions(tmp_path, additions)
+        assert "\tNO APLICAR\t3.8/5\t" in read_addition(additions / "7.tsv")
+
+    def test_the_merge_time_pass_leaves_what_the_writer_wrote(self):
+        once = sanitize_addition(_tracker_row(score="3.8", status="NO APLICAR"),
+                                 status_from_score=True)
+        assert sanitize_addition(once) == once
+        assert sanitize_addition(once, status_from_score=True) == once
 
 
 class TestNodeEnv:

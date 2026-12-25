@@ -61,7 +61,7 @@ from pipeline._batch_common import (
     _warn_on_lost_additions, DECISION_SKIP_MARK, by_hand_mark, closed_by_recheck,
     companies_match_ignoring_corporate_form, jd_cache_path, labelled_addition,
     liveness_closed_mark, queued_additions, reads_labelled_additions, report_header_url,
-    run_merge_tracker, sanitize_addition, TRACKER_REQ_RE,
+    run_merge_tracker, sanitize_addition, write_job_result, TRACKER_REQ_RE,
 )
 from pipeline.tracker_layout import career_ops_dir, data_rows
 from pipeline.work_location import work_location_from_notes
@@ -772,6 +772,41 @@ def test_the_checkout_reads_labelled_additions(labelled_merged):
         "says it does not: upstream has renamed both names it looks for "
         "(`_HEADED_PARSER_MARKER` and `_REFUSES_HEADERLESS_MARKER` in "
         "pipeline/_batch_common.py)")
+
+
+def _written(tmp_path, rows):
+    """`rows` ({job id: the model's row}) through `write_job_result`, as
+    `--evaluate-batch` and Add-Job write them, then through the real merge."""
+    career_ops, additions, state = _stage(tmp_path, HEADER, {})
+    (career_ops / "reports").mkdir()
+    for job, row in rows.items():
+        write_job_result(
+            f"<evaluation><report># R</report><tracker_tsv>{row}</tracker_tsv></evaluation>",
+            {"id": job, "report_num": row.split("\t")[0], "company": row.split("\t")[2],
+             "url": f"https://x/j/{job}"},
+            career_ops / "reports", additions, "2026-09-01")
+    proc = _node_merge(career_ops, state)
+    return SimpleNamespace(tracker=_tracker_after(career_ops), proc=proc)
+
+
+def _model_row(num, company, status, score):
+    return (f"{num}\t2026-09-01\t{company}\tPlatform Engineer\t{status}\t{score}\tnull\t"
+            f"[{num}](reports/{num}-x.md)\tone sentence")
+
+
+@pytest.fixture(scope="module")
+def status_from_score(tmp_path_factory):
+    return _written(tmp_path_factory.mktemp("status"), {
+        "7": _model_row(11, "Acme Corp", "NO APLICAR", "3.8/5"),
+        "8": _model_row(12, "Globex", "Evaluada", "1.5/5")})
+
+
+def test_a_written_rows_status_is_the_one_its_score_earns(status_from_score):
+    """#219: whatever the model called it, the tracker files a 3.8 as Evaluated
+    and a 1.5 as SKIP — the script reads both words the writer puts there."""
+    tracker = status_from_score.tracker
+    assert [(tracker_row(tracker, n)["score"], tracker_row(tracker, n)["status"])
+            for n in ("11", "12")] == [("3.8/5", "Evaluated"), ("1.5/5", "SKIP")]
 
 
 # A labelled row whose PDF the model left blank, as the labeller writes it, and
