@@ -311,7 +311,7 @@ Free options come first, and the default needs no API key at all:
 
 | CLI | Tier | What that means | Install |
 |---|---|---|---|
-| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all, but [some keep or train on what they are sent](https://opencode.ai/docs/console/models/), which is your CV and profile, and OpenCode picks one unless you do: [choose one first](#opencodes-free-models-and-your-data). Or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications; Google may use those prompts too). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. `--prompt` pre-fills the prompt and you press Enter. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
+| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all, but [some keep or train on what they are sent](https://opencode.ai/docs/console/models/), which is your CV and profile, and OpenCode picks one unless you do: [choose one first](#opencodes-free-models-and-your-data). Or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications; Google may use those prompts too). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
 | `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows, in PowerShell: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
 | `gemini` — Gemini CLI | free | Google stopped serving **personal logins** on 2026-06-18; the CLI still runs on a `GEMINI_API_KEY` from AI Studio at the API's free-tier limits. The launcher starts it on `gemini-3.1-flash-lite` (~500 requests/day) because the CLI's own default Flash model gets ~20 a day on a free key. Free-tier prompts may be used to improve Google's products. | `npm install -g @google/gemini-cli`, then put a key from [aistudio.google.com](https://aistudio.google.com) in `.env` |
 | `claude` — Claude Code | paid | A Claude Pro subscription or API credits; no free tier. The strongest at driving a browser through a long application form. | `npm install -g @anthropic-ai/claude-code` |
@@ -335,16 +335,27 @@ installed:
 
 Applying and `--batch` send your CV and profile to the model. Some of OpenCode's
 free models keep what they are sent or train on it, some ask not to be sent
-personal data at all, and if you don't choose a model, OpenCode chooses one. The
-list changes often, so look at [OpenCode's page](https://opencode.ai/docs/console/models/)
-for one that does none of these, then choose it in both places:
+personal data at all, and if you don't choose a model, OpenCode chooses one. So
+choose before you run anything (the UI's career-skill commands send their prompt
+as soon as OpenCode opens):
 
-- **In OpenCode**, type `/models` before you paste a **🤝 Hand off** prompt.
-  `AGENT_MODEL` doesn't reach a session you start yourself.
-- **In `.env`**, set `AGENT_MODEL=opencode/<model>` for `--batch` and the
-  commands the UI's career skills give you. `opencode models` prints the names.
-  (OpenCode 2 stops those commands with `Unrecognized flag: --model`: take
-  `--model` and the name after it out, and choose inside OpenCode instead.)
+1. Find a free model that the Privacy section of
+   [OpenCode's page](https://opencode.ai/docs/console/models/) doesn't list as an
+   exception.
+2. For applying, start `opencode`, type `/models` and choose that model. OpenCode
+   remembers it for the sessions you open later, **🤝 Hand off** and career skills
+   alike.
+3. For `--batch`, name it: `AGENT_MODEL=opencode/<model> ./run.sh --batch`
+   (`opencode models` prints the names). If that model is gone, the jobs fail
+   rather than go to another one.
+
+The list changes often, and when the model you chose with `/models` leaves it,
+OpenCode goes back to choosing for you. So look at the model named under the
+message box before you paste a Hand off prompt.
+
+`AGENT_MODEL` can go in `.env` too, but it doesn't reach a session you start
+yourself, and OpenCode 2 then refuses the career-skill commands
+(`Unrecognized flag: --model`).
 
 On 2026-12-25 that page said the providers of DeepSeek V4.1 Flash 1214 Free and
 Hy4.1 flash Free keep nothing and don't train on it. OpenCode 1.19.6 and 2.6.7,
