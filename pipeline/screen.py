@@ -20,6 +20,7 @@ disabled (or `screen:` is absent) the stage is a no-op.
 
 import html
 import importlib.util
+import itertools
 import re
 import sys
 import threading
@@ -56,28 +57,80 @@ _UA = (
 # search, so a pattern that takes quadratic time on some page freezes the
 # process for as long as it runs, past every deadline the fetch has. Each is
 # therefore written to run in time linear in the page: where the upstream
-# pattern lets a gap run to the end of the line from every start (`job.*no
-# longer open` on a page that says "job" a million times), the gap may not
-# cross the next start (`(?:(?!job).)*?`), which matches exactly the same
-# pages, since a match from an earlier "job" is also one from the last before
-# "no longer open". `TestLinearInThePage` holds them to it.
+# pattern lets a gap run to the end of the sentence from every start
+# (`job[^.!?\n]*no longer open` on a page that says "job" a million times), the
+# gap may not cross the next start (`(?:(?!job)...)*?`), which matches exactly
+# the same pages, since a match from an earlier "job" is also one from the last
+# before "no longer open". `TestLinearInThePage` holds them to it.
+
+# What says a posting is closed. These read the page's visible text a line at a
+# time (`_page_lines`), and `_stated_closure` decides whether a match is the
+# page saying so: a live description uses the same words ("open until the
+# position has been filled", "this role no longer requires a degree", "no
+# longer available to agencies"), and a closure read there hides a live role
+# for good.
+_NOUN = r"(?:job|position|role|posting|listing|opening|vacancy|requisition|advert(?:isement)?)"
+_POSTING = rf"{_NOUN}(?: (?:posting|listing|opening|advert))?"
+_GONE = (r"(?:(?:is|was|has|have)(?: been)?(?: now)?"
+         r" (?:closed|filled|removed|withdrawn|expired|unavailable)"
+         r"|(?:(?:is|was) )?no longer (?:exists?|hiring|recruiting"
+         r"|(?:being )?(?:available|open|active|valid|vacant|live|current|offered|advertised"
+         r"|recruited|posted|listed)"
+         r"|(?:accepting|taking)(?: new| job)* (?:applications?|applicants?|candidates?)))")
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
 _HARD_EXPIRED = [
-    re.compile(r"job (is )?no longer available", re.I),
-    re.compile(r"job(?:(?!job).)*?no longer open", re.I),
-    re.compile(r"position has been filled", re.I),
-    re.compile(r"this job has expired", re.I),
+    # "The" needs "you are looking for": a recruiter's description says "make
+    # sure the role is filled" and a contractor's "the job is closed out".
+    re.compile(rf"\bthis {_POSTING} {_GONE}", re.I),
+    re.compile(rf"\bthe {_POSTING} you(?:.re| are) [\w ]{{1,30}}? for {_GONE}", re.I),
+    re.compile(rf"^job(?: (?:posting|listing|opening))? {_GONE}", re.I | re.M),
+    re.compile(r"job (?:is )?no longer available", re.I),
     re.compile(r"job posting has expired", re.I),
-    re.compile(r"no longer accepting applications", re.I),
-    re.compile(r"this (position|role|job) (is )?no longer", re.I),
-    re.compile(r"this job (listing )?is closed", re.I),
-    re.compile(r"job (listing )?not found", re.I),
+    re.compile(r"job(?:(?!job)[^.!?\n])*?no longer open", re.I),
+    re.compile(r"position has been filled(?: with)?", re.I),
+    re.compile(r"no longer accepting (?:new )?applications", re.I),
+    re.compile(rf"applications?(?: for (?:this|the) {_POSTING})?(?: (?:have|are|is))?(?: now)? closed", re.I),
+    re.compile(r"job (?:listing )?not found", re.I),
     re.compile(r"the page you are looking for doesn.t exist", re.I),
-    re.compile(r"applications?\s+(?:(?:have|are|is)\s+)?closed", re.I),
-    re.compile(r"closed on \d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", re.I),
-    re.compile(r"closed on (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d{1,2}", re.I),
-    re.compile(r"diese stelle (ist )?(nicht mehr|bereits) besetzt", re.I),
-    re.compile(r"offre (expir[eé]e|n.est plus disponible)", re.I),
+    re.compile(r"diese stelle (?:ist )?(?:nicht mehr|bereits) besetzt", re.I),
+    re.compile(r"offre (?:expir[eé]e|n.est plus disponible)", re.I),
 ]
+
+# A date alone says nothing about what closed ("our clinics are closed on
+# December 25"): the line has to start with it, or name the posting or the day
+# it was posted just before. What stands before is looked at only where the
+# wording is found (`_closed_on`): one pattern for both was tried from every
+# character of the page, and cost more than any other here.
+_CLOSED_ON_RE = re.compile(
+    rf"closed on (?:\d{{1,2}} {_MONTH}|{_MONTH} \d{{1,2}}|\d{{4}}-\d\d-\d\d)", re.I)
+_NAMES_POSTING_RE = re.compile(
+    rf"(?:\bposted [\w ,/-]{{0,20}}\d |\b(?:{_NOUN}|applications?)\b"
+    rf"(?:(?! (?:will|to|may|might|should|would|{_NOUN}|applications?)\b)[^.!?\n]){{0,40}}? )\Z", re.I)
+_NAMES_POSTING_MAX = 60     # more than its longest match, "advertisement" and 41 characters
+
+# A clause that says when or on what condition, up to ten words of it: what it
+# holds has not happened. A clause stops at the next one, so each word is read
+# once. The lookahead is the first letter of each word in _CONDITION: it says
+# nothing new, and spares trying them all at every other word of the page.
+_CONDITION = (r"(?:until|till|once|when|whenever|after|before|unless|if|whether|as soon as"
+              r"|in case|in the event)")
+_CONDITION_RE = re.compile(
+    rf"\b(?=[abiotuw][a-z]){_CONDITION}(?: (?!{_CONDITION}\b)[^\s.,;:!?…|•·]+){{1,10}}", re.I)
+
+# What may follow closure wording that closes the posting to nobody, or only to
+# some: a question, a longer word ("closed-loop"), or a place, channel or group
+# ("available in London", "applications via email", "open to agencies"), unless
+# it names everybody ("open to new applicants"), the posting itself, the site it
+# is on ("available on our website") or a date.
+_GROUP = r"(?:applications?|applicants?|candidates?|anyone|everyone|public)"
+_SOME_OF = r"(?: (?:in|from|who|that|with|without|within|outside|based|living|located|only)\b)"
+_LIMITED_RE = re.compile(
+    r"-?\w| ?\?| (?:remotely|hybrid|onsite)\b| by (?:e-?mail|mail|post|phone|fax)\b"
+    rf"| for (?:(?:external|internal) {_GROUP}\b|{_GROUP}{_SOME_OF})"
+    r"| (?:in|on|at|near|via|through|using|to|from|with|outside)\b"
+    rf"(?! (?:\d|{_MONTH} \d|this (?:time|moment)\b|(?:this|the) {_POSTING}\b|any channel\b|apply\b"
+    r"|(?:this|our) (?:\w+ )?(?:site|website|system)\b"
+    rf"|(?:(?:any|all|new|job|further|the) )*{_GROUP}\b(?!{_SOME_OF})))", re.I)
 
 _LISTING_PAGE = [
     # Started only at the first digit of a run, which matches the same pages:
@@ -232,6 +285,18 @@ _SCRIPT_STYLE_CLOSE_RE = {
 # `<[^>]+>`, a page of `<` and no `>` was scanned to its end from every one.
 _HTML_TAG_RE = re.compile(r"<[^<>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
+# Tags that do not end a line of text; a comment counts, since React leaves one
+# between the pieces of a sentence.
+_INLINE_TAG_RE = re.compile(
+    r"<(?:/?(?:a|abbr|b|em|font|i|mark|small|span|strong|sub|sup|u)\b|!--)", re.I)
+
+# A LinkedIn page's own signals. The banner is LinkedIn's markup, which a
+# description cannot carry. The top card, banner and apply control included,
+# comes before the description.
+_LINKEDIN_CLOSED_RE = re.compile(r'<[^<>]*?class="[^"<>]*?closed-job__flavor--closed', re.I)
+_LINKEDIN_APPLY_RE = re.compile(r"public_jobs_apply-link-onsite|job-details-topcard-apply-modal")
+_LINKEDIN_DESCRIPTION_RE = re.compile(
+    r'<(?:div|section)(?=[^<>]*?class="[^"<>]*?(?:description__text|show-more-less-html))', re.I)
 
 # Matches the numeric job ID in a LinkedIn /jobs/view/ URL. Handles both the
 # bare-ID form (/jobs/view/4419521927) and the slug form
@@ -270,19 +335,23 @@ def linkedin_guest_jd_url(url: str) -> str | None:
     m = _LINKEDIN_VIEW_RE.search(url or "")
     if m:
         return _linkedin_guest(m.group(1))
-    try:
-        parts = urlsplit(url or "")
-        host = (parts.hostname or "").lower()
-    except ValueError:
+    if not _on_linkedin(url):
         return None
-    if host != "linkedin.com" and not host.endswith(".linkedin.com"):
-        return None
+    parts = urlsplit(url)
     comm = _LINKEDIN_COMM_PATH_RE.fullmatch(parts.path)
     if comm:
         m = _LINKEDIN_VIEW_RE.search("linkedin.com" + comm.group(1))
         return _linkedin_guest(m.group(1)) if m else None
     job_id = (parse_qs(parts.query).get("currentJobId") or [""])[0]
     return _linkedin_guest(job_id) if _ASCII_DIGITS_RE.fullmatch(job_id) else None
+
+
+def _on_linkedin(url: str) -> bool:
+    try:
+        host = (urlsplit(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
 def _linkedin_guest(job_id: str) -> str:
@@ -477,6 +546,41 @@ def _clean_html(s: str) -> str:
     return _WHITESPACE_RE.sub(" ", s).strip()
 
 
+def _page_lines(page: str) -> str:
+    """The text a person sees on `page`, a line per block element: no scripts,
+    styles or attributes, each run of spaces one space."""
+    s = _WHITESPACE_RE.sub(" ", _strip_script_style(page))
+    s = _HTML_TAG_RE.sub(lambda m: "" if _INLINE_TAG_RE.match(m[0]) else "\n", s)
+    return "\n".join(" ".join(line.split()) for line in html.unescape(s).split("\n"))
+
+
+def _closed_on(said: str):
+    """(the words, where they end) for each "closed on <date>" in `said` that
+    says what closed."""
+    for m in _CLOSED_ON_RE.finditer(said):
+        before = said[max(0, m.start() - _NAMES_POSTING_MAX):m.start()].rpartition("\n")[2]
+        named = _NAMES_POSTING_RE.search(before)
+        if named or not before:
+            yield (named[0] if named else "") + m[0], m.end()
+
+
+def _stated_closure(page: str) -> str | None:
+    """The words with which `page` says its posting is closed, or None. Every
+    match is tried, since a page can carry the wording in its copy and a real
+    notice as well."""
+    # A condition reads as a question, which states nothing: before the wording
+    # ("once the job is closed") it takes the wording with it, and after it
+    # ("this job is closed once filled") _LIMITED_RE sees the "?". A closure
+    # "until" some day is still one, so that ends the sentence instead.
+    said = _CONDITION_RE.sub(
+        lambda m: "." if m[0].lower().startswith(("until", "till")) else "?", _page_lines(page))
+    stated = ((m[0], m.end()) for pat in _HARD_EXPIRED for m in pat.finditer(said))
+    for words, end in itertools.chain(stated, _closed_on(said)):
+        if not _LIMITED_RE.match(said, end):
+            return words[-80:]
+    return None
+
+
 def _element_inner(page: str, open_re, close_re) -> str | None:
     """What lies between the first tag `open_re` finds in `page` and the
     first `close_re` after it — or None when there is no such tag, or nothing
@@ -545,9 +649,21 @@ def classify_liveness(status: int, final_url: str, body: str) -> tuple[str, str]
         return "throttled", f"HTTP {status} ({_R_SERVER_ERROR} — not a removed posting)"
     if _EXPIRED_URL.search(final_url):
         return "expired", f"error redirect: {final_url}"
-    for pat in _HARD_EXPIRED:
-        if pat.search(body):
-            return "expired", f"body: {pat.pattern}"
+    page, closed = body, None
+    if not _on_linkedin(final_url):
+        closed = _stated_closure(body)
+    else:
+        # LinkedIn says a job is closed in its own banner, above the
+        # description, and drops its apply control, so what an employer wrote
+        # is never read as LinkedIn saying it. Should it rename the banner, the
+        # wording there still counts. Beside an apply control neither does, as
+        # in career-ops: that is a page we do not know, and the row is kept.
+        page = _LINKEDIN_DESCRIPTION_RE.split(body, maxsplit=1)[0]
+        if not _LINKEDIN_APPLY_RE.search(body):
+            closed = ("LinkedIn's closed banner" if _LINKEDIN_CLOSED_RE.search(body)
+                      else _stated_closure(page))
+    if closed:
+        return "expired", f"body: {closed}"
     if any(p.search(body) for p in _APPLY):
         return "active", "apply control visible"
     # No apply control. Before reading that absence as "gone", rule out a
@@ -556,7 +672,7 @@ def classify_liveness(status: int, final_url: str, body: str) -> tuple[str, str]
         if pat.search(body):
             return "throttled", f"{_R_BOT_CHALLENGE}: {pat.pattern}"
     for pat in _LISTING_PAGE:
-        if pat.search(body):
+        if pat.search(page):
             return "expired", f"listing page: {pat.pattern}"
     # Too short to be a posting AND no apply control — we did not read a page we
     # can judge. That is not evidence of removal: it is equally an unrecognised

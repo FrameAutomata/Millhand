@@ -12,6 +12,7 @@ This is the signed-off spec. It covers four concerns:
 import json
 import os
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1298,6 +1299,185 @@ class TestTrackerStatusSync:
             [self._wb("Acme", "AI Engineer", "applied")], tmp_path / "nope.md") == 0
 
 
+class TestSeveralOpeningsOfOneTitle:
+    """Three openings of one employer share a role_key, so one is offered at a
+    time. The others are named, never offered, and each outcome the agent
+    writes back reaches its own row."""
+
+    HEADER = ("| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+              "|---|------|---------|------|-------|--------|-----|--------|-------|\n")
+
+    @staticmethod
+    def _url(n):
+        return f"https://www.linkedin.com/jobs/view/41000000{n}/"
+
+    def _setup(self, tmp_path, scores):
+        co, out = tmp_path / "co", tmp_path / "handoff"
+        (co / "data").mkdir(parents=True)
+        out.mkdir()
+        (co / "data" / "applications.md").write_text(self.HEADER + "".join(
+            f"| {n} | 2026-12-01 | Birch Health | Patient Access Representative | {score}/5 "
+            f"| Evaluated | X | [{n}](reports/{n}.md) | req 700{n} — {self._url(n)} — ok |\n"
+            for n, score in scores.items()), encoding="utf-8")
+        return co, out
+
+    def _build(self, co, out):
+        assert handoff.run(queue_path=co / "none.jsonl", out_dir=out, career_ops=co) == 0
+        return [(r["url"], r["status"]) for r in self._rows(out)]
+
+    @staticmethod
+    def _rows(out):
+        path = handoff.work_order_paths(out, "linkedin")[0]
+        return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()]
+
+    def _write_back(self, out, statuses):
+        """The agent's work-order file: a line per {opening: status}."""
+        handoff.work_order_paths(out, "linkedin")[0].write_text("".join(json.dumps({
+            "company": "Birch Health", "role": "Patient Access Representative",
+            "url": self._url(n), "status": status}) + "\n" for n, status in statuses.items()),
+            encoding="utf-8")
+
+    def _board(self, co):
+        return {r["num"]: r["status_canonical"] for r in app_data.parse_applications(
+            co / "data" / "applications.md")}
+
+    def test_one_is_offered_and_the_others_are_named(self, tmp_path, capsys):
+        co, out = self._setup(tmp_path, {1: 4.1, 2: 4.6, 3: 4.3})
+        # The best of them, not the first the tracker lists.
+        assert self._build(co, out) == [(self._url(2), "")]
+        said = capsys.readouterr().out
+        assert "[handoff] not offered: 2 role(s) with the same company and title" in said
+        for n in (1, 3):
+            assert f"(row {n}, " in said and self._url(n) in said
+        assert self._url(2) not in said
+        # Applied to: the others stay out of the work-order, and are named still.
+        self._write_back(out, {2: "applied"})
+        assert self._build(co, out) == []
+        said = capsys.readouterr().out
+        assert "not offered: 2 role(s)" in said and self._url(2) not in said
+        assert self._board(co) == {"1": "Evaluated", "2": "Applied", "3": "Evaluated"}
+
+    def test_a_filled_form_stays_with_its_own_opening(self, tmp_path):
+        """A better-scored opening evaluated since must not take the pre-fill:
+        nobody filled its form."""
+        co, out = self._setup(tmp_path, {2: 4.6, 1: 4.1})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        for _ in range(2):
+            assert self._build(co, out) == [(self._url(1), handoff.READY_STATUS)]
+
+    def test_every_filled_form_comes_back(self, tmp_path):
+        """The log sends the person to the other openings' cards, so several
+        forms can wait at once, where the ledger holds one status for them."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4, 3: 4.2})
+        forms = {n: (self._url(n), handoff.READY_STATUS) for n in (1, 2)}
+        self._write_back(out, dict.fromkeys(forms, handoff.READY_STATUS))
+        for _ in range(2):
+            assert self._build(co, out) == [forms[1], forms[2]]
+        # One is sent, written under its pre-fill rather than over it.
+        rows = self._rows(out)
+        handoff.work_order_paths(out, "linkedin")[0].write_text("".join(
+            json.dumps(r) + "\n" for r in [*rows, {**rows[1], "status": "applied"}]), encoding="utf-8")
+        for _ in range(2):
+            assert self._build(co, out) == [forms[1]]
+        assert self._board(co) == {"1": "Evaluated", "2": "Applied", "3": "Evaluated"}
+
+    def test_a_sent_form_is_not_another_openings(self, tmp_path, capsys):
+        """The person clicks Submit and marks the card, which the ledger never
+        hears of: the title's other openings must not come back as the form."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4, 3: 4.5})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        self._build(co, out)
+        app_data.record_status_changes(co / "data" / "applications.md", [
+            ("1", "Applied", "Birch Health", "Patient Access Representative")])
+        capsys.readouterr()
+        assert self._build(co, out) == []
+        assert "not offered: 2 role(s)" in capsys.readouterr().out
+        # Handed off from its own card, the next one's form does.
+        self._write_back(out, {2: handoff.READY_STATUS})
+        for _ in range(2):
+            assert self._build(co, out) == [(self._url(2), handoff.READY_STATUS)]
+
+    def test_a_form_follows_its_role_to_a_new_posting(self, tmp_path):
+        """No card is left for the posting it was filled for: that is the row's
+        own re-evaluation on a re-post, not a form that was sent."""
+        co, out = self._setup(tmp_path, {1: 4.6})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        self._build(co, out)
+        apps = co / "data" / "applications.md"
+        apps.write_text(apps.read_text(encoding="utf-8").replace(self._url(1), self._url(9)),
+                        encoding="utf-8")
+        assert self._build(co, out) == [(self._url(9), handoff.READY_STATUS)]
+
+    @pytest.mark.parametrize("source, waiting", [("writeback", True), ("applied_table", False)])
+    def test_whose_status_the_ledger_holds(self, source, waiting):
+        """Another opening's outcome leaves this form waiting only when the agent
+        wrote it, and so knew the posting."""
+        said, form = (_tracked("Birch Health", "Patient Access Representative", status, self._url(n))
+                      for n, status in ((2, "applied"), (1, handoff.READY_STATUS)))
+        said.source = source
+        assert handoff.waiting_forms([said], [form]) == ({handoff._opening(form)} if waiting else set())
+        moved = replace(form, status="skipped")
+        assert handoff.waiting_forms([said], [form, moved]) == set()
+
+    def test_a_job_log_line_settles_a_filled_form(self, tmp_path):
+        """It names no posting, so it may be this one: offered again, the form
+        would be a second application."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        self._build(co, out)
+        log = tmp_path / "JOB_LOG.md"
+        log.write_text("## Applied\n| Date | Company | Role | Location | Board | Method |\n"
+                       "|---|---|---|---|---|---|\n| 2026-12-20 | Birch Health "
+                       "| Patient Access Representative | Dallas | LinkedIn | Easy Apply |\n",
+                       encoding="utf-8")
+        assert handoff.run(queue_path=co / "none.jsonl", out_dir=out, career_ops=co, job_log=log) == 0
+        assert self._rows(out) == []
+
+    def test_a_status_the_ledger_has_no_room_for_is_said(self, tmp_path, capsys):
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: "applied", 2: "handoff"})
+        assert self._build(co, out) == []
+        assert f"(row 2, 4.4/5, written back as handoff): {self._url(2)}" in capsys.readouterr().out
+
+    def test_the_per_role_prompt_finds_its_row_by_posting(self):
+        """The work-order may list another opening under the same title, whose
+        row an agent told to look for the role would write the outcome on."""
+        prompt = handoff.role_prompt("Birch Health", "Patient Access Representative", self._url(2))
+        assert "If no row there has this posting's URL, append a JSON line: " in prompt
+
+    @pytest.mark.parametrize("first, second, board", [
+        ("applied", "applied", ["Applied", "Applied"]),
+        ("applied", "skip: too far", ["Applied", "SKIP"]),
+        ("handoff", "skip: closed", ["Evaluated", "SKIP"]),
+    ])
+    def test_every_opening_gets_its_own_outcome(self, tmp_path, capsys, first, second, board):
+        """The ledger keeps one status for the key, and the build rewrites the
+        file, so an outcome that missed its row here was gone."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: first, 2: second})
+        self._build(co, out)
+        assert list(self._board(co).values()) == board
+        assert "not offered" not in capsys.readouterr().out      # both were just worked
+
+    def test_an_outcome_whose_posting_has_no_row_marks_no_other(self, tmp_path):
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: "applied", 9: "applied"})
+        self._build(co, out)
+        assert self._board(co) == {"1": "Applied", "2": "Evaluated"}
+
+    def test_two_copies_of_one_role_still_take_one_outcome(self, tmp_path):
+        """Only an outcome whose posting is another row's own is added: with one
+        row for the title, the stronger status stands for it as before."""
+        apps = tmp_path / "applications.md"
+        co, _ = self._setup(tmp_path, {1: 4.6})
+        apps.write_text((co / "data" / "applications.md").read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        blocked, skipped = (_tracked("Birch Health", "Patient Access Representative", status, url)
+                            for status, url in (("handoff", "https://www.indeed.com/viewjob?jk=1"),
+                                                ("skipped", self._url(1))))
+        assert handoff.sync_tracker_statuses([blocked], apps, every=[blocked, skipped]) == 0
+
+
 class TestRolesWithNoLatinName:
     """A company or role with no ASCII letter or digit used to key as "" in
     role_key, so every fully non-Latin role was "::": the work-order emitted
@@ -1950,6 +2130,41 @@ class TestProfileFactBankNeverDrops:
         md = self._md(cv)
         assert "Python · Go" in md and "React" in md       # skills survive
         assert "Shipped X to 5M users" in md               # experience survives
+
+
+class TestNothingAboveTheFirstJobIsLost:
+    """The fact bank began at the first experience/projects heading, and only the
+    Summary and Skills above it were carried elsewhere: a CV that lists its
+    education, licences or an objective first lost them from the master that
+    supersedes cv.md in evaluation."""
+
+    CV = ("# Jane Doe\n\n+1 (555) 010-2030 | jane@example.com | Dallas, TX | "
+          "[LinkedIn](https://linkedin.com/in/jane-doe)\n\n"
+          "Notary public\n\n## Objective\nA steady day shift.\n\n## Summary\nCalm nurse.\n\n"
+          "## Licenses\nRN, Texas\n\n## Skills\nEpic\n\n## Education\nTWU, BSN\n\n"
+          "## Experience\nMercy Hospital\nSkills:\nTriage\n\n## Awards\nDaisy Award\n")
+
+    def _parts(self, cv):
+        md = handoff.render_profile_md(cv_md=cv, profile=_FIXTURE_PROFILE)
+        bank = md.split("## Role fact bank")[1].split("## Skills inventory")[0]
+        return md, bank, md.split("## Skills inventory")[1].split("## Standing answers")[0]
+
+    def test_what_stands_above_the_first_job_reaches_the_fact_bank(self):
+        md, bank, skills = self._parts(self.CV)
+        for line in ("Notary public", "A steady day shift.", "RN, Texas", "TWU, BSN", "Mercy Hospital",
+                     "Daisy Award"):
+            assert bank.count(line) == 1, line
+        # Carried by sections of their own, so not repeated here.
+        assert md.count("Calm nurse.") == 1 and "Epic" in skills and "Epic" not in bank
+        assert "# Jane Doe" not in bank.splitlines() and "jane@example.com" not in bank
+
+    def test_a_skills_label_inside_a_job_is_not_the_skills_section(self):
+        _, bank, skills = self._parts("## Experience\nMercy\nSkills:\nTriage\n\n## Skills\nEpic\n")
+        assert "Triage" in bank and "Triage" not in skills and "Epic" in skills
+
+    def test_a_skills_line_with_its_skills_on_it_is_kept(self):
+        md, bank, _ = self._parts("# Jane\n\nSkills: Epic, Excel\nCHAA\n\n## Experience\nMercy\n")
+        assert "Skills: Epic, Excel" in bank and "CHAA" in bank
 
 
 class TestProfileRobustToMalformedYaml:

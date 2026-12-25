@@ -659,6 +659,8 @@ class TestRunGenerationEnv:
         assert not any(n.endswith("_API_KEY") for n in env)
         # What the generator does read stays.
         assert env["RESUME_PATH"] == "resumes/resume.md" and "PATH" in env
+        # Its result line can quote the résumé, in node's UTF-8 whatever the locale.
+        assert run.call_args.kwargs["encoding"] == "utf-8"
 
 
 class TestCloudSetupAtRisk:

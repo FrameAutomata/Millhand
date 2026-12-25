@@ -246,6 +246,138 @@ class TestClassifyLiveness:
         assert result == "expired"
 
 
+GUEST_URL = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/4419521927"
+APPLY_BUTTON = ('<button class="apply-button" data-tracking-control-name='
+                '"public_jobs_apply-link-onsite">Apply</button>')
+CLOSED_BANNER = ('<figure class="closed-job closed-job__flavor"><figcaption '
+                 'class="closed-job__flavor--closed">No longer accepting applications'
+                 "</figcaption></figure>")
+
+
+def linkedin_page(sentence, top_card=APPLY_BUTTON):
+    """A LinkedIn guest page: the top card, then the description. The employer's
+    sentence follows a nested </div>, as in a description built from divs."""
+    return ('<section class="core-rail"><h1 class="top-card-layout__title">Patient Access '
+            f'Representative</h1>{top_card}</section><div class="description__text">'
+            '<section class="show-more-less-html"><div class="show-more-less-html__markup">'
+            f"<div>About us.</div><p>{sentence}</p>"
+            + "<p>Greets patients and verifies insurance.</p>" * 12 + "</div></section></div>")
+
+
+# Sentences a live posting carries. Many are from the live examples in
+# career-ops' own liveness tests.
+LIVE_SENTENCES = [
+    "Applications will be accepted until the position has been filled.",
+    "<b>Open until</b> the position has been filled.",
+    "This posting will come down once we are no longer accepting applications.",
+    "We will contact shortlisted candidates once applications have closed.",
+    "If this job is no longer available, search our careers page.",
+    "In the event the position has been filled, we will keep your resume on file.",
+    "This job is closed when we have enough applicants.",
+    "This role no longer requires a degree.",
+    "This position no longer reports to the CTO.",
+    "Our clinics are closed on December 25.",
+    "Our Series B funding round closed on May 15.",
+    "Applications will be closed on December 15.",
+    "This job is no longer available to external agencies.",
+    "This role is no longer open to candidates outside Canada.",
+    "This job is no longer available in your location.",
+    "This role is no longer accepting applications via LinkedIn Easy Apply.",
+    "We are no longer accepting applications from staffing agencies.",
+    "This role is no longer taking applications by email.",
+    "Our job seekers are no longer open to discrimination.",
+    "Every job here is union. Our night clinic is no longer open.",
+    "Applications closed? Join our talent community.",
+]
+
+CLOSED_SENTENCES = [
+    "This job is no longer available.",
+    "This job is<!-- --> no&nbsp;longer available in this role.",
+    "This job is no longer available to agencies. This job is no longer available.",
+    "Sorry, the position you are looking for has been filled.",
+    "This position has been filled by another candidate.",
+    "Applications will be accepted until the position has been filled. This position has been filled.",
+    "After careful consideration, the position has been filled.",
+    "We are no longer accepting applications for the Registered Nurse position.",
+    "This position is no longer accepting new candidates.",
+    "This role is no longer open to new applicants.",
+    "This role is no longer available at this time.",
+    "The job posting for Registered Nurse (Remote) is no longer open.",
+    "This job listing is closed as of today.",
+    "This job is closed until further notice.",
+    "This posting is closed.",
+    "We're sorry, the job posting has expired.",
+    "This role is no longer being advertised.",
+    "This position is no longer vacant.",
+    "This job is no longer available on our website.",
+    "This job is no longer available to apply for.",
+    "This vacancy has been filled.",
+    "Applications for this job are now closed.",
+    "Posted 27 Oct 2026 Closed on 26 Nov 2026",
+    "Closed on 26 Nov 2026",
+    "Status: open. Applications for this advertised post closed on December 3.",
+    "Job not found",
+    "Diese Stelle ist bereits besetzt.",
+    "Cette offre n'est plus disponible.",
+]
+
+
+class TestClosureIsThePostingsOwn:
+    """A closure is believed when the posting says it, not when its description
+    uses the same words: the verdict hides the role for good (`screened-dead`),
+    and the re-check Discards an evaluated one on it."""
+
+    @pytest.mark.parametrize("sentence", LIVE_SENTENCES)
+    def test_a_linkedin_description_closes_nothing(self, sentence):
+        assert classify_liveness(200, GUEST_URL, linkedin_page(sentence))[0] == "active"
+
+    @pytest.mark.parametrize("sentence", ["This job is no longer available.",
+                                          "Build a page that shows 3 jobs found."])
+    def test_not_even_with_no_apply_control_to_be_seen(self, sentence):
+        page = linkedin_page(sentence, top_card="")
+        assert classify_liveness(200, GUEST_URL, page)[0] == "uncertain"
+
+    @pytest.mark.parametrize("left_over", ["", '<button data-tracking-control-name='
+                                               '"public_jobs_apply-link-offsite">Apply</button>'])
+    def test_linkedins_banner_closes_whatever_the_description_says(self, left_over):
+        page = linkedin_page("To apply, send a resume.", CLOSED_BANNER + left_over)
+        result, reason = classify_liveness(200, GUEST_URL, page)
+        assert result == "expired"
+        assert reason.startswith("body:")       # what the board's own sentence reads
+        reworded = page.replace("No longer accepting applications", "Candidatures closes")
+        assert classify_liveness(200, GUEST_URL, reworded)[0] == "expired"
+
+    @pytest.mark.parametrize("banner", [
+        CLOSED_BANNER, "<p class='renamed'>No longer accepting applications</p>"])
+    def test_a_banner_beside_an_apply_control_closes_nothing(self, banner):
+        """LinkedIn drops the control when it closes a job, so both on one page
+        is a layout we do not know, and it may be on every live page."""
+        closed = linkedin_page("We are hiring.", banner)
+        assert classify_liveness(200, GUEST_URL, closed)[0] == "expired"
+        both = linkedin_page("We are hiring.", banner + APPLY_BUTTON)
+        assert classify_liveness(200, GUEST_URL, both)[0] == "active"
+
+    @pytest.mark.parametrize("sentence", LIVE_SENTENCES)
+    def test_a_live_page_elsewhere_stays_live(self, sentence):
+        body = f"<html><body><p>{sentence}</p>" + "<p>Great role.</p>" * 40 + "<a>Apply</a></body></html>"
+        assert classify_liveness(200, "https://careers.example/job/1", body)[0] == "active"
+
+    @pytest.mark.parametrize("sentence", CLOSED_SENTENCES)
+    def test_a_closed_page_elsewhere_is_still_closed(self, sentence):
+        body = f"<html><body><p>{sentence}</p>" + "<p>Great role.</p>" * 40 + "<a>Apply</a></body></html>"
+        assert classify_liveness(200, "https://careers.example/job/1", body)[0] == "expired"
+
+    def test_wording_nobody_sees_closes_nothing(self):
+        body = ('<html><body><script>var text = {closed: "This job is no longer available"}</script>'
+                '<div data-closed="No longer accepting applications">Great role.</div><a>Apply</a>'
+                "</body></html>")
+        assert classify_liveness(200, "https://careers.example/job/1", body)[0] == "active"
+
+    def test_the_reason_quotes_the_page(self):
+        assert classify_liveness(200, "https://careers.example/job/1", "<p>Sorry, this job is closed.</p>") \
+            == ("expired", "body: this job is closed")
+
+
 SCREEN_COLS = ["title", "company", "job_url", "relevance_score"]
 DESC_COLS = ["title", "company", "job_url", "description", "relevance_score",
              "location", "is_remote", "remote_only"]
@@ -518,7 +650,7 @@ class TestExtractDescription:
 # quadratic time on it — each a few KB gzipped, so well inside every bound the
 # fetch puts on the bytes.
 _LINEAR_PAGES = {
-    "job": "job ",                                    # job.*no longer open
+    "job": "job ",                                    # job[^.!?\n]*no longer open
     "digits": "7",                                    # \d+\s+jobs?\s+found
     "attention-required": "attention required ",      # attention required.*cloudflare
     "body-tags": "<body>",                            # <body[^>]*>(.*?)</body>
@@ -530,6 +662,12 @@ _LINEAR_PAGES = {
     "indeed-unclosed": '<div id="jobDescriptionText">',
     "div-unclosed": "<div",
     "class-unclosed": '<div class="',
+    "condition": "until the position has been filled ",
+    "limited": "this job is closed to agencies ",     # a match that is not a closure
+    "looking-for": "the job you are ",
+    "closed-on": "job " + "a " * 25,                  # job ... closed on 26 nov
+    "closed-on-dates": "clinics closed on 26 nov ",   # each one looked at, none names the posting
+    "description-unclosed": '<div class="description__text',
 }
 
 # Run in a child process: a pattern that takes quadratic time holds the GIL for
@@ -544,6 +682,9 @@ took = {}
 started = time.process_time()
 screen.classify_liveness(200, "https://jobs.example/j/1", page)
 took["classify_liveness"] = time.process_time() - started
+started = time.process_time()
+screen.classify_liveness(200, "https://www.linkedin.com/jobs/view/1", page)
+took["classify_liveness, LinkedIn"] = time.process_time() - started
 started = time.process_time()
 screen.extract_description(page)
 took["extract_description"] = time.process_time() - started
@@ -587,7 +728,7 @@ class TestLinearPatternsMatchWhatTheyDid:
     each only stops a scan that could not lead anywhere new."""
 
     UPSTREAM = {
-        r"job.*no longer open": screen_mod._HARD_EXPIRED,
+        r"job[^.!?\n]*no longer open": screen_mod._HARD_EXPIRED,
         r"\d+\s+jobs?\s+found": screen_mod._LISTING_PAGE,
         r"attention required.*cloudflare": screen_mod._BOT_CHALLENGE,
     }
@@ -913,6 +1054,35 @@ class TestBackfillDescription:
         assert "https://dead.com" in lines[1]
         assert "screened-dead" in lines[1]
         assert "https://live.com" not in hist
+
+    def test_a_linkedin_role_recorded_dead_before_the_fix_comes_back(
+            self, tmp_path, monkeypatch, mocker):
+        """Its description, not LinkedIn, said it was filled. The search returns
+        it again, so it is fetched again, read as live and kept."""
+        cfg = tmp_path / "search.yml"
+        write_screen_config(cfg, liveness=True)
+        filtered = tmp_path / "filtered_jobs.csv"
+        url = "https://www.linkedin.com/jobs/view/4419521927"
+        write_filtered_csv(filtered, DESC_COLS, [
+            {"title": "Rep", "company": "Acme", "job_url": url, "description": "",
+             "relevance_score": 8}])
+        monkeypatch.setattr(screen_mod, "FILTERED_PATH", filtered)
+        career_ops = tmp_path / "career-ops"
+        (career_ops / "data").mkdir(parents=True)
+        hist = career_ops / "data" / "scan-history.tsv"
+        before = ("url\tfirst_seen\tportal\ttitle\tcompany\tstatus\n"
+                  f"{url}\t2026-12-20\tjobspy\tRep\tAcme\tscreened-dead\n")
+        hist.write_text(before, encoding="utf-8")
+        page = linkedin_page(LIVE_SENTENCES[0])
+        mocker.patch.object(
+            screen_mod, "fetch_and_classify",
+            side_effect=lambda url, timeout=8: (*classify_liveness(200, url, page), page))
+
+        run(cfg, career_ops_path=career_ops)
+
+        with open(filtered, newline="", encoding="utf-8") as f:
+            assert [r["job_url"] for r in csv.DictReader(f)] == [url]
+        assert hist.read_text(encoding="utf-8") == before
 
     def test_dead_url_skipped_on_subsequent_run(self, tmp_path, monkeypatch, mocker):
         """End-to-end: first run records the dead URL; second run skips it

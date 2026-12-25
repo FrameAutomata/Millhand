@@ -126,7 +126,7 @@ A local, fully automated pipeline that runs the complete job-search loop end to 
 1. **Scrape** — [JobSpy](https://github.com/speedyapply/JobSpy) pulls postings from Indeed and LinkedIn into `output/jobs.csv`. These are the only two supported boards: Glassdoor and ZipRecruiter sit behind a Cloudflare wall that 403s every scripted request (zero rows contributed), and Google Jobs drops connections mid-response in a way that crashes JobSpy's scraper. Unsupported sites in a config are stripped at load time with a warning.
 2. **Filter** — keywords are extracted *from your resume* (YAKE statistical extraction — works for nursing, marketing, trades, finance, tech, any field). Each job is scored by keyword + target-title matches; negative titles hard-exclude. Output: `output/filtered_jobs.csv`.
 3. **Screen** *(opt-in)* — for jobs that survived the filter, runs an HTTP liveness check (drops expired/filled postings), backfills each LinkedIn description via LinkedIn's public guest job-posting endpoint (reliable full JD, so `linkedin_fetch_description: false` is safe at scrape time), and dedupes against `scan-history.tsv` *before* the fetch so previously-seen URLs cost nothing.
-4. **Bridge** — surviving postings are appended to [career-ops](https://github.com/career-ops-hq/career-ops)'s `data/pipeline.md` queue. Second dedup pass against scan-history, pipeline.md, and `company::role` pairs in applications.md.
+4. **Bridge** — surviving postings are appended to [career-ops](https://github.com/career-ops-hq/career-ops)'s `data/pipeline.md` queue. Second dedup pass against scan-history, pipeline.md, and `company::role` pairs in applications.md. Two openings with one title are both kept when each states its own requisition id; anything else left out as a repeat is named in the log.
 5. **Batch prep** — writes the evaluation queue (`batch/batch-input.tsv`) and caches job descriptions (`batch/jds/{id}.txt`) for the evaluator.
 
 Evaluation has two paths, pick whichever fits:
@@ -322,7 +322,9 @@ that crashed come back on their own.
 
 The work-order goes by the statuses on your board, whether or not you have pushed
 them: a role you marked Applied there isn't offered, and one you moved back to
-Evaluated is, unless the agent has already recorded what it did with it.
+Evaluated is, unless the agent has already recorded what it did with it. Of
+several openings with one title at one employer, it offers one and the build's log
+names the others: hand those off yourself, from their cards.
 
 ### Choosing an agent CLI
 
@@ -699,6 +701,17 @@ and on submit the server:
 Re-opening it later prefills from the files a run actually uses, so it doubles as
 an editor: change one answer and Save. A blank secret field means "keep the one I
 already saved", never "unset it".
+
+**Set up with a Word, PDF or ODT résumé in an older version? Check your CV.** It
+could leave out your jobs, certifications or volunteer work, and every evaluation,
+letter and résumé is written from it. Open `career-ops/cv.md`. If something is
+missing, open **⚙ Setup**, upload your résumé again and Save: that rebuilds the CV
+and updates your GitHub copy. If you set up in the terminal, run
+`node setup-profile.mjs` and then `./setup.sh` again, and replace the `CV_MD_B64` and
+`PROFILE_MASTER_B64` secrets if you added them. `PROFILE.md` in your handoff folder
+follows, unless you or your agent changed it: then add what is missing under its
+"Role fact bank" yourself. Roles already scored keep their old scores. Setup now says
+so when it finds no work experience heading in a résumé.
 
 It **refuses to write to a public repo** (same privacy guard as the workflows),
 and the status line up top shows the target repo, its visibility, and whether

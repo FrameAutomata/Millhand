@@ -2848,10 +2848,13 @@ def _save_setup(payload: dict, resume_bytes: bytes, filename: str, provider: str
 
     # Generate artifacts via the shared node generator, then collect base64.
     try:
-        onboard.run_generation(
+        generated = onboard.run_generation(
             ROOT, onboard.build_onboarding_json(
                 payload, resume_text, resume_markdown_text,
                 keep_guidance_file=read_guidance(_career_ops_local()) is None))
+        # About the résumé itself, so said alike to everyone and never logged:
+        # one can quote a line of it.
+        warnings.extend(generated.get("warnings") or [])
         # Best-effort proof-points corpus, written before we snapshot files into
         # secrets so it rides along to the cloud. Never blocks onboarding.
         _maybe_generate_article_digest(payload, resume_text, provider, api_key, owner=owner)
@@ -3185,8 +3188,8 @@ class _JdUnreadable(Exception):
 
 
 def _closed_because(reason: str) -> str:
-    """classify_liveness's reason for "expired", said for a person: its body and
-    listing-page reasons quote the pattern that matched. An unknown shape is
+    """classify_liveness's reason for "expired", said for a person: its body
+    reason quotes the page and its listing-page one a pattern. An unknown shape is
     passed through, so a reason screen.py adds later still says something."""
     if reason.startswith("body:"):
         return "the page says it's no longer open"

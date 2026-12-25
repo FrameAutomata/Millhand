@@ -1,5 +1,6 @@
 """Tests for pipeline/bridge.py"""
 
+import csv
 from datetime import date
 from pathlib import Path
 
@@ -757,6 +758,100 @@ class TestRecheckDiscardsAreProvisional:
         assert [o["url"] for o in bridge_mod.run(career_ops_dir)] == ["https://a/new"]
 
 
+class TestSameTitleOpenings:
+    """One employer, one title: another opening when each posting states a
+    requisition id of its own, the same job otherwise. What is left out as a
+    repeat is named, since nothing else records it."""
+
+    TITLE, COMPANY = "Patient Access Representative", "Birch Health"
+    TRACKER = ("| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+               "|---|---|---|---|---|---|---|---|---|\n"
+               "| 1 | 2026-08-25 | Birch Health | Patient Access Representative | 4/5 | Evaluated | null "
+               "| [1](reports/1.md) | {} |\n")
+
+    @staticmethod
+    def _li(n):
+        return f"https://www.linkedin.com/jobs/view/41000000{n}/"
+
+    def _run(self, career_ops, monkeypatch, tmp_path, postings, notes=None):
+        """bridge.run over [(url, place, description)], each posting's title and
+        company the same, with one tracker row for them when `notes` is given."""
+        if notes is not None:
+            (career_ops / "data").mkdir(parents=True, exist_ok=True)
+            (career_ops / "data" / "applications.md").write_text(
+                self.TRACKER.format(notes), encoding="utf-8")
+        filtered = tmp_path / "filtered_jobs.csv"
+        with open(filtered, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["job_url", "title", "company", "location", "description"])
+            for url, place, description in postings:
+                w.writerow([url, self.TITLE, self.COMPANY, place, description])
+        monkeypatch.setattr(bridge_mod, "FILTERED_PATH", filtered)
+        return [o["url"] for o in bridge_mod.run(career_ops)]
+
+    @pytest.mark.parametrize("openings", [2, 3])
+    def test_openings_with_their_own_ids_are_all_kept(
+            self, career_ops_dir, monkeypatch, tmp_path, capsys, openings):
+        cities = [(self._li(n), city, f"**Job ID:** 700{n}\n\nRegister patients.")
+                  for n, city in ((1, "Dallas, TX"), (2, "Plano, TX"), (3, "Irving, TX"))][:openings]
+        # One stating no id is listed first, and must not fold them into itself.
+        no_id = ("https://www.indeed.com/viewjob?jk=9f", "Texas", "Register patients.")
+        kept = self._run(career_ops_dir, monkeypatch, tmp_path, [no_id, *cities])
+        assert sorted(kept) == [url for url, _, _ in cities]
+        out = capsys.readouterr().out
+        assert "left out 1 posting(s)" in out and "Texas" in out
+
+    @pytest.mark.parametrize("first, second", [
+        ("**Job ID:** 7001", "Job ID: 7001"),           # one opening on both boards
+        ("Register patients.", "Register patients."),
+        ("**Job ID:** 7001", "Register patients."),
+        ("Register patients.", "**Job ID:** 7001"),
+        # Ids merge-tracker cannot read back: kept, it would fold the two.
+        ("**Job ID:** 2026_1234", "**Job ID:** 2026_1235"),
+    ])
+    def test_anything_else_is_one_job_and_said(
+            self, career_ops_dir, monkeypatch, tmp_path, capsys, first, second):
+        """The two links carry different board keys (a LinkedIn number, an Indeed
+        `jk`), which name a posting and never an opening."""
+        jk = "https://www.indeed.com/viewjob?jk=abc123"
+        kept = self._run(career_ops_dir, monkeypatch, tmp_path,
+                         [(self._li(1), "Dallas, TX", first), (jk, "Plano, TX", second)])
+        assert kept == [self._li(1)]
+        assert (f"[bridge]   Birch Health · Patient Access Representative · Plano, TX · {jk}\n"
+                in capsys.readouterr().out)
+
+    @pytest.mark.parametrize("notes, stated, kept", [
+        ("req 7001 — https://x/1 — APPLY", "**Job ID:** 7002", True),
+        ("req 7001 — https://x/1 — APPLY", "**Job ID:** 7001", False),
+        # A re-evaluation's id counts beside the older one.
+        ("req 7001 — https://x/1 — A; Re-eval 2026-09-01 (4→4.2): req 7002 — https://x/2 — B",
+         "**Job ID:** 7002", False),
+        # The mark reads back without the "R_", so the re-post must too.
+        ("req R_1488728 — https://x/1 — APPLY", "Req ID: R\\_1488728", False),
+        # An id in the model's own sentence is no employer's id.
+        ("https://x/1 — APPLY, this is job 2 of 3", "**Job ID:** 7002", False),
+        ("https://x/1 — APPLY", "**Job ID:** 7002", False),
+    ])
+    def test_against_the_tracker(self, career_ops_dir, monkeypatch, tmp_path, capsys,
+                                 notes, stated, kept):
+        urls = self._run(career_ops_dir, monkeypatch, tmp_path,
+                         [(self._li(2), "Plano, TX", stated)], notes=notes)
+        assert urls == ([self._li(2)] if kept else [])
+        assert ("Plano, TX" in capsys.readouterr().out) is not kept      # said when left out
+
+    def test_the_list_is_capped_and_leaves_out_links_already_seen(
+            self, career_ops_dir, monkeypatch, tmp_path, capsys):
+        seen = "https://x/seen"
+        repeats = [(f"https://x/{n}", f"City {n}", "") for n in range(27)]
+        self._run(career_ops_dir, monkeypatch, tmp_path,
+                  [(seen, "Seen before", ""), *repeats], notes=f"{seen} — APPLY")
+        lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("[bridge]")]
+        assert lines[0].startswith("[bridge] left out 27 posting(s) as repeats")
+        assert len(lines) == 1 + 25 + 1 + 1             # heading, the cap, the rest, "no new offers"
+        assert lines[26] == "[bridge]   … and 2 more"
+        assert not any("Seen before" in l for l in lines)
+
+
 class TestScanHistoryStatuses:
     """The status column's vocabulary is one constant, and the writer refuses
     anything outside it — a misspelling would otherwise mint a fourth status
@@ -812,6 +907,19 @@ class TestScanHistoryExpiry:
     def test_the_permanent_statuses_never_expire(self, career_ops_dir, status):
         self._hist(career_ops_dir, f"https://old\t2020-01-01\tjobspy\tRep\tAcme\t{status}")
         assert bridge_mod.load_seen_urls(career_ops_dir, today=date(2026, 9, 9)) == {"https://old"}
+
+    def test_a_linkedin_closure_from_before_the_fix_is_looked_at_again(self, career_ops_dir):
+        """Screen read a closure out of the description until then, and a line
+        does not say why it was written. Once recorded again it is permanent."""
+        url = "https://www.linkedin.com/jobs/view/4419521927"
+        dead = [f"{url}\t{day}\tjobspy\tRep\tAcme\tscreened-dead"
+                for day in ("2026-12-20", bridge_mod.LINKEDIN_DEAD_TRUSTED_FROM.isoformat())]
+        self._hist(career_ops_dir, dead[0], "https://elsewhere\t2026-12-20\tjobspy\tRep\tAcme\tscreened-dead")
+        assert bridge_mod.load_seen_urls(career_ops_dir) == {"https://elsewhere"}
+        self._hist(career_ops_dir, *dead)
+        assert bridge_mod.load_seen_urls(career_ops_dir) == {url}
+        self._hist(career_ops_dir, dead[0].replace("screened-dead", "added"))
+        assert bridge_mod.load_seen_urls(career_ops_dir) == {url}
 
     def test_an_unparseable_date_is_permanent(self, career_ops_dir):
         self._hist(career_ops_dir, "https://odd\tyesterday\tjobspy\tRep\tAcme\tscreened-offsite")

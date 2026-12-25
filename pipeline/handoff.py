@@ -43,7 +43,7 @@ import math
 import os
 import re
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date as _date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -56,6 +56,7 @@ from pipeline._batch_common import (
     notes_urls, read_text,
 )
 from pipeline.app import data as _data
+from pipeline.remote_signal import _LOG_LIMIT
 from pipeline.resume_text import upload_resume_path
 from pipeline.work_location import OUT_OF_AREA_TAG, commutable_area
 from pipeline.tracker_layout import SEPARATOR_RE, split_row
@@ -982,17 +983,48 @@ def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None,
 
 
 def load_all_writeback(out_dir, *, now: datetime | None = None,
-                       ready_keys: frozenset[str] | None = None) -> list[TrackedRole]:
+                       ready_keys: frozenset[str] | None = None,
+                       every: list[TrackedRole] | None = None) -> list[TrackedRole]:
     """Harvest agent-written statuses from EVERY work-order file in out_dir: each
     per-site next-roles-<board>.jsonl plus the legacy combined next-roles.jsonl
     (an agent may still be finishing one written before the per-site upgrade).
-    Deduped by key via merge_tracked."""
+    Deduped by key via merge_tracked; `every`, when given, is filled with the
+    rows as written, before that (sync_tracker_statuses)."""
     groups = [load_writeback(p, now=now, ready_keys=ready_keys) for p in _work_order_jsonls(out_dir)]
+    if every is not None:
+        every += [replace(t) for g in groups for t in g]      # merge_tracked edits its own
     return merge_tracked(*groups) if groups else []
 
 
+def _opening(t) -> tuple[str, str]:
+    """(role_key, posting) of a queue row, a work-order item or a tracked role:
+    what tells several openings of one title apart where the key cannot."""
+    return getattr(t, "key", "") or role_key(t.company, t.role), _data._posting(t.url)
+
+
+def waiting_forms(tracked: list[TrackedRole],
+                  written: list[TrackedRole] = ()) -> set[tuple[str, str]]:
+    """Each _opening whose filled form still waits for the person's Submit. The
+    ledger (`tracked`) keeps one status per title, so for several openings of
+    one the work-orders' own rows (`written`) say it: a pre-fill stays there
+    from build to build. Not once anything else is written for its posting, or
+    the ledger has another status that is not the agent's for another posting:
+    a JOB_LOG line may well be about this one."""
+    ledger = {t.key: t for t in tracked}
+
+    def _settled(t: TrackedRole) -> bool:
+        said = ledger.get(t.key, t)
+        return said.status != READY_STATUS and (
+            said.source != "writeback" or not said.url or _opening(said) == _opening(t))
+
+    moved = {_opening(t) for t in written if t.status != READY_STATUS}
+    return {_opening(t) for t in [*tracked, *written]
+            if t.status == READY_STATUS and t.url and not _settled(t)} - moved
+
+
 def drop_late_writeback(items: list[WorkOrderItem], out_dir: Path, *,
-                        late: list[TrackedRole] | None = None) -> tuple[list[WorkOrderItem], list[TrackedRole]]:
+                        late: list[TrackedRole] | None = None,
+                        every: list[TrackedRole] = ()) -> tuple[list[WorkOrderItem], list[TrackedRole]]:
     """Re-read the on-disk work-orders right before overwriting them and drop any
     item whose row gained a status since the run started. A browser agent may
     be working the previous work-order(s) WHILE this run tailors for minutes —
@@ -1015,18 +1047,25 @@ def drop_late_writeback(items: list[WorkOrderItem], out_dir: Path, *,
         (applied / handoff / skip) during the window: DROP it;
       - `resume_from == ""` (a fresh row) whose key is in `late` at all → DROP,
         as before — including a late `ready-to-submit`, which the tracker
-        receives now and the next build re-emits at the top."""
+        receives now and the next build re-emits at the top.
+    A pre-fill is judged by what `every` (the rows `late` was merged from) says
+    of its own posting, where it says anything: `late` holds one status per
+    key, which may be another opening's of the same title."""
     if late is None:
         late = load_all_writeback(out_dir)
     if not late:
         return items, []
     late_by_key = {t.key: t.status for t in late}
+    of_posting: dict[tuple[str, str], set[str]] = {}
+    for t in every:
+        of_posting.setdefault(_opening(t), set()).add(t.status)
 
     def _survives(item: WorkOrderItem) -> bool:
         late_status = late_by_key.get(role_key(item.company, item.role))
         if late_status is None:
             return True
-        return item.resume_from == READY_STATUS and late_status == READY_STATUS
+        return (item.resume_from == READY_STATUS
+                and of_posting.get(_opening(item), {late_status}) == {READY_STATUS})
 
     kept = [i for i in items if _survives(i)]
     for rank, item in enumerate(kept, start=1):
@@ -1147,7 +1186,8 @@ _TRACKER_STATUS = {"applied": "Applied", "skipped": "SKIP"}
 
 
 def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
-                          recorded: dict[str, str] | None = None) -> int:
+                          recorded: dict[str, str] | None = None,
+                          every: list[TrackedRole] = ()) -> int:
     """Reflect newly-actioned agent outcomes into career-ops' applications.md —
     the tracker the UI renders and the cloud maintains: applied -> Applied,
     skip -> SKIP. Only a role whose row is still ACTIONABLE (Evaluated) as the
@@ -1176,13 +1216,16 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
     nothing is written or said. Where none of that decides, nothing is written
     and the outcome is named, where it once went onto whichever such row the
     tracker listed last.
-    role-status.jsonl records it either way. Returns the number of tracker
-    rows updated."""
+    role-status.jsonl records it either way. `harvested` holds one outcome per
+    role_key, so with `every` (the rows it was merged from) an outcome written
+    back for another opening of the same title also reaches its row, when its
+    posting names one. Returns the number of tracker rows updated."""
     applications_md = Path(applications_md)
     if not applications_md.exists():
         return 0
     pending = [t for t in harvested if t.status in _TRACKER_STATUS]
-    if not pending:
+    folded = _folded_outcomes(harvested, every)
+    if not pending and not folded:
         return 0
     # Index the tracker by role_key -> row, reading each row's CURRENT status so
     # the write is gated on it (never trust role-status.jsonl, which non-handoff
@@ -1193,8 +1236,13 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
     # And each Status cell as the file has it, to tell a card moved back.
     in_file = {r["num"]: r["status_canonical"] for r in _data.parse_applications(applications_md)}
     changes, unplaced = [], []
-    for t in pending:
-        row = _writeback_row(tracker.get(t.key, []), t.url, _TRACKER_STATUS[t.status])
+    for i, t in enumerate(pending + folded):
+        rows = tracker.get(t.key, [])
+        if i >= len(pending):              # one of several openings: its own row or none
+            marked = {num for num, *_ in changes}
+            rows = [r for r in rows if len(rows) > 1 and r["num"] not in marked
+                    and _data._posting(_data._row_url(r)) == _data._posting(t.url)]
+        row = _writeback_row(rows, t.url, _TRACKER_STATUS[t.status])
         if isinstance(row, list):
             unplaced.append((t, row))
             continue
@@ -1219,6 +1267,19 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
               "several Evaluated rows share the role and the posting written back names none "
               f"of them, or several; set each on the board: {said}")
     return len(changes)
+
+
+def _folded_outcomes(harvested: list[TrackedRole],
+                     every: list[TrackedRole]) -> list[TrackedRole]:
+    """The outcomes in `every` that `merge_tracked` folded into another
+    posting's under one role_key, one for each posting."""
+    kept = {_opening(t) for t in harvested}
+    apart: dict[tuple[str, str], list[TrackedRole]] = {}
+    for t in every:
+        if t.url and _opening(t) not in kept:
+            apart.setdefault(_opening(t), []).append(t)
+    merged = [merge_tracked(ts)[0] for ts in apart.values()]
+    return [t for t in merged if t.status in _TRACKER_STATUS]
 
 
 def _writeback_row(rows: list[dict], url: str, status: str):
@@ -1260,6 +1321,7 @@ def build_work_order(
     limit: int | None = None,
     *,
     skipped: list[QueueRole] | None = None,
+    forms: set[tuple[str, str]] | None = None,
 ) -> list[WorkOrderItem]:
     """The scored queue minus every key already in the tracker, board-filtered,
     ranked by score descending, numbered from 1.
@@ -1274,6 +1336,12 @@ def build_work_order(
     queue is what is still actionable, so a ready role whose tracker row has
     since moved on (Applied by hand, Discarded by the re-check) stays in
     role-status.jsonl and is not sent back to the agent.
+
+    Of several openings with one title, which share a key, every one whose
+    form is filled (`forms`, from waiting_forms; the tracker's own when not
+    given) comes back. Only where there is none is one offered, the
+    best-ranked: a second application to one job is worse than an opening
+    left to the person, whom `run` names the others to (other_openings).
 
     A role the evaluator decided to Skip (#183) is never a fresh role: the
     evaluation's own verdict is that the candidate should not apply, which is
@@ -1310,8 +1378,11 @@ def build_work_order(
 
     ready: list[QueueRole] = []
     fresh: list[QueueRole] = []
-    seen: set[str] = set()
-    for q in queue:
+    seen: set[str | tuple[str, str]] = set()
+    if forms is None:
+        forms = waiting_forms(tracker)
+    # Filled forms first, then best-ranked: `seen` leaves out the rest of a title.
+    for q in sorted(queue, key=lambda q: (_opening(q) not in forms, bool(q.area), -q.score)):
         if not q.company or not q.role:
             continue
         # The queue's own status column is a second signal (rows can carry
@@ -1327,7 +1398,11 @@ def build_work_order(
             continue
         if board != "both" and q.board != board:
             continue
-        key = role_key(q.company, q.role)
+        key, opening = role_key(q.company, q.role), _opening(q)
+        if opening in forms and opening not in seen:
+            seen.update((key, opening))
+            ready.append(q)
+            continue
         if key in seen:
             continue
         if key in ready_keys:            # exact key only — a fuzzy cousin is a different form
@@ -1367,22 +1442,61 @@ def build_work_order(
     ]
 
 
+def other_openings(queue: list[QueueRole], tracker: list[TrackedRole],
+                   offered: list[WorkOrderItem]) -> list[QueueRole]:
+    """The queue rows left out of the work-orders because another posting has
+    their role_key and is `offered`, or in the ledger. That key cannot tell two
+    openings of one title from two copies of one, and a second application is
+    the worse mistake, so none is offered; but each may be a separate opening
+    nobody has applied to, so `run` names them."""
+    named: dict[str, set[str]] = {}
+    for key, posting in map(_opening, [*offered, *tracker]):
+        if posting:
+            named.setdefault(key, set()).add(posting)
+    out = []
+    for q in queue:
+        key, posting = _opening(q)
+        status = _data.canonical_status(q.status) or _ACTIONABLE_STATUS
+        if (key in named and posting not in named[key]
+                and not q.skip_decided and status == _ACTIONABLE_STATUS):
+            out.append(q)
+    return out
+
+
+def _without_sent_forms(queue: list[QueueRole], tracked: list[TrackedRole],
+                        forms: set[tuple[str, str]], applications_md: Path) -> list[QueueRole]:
+    """`queue` less the openings that would come back as a form nobody filled:
+    the ledger's `ready-to-submit` for their title is another posting's, whose
+    own card has left Evaluated (the person clicked Submit and marked it), and
+    which therefore is not in the queue to come back itself. They are
+    `other_openings`'s to name."""
+    cards: dict[tuple[str, str], set[str]] = {}
+    for r in state_sync.board_rows(applications_md) if applications_md.exists() else []:
+        at = role_key(r["company"], r["role"]), _data._posting(_data._row_url(r))
+        cards.setdefault(at, set()).add(r.get("status_canonical", ""))
+    sent = {t.key for t in tracked if t.status == READY_STATUS
+            and _ACTIONABLE_STATUS not in cards.get(_opening(t), {_ACTIONABLE_STATUS})}
+    return [q for q in queue if _opening(q)[0] not in sent or _opening(q) in forms]
+
+
 def build_sessions(
     queue: list[QueueRole],
     tracker: list[TrackedRole],
     limit: int | None = None,
     *,
     skipped: list[QueueRole] | None = None,
+    forms: set[tuple[str, str]] | None = None,
 ) -> dict[str, list[WorkOrderItem]]:
     """Partition the fresh work-order into one session per site the scraper
     searches from — so a browser agent can log into each site once and work its
     roles. Reuses build_work_order (all the dedup/fuzzy/status logic and its
     tests) to get the globally-deduped, score-descending list, then groups by
     board and applies `limit` PER SESSION (each site capped independently),
-    renumbering ranks 1..N within each session. A company::role key appears in
+    renumbering ranks 1..N within each session. A fresh company::role key appears in
     exactly one session because build_work_order dedups globally first.
-    `skipped` is build_work_order's, passed through."""
-    ranked = build_work_order(queue, tracker, board="both", limit=None, skipped=skipped)
+    `skipped` and `forms` are build_work_order's, passed through."""
+    ranked = build_work_order(queue, tracker, board="both", limit=None, skipped=skipped,
+                              forms=forms)
     sessions: dict[str, list[WorkOrderItem]] = {}
     for item in ranked:                       # already score-descending
         sessions.setdefault(item.board, []).append(item)
@@ -1825,21 +1939,134 @@ _EXPERIENCE_MARKERS = re.compile(
 )
 
 
+def _cv_section_span(lines: list[str], name: str) -> tuple[int, int]:
+    """Where a `## <name>` section sits, else one headed by a line that is only
+    `<NAME>`: its heading's index and the index of the next markdown heading or
+    experience marker. (0, 0) without one. The markdown heading is looked for first,
+    and "Skills:" or "Skills: Epic" is no heading: it can label a line of a job."""
+    heads = (rf"^\s*#{{1,6}}\s*{re.escape(name)}\b", rf"^\s*{re.escape(name)}\s*$")
+    stop = re.compile(r"^\s*#{1,6}\s+\S")
+    start = next((i for head in heads for i, ln in enumerate(lines)
+                  if re.match(head, ln, re.IGNORECASE)), None)
+    if start is None:
+        return 0, 0
+    end = next((i for i in range(start + 1, len(lines))
+                if stop.match(lines[i]) or _EXPERIENCE_MARKERS.match(lines[i])), len(lines))
+    return start, end
+
+
 def _cv_section_body(cv_md: str, name: str) -> str:
     """The lines under a `## <name>` (or bare `<NAME>`) heading, up to the next
     markdown heading or experience marker. Best-effort — an unrecognized layout
     returns "" (the content is still carried whole by _cv_experience_body)."""
-    head = re.compile(rf"^\s*#{{0,6}}\s*{re.escape(name)}\b", re.IGNORECASE)
-    stop = re.compile(r"^\s*#{1,6}\s+\S")
-    out, capturing = [], False
-    for ln in cv_md.splitlines():
-        if not capturing:
-            capturing = bool(head.match(ln))
-            continue
-        if stop.match(ln) or _EXPERIENCE_MARKERS.match(ln):
-            break
-        out.append(ln)
-    return "\n".join(out).strip()
+    lines = cv_md.splitlines()
+    start, end = _cv_section_span(lines, name)
+    return "\n".join(lines[start + 1:end]).strip()
+
+
+# How a résumé writes a date of birth, an age and a marital status: the same
+# patterns as setup-profile.mjs, which says what each is for.
+# tests/test_resume_to_cv.py holds the two to one list of lines.
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}"
+_DAY = r"\d\d?(?:st|nd|rd|th)?"
+_YEAR = r"(?:19[3-9]\d|200\d)"
+_GAP = r"[\s.,/-]*"
+_DATE = (r"(?:\d{1,4}(?:\s?[./-]\s?|\s)\d\d?(?:\s?[./-]\s?|\s)\d{2,4}|\d{8}|"
+         rf"{_DAY}(?:\s+of)?{_GAP}{_MONTH}{_GAP}['’]?(?:\d{{4}}|\d\d)|\d{{4}}{_GAP}{_MONTH}{_GAP}{_DAY}|"
+         rf"{_MONTH}{_GAP}{_DAY}[\s.,-]+(?:\d{{4}}|['’]\d\d))(?!\w)")
+_PART_DATE = (rf"(?:{_YEAR}|\d\d?[./-](?:{_YEAR}|\d\d?)|{_MONTH}{_GAP}(?:{_YEAR}|{_DAY})|"
+              rf"{_DAY}{_GAP}{_MONTH})(?!\w)")
+_BIRTH = (r"(?:(?:(?:date|year)[\s-]+of[\s-]+birth|birth\s*(?:date|day|year)|d[./]?\s?o[./]?\s?b)\b|"
+          r"(?:birth|born)(?=[\s*_]*:))"
+          r"(?:\s*(?:[/&]|and)\s*(?:age|sex|gender|place(?:\s+of\s+birth)?)\b)?(?:\s*\([^()|]{0,30}\))?")
+_BIRTH_AND_PLACE = r"(?:date\s*(?:[/&]|and)\s*place|place\s*(?:[/&]|and)\s*date)\s+of\s+birth"
+_MARITAL = r"(?:mar(?:it|ti|iti)al|civil|family|relationship)\s+status"
+_AGE = (r"(?:aged?[\s*_:=|–-]*(?:1[89]|[2-9]\d)(?:[\s-]*(?:years?|yrs?)(?:[\s-]*old)?)?|"
+        r"(?:1[89]|[2-9]\d)[\s-]*(?:years?|yrs?)[\s-]*old)")
+_BIRTH_VALUE = rf"(?:{_DATE}|{_PART_DATE})(?:\s+in\s+[^|;•·,\d]{{1,30}})?"
+_BORN = rf"born(?:\s+(?:in|on))?[\s*_:-]*{_BIRTH_VALUE}"
+_STATUS = (r"(?:single|separated|(?:(?:happily|newly|never)\s+)?(?:un-?)?married(?:\s+since\s+\d{4})?|"
+           r"divorced|widow(?:ed|er)?|(?:civil|domestic)\s+partner(?:ship)?)\b"
+           r"(?![\s,./&|;•·-]+(?:(?:and|or)\s+)?(?:single|married|divorced|widow|separated))")
+_JOIN = r"[\s,./&+()*_–—-]+(?:(?:and|with)\s+)?"
+_BESIDE = (rf"{_JOIN}(?:{_STATUS}|{_AGE}|{_BORN}|(?:(?:\d|no|one|two|three|four|five|six)\s+)?"
+           r"(?:child(?:ren)?|kids?|sons?|daughters?)|\d\d(?:\s*(?:years?|yrs?))?)\b")
+_START = r"(?:^|(?<=[|;•·,\t]))[ \xa0\u2000-\u200a>*_(–-]*"
+_END = rf"(?:{_BESIDE})*[\s*_).]*(?=$|[|;•·,\t]|\s[^|;•·,:]{{1,30}}:)"
+_FILL = r"[\s*_:.=|–—-]*"
+
+
+def _labelled(label: str) -> str:
+    return rf"(?:{_START}| ?\(| ?\b(?={label}[\s*_.]*:)){label}{_FILL}"
+
+
+# A self-identification answer, a date of birth, an age, a marital status or
+# pronouns above a Markdown résumé's first job (setup-profile.mjs takes them out of
+# any other résumé's cv.md; a Markdown one's is a copy and keeps them). The fact
+# bank is read by the model that scores the candidate (#165), and
+# redact_profile_master keeps everything there but a bold-labelled bullet.
+_SELF_ID_RE = re.compile("|".join((
+    rf"{_labelled(_BIRTH)}(?:{_BIRTH_VALUE}{_END}|{_DATE}[*_).]*)",
+    rf"{_START}{_BIRTH_AND_PLACE}{_FILL}(?:[^|;•·:\d]{{0,40}}[\s,])?{_DATE}",
+    rf"{_labelled(_MARITAL)}{_STATUS}{_END}",
+    _START + r"(?:gender(?: identity)?|sex|race(?:\s*(?:/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|"
+    r"disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b))"
+    r"[\s*_.]*:(?:(?!,[\s*]*\w[\w /]*:)[^|;•·])*",
+)), re.IGNORECASE)
+_PRONOUNS_RE = re.compile(r" ?\(?\b(?:she|he|they)\s*/\s*(?:her|him|them)s?(?:\s*/\s*\w+)?\b\)?", re.IGNORECASE)
+_PERSONAL_RE = re.compile("|".join((
+    rf"{_START}(?:{_AGE}|{_BORN})\b{_END}",
+    rf"(?:^|(?<=[|;•·]))[\s>*_(–-]*(?!(?:single|separated)\b(?!{_BESIDE})){_STATUS}{_END}(?=$|[|;•·,\t])",
+    rf"{_START}(?:(?:[a-z]{{1,20}}\s*[/&]\s*)?{_MARITAL}[\s*_]*:[^|;•·,:\d]{{0,30}}(?!,)|status[\s*_]*:[\s*_]*{_STATUS}){_END}",
+)), re.IGNORECASE)
+_PERSONAL_HEADING_RE = re.compile("personal|contact|about|information|details", re.IGNORECASE)
+_BESIDE_RE = re.compile(rf"{_START}(?:{_STATUS}|{_AGE}|{_BORN})\b{_END}", re.IGNORECASE)
+_LABEL_LINE_RE = re.compile(
+    rf"^([^\S\n]*[*_]*(?:{_BIRTH_AND_PLACE}|{_BIRTH}|{_MARITAL}|age|gender|sex))[ \t.:*_]*\n[\s:]*"
+    rf"(?={_DATE}|(?:{_PART_DATE}|{_STATUS}|\d\d|(?:fe)?male)(?:{_BESIDE})*[^\S\n]*$)", re.IGNORECASE | re.MULTILINE)
+
+
+def _without_self_id(text: str) -> str:
+    """The top of a Markdown résumé, its title line first, without those answers, as
+    setup-profile.mjs's withoutSelfId."""
+    out, personal = [], True
+    for i, line in enumerate(_LABEL_LINE_RE.sub(r"\1: ", text).split("\n")):
+        if i and re.match(r"\s*#", line):
+            personal = bool(_PERSONAL_HEADING_RE.search(line))
+        rest = _PRONOUNS_RE.sub("", _SELF_ID_RE.sub("", line))
+        if personal:
+            rest = _PERSONAL_RE.sub("", rest)
+        if rest != line:
+            rest = _BESIDE_RE.sub("", _SELF_ID_RE.sub("", rest))
+            rest = re.sub(r"([|;•·,])(?:\s*[|;•·,])+", r"\1", rest).strip(" \t\xa0|;•·,")
+            rest = rest if re.search(r"[^\W_]", rest) else ""
+        out.append(rest)
+    return "\n".join(out)
+
+
+def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str]) -> str:
+    """What the cv.md holds above its first experience/projects marker that no other
+    section of the seed carries: education or certifications listed first, an
+    objective, a heading nobody expected. Left out are the title, the line of
+    `contact` details, the `carried` sections (Summary, Skills), what
+    `_without_self_id` takes out and HTML comments, which are the person's notes to
+    themselves."""
+    m = _EXPERIENCE_MARKERS.search(cv_md)
+    if not m:
+        return ""                   # _cv_experience_body has the whole body
+    lines = cv_md.splitlines()
+    skip: set[int] = set()
+    for name in carried:
+        skip |= set(range(*_cv_section_span(lines, name)))
+    # Comments first, each leaving its line breaks: an answer inside one could take
+    # its "-->" along, and the rest of the comment would be read as text.
+    above = re.sub(r"(?s)<!--.*?-->", lambda c: "\n" * (len(c[0].splitlines()) - 1), cv_md[:m.start()])
+    out = []
+    for i, ln in enumerate(above.splitlines()):
+        parts = re.split(r"[|·•]", re.sub(r"\[[^][]*\]\((?:https?://)?([^()]*)\)", r"\1", ln))
+        if i not in skip and not (ln.strip() and contact.issuperset(p.strip() for p in parts)):
+            out.append(ln)
+    return _strip_h1(_without_self_id("\n".join(out).strip()))
 
 
 def _cv_experience_body(cv_md: str) -> str:
@@ -2018,9 +2245,12 @@ def render_profile_md(*, cv_md: str = "", profile: dict | None = None,
         cand.get("email"), cand.get("phone"), cand.get("location"),
         cand.get("linkedin"), cand.get("github")) if v)
     superpowers = _slist(narr.get("superpowers"))
-    summary = _cv_section_body(cv_md, "Professional Summary") or _cv_section_body(cv_md, "Summary")
+    summary_name = "Professional Summary" if _cv_section_body(cv_md, "Professional Summary") else "Summary"
+    summary = _cv_section_body(cv_md, summary_name)
     skills = _cv_section_body(cv_md, "Skills")
-    experience = _cv_experience_body(cv_md)
+    experience = "\n\n".join(filter(None, (
+        _cv_before_experience(cv_md, (summary_name, "Skills"), {str(v).strip() for v in cand.values()}),
+        _cv_experience_body(cv_md))))
     # Fold the two extra sources verbatim, but nest their headings (demote) and
     # drop _profile.md's sections that just duplicate profile.yml (section-select).
     positioning_ctx = _demote_headings(_select_profile_md(profile_md))
@@ -2578,7 +2808,8 @@ def role_prompt(company: str, role: str, url: str, *,
     lines += [
         "",
         _writeback_contract(work_order),
-        f"If the role isn't listed there, append a JSON line: {fallback_row}",
+        # By posting: another opening with the same title may be listed there.
+        f"If no row there has this posting's URL, append a JSON line: {fallback_row}",
     ]
     return "\n".join(lines)
 
@@ -2730,7 +2961,8 @@ def run(
     # Fold in any statuses the agent wrote into the previous work-order(s) — one
     # per site now, plus a legacy combined file if one predates the upgrade —
     # before we overwrite them.
-    writeback = load_all_writeback(out_dir, now=now, ready_keys=ready_keys)
+    written_back: list[TrackedRole] = []
+    writeback = load_all_writeback(out_dir, now=now, ready_keys=ready_keys, every=written_back)
     known = {norm_company(q.company) for q in queue if q.company}
 
     tracked = reconcile(job_log_text, existing, writeback=writeback, known_companies=known)
@@ -2752,7 +2984,10 @@ def run(
     # One session per site the scraper searches from (ranked + limited within
     # each site). A specific --board narrows the build to that one site.
     skipped: list[QueueRole] = []
-    sessions = build_sessions(queue, tracked, limit=limit, skipped=skipped)
+    forms = waiting_forms(tracked, written_back)
+    sessions = build_sessions(
+        _without_sent_forms(queue, tracked, forms, co / "data" / "applications.md"),
+        tracked, limit=limit, skipped=skipped, forms=forms)
     # #183: said, because a role that silently stops appearing is the failure
     # this build is careful to name. Counted by the build itself, so a Skip that
     # was tracked already or comes back as a filled form is not in it.
@@ -2760,6 +2995,7 @@ def run(
         print(f"[handoff] evaluator Skip: {len(skipped)} of {len(queue)} queued roles not "
               "offered as fresh roles (tagged in the UI, where dropping the card on "
               "Evaluated overrules it, for the next build)")
+    offered = [i for items in sessions.values() for i in items]
     if not _is_combined(board):
         sessions = {board: sessions.get(board, [])}
 
@@ -2797,10 +3033,11 @@ def run(
     # than re-judging it: the first pass aged it by the ledger's first-seen
     # stamp, which this read cannot see.
     pruned = {t.key for t in stale}
-    late = [t for t in load_all_writeback(out_dir, now=now, ready_keys=ready_keys)
+    every: list[TrackedRole] = []
+    late = [t for t in load_all_writeback(out_dir, now=now, ready_keys=ready_keys, every=every)
             if not (t.status == "claimed" and t.key in pruned)]
     for b in list(sessions):
-        sessions[b], _ = drop_late_writeback(sessions[b], out_dir, late=late)
+        sessions[b], _ = drop_late_writeback(sessions[b], out_dir, late=late, every=every)
     if late:
         # Same newer-wins rule as reconcile: a ready pre-fill the agent moved on
         # during the window must not outrank the status it typed over it.
@@ -2811,9 +3048,23 @@ def run(
     # surface in the UI Kanban and, via the queued override -> edit-tracker push,
     # the cloud. Gated on the row still being Evaluated on the board (never clobbers
     # a further-along status); role-status.jsonl stays the dedup ledger regardless.
-    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded)
+    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded,
+                                   every=every)
     if synced:
         print(f"[handoff] applications.md: marked {synced} role(s) from agent writeback")
+    # An outcome written just now for one of them is on the board already, and
+    # any other status is said, since the ledger may hold only another's.
+    settled = [t for t in every if t.status in _TRACKER_STATUS]
+    if held := other_openings(queue, [*tracked, *settled], offered):
+        status_of = {_opening(t): f", written back as {t.status}" for t in every}
+        print(f"[handoff] not offered: {len(held)} role(s) with the same company and title as one "
+              "already offered or recorded, so that nobody applies to one job twice. If one is a "
+              "separate opening, use Hand off or Apply kit on its card:")
+        for q in held[:_LOG_LIMIT]:
+            print(f"[handoff]   {q.company} - {q.role} (row {q.num}, {q.score:g}/5"
+                  f"{status_of.get(_opening(q), '')}): {q.url}")
+        if len(held) > _LOG_LIMIT:
+            print(f"[handoff]   and {len(held) - _LOG_LIMIT} more")
 
     # Write one next-roles-<site>.{jsonl,md} per session. The md's "excluded"
     # counter is the tracked roles NOT in a session — every status but

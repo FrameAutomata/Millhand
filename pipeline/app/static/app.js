@@ -1123,7 +1123,7 @@ async function pollHandoffBuild(jobId) {
   const sessions = r.sessions || [];
   if (!sessions.length) {
     handoffUi.result.innerHTML =
-      `<p class="hint">No fresh roles to hand off — every evaluated role is already handled.</p>`;
+      `<p class="hint">No fresh roles to hand off. Every evaluated role is already handled, or left out for a reason given in the log above.</p>`;
     return;
   }
   // One paste-ready kickoff per site session — the agent works one site at a time.

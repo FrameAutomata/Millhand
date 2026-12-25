@@ -2012,6 +2012,24 @@ def _inject_req_id_into_notes(tracker_tsv: str, req_id: str) -> str:
                           for m in _NOTES_REQ_ID_RE.finditer(notes)))
 
 
+def req_identity(req_id: str) -> str:
+    """`extract_req_id`'s id as every later step reads the `req <id>` mark made
+    of it, "" when none can. merge-tracker and the board tell two openings
+    apart by that reading, so bridge keeps no pair they would fold."""
+    return tracker_req_id(f"req {req_id}") if req_id else ""
+
+
+# The mark above as a whole clause. `tracker_req_id` also reads an id out of
+# the model's own sentence ("job 2 of 3"), which is no employer's.
+_REQ_MARK_RE = re.compile(rf"{NOTES_CLAUSE_START}req (\S+)(?=\s+—|\s*$)")
+
+
+def marked_req_ids(notes: str) -> set[str]:
+    """The employer's req ids a tracker Notes cell was marked with, each as
+    `req_identity` spells it; empty when it carries none."""
+    return {req_identity(m.group(1)) for m in _REQ_MARK_RE.finditer(notes or "")} - {""}
+
+
 def evaluation_day() -> str:
     """The day an evaluation made now is dated: today here or in UTC, whichever
     is later. The cloud dates its rows in UTC, and merge-tracker keeps a row
@@ -3039,8 +3057,8 @@ _NOTE_UNSAFE_RE = re.compile(_NOTES_URL_RE.pattern + r"|\|")
 
 def _note_safe(text: str) -> str:
     """`text` fit to sit inside a Notes cell: no `|`, no URL, one-line, capped.
-    The re-check's reasons include a regex pattern (`body: (?:closed|filled)`)
-    and a redirect URL, either of which would corrupt the row or hijack it."""
+    The re-check's reasons include a page's own words, a regex pattern and a
+    redirect URL, any of which could corrupt the row or hijack it."""
     text = " ".join(_NOTE_UNSAFE_RE.sub(" ", text or "").split())
     return text[:80].rstrip()
 

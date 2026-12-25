@@ -57,6 +57,38 @@ class TestExtractResumeText:
         assert "Python, AWS, Go" in text
         assert "React" in text and "Kubernetes" in text
 
+    @pytest.mark.parametrize("shape, expected", [
+        ("content control", ["Birch Clinic"]), ("text box", ["", "Birch Clinic"]),
+        ("table in a table", ["", "Birch Clinic", ""]), ("merged cell", ["Birch Clinic", "2021", "", "2020"])])
+    def test_docx_shapes_word_templates_are_made_of(self, tmp_path, shape, expected):
+        """python-docx's own paragraph and table lists skip the first three without
+        a word, and repeat a merged cell for every row it spans."""
+        from docx import Document
+        from docx.oxml import parse_xml
+        ns = " ".join(f'xmlns:{p}="{u}"' for p, u in {
+            "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+            "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+            "v": "urn:schemas-microsoft-com:vml"}.items())
+        para = "<w:p><w:pPr><w:tabs><w:tab w:val='left' w:pos='9'/></w:tabs></w:pPr><w:r><w:t>Birch Clinic</w:t></w:r></w:p>"
+        box = f"<w:pict><v:shape><v:textbox><w:txbxContent>{para}</w:txbxContent></v:textbox></v:shape></w:pict>"
+        d = Document()
+        d.add_paragraph("Work Experience")
+        if shape == "content control":
+            d.element.body.insert(1, parse_xml(f"<w:sdt {ns}><w:sdtContent>{para}</w:sdtContent></w:sdt>"))
+        elif shape == "text box":       # and the copy Word keeps for its older versions
+            d.element.body.insert(1, parse_xml(
+                f"<w:p {ns}><w:r><mc:AlternateContent><mc:Choice Requires='wps'>{box}</mc:Choice>"
+                f"<mc:Fallback>{box}</mc:Fallback></mc:AlternateContent></w:r></w:p>"))
+        elif shape == "table in a table":
+            d.add_table(1, 1).cell(0, 0).add_table(1, 1).cell(0, 0).text = "Birch Clinic"
+        else:
+            t = d.add_table(2, 2)
+            t.cell(0, 0).merge(t.cell(1, 0)).text = "Birch Clinic"
+            t.cell(0, 1).text, t.cell(1, 1).text = "2021", "2020"
+        d.add_paragraph("Education")
+        d.save(str(tmp_path / "r.docx"))
+        assert resume_text.extract_resume_text(tmp_path / "r.docx").split("\n") == ["Work Experience", *expected, "Education"]
+
     def test_odt_preserves_heading_and_paragraph_order(self, tmp_path):
         """ODT extraction walks the body in document order so the name (a heading)
         leads — the contact-info parser keys off the first line."""
