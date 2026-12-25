@@ -103,8 +103,8 @@ PROVIDER_DEFAULTS: dict[str, str] = {
     # Google (shutdown 2026-06-01) and its free-tier quota collapsed months
     # ahead of that. 2.5-flash is supported — but its free-tier RPD is only
     # ~20/day, so users running >20 evaluations per day should override
-    # BATCH_MODEL to gemma-4-26b-a4b-it (14.4K RPD, but 16K TPM — which is what
-    # actually binds, at ~2.4K evaluations/day). See gemini_limits.py for the
+    # BATCH_MODEL to gemini-3.5-flash-lite (500 RPD), which is what Setup gives
+    # the cloud daily for a blank model. See gemini_limits.py for the
     # per-model free-tier caps + the run-time warning, and .env.example.
     "gemini": "gemini-2.5-flash",
     "openai": "gpt-4o-mini",

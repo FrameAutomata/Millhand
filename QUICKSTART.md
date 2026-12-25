@@ -223,7 +223,7 @@ Provider auto-detection order: Gemini → Groq → DeepInfra → OpenRouter → 
 |---|---|---|---|---|
 | Anthropic | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` | Paid, low per token (Claude Max, Ultra and Team plans' monthly API credits cover it) | Closed-weights, established reputation for structured-output tasks. `ANTHROPIC_EFFORT` (`low`, `medium` or `high`) sets how much the model thinks before answering — thinking is billed as output, so it is the cost knob. |
 | OpenAI | `OPENAI_API_KEY` | `gpt-4o-mini` | Frontier paid (mini is cheaper) | Closed-weights. `gpt-4o-mini` is competitively priced; `gpt-4o` is frontier-tier. |
-| Gemini | `GEMINI_API_KEY` | `gemini-2.5-flash` | Free tier with per-model RPD ceilings | Check your per-model limits at aistudio.google.com/rate-limit. Default model has a low RPD (~20/day); `gemma-4-26b-a4b-it` gets through ~2,400 evaluations/day (its 14,400 RPD is capped by a 16K TPM). The batch run warns if a run would exceed that. |
+| Gemini | `GEMINI_API_KEY` | `gemini-2.5-flash` | Free tier with per-model RPD ceilings | Check your per-model limits at aistudio.google.com/rate-limit. Default model has a low RPD (~20/day); `gemini-3.5-flash-lite` allows 500, and is what ⚙ Setup gives the cloud daily when you leave the model blank. The batch run warns if a run would exceed that. |
 | Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | Free tier with tight TPM ceiling | Fast inference, but the per-minute token limit binds tightly on our large prompts — best for small runs. |
 | DeepInfra | `DEEPINFRA_API_KEY` | `deepseek-ai/DeepSeek-V4-Flash` | Pay-as-you-go (cheaper than frontier) | Hosted open-weight models. Pricing typically a fraction of frontier API rates per token. |
 | OpenRouter | `OPENROUTER_API_KEY` | `meta-llama/llama-3.3-70b-instruct` | Pay-as-you-go (varies by model) | Meta-aggregator — one key, switch models via `BATCH_MODEL`. Pricing varies by which backend model you select. |
@@ -238,7 +238,7 @@ For current per-token pricing, check each provider's pricing page — rates chan
 There are three real factors to weigh: **cost**, **output quality**, and **operational reliability** (rate limits, uptime, deprecation cadence). No single provider wins on all three; pick based on what matters most for your situation.
 
 - **Just trying things out / learning the pipeline.** Pick something with established output consistency so you can tell pipeline problems from LLM problems. Anthropic (`claude-haiku-5-5`) or OpenAI (`gpt-4o-mini`) are good defaults — they cost money but you only need a few dollars to validate end-to-end.
-- **Free, small daily volume.** Gemini's free tier handles small runs (~20 evaluations/day on the default model, ~500/day with `BATCH_MODEL=gemini-3.1-flash-lite`, ~2,400/day with `gemma-4-26b-a4b-it` — whose 14,400 requests/day is held down by a 16K tokens/minute budget). Check your specific per-model limits before relying on a number — `python -m pipeline.gemini_limits --show` prints what is in effect — and the batch run warns if a run would exceed it.
+- **Free, small daily volume.** Gemini's free tier handles small runs (~20 evaluations/day on the default model, ~500/day with `BATCH_MODEL=gemini-3.5-flash-lite`, ~2,400/day with `gemma-4-26b-a4b-it`, which is about nine times slower — its 14,400 requests/day is held down by a 16K tokens/minute budget). Check your specific per-model limits before relying on a number — `python -m pipeline.gemini_limits --show` prints what is in effect — and the batch run warns if a run would exceed it.
 - **Free, willing to navigate quotas.** Groq's free tier is fast but the TPM ceiling is tight against our large prompts. Workable for small runs, not for daily 100+ job evaluations.
 - **Active job search, cost matters at scale.** Hosted open-weight providers (DeepInfra, OpenRouter) typically run a fraction of frontier API per-token rates. Worth using after you've validated the pipeline against a frontier baseline so you know what "good output" looks like — open-weight models like Llama 3.3 70B are capable but occasionally weaker on the more nuanced report sections.
 - **A/B testing several models.** OpenRouter — single API key, dozens of backends accessible via `BATCH_MODEL`.
@@ -435,28 +435,33 @@ The defaults cost nothing: GitHub Actions' free minutes, Gemini's free API tier
 for evaluation, a Discord webhook for delivery, a free agent CLI for applying.
 The ceilings that actually bite:
 
-- **Evaluation capacity isn't the requests-per-day number.** On the recommended
-  free-tier model the tokens-per-minute budget binds first — an evaluation is a
-  whole job description plus your profile — which works out to roughly **2,400
-  evaluations a day**, about ten times what a daily scrape produces.
+- **Evaluation capacity is about 500 a day** on `gemini-3.5-flash-lite`, the model
+  ⚙ Setup gives your daily run when you leave the Gemini model blank — more than
+  twice what a daily scrape usually produces.
 - **Actions minutes are the real limit.** The Free plan gives **2,000 Linux
   minutes a month per account** (not per repository), shared by every private
   copy of this template under it, and what makes a run long is pacing — so a
-  copy's cost is its model's pace times its volume. On the recommended model that
-  token budget allows about 1.7 evaluations a minute: 160–190 evaluations take
-  **95–115 minutes** of runner time, ~3,000 minutes a month, which does not fit
-  even alone. `gemini-3.5-flash-lite` is paced by its 15 requests a minute
-  instead: two copies measured over a month at 64–110 evaluations a run took
-  about 10 minutes a run on average (7–8 at the median), about **345 billed
-  minutes a month each** once GitHub's per-job rounding and the maintenance
-  workflows are counted — both together about a third of the budget. Count
-  minutes, not copies.
-- **The fix is your own rate limits.** The built-in table is a hand-copied
-  snapshot of the free tier and is only a fallback. Put your project's real
-  numbers from
+  copy's cost is its model's pace times its volume. `gemini-3.5-flash-lite` is
+  paced by its 15 requests a minute: two copies measured over a month at 64–110
+  evaluations a run took about 10 minutes a run on average (7–8 at the median),
+  about **345 billed minutes a month each** once GitHub's per-job rounding and
+  the maintenance workflows are counted — both together about a third of the
+  budget. Count minutes, not copies.
+- **`gemma-4-26b-a4b-it` gets through more in a day, but slowly**: roughly 2,400
+  evaluations, at about 1.7 a minute, because its tokens-per-minute budget binds
+  first. Use it for a queue of more than 500 on your own machine, not for the
+  daily: there 160–190 evaluations take **95–115 minutes**, ~3,000 a month, which
+  does not fit even alone, and GitHub stops the job at 150 minutes.
+- **A copy keeps the model it saved**, and a blank model used to mean Gemma. If
+  your digest projects too many minutes, look at the repository variable
+  `BATCH_MODEL` (Settings → Secrets and variables → Actions → **Variables**): if
+  it names a Gemma model, change it to `gemini-3.5-flash-lite`.
+- **For shorter runs, use your own rate limits.** The built-in table is a
+  hand-copied snapshot of the free tier and is only a fallback. Put your
+  project's real numbers from
   [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit) into
   the wizard's RPM / TPM / RPD boxes — they're usually more generous, and a looser
-  token budget is a shorter run at the same quota. Otherwise, shrink the run:
+  per-minute limit is a shorter run at the same quota. Otherwise, shrink the run:
   fewer search passes, a smaller `results_wanted`, a higher `min_score`.
   `python -m pipeline.gemini_limits --show` prints what's in effect and which
   limit is binding.

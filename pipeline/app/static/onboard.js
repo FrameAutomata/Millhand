@@ -1232,7 +1232,7 @@ async function loadLocalProviders() {
         // Hosted, a blank Gemini model is the same pick on the board too
         // (save_local_config), not the provider default's 20 requests a day.
         cloudHint.textContent = isGemini && rec
-          ? `Blank = ${rec} on Gemini's free tier (the highest-capacity row your limits allow)`
+          ? `Blank = ${rec} on Gemini's free tier (the fastest model whose limits cover a normal day's jobs)`
             + (ownerPage() ? ", on this board and in the cloud" : "") + "; "
             + "other providers use their own default. The cloud's provider and model are "
             + "rewritten only when you paste a key above — leave it blank to keep the saved "
