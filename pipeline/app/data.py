@@ -1584,10 +1584,10 @@ def _addition_records(text: str) -> list[dict]:
     name, where a positional read lists its label line as a role. Its posting
     URL has a column of its own, while every reader of these dicts looks for it
     in Notes (`extract_url`, the board's "Open posting") — so it is composed in
-    there on `_inject_url_into_notes`' terms (`compose_notes`). Only the row's
-    own URL is at hand here; the merge-time sanitizer prefers the one the
-    pipeline queued, so until the merge runs a worker's careers-page URL is what
-    the board links to."""
+    there on `_inject_url_into_notes`' terms for a row's own URL
+    (`compose_notes`). Only that one is at hand here; the merge-time sanitizer
+    prefers the one the pipeline queued, so until the merge runs a worker's
+    careers-page URL, or a site its note cites, is what the board links to."""
     headed = headed_addition_row(text)
     if headed is not None:
         if "role" not in headed:

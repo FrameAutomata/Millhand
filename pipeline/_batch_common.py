@@ -17,6 +17,7 @@ from datetime import datetime
 from itertools import groupby
 from pathlib import Path
 
+from pipeline.screen import posting_key     # stdlib only at import, like this module
 from pipeline.work_location import (
     NOTES_CLAUSE_START, REEVAL_WITH_NOTES_RE, WORK_LOCATION_RE,
     location_mark, parse_work_location,
@@ -1332,7 +1333,7 @@ def labelled_addition(tracker_tsv: str) -> str | None:
 
     The status/score pair is the one thing a position cannot settle. The
     headerless parser asked which ONE of the two cells looked like a score —
-    `_normalize_score_cell` leaves a swapped pair alone so that this still can —
+    `_normalize_score_cell` leaves a swapped pair swapped so that this still can —
     so a pair the model wrote the other way round is put into label order here,
     by the same rule; labelled as written, a row it used to merge is refused.
 
@@ -1556,6 +1557,10 @@ _SCORE_SENTINELS = SCORE_SENTINELS
 # allowed; a leading LETTER is not, because that is what prose looks like.
 _SCORE_OVER_FIVE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*/\s*5\b")
 _SCORE_LEAD_RE = re.compile(r"^[^0-9A-Za-z]*(\d+(?:[.,]\d+)?)")
+# A cell that is a score and nothing else, however loosely written: `4.2`,
+# `(4,5 / 5)`. Stricter than the two above because it is asked of the STATUS
+# cell, where a role shifted one column over ("3D Artist") must not read as one.
+_ONLY_A_SCORE_RE = re.compile(r"[\s(*]*[0-5](?:[.,]\d+)?(?:\s*/\s*5(?:\.0+)?)?[\s)*]*")
 
 
 def score_value(cell: str) -> float | None:
@@ -1571,6 +1576,23 @@ def score_value(cell: str) -> float | None:
         return float(m.group(1).replace(",", "."))
     except ValueError:
         return None
+
+
+def _is_tracker_state(cell: str) -> bool:
+    """Whether a cell holds a status career-ops knows, in any spelling."""
+    from pipeline.app.data import canonical_states, canonical_status   # lazy: it imports this module
+    return canonical_status(cell) in canonical_states()
+
+
+def _swapped_loosely(parts: list[str]) -> bool:
+    """Whether the status cell holds a score, however written, and the score
+    cell a status, in a row whose Report link is in place. All three, because
+    making that score readable is what lets the row merge, and a row whose
+    columns are somewhere else must stay refused."""
+    status = parts[_STATUS_IDX]
+    return (_ONLY_A_SCORE_RE.fullmatch(status) is not None and score_value(status) <= 5
+            and _is_tracker_state(parts[_SCORE_IDX])
+            and _REPORT_CELL_RE.match(parts[_REPORT_IDX].strip()) is not None)
 
 
 def _normalize_score_cell(tracker_tsv: str) -> str:
@@ -1612,6 +1634,11 @@ def _normalize_score_cell(tracker_tsv: str) -> str:
     # would not move the score out of `status` either.
     if is_score_cell(parts[_STATUS_IDX]):
         return tracker_tsv
+    if _swapped_loosely(parts):
+        # The same pair with its score written loosely (#242): repaired in the
+        # cell it is in, and left swapped for the reasons above.
+        parts[_STATUS_IDX] = f"{score_value(parts[_STATUS_IDX]):g}/5"
+        return "\t".join(parts)
     value = score_value(raw)
     if value is None:
         # No number at all (empty, "unknown", a stray status). N/A is a shape
@@ -1686,8 +1713,8 @@ def _prepend_to_notes(tracker_tsv: str, text: str, already_present) -> str:
     third injector cannot invent a fourth shape.
 
     `already_present(notes)` is the only real difference between the callers:
-    "any URL at all" defers to a model that supplied its own, while "this exact
-    id" is idempotence. Both are one predicate slot, not two mechanisms.
+    the posting's own URL has to come first (`_leads_with_posting`), while an id
+    or a mark only has to be there. One predicate slot, not two mechanisms.
 
     A row `_row_parts` declines is returned untouched — better to lose the
     annotation than to write it into the wrong cell."""
@@ -1716,9 +1743,25 @@ def compose_notes(notes: str, text: str, already_present) -> str:
 
 
 def has_notes_url(notes: str) -> bool:
-    """The `already_present` test for a posting URL: any URL at all, which
-    defers to one a model wrote into the cell itself."""
+    """The `already_present` test for a URL read off the row itself, its `url`
+    cell: any URL at all. The model typed that cell too, and the one in Notes
+    may be the posting's own, put there by the writer."""
     return bool(_NOTES_URL_RE.search(notes))
+
+
+def _leads_with_posting(url: str):
+    """The `already_present` test for the URL a job was queued or pasted with:
+    whether the first URL in the cell, the one `extract_url` takes for the
+    posting, is this posting. Any URL at all used to count, so a pay page the
+    model cited became the role's link (#305). Compared by `posting_key`, so the
+    posting spelled another way is not written twice, and both read by
+    `_first_url`, so a URL it trims still equals itself on the next pass. One it
+    cannot read (`HTTPS://`) is there when its text is, or every pass would add
+    it again."""
+    own = _first_url(url)
+    if not own:
+        return lambda notes: url in notes
+    return lambda notes: posting_key(_first_url(notes)) == posting_key(own)
 
 
 def _inject_work_location_into_notes(tracker_tsv: str, mark: str) -> str:
@@ -1794,7 +1837,7 @@ def _inject_decision_into_notes(tracker_tsv: str, mark: str) -> str:
                              lambda notes: DECISION_SKIP_RE.search(notes) is not None)
 
 
-def _inject_url_into_notes(tracker_tsv: str, url: str) -> str:
+def _inject_url_into_notes(tracker_tsv: str, url: str, own: str = "") -> str:
     """Splice the job URL into the notes cell so the UI's "Open posting" link
     works.
 
@@ -1805,8 +1848,13 @@ def _inject_url_into_notes(tracker_tsv: str, url: str) -> str:
     Splicing the URL here keeps the prompt unchanged and works for every
     provider / model.
 
-    If the LLM already put a URL in notes, leave it alone."""
-    return _prepend_to_notes(tracker_tsv, url, has_notes_url)
+    `url`, the one the job was queued or pasted with, goes in front of any
+    other the LLM put there, which is a site its sentence cites; the posting's
+    own link, however spelled, is left alone. `own`, the row's `url` cell, is
+    for a row nothing is known about, and defers to any URL in Notes."""
+    if url:
+        return _prepend_to_notes(tracker_tsv, url, _leads_with_posting(url))
+    return _prepend_to_notes(tracker_tsv, own, has_notes_url)
 
 
 # Markdown decoration, normalized before matching rather than matched around.
@@ -2050,7 +2098,8 @@ def write_job_result(
     tracker_tsv = sanitize_addition(tracker_tsv, job_meta.get("url", ""),
                                     job_meta.get("jd_text", ""),
                                     report_file=report_file,
-                                    work_location=work_location, decision=decision)
+                                    work_location=work_location, decision=decision,
+                                    status_from_score=True)
     addition = _addition_text("", tracker_tsv, tracker_dir.parent.parent)
 
     (reports_dir / report_file).write_text(report_content, encoding="utf-8")
@@ -2359,9 +2408,47 @@ def ensure_applications_md(career_ops: Path) -> Path:
     return apps_md
 
 
+def _set_status_from_score(tracker_tsv: str) -> str:
+    """File the row under the status its score earns: SKIP below `SKIP_BELOW`,
+    else Evaluated (#219).
+
+    The prompt states that rule, but the model writes both cells and can
+    contradict itself, and the status is what decides whether the role is seen:
+    the work-order, the digest and the role selector take only Evaluated rows,
+    so a 3.8 marked NO APLICAR reached none of them. A Skip the evaluator
+    decided on above the line travels as the `Decision: Skip` mark instead
+    (#183), which those readers act on and a person can overrule.
+
+    Left alone: a status that already says so, in whatever word; a row with no
+    score to go by; a pair in which both cells hold a score; and a row whose
+    columns nothing vouches for, neither a state in the status cell nor a link
+    in the Report cell, which merge-tracker would refuse and must still. A pair
+    the model wrote the other way round is still that way here
+    (`labelled_addition` swaps it), so its status is the one in the score cell."""
+    parts = _row_parts(tracker_tsv)
+    if parts is None:
+        return tracker_tsv
+    score_at, status_at = _SCORE_IDX, _STATUS_IDX
+    if is_score_cell(parts[status_at]) and _is_tracker_state(parts[score_at]):
+        score_at, status_at = status_at, score_at
+    score, status = parts[score_at], parts[status_at]
+    value = score_value(score) if is_score_cell(score) else None
+    if value is None or score_value(status) is not None:
+        return tracker_tsv
+    if not (_is_tracker_state(status) or _REPORT_CELL_RE.match(parts[_REPORT_IDX].strip())):
+        return tracker_tsv
+    from pipeline.app.data import canonical_status   # lazy, as above
+    earned = "SKIP" if value < SKIP_BELOW else "Evaluated"
+    if canonical_status(status) == earned:
+        return tracker_tsv
+    parts[status_at] = earned
+    return "\t".join(parts)
+
+
 def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
                       report_file: str = "", work_location: str = "",
-                      decision: str = "") -> str:
+                      decision: str = "", status_from_score: bool = False,
+                      own_url: str = "") -> str:
     """Turn a model's tracker row into one merge-tracker can read, and read
     correctly. The whole chain, in the one order that works.
 
@@ -2369,16 +2456,21 @@ def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
     only makes sense here. Trailing cells are restored first because every guard
     below counts columns; the role's pipe suffix goes before anything reads the
     role; the score is normalized before merge-tracker has to tell it from the
-    status; and the req id is prepended AFTER the URL so it ends up ahead of it
-    in the cell, where `extractReqNumber`'s first-match rule finds it. The
-    Report link is set from `report_file` — the report that exists on disk,
-    which the writer knows and the merge-time pass looks up by number — because
-    the model authors that cell from a shape alone and invents the slug (#162).
+    status, and before the status is read off it; and the req id is prepended
+    AFTER the URL so it ends up ahead of it in the cell, where
+    `extractReqNumber`'s first-match rule finds it. The Report link is set from
+    `report_file` — the report that exists on disk, which the writer knows and
+    the merge-time pass looks up by number — because the model authors that cell
+    from a shape alone and invents the slug (#162).
     The `work_location` and `decision` marks go in BEFORE the URL and the req id
     so they land after them in the cell: those two are read by machines that take
     the first match (merge-tracker's `extractReqNumber`, `data.extract_url`),
     and the marks are read by regexes that do not care where they sit. The
     decision goes in first, so the cell reads `req — url — Work location — Decision`.
+
+    `status_from_score` (`_set_status_from_score`) is `write_job_result`'s alone:
+    the merge-time pass and recovery also read rows career-ops' `--batch` agent
+    wrote, whose prompt sets that cell by its own rule.
 
     **Idempotent**, which is what lets it run at two points without a second
     mechanism: padding a nine-column row does nothing, the pipe strip has nothing
@@ -2388,15 +2480,18 @@ def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
     row = _restore_trailing_cells(tracker_tsv)
     row = _strip_role_pipe(row)
     row = _normalize_score_cell(row)
+    if status_from_score:       # before the link: it reads the model's own Report cell
+        row = _set_status_from_score(row)
     row = _set_report_link(row, report_file)
     row = _inject_decision_into_notes(row, decision)
     row = _inject_work_location_into_notes(row, work_location)
-    # The URL the pipeline QUEUED first, the row's own trailing field second.
+    # The URL the pipeline QUEUED first, the row's own trailing field second
+    # (`own_url` for a headed row, whose cells past the nine are held apart).
     # Everything downstream routes by the notes URL — handoff picks the site
     # session from it — so it should be the board URL the run searched from, not
     # a careers-page URL an agent resolved and wrote as the 10th field. The
     # trailing field is what a `{num}-{slug}.tsv` row has when nothing else does.
-    row = _inject_url_into_notes(row, url or _trailing_url(row))
+    row = _inject_url_into_notes(row, url, own_url or _trailing_url(row))
     return _inject_req_id_into_notes(row, extract_req_id(jd_text))
 
 
@@ -2618,10 +2713,11 @@ def _sanitize_pending_additions(career_ops: Path, tracker_dir: Path) -> None:
         # One resolution per addition, shared by the two passes that need it.
         report = _row_report(career_ops, chained)
         work_location, decision = _pending_report_marks(chained, report)
-        fixed = sanitize_addition(chained, urls.get(f.stem, "") or _carried_url(header, carried),
+        fixed = sanitize_addition(chained, urls.get(f.stem, ""),
                                   read_text(jd_cache_path(career_ops, f.stem)),
                                   report_file=_dead_link_repair(career_ops, chained, report),
-                                  work_location=work_location, decision=decision)
+                                  work_location=work_location, decision=decision,
+                                  own_url=_carried_url(header, carried))
         text = _addition_text(header, "\t".join([fixed, *carried]), career_ops)
         # Nothing repaired and no label line gained. The ROW, not the file read:
         # rejoining drops a blank line between a header and its row, which
@@ -3257,8 +3353,9 @@ def _recover_refused_additions(career_ops: Path, tracker_dir: Path) -> None:
         if _normalize_score_cell(full) == full:
             continue                    # refused for a reason we cannot fix
         stem = Path(add["name"]).stem
-        fixed = sanitize_addition(chained, urls.get(stem, "") or _carried_url(header, carried),
-                                  read_text(jd_cache_path(career_ops, stem)))
+        fixed = sanitize_addition(chained, urls.get(stem, ""),
+                                  read_text(jd_cache_path(career_ops, stem)),
+                                  own_url=_carried_url(header, carried))
         try:
             atomic_write_text(dst, _rejoin_addition(header, "\t".join([fixed, *carried])))
         except OSError:
