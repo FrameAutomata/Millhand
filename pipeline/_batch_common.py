@@ -1332,7 +1332,7 @@ def labelled_addition(tracker_tsv: str) -> str | None:
 
     The status/score pair is the one thing a position cannot settle. The
     headerless parser asked which ONE of the two cells looked like a score —
-    `_normalize_score_cell` leaves a swapped pair alone so that this still can —
+    `_normalize_score_cell` leaves a swapped pair swapped so that this still can —
     so a pair the model wrote the other way round is put into label order here,
     by the same rule; labelled as written, a row it used to merge is refused.
 
@@ -1556,6 +1556,10 @@ _SCORE_SENTINELS = SCORE_SENTINELS
 # allowed; a leading LETTER is not, because that is what prose looks like.
 _SCORE_OVER_FIVE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*/\s*5\b")
 _SCORE_LEAD_RE = re.compile(r"^[^0-9A-Za-z]*(\d+(?:[.,]\d+)?)")
+# A cell that is a score and nothing else, however loosely written: `4.2`,
+# `(4,5 / 5)`. Stricter than the two above because it is asked of the STATUS
+# cell, where a role shifted one column over ("3D Artist") must not read as one.
+_ONLY_A_SCORE_RE = re.compile(r"[\s(*]*[0-5](?:[.,]\d+)?(?:\s*/\s*5(?:\.0+)?)?[\s)*]*")
 
 
 def score_value(cell: str) -> float | None:
@@ -1571,6 +1575,23 @@ def score_value(cell: str) -> float | None:
         return float(m.group(1).replace(",", "."))
     except ValueError:
         return None
+
+
+def _is_tracker_state(cell: str) -> bool:
+    """Whether a cell holds a status career-ops knows, in any spelling."""
+    from pipeline.app.data import canonical_states, canonical_status   # lazy: it imports this module
+    return canonical_status(cell) in canonical_states()
+
+
+def _swapped_loosely(parts: list[str]) -> bool:
+    """Whether the status cell holds a score, however written, and the score
+    cell a status, in a row whose Report link is in place. All three, because
+    making that score readable is what lets the row merge, and a row whose
+    columns are somewhere else must stay refused."""
+    status = parts[_STATUS_IDX]
+    return (_ONLY_A_SCORE_RE.fullmatch(status) is not None and score_value(status) <= 5
+            and _is_tracker_state(parts[_SCORE_IDX])
+            and _REPORT_CELL_RE.match(parts[_REPORT_IDX].strip()) is not None)
 
 
 def _normalize_score_cell(tracker_tsv: str) -> str:
@@ -1612,6 +1633,11 @@ def _normalize_score_cell(tracker_tsv: str) -> str:
     # would not move the score out of `status` either.
     if is_score_cell(parts[_STATUS_IDX]):
         return tracker_tsv
+    if _swapped_loosely(parts):
+        # The same pair with its score written loosely (#242): repaired in the
+        # cell it is in, and left swapped for the reasons above.
+        parts[_STATUS_IDX] = f"{score_value(parts[_STATUS_IDX]):g}/5"
+        return "\t".join(parts)
     value = score_value(raw)
     if value is None:
         # No number at all (empty, "unknown", a stray status). N/A is a shape
@@ -2358,12 +2384,6 @@ def ensure_applications_md(career_ops: Path) -> Path:
         apps_md.write_text(APPLICATIONS_HEADER, encoding="utf-8")
         print(f"[batch] seeded data/applications.md (was missing)")
     return apps_md
-
-
-def _is_tracker_state(cell: str) -> bool:
-    """Whether a cell holds a status career-ops knows, in any spelling."""
-    from pipeline.app.data import canonical_states, canonical_status   # lazy: it imports this module
-    return canonical_status(cell) in canonical_states()
 
 
 def _set_status_from_score(tracker_tsv: str) -> str:

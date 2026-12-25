@@ -808,10 +808,11 @@ class TestStatusFollowsTheScore:
         assert self._written(tmp_path, _tracker_row(score=score, status="NO APLICAR"))[
             "status"] == "NO APLICAR"
 
-    def test_a_pair_written_the_other_way_round(self, tmp_path):
+    @pytest.mark.parametrize("score", ["4.2/5", "4.2"])
+    def test_a_pair_written_the_other_way_round(self, tmp_path, score):
         """`labelled_addition` puts the pair into label order afterwards, so the
         status to correct is the one in the score cell."""
-        row = self._written(tmp_path, _tracker_row(score="NO APLICAR", status="4.2/5"))
+        row = self._written(tmp_path, _tracker_row(score="NO APLICAR", status=score))
         assert (row["status"], row["score"]) == ("Evaluated", "4.2/5")
 
     def test_two_scores_name_neither_as_the_status(self, tmp_path):
@@ -1259,6 +1260,11 @@ class TestLabelledAddition:
         would refuse a row it used to merge — so the order is settled first,
         by the same rule."""
         cells = self._cells(labelled_addition(_tracker_row(score="Evaluated", status="4.2/5")))
+        assert (cells["status"], cells["score"]) == ("Evaluated", "4.2/5")
+
+    def test_so_does_a_swapped_pair_whose_score_the_chain_repaired(self):
+        cells = self._cells(labelled_addition(sanitize_addition(
+            _tracker_row(score="Evaluated", status="4.2"))))
         assert (cells["status"], cells["score"]) == ("Evaluated", "4.2/5")
 
     def test_a_blank_pdf_gets_what_the_prompt_asks_for(self):
@@ -1763,6 +1769,32 @@ class TestScoreNormalizationDoesNotInvent:
         have merged: the loss this function exists to prevent, caused by it."""
         swapped = _tracker_row("Evaluated", status="4.2/5")
         assert _normalize_score_cell(swapped) == swapped
+
+    @pytest.mark.parametrize("raw, score", [
+        ("4.2", "4.2/5"), ("(4.5/5)", "4.5/5"), ("**4,2 / 5**", "4.2/5"), ("4/5.0", "4/5"),
+    ])
+    @pytest.mark.parametrize("state", ["Evaluated", "NO APLICAR"])
+    def test_a_swapped_score_written_loosely_is_repaired_where_it_is(self, raw, score, state):
+        """#242: only an exact `N/5` in the status cell was known for a swapped
+        pair. A bare `4.2` there had N/A written over the status beside it, and
+        the evaluation was refused with its real score under `status`. The pair
+        stays swapped: `labelled_addition` puts a headerless row's in order."""
+        out = _normalize_score_cell(_tracker_row(state, status=raw))
+        assert out == _tracker_row(state, status=score)
+        assert _normalize_score_cell(out) == out
+
+    @pytest.mark.parametrize("status, score, report", [
+        pytest.param("3D Artist", "Evaluated", "[003](reports/003-x.md)", id="not-only-a-score"),
+        pytest.param("8", "Evaluated", "[003](reports/003-x.md)", id="another-scale"),
+        pytest.param("4.2", "good fit", "[003](reports/003-x.md)", id="no-status-beside-it"),
+        pytest.param("4", "Evaluated", "4.2/5", id="columns-not-in-place"),
+    ])
+    def test_what_only_resembles_a_swapped_pair_is_not_given_a_score(self, status, score, report):
+        """Each of these is refused by merge-tracker, and must still be: a
+        score written in the status cell is one the row then merges with."""
+        row = _tracker_row(score, status=status).replace("[003](reports/003-x.md)", report)
+        cells = _normalize_score_cell(row).split("\t")
+        assert cells[4:6] == [status, "N/A"]
 
 
 class TestEmptyTrailingCell:
