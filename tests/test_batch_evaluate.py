@@ -1069,7 +1069,9 @@ class TestFailureAllowance:
 
     def test_a_run_whose_every_evaluation_failed_says_so(self, h):
         h.failing.update(Acme=self._dead_key(1), Globex=self._dead_key(2))
-        before = time.time()
+        # A second early: Windows' clock can stand still for this whole run, and
+        # one that did not end after its start reads as an earlier run's.
+        before = time.time() - 1
         result = h.run()
         failure = result.failure
         assert result == EvalRun(0, failure=failure)
@@ -1186,7 +1188,7 @@ class TestRunStop:
 
     def test_a_plan_limit_before_anything_is_a_failed_run(self, h):
         h.fail(self.LIMIT)
-        before = time.time()
+        before = time.time() - 1        # early, for Windows' coarse clock, as above
         assert h.run() == EvalRun(0, failure=str(self.LIMIT))
         assert run_failure(h.career_ops, str(before)) == str(self.LIMIT)
         assert h.calls == [1]

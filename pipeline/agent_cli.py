@@ -41,9 +41,20 @@ dated. Verified 2026-09-09 (WebSearch and the Gemini CLI GitHub discussion
   the user's first run is the verification.
 - OpenCode remains free (its Zen gateway's rotating free hosted models, or a
   key you bring — a free AI Studio Gemini key via `--model google/<model>`
-  included), open source, MCP via its config file, `--prompt` pre-filling the
-  TUI. It is provider-agnostic, so the same CLI is also the paid path
-  (Anthropic/OpenAI keys) — which is the product goal — and it is the default.
+  included), open source, MCP via its config file, `--prompt` opening the TUI
+  with the prompt already sent (1.15.10, 1.18.30, 1.19.6, 2.4.1 and 2.6.7;
+  2.0.0 waited for Enter). It is provider-agnostic, so the same CLI is also the
+  paid path (Anthropic/OpenAI keys) — which is the product goal — and it is the
+  default.
+  Some of those free models keep or train on what they are sent, which here is
+  a CV and profile, and OpenCode picks one when nobody has. Checked 2026-12-25:
+  1.19.6 and 2.6.7 with no key open on Big Pickle, whose terms say collected
+  data may be used to improve it. So wherever we say "no key" we say that too
+  (#281), and how to choose. `/models` is remembered for later sessions, until
+  the model leaves the list and they go back to Big Pickle. `--batch` needs
+  `AGENT_MODEL`: 2.6.7's `opencode run` ignores a `/models` choice no session
+  has used yet. We name no `default_model`: the roster rotates, and OpenCode
+  2's root command takes no `--model` (#263).
 - Qwen Code's free login ended 2026-04-15; Claude Code never had a free tier.
 
 Three shapes here are load-bearing and were read off the installed CLIs' own
@@ -285,6 +296,8 @@ def _pin_chromium(command, browser: str) -> list:
 
 
 _GEMINI_API_TERMS_URL = "https://ai.google.dev/gemini-api/terms"
+# Its Privacy section says which free models keep or train on what they are sent.
+_OPENCODE_MODELS_URL = "https://opencode.ai/docs/console/models/"
 
 
 @dataclass(frozen=True)
@@ -443,9 +456,10 @@ def _pin_entry(entry: dict, browser: str) -> dict:
 
 # Display order: free first, the default at the top. Every tier note for a free
 # entry must translate the limit into applications — a daily or weekly number
-# — or say "rotating"; a guard in tests/test_agent_cli.py holds that, because
-# "free" without a number is how a person discovers the ceiling
-# mid-application.
+# — or say "rotating", and must say what the prompts may be used for; guards in
+# tests/test_agent_cli.py hold both, because "free" without them is how a
+# person discovers the ceiling mid-application, or never learns where their CV
+# went.
 AGENT_CLIS: dict = {c.id: c for c in (
     AgentCli(
         id="opencode",
@@ -453,12 +467,13 @@ AGENT_CLIS: dict = {c.id: c for c in (
         binary="opencode",
         tier="free",
         tier_note=(
-            "Free, open-source CLI. Models: its Zen gateway's rotating free "
-            "models (no key needed; availability changes), or your own Gemini "
-            "API key at the API free tier (`gemini-3.1-flash-lite`, ~500 "
-            "requests/day ≈ 6–12 prepared applications). Paid keys (Anthropic, "
-            "OpenAI) plug into the same CLI. `--prompt` pre-fills the prompt; "
-            "press Enter to start."
+            "Free, open-source CLI. Its rotating free models need no key, but "
+            "some keep or train on your CV and profile, and OpenCode picks one "
+            "unless you do. Choose first: type /models in OpenCode, and set "
+            f"AGENT_MODEL for --batch (see {_OPENCODE_MODELS_URL}). A Gemini "
+            "API key works too (`gemini-3.1-flash-lite`, ~500 free requests/day "
+            "≈ 6–12 prepared applications; Google may use those prompts). Paid "
+            "keys (Anthropic, OpenAI) plug into the same CLI."
         ),
         install_hint="curl -fsSL https://opencode.ai/install | bash   (or: npm install -g opencode-ai)",
         docs_url="https://opencode.ai/docs/",

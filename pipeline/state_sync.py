@@ -22,6 +22,10 @@ the buttons run. The routes in pipeline/app/server.py are wrappers: they keep
 the UI's own guards (refuse during another sync, a local run, a re-check
 sweep, a work-order build or an Add-Job) and turn a SyncError into an
 HTTPException with the same status and detail.
+
+Here too is what the board shows until those have run: effective_statuses puts
+the statuses set on it, pushed or not, on the tracker's rows. The work-order,
+the selector and orchestrate's re-check read the tracker through it (#194).
 """
 
 import contextlib
@@ -34,7 +38,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
-from pipeline import artifact_jds
+from pipeline import artifact_jds, hosted
 from pipeline._batch_common import (
     RESERVED_REPORT_SUFFIX,
     _company_slug,
@@ -218,6 +222,43 @@ def apply_pushed_overlay(rows: list[dict]) -> None:
             for num, value in caught_up.items():
                 if pushed.get(num) == value:
                     del pushed[num]
+
+
+def effective_statuses(rows: list[dict]) -> dict:
+    """Put on `rows` the statuses the board shows, and return the pending
+    overrides it applied: each pushed status until an artifact catches up,
+    then each pending one — local kanban drags, recheck discards and handoff
+    outcomes not yet pushed — on the row it targets, placed by the
+    company/role and posting URL it was recorded with (data.row_locator), so
+    a Refresh that renumbered the row does not move the status onto whichever
+    row took the number. The board's view, the re-check's (a status a person
+    set is never Discarded over), an apply kit's and, through board_rows, the
+    work-order's and the selector's are this one function. `rows` must be the
+    board's own tracker's: a pushed entry is matched by row number and dropped
+    once its row shows it, so over another tracker's rows it would mark, and
+    forget, the wrong role (board_overlay)."""
+    apply_pushed_overlay(rows)
+    overrides = data.load_status_overrides()
+    data.apply_pending_overlay(rows, overrides)
+    return overrides
+
+
+def board_overlay(applications_md: Path):
+    """effective_statuses when `applications_md` is the tracker the board
+    serves, else None: the shape recheck's `overlay` takes. The board's folder
+    is read as the server reads it, `.env` included, since a stage run on its
+    own (`python -m pipeline.handoff`) has not loaded that."""
+    ours = hosted.career_ops_dir(ROOT) / "data" / "applications.md"
+    return effective_statuses if Path(applications_md).resolve() == ours.resolve() else None
+
+
+def board_rows(applications_md: Path) -> list[dict]:
+    """The tracker's rows as the board shows them, or as the file has them
+    when it is not the board's tracker."""
+    rows = data.parse_applications(Path(applications_md))
+    if overlay := board_overlay(applications_md):
+        overlay(rows)
+    return rows
 
 
 @contextlib.contextmanager

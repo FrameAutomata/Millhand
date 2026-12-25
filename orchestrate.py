@@ -192,13 +192,16 @@ def main() -> int:
         # posting has closed. (Note: this cleans the TRACKER; the --handoff
         # work-order is built from the scored-queue export, which recheck does
         # not rewrite — the browser agent still verifies each posting live.)
-        # recheck.run prints its own summary.
-        from pipeline import recheck
+        # recheck.run prints its own summary. Rows are read as the board shows
+        # them, so a status set there is never Discarded over; in the cloud
+        # there is no board and nothing to overlay.
+        from pipeline import recheck, state_sync
         notify.notify("Pipeline", "Re-checking tracker liveness...")
+        overlay = state_sync.board_overlay(career_ops / "data" / "applications.md")
         if args.recheck_drain:
-            recheck.drain(career_ops, timeout=args.recheck_timeout)
+            recheck.drain(career_ops, timeout=args.recheck_timeout, overlay=overlay)
         else:
-            recheck.run(career_ops, timeout=args.recheck_timeout)
+            recheck.run(career_ops, timeout=args.recheck_timeout, overlay=overlay)
 
     rc = 0
     if args.handoff and args.dry_run:

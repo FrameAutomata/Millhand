@@ -79,9 +79,9 @@ class _Selection(NamedTuple):
 def _board_rows(applications_md: Path, overlay) -> list[dict]:
     """The tracker's rows as the board shows them: `overlay(rows)`, when given,
     puts on each the status a person set and has not seen land in the tracker
-    yet (the UI passes its pending and pushed overrides). The tracker cell
-    alone is the last-synced mirror, and Discarding by it replaced a pending
-    Applied with Discarded, which Push then sent to the cloud."""
+    yet (state_sync.effective_statuses, from the UI and from orchestrate). The
+    tracker cell alone is the last-synced mirror, and Discarding by it replaced
+    a pending Applied with Discarded, which Push then sent to the cloud."""
     rows = data.parse_applications(applications_md)
     if overlay is not None:
         overlay(rows)

@@ -34,11 +34,14 @@ achieves: a model granting 30 RPM against 16,000 TPM cannot start 30 evaluations
 in a minute when each one costs ~8,000 tokens. That gap is why an honest daily
 capacity is the lowest of all three limits put in one unit — `_capacity_terms`
 spends each rate over a day's 1,440 minutes — rather than the RPD alone. That is
-what the warning quotes and what `batch_recommendation` ranks by.
+what the warning quotes. The recommended model is the fastest one that covers a
+normal day, not the one with the largest day: a long run is what uses up the
+account's free Actions minutes (`batch_recommendation`).
 """
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -60,13 +63,15 @@ from pipeline.stdio import line_buffer_stdout
 # The row IDs marked (id?) below are inferred from AI Studio's DISPLAY names,
 # which is all that page shows — run `--check-models` with a key to confirm them
 # against models.list before trusting a `retired` verdict on one.
+# gemini-3.5-flash-lite, the recommended row, is confirmed by use: two copies ran
+# their dailies on it for a month (#197).
 GEMINI_FREE_TIER_LIMITS: dict[str, dict] = {
     "gemini-2.5-flash":       {"rpm": 5,  "tpm": 250_000, "rpd": 20},
     "gemini-2.5-flash-lite":  {"rpm": 10, "tpm": 250_000, "rpd": 20},
     "gemini-3-flash":         {"rpm": 5,  "tpm": 250_000, "rpd": 20},     # (id?)
     "gemini-3.1-flash-lite":  {"rpm": 15, "tpm": 250_000, "rpd": 500},
     "gemini-3.5-flash":       {"rpm": 5,  "tpm": 250_000, "rpd": 20},
-    "gemini-3.5-flash-lite":  {"rpm": 15, "tpm": 250_000, "rpd": 500},    # (id?)
+    "gemini-3.5-flash-lite":  {"rpm": 15, "tpm": 250_000, "rpd": 500},
     "gemini-3.6-flash":       {"rpm": 5,  "tpm": 250_000, "rpd": 20},     # (id?)
     "gemini-3.7-flash":       {"rpm": 5,  "tpm": 250_000, "rpd": 20},     # (id?)
     # The Gemma pair was wrong in all three dimensions before this refresh
@@ -103,6 +108,10 @@ NOMINAL_PROMPT_TOKENS = 8_000
 # same way the pacer costs a call. Counting the prompt alone there would have
 # reported a throughput the pacer then declined to deliver.
 _RESERVED_OUTPUT_TOKENS = 1_500
+
+# A normal day's evaluations, which a recommended model has to get through before
+# its speed counts. Real copies evaluate 64 to 190 roles a run.
+NOMINAL_DAILY_EVALUATIONS = 200
 
 _ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_OVERRIDE_FILE = "config/gemini-limits.json"
@@ -337,24 +346,50 @@ def _row_bound(row: dict) -> str:
     return min(terms, key=terms.get)
 
 
-def batch_recommendation() -> str | None:
-    """The model to steer batch runs toward: the highest honest daily capacity.
+def _row_pace(row: dict) -> float:
+    """Evaluations a minute: the lower of the model's two rates. This is how long
+    a run takes, which the RPD has no say in."""
+    terms = _capacity_terms(row)
+    return min(terms["rpm"], terms.get("tpm", terms["rpm"])) / 1440
 
-    Computed rather than baked, because the constant this replaced ranked by RPD
-    alone and so recommended a model whose advertised 14,400/day is unreachable.
-    The ranking has to use the same metric the warning quotes, or the two
-    disagree inside the one message that carries both. Computing it also means a
-    user who supplied their own AI Studio numbers gets a recommendation for THEIR
-    project rather than for a free tier they may not be on.
 
-    The key ends in the model id, which makes it a total order: `min` therefore
-    returns the same answer whatever order the table is in. Ranking on capacity
-    alone would break ties on dict insertion order, and advice that reshuffles
-    when a row is added above it reads as a change of advice."""
+def _throughput(capacity: int, pace: float) -> str:
+    """How a message quotes a model it recommends: "~500/day, ~15 a minute"."""
+    return f"~{capacity:,}/day, ~{round(pace, 1):g} a minute"
+
+
+def _model_version(model: str) -> tuple[int, ...]:
+    """The first number in a model ID: (3, 5) for gemini-3.5-flash-lite. Integers,
+    because as text 3.10 sorts below 3.5. An ID with no number is the oldest."""
+    m = re.search(r"\d+(?:\.\d+)*", model)
+    return tuple(int(n) for n in m[0].split(".")) if m else ()
+
+
+def batch_recommendation(pending_jobs: int = 0) -> str | None:
+    """The model to steer batch runs toward: the fastest one that gets through a
+    normal day (NOMINAL_DAILY_EVALUATIONS), or `pending_jobs` when that is more.
+    When no model does, the one that gets through the most.
+
+    Speed rather than the largest day, because runner minutes are what run out:
+    on the free tier Gemma clears ~2,425 evaluations a day but only ~1.7 a
+    minute, so a 190-role daily on it takes about two hours and a month of them
+    more Actions minutes than the account has (#228).
+
+    Computed rather than baked, so a user who supplied their own AI Studio
+    numbers gets a recommendation for THEIR project rather than for a free tier
+    they may not be on.
+
+    At the same pace the larger day wins, then the newer version in the ID,
+    which is what decides between the two Flash-Lite rows, then the ID itself:
+    the answer never depends on the order the table is in."""
     limits = effective_limits()
     if not limits:
         return None
-    return min(limits, key=lambda m: (-_row_capacity(limits[m]), -limits[m]["rpd"], m))
+    capacity = {m: _row_capacity(row) for m, row in limits.items()}
+    need = min(max(pending_jobs, NOMINAL_DAILY_EVALUATIONS), max(capacity.values()))
+    # Sorted first, since `max` keeps the first of equals.
+    return max(sorted(m for m in limits if capacity[m] >= need),
+               key=lambda m: (_row_pace(limits[m]), capacity[m], _model_version(m)))
 
 
 def unknown_members(model: str) -> list[str]:
@@ -369,10 +404,11 @@ def free_tier_viability(model: str, pending_jobs: int) -> dict | None:
 
     Returns None for a spec with no known free-tier member (paid / non-Gemini /
     unknown). Otherwise {"rpd", "capacity", "exceeds", "bounds"[, "suggestion",
-    "suggestion_capacity"]} — `suggestion` is the better model to switch to,
-    present only when the run exceeds capacity AND that model isn't already in
-    the spec. Chain-aware: both figures sum across the spec's known members,
-    because a chain fails over member-to-member (see _spec_rpd).
+    "suggestion_capacity", "suggestion_pace"]} — `suggestion` is the better model
+    to switch to for a queue this size, present only when the run exceeds
+    capacity AND that model isn't already in the spec. Chain-aware: both figures
+    sum across the spec's known members, because a chain fails over
+    member-to-member (see _spec_rpd).
 
     `exceeds` compares against `capacity`, not `rpd`, and the difference is the
     whole of #143: on a TPM-bound model the quota is reachable only in theory, so
@@ -399,17 +435,18 @@ def free_tier_viability(model: str, pending_jobs: int) -> dict | None:
               "bounds": sorted({_row_bound(r) for r in rows
                                 if _row_capacity(r) < r["rpd"]})}
     if result["exceeds"]:
-        best = batch_recommendation()
+        best = batch_recommendation(pending_jobs)
         best_capacity = _row_capacity(limits[best]) if best else 0
         # Better, not merely different. "Not already in the spec" alone advised
         # swapping gemma-4-31b-it for its identical twin — and the message now
         # quotes both capacities, so it refuted itself in one line.
         if best and best not in members and best_capacity > capacity:
             result["suggestion"] = best
-            # Carried, not re-derived at the print site: this is the number the
-            # ranking above chose `best` FOR, and the two disagreeing is how the
+            # Carried, not re-derived at the print site: these are the numbers the
+            # ranking above chose `best` BY, and the two disagreeing is how the
             # line came to advertise an RPD it had not ranked by.
             result["suggestion_capacity"] = best_capacity
+            result["suggestion_pace"] = _row_pace(limits[best])
     return result
 
 
@@ -446,7 +483,8 @@ def format_free_tier_warning(model: str, pending_jobs: int) -> str | None:
            f"evaluations/day{bound}; you have {pending_jobs:,} pending.")
     if v.get("suggestion"):
         msg += (f" Set BATCH_MODEL={v['suggestion']} "
-                f"(~{v['suggestion_capacity']:,}/day) for batch runs.")
+                f"({_throughput(v['suggestion_capacity'], v['suggestion_pace'])}) "
+                f"for batch runs.")
     return msg
 
 
@@ -855,8 +893,10 @@ def _main(argv: list[str]) -> int:
         path = override_path()
         print(f"[limits] overrides: {path}"
               f"{'' if path.exists() else '  (not present — using baked table only)'}")
-        print(f"[limits] recommended for batch runs: {batch_recommendation()}")
-        for model, v in sorted(effective_limits().items()):
+        limits, best = effective_limits(), batch_recommendation()
+        print(f"[limits] recommended for batch runs: {best} "
+              f"({_throughput(_row_capacity(limits[best]), _row_pace(limits[best]))})")
+        for model, v in sorted(limits.items()):
             src = "yours" if model in overrides else "baked"
             tpm = "unlimited" if v["tpm"] is None else f"{v['tpm']:,}"
             # Where a rate binds, the row's own RPD is not what the model

@@ -17,7 +17,7 @@ Scrapes job boards, filters results against your resume, optionally pre-screens 
 - **On Windows:** [Git for Windows](https://git-scm.com/download/win), for **Git Bash** — every script here is a bash script, and Git Bash is where Windows runs them (see [Step 1](#step-1--install))
 - A resume — Markdown (`.md`), DOCX, ODT, or PDF (the first three extract more cleanly than a PDF; a Markdown resume becomes your career-ops CV as written, and the wizard renders a PDF of it for application uploads, which needs LibreOffice)
 - At least one of:
-  - An agent CLI — for applying (see [Applying to jobs](#applying-to-jobs)) and for `--batch` interactive evaluation. The default, OpenCode, is free and needs no API key; see [Choosing an agent CLI](#choosing-an-agent-cli) for the full list with tiers and install lines. Any of them can be backed by a local [Ollama](https://ollama.com) model via `OLLAMA_MODEL`
+  - An agent CLI — for applying (see [Applying to jobs](#applying-to-jobs)) and for `--batch` interactive evaluation. The default, OpenCode, is free and needs no API key, but [choose its model first](README.md#opencodes-free-models-and-your-data): some of the free ones keep or train on your CV. See [Choosing an agent CLI](#choosing-an-agent-cli) for the full list with tiers and install lines. Any of them can be backed by a local [Ollama](https://ollama.com) model via `OLLAMA_MODEL`
   - An LLM API key for `--evaluate-batch` (synchronous parallel evaluation). Free-tier options: `GEMINI_API_KEY`, `GROQ_API_KEY`. Pay-as-you-go open-weight options: `DEEPINFRA_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`. Frontier paid: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`. See the "Which provider should I pick?" section below for choosing among them.
 
 ---
@@ -70,7 +70,7 @@ The wizard generates your profile **and** writes it to your private repo's GitHu
    - **Career narrative** *(optional, improves evaluations)* — transition story, deal-breakers, portfolio
    - **AI evaluation provider** — pick a provider and paste its API key (piped straight to a GitHub secret; never logged or stored locally). Gemini users also get the free-tier boxes here: tick "I'm on the free tier" and paste your project's RPM / TPM / RPD from [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit), and both local and cloud runs pace themselves to those numbers instead of 429-ing
    - **Daily digest** — where each run's results should be delivered: a Discord webhook URL, an email address, or both (see [The daily digest](#the-daily-digest))
-   - **Local settings** — your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs), the handoff folder, and a **Register browser bridge** button that sets up Playwright for whichever CLI you picked
+   - **Local settings** — your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs), the handoff folder, and a **Register browser bridge** button that sets up Playwright for whichever CLI you picked. Press **Save to .env** if you change anything here: the final save doesn't write this step, and Review marks what you left unsaved
    - **Review & submit** — generates the profile artifacts locally and, when `gh` targets a **private** repo, writes them plus your API key as encrypted GitHub secrets. It refuses to write to a public repo. On the last step the **Finish** button returns you to the triage UI.
 
 #### Option B — terminal prompts
@@ -223,7 +223,7 @@ Provider auto-detection order: Gemini → Groq → DeepInfra → OpenRouter → 
 |---|---|---|---|---|
 | Anthropic | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` | Paid, low per token (Claude Max, Ultra and Team plans' monthly API credits cover it) | Closed-weights, established reputation for structured-output tasks. `ANTHROPIC_EFFORT` (`low`, `medium` or `high`) sets how much the model thinks before answering — thinking is billed as output, so it is the cost knob. |
 | OpenAI | `OPENAI_API_KEY` | `gpt-4o-mini` | Frontier paid (mini is cheaper) | Closed-weights. `gpt-4o-mini` is competitively priced; `gpt-4o` is frontier-tier. |
-| Gemini | `GEMINI_API_KEY` | `gemini-2.5-flash` | Free tier with per-model RPD ceilings | Check your per-model limits at aistudio.google.com/rate-limit. Default model has a low RPD (~20/day); `gemma-4-26b-a4b-it` gets through ~2,400 evaluations/day (its 14,400 RPD is capped by a 16K TPM). The batch run warns if a run would exceed that. |
+| Gemini | `GEMINI_API_KEY` | `gemini-2.5-flash` | Free tier with per-model RPD ceilings | Check your per-model limits at aistudio.google.com/rate-limit. Default model has a low RPD (~20/day); `gemini-3.5-flash-lite` allows 500, and is what ⚙ Setup gives the cloud daily when you leave the model blank. The batch run warns if a run would exceed that. |
 | Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | Free tier with tight TPM ceiling | Fast inference, but the per-minute token limit binds tightly on our large prompts — best for small runs. |
 | DeepInfra | `DEEPINFRA_API_KEY` | `deepseek-ai/DeepSeek-V4-Flash` | Pay-as-you-go (cheaper than frontier) | Hosted open-weight models. Pricing typically a fraction of frontier API rates per token. |
 | OpenRouter | `OPENROUTER_API_KEY` | `meta-llama/llama-3.3-70b-instruct` | Pay-as-you-go (varies by model) | Meta-aggregator — one key, switch models via `BATCH_MODEL`. Pricing varies by which backend model you select. |
@@ -238,7 +238,7 @@ For current per-token pricing, check each provider's pricing page — rates chan
 There are three real factors to weigh: **cost**, **output quality**, and **operational reliability** (rate limits, uptime, deprecation cadence). No single provider wins on all three; pick based on what matters most for your situation.
 
 - **Just trying things out / learning the pipeline.** Pick something with established output consistency so you can tell pipeline problems from LLM problems. Anthropic (`claude-haiku-5-5`) or OpenAI (`gpt-4o-mini`) are good defaults — they cost money but you only need a few dollars to validate end-to-end.
-- **Free, small daily volume.** Gemini's free tier handles small runs (~20 evaluations/day on the default model, ~500/day with `BATCH_MODEL=gemini-3.1-flash-lite`, ~2,400/day with `gemma-4-26b-a4b-it` — whose 14,400 requests/day is held down by a 16K tokens/minute budget). Check your specific per-model limits before relying on a number — `python -m pipeline.gemini_limits --show` prints what is in effect — and the batch run warns if a run would exceed it.
+- **Free, small daily volume.** Gemini's free tier handles small runs (~20 evaluations/day on the default model, ~500/day with `BATCH_MODEL=gemini-3.5-flash-lite`, ~2,400/day with `gemma-4-26b-a4b-it`, which is about nine times slower — its 14,400 requests/day is held down by a 16K tokens/minute budget). Check your specific per-model limits before relying on a number — `python -m pipeline.gemini_limits --show` prints what is in effect — and the batch run warns if a run would exceed it.
 - **Free, willing to navigate quotas.** Groq's free tier is fast but the TPM ceiling is tight against our large prompts. Workable for small runs, not for daily 100+ job evaluations.
 - **Active job search, cost matters at scale.** Hosted open-weight providers (DeepInfra, OpenRouter) typically run a fraction of frontier API per-token rates. Worth using after you've validated the pipeline against a frontier baseline so you know what "good output" looks like — open-weight models like Llama 3.3 70B are capable but occasionally weaker on the more nuanced report sections.
 - **A/B testing several models.** OpenRouter — single API key, dozens of backends accessible via `BATCH_MODEL`.
@@ -290,6 +290,9 @@ you applied to on LinkedIn never comes back on Indeed — except `ready-to-submi
 and a `claimed` row nothing else replaced: that is forgotten after 12 hours
 (`HANDOFF_CLAIM_TTL_HOURS`), so the roles of a session that crashed come back.
 
+The work-order goes by the statuses on your board, whether or not you have pushed
+them: a role you marked Applied there isn't offered.
+
 ### Choosing an agent CLI
 
 `BATCH_CLI` picks the agent CLI used for applying and for `--batch` evaluation.
@@ -297,7 +300,7 @@ Free options come first, and the default needs no API key at all:
 
 | CLI | Tier | What that means | Install |
 |---|---|---|---|
-| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all; or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. `--prompt` pre-fills the prompt and you press Enter. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
+| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all, but [some keep or train on what they are sent](https://opencode.ai/docs/console/models/), which is your CV and profile, and OpenCode picks one unless you do: [choose one first](README.md#opencodes-free-models-and-your-data). Or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications; Google may use those prompts too). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
 | `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows, in PowerShell: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
 | `gemini` — Gemini CLI | free | Google stopped serving **personal logins** on 2026-06-18; the CLI still runs on a `GEMINI_API_KEY` from AI Studio at the API's free-tier limits. The launcher starts it on `gemini-3.1-flash-lite` (~500 requests/day) because the CLI's own default Flash model gets ~20 a day on a free key. Free-tier prompts may be used to improve Google's products. | `npm install -g @google/gemini-cli`, then put a key from [aistudio.google.com](https://aistudio.google.com) in `.env` |
 | `claude` — Claude Code | paid | A Claude Pro subscription or API credits; no free tier. The strongest at driving a browser through a long application form. | `npm install -g @anthropic-ai/claude-code` |
@@ -378,7 +381,7 @@ The repo ships two scheduled workflows, one that is scheduled only when you opt 
 | `edit-tracker.yml` | Manual (`workflow_dispatch`) | Replaces `applications.md` in the cache with a base64 blob — for status edits without committing the file. |
 | `export-reports.yml` | Manual (`workflow_dispatch`) | Packages the **full** report history, plus the current tracker, from the cache as one download. Run it when setting up a new machine or attaching a board, or after going longer than the 7-day artifact retention without a Refresh: the UI's next Refresh copies in the reports it is missing by itself (only those, never over a file it has). |
 | `seed-reports.yml` | Manual (`workflow_dispatch`) | The mirror: repairs the cache's `reports/` from past artifacts. Writes to the state cache, so it shares a concurrency group with the daily and `edit-tracker` — dispatch it during a pipeline run and it queues behind it rather than overwriting it. |
-| `update-from-template.yml` | Mondays 04:00 UTC *(opt-in)*, or manual | Merges the upstream template's latest `main` into your copy. The weekly run happens only if the repository variable `AUTO_UPDATE_FROM_TEMPLATE` is `true` — the wizard's "Keep my copy updated weekly" box. |
+| `update-from-template.yml` | Mondays 04:00 UTC *(opt-in)*, or manual | Merges the upstream template's latest `main` into your copy. The weekly run happens only if the repository variable `AUTO_UPDATE_FROM_TEMPLATE` is `true` — the wizard's "Keep my copy updated weekly" box. An update that changes a workflow file needs a token or your computer: see the README's [Pulling updates](README.md#pulling-updates-from-the-template-later). |
 
 All runtime state (scan-history, applications.md, pipeline.md, batch state, and the accumulated `reports/`) lives in `actions/cache`. Each run additionally uploads **its own** new reports plus the current tracker as an `actions/upload-artifact` (7-day retention) — a per-run delta, not the whole history, so artifact storage stays bounded however long the pipeline has been running. The artifact also carries the job descriptions of that run's roles scored 4.0 or higher (posting text, verbatim), which Refresh keeps in each role's apply kit. To pull the whole history down once (new machine, or a long gap between Refreshes), run **Export Reports**; the next Refresh fills in the missing reports from it. No user data is ever committed. Every workflow that *writes* that cache — the daily, `edit-tracker`, `seed-reports` — shares one concurrency group, so they queue rather than overwriting each other; only one run may be queued at a time, so a second dispatch while one is waiting cancels the waiting one.
 
@@ -435,28 +438,33 @@ The defaults cost nothing: GitHub Actions' free minutes, Gemini's free API tier
 for evaluation, a Discord webhook for delivery, a free agent CLI for applying.
 The ceilings that actually bite:
 
-- **Evaluation capacity isn't the requests-per-day number.** On the recommended
-  free-tier model the tokens-per-minute budget binds first — an evaluation is a
-  whole job description plus your profile — which works out to roughly **2,400
-  evaluations a day**, about ten times what a daily scrape produces.
+- **Evaluation capacity is about 500 a day** on `gemini-3.5-flash-lite`, the model
+  ⚙ Setup gives your daily run when you leave the Gemini model blank — more than
+  twice what a daily scrape usually produces.
 - **Actions minutes are the real limit.** The Free plan gives **2,000 Linux
   minutes a month per account** (not per repository), shared by every private
   copy of this template under it, and what makes a run long is pacing — so a
-  copy's cost is its model's pace times its volume. On the recommended model that
-  token budget allows about 1.7 evaluations a minute: 160–190 evaluations take
-  **95–115 minutes** of runner time, ~3,000 minutes a month, which does not fit
-  even alone. `gemini-3.5-flash-lite` is paced by its 15 requests a minute
-  instead: two copies measured over a month at 64–110 evaluations a run took
-  about 10 minutes a run on average (7–8 at the median), about **345 billed
-  minutes a month each** once GitHub's per-job rounding and the maintenance
-  workflows are counted — both together about a third of the budget. Count
-  minutes, not copies.
-- **The fix is your own rate limits.** The built-in table is a hand-copied
-  snapshot of the free tier and is only a fallback. Put your project's real
-  numbers from
+  copy's cost is its model's pace times its volume. `gemini-3.5-flash-lite` is
+  paced by its 15 requests a minute: two copies measured over a month at 64–110
+  evaluations a run took about 10 minutes a run on average (7–8 at the median),
+  about **345 billed minutes a month each** once GitHub's per-job rounding and
+  the maintenance workflows are counted — both together about a third of the
+  budget. Count minutes, not copies.
+- **`gemma-4-26b-a4b-it` gets through more in a day, but slowly**: roughly 2,400
+  evaluations, at about 1.7 a minute, because its tokens-per-minute budget binds
+  first. Use it for a queue of more than 500 on your own machine, not for the
+  daily: there 160–190 evaluations take **95–115 minutes**, ~3,000 a month, which
+  does not fit even alone, and GitHub stops the job at 150 minutes.
+- **A copy keeps the model it saved**, and a blank model used to mean Gemma. If
+  your digest projects too many minutes, look at the repository variable
+  `BATCH_MODEL` (Settings → Secrets and variables → Actions → **Variables**): if
+  it names a Gemma model, change it to `gemini-3.5-flash-lite`.
+- **For shorter runs, use your own rate limits.** The built-in table is a
+  hand-copied snapshot of the free tier and is only a fallback. Put your
+  project's real numbers from
   [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit) into
   the wizard's RPM / TPM / RPD boxes — they're usually more generous, and a looser
-  token budget is a shorter run at the same quota. Otherwise, shrink the run:
+  per-minute limit is a shorter run at the same quota. Otherwise, shrink the run:
   fewer search passes, a smaller `results_wanted`, a higher `min_score`.
   `python -m pipeline.gemini_limits --show` prints what's in effect and which
   limit is binding.
@@ -509,7 +517,7 @@ Millhand/
 | `RESUME_PATH` | auto-detected | Path to your resume (Markdown / DOCX / ODT / PDF). Unset → auto-discovers `resumes/resume.{md,pdf,docx,odt}`, Markdown first. A `.txt` sibling, if present, is used directly and skips extraction. |
 | `SEARCH_CONFIG` | `config/search.yml` | Path to search config |
 | `BATCH_CLI` | `opencode` | The agent CLI that applies for you and runs `--batch`. `python -m pipeline.agent_cli --list` prints the ids, tiers and what's installed. |
-| `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, on both paths. Unset, each CLI uses its own — except `gemini`, which gets one with a workable free-tier quota. |
+| `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, in `--batch` and in the commands the UI's career skills give you (not in a session you start yourself). Unset, each CLI uses its own — except `gemini`, which gets one with a workable free-tier quota. With `opencode`, [choose one](README.md#opencodes-free-models-and-your-data): its default can be a free model that keeps or trains on your CV. |
 | `HANDOFF_SUBMIT_POLICY` | `stop-before-submit` | What the browser agent does at the Submit button: `stop-before-submit`, `submit-easy-apply`, or `submit-all`. |
 | `HANDOFF_OUT_DIR` | `output/handoff` | Where the per-board work-orders are written. |
 | `BATCH_PROVIDER` | auto-detect | LLM provider for `--evaluate-batch` (overrides detection) |

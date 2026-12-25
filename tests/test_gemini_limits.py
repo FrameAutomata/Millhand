@@ -61,11 +61,21 @@ class TestTable:
 
 
 class TestViability:
-    def test_flash_exceeded_suggests_gemma(self):
+    def test_flash_exceeded_suggests_flash_lite(self):
         v = gl.free_tier_viability("gemini-2.5-flash", 50)
         assert v["rpd"] == 20
         assert v["exceeds"] is True
+        assert v["suggestion"] == "gemini-3.5-flash-lite"
+
+    @pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.5-flash-lite"])
+    def test_a_queue_over_flash_lites_day_suggests_gemma(self, model):
+        # 500 is Flash-Lite's daily limit: one more and it can't clear the queue
+        # today, so the slower model with the larger day is the one to name.
+        assert gl.free_tier_viability(model, 500).get("suggestion") != "gemma-4-26b-a4b-it"
+        v = gl.free_tier_viability(model, 501)
+        assert v["exceeds"] is True
         assert v["suggestion"] == "gemma-4-26b-a4b-it"
+        assert v["suggestion_capacity"] == 2_425
 
     def test_flash_within_cap(self):
         v = gl.free_tier_viability("gemini-2.5-flash", 10)
@@ -107,7 +117,7 @@ class TestViability:
         # ...and the message says which limit did it, rather than assuming TPM.
         assert "RPM-bound" in gl.format_free_tier_warning("slowpoke", 5_000)
         # The headline number must not be one it cannot deliver.
-        assert gl.batch_recommendation() == "gemma-4-26b-a4b-it"
+        assert gl.batch_recommendation(5_000) == "gemma-4-26b-a4b-it"
 
     def test_capacity_equals_rpd_when_tpm_is_slack(self):
         # Every Flash row: 250K TPM is ~37,000 evaluations/day, so RPD binds and
@@ -140,7 +150,7 @@ class TestViability:
         v = gl.free_tier_viability("gemini-2.5-flash,gemini-3.5-flash", 50)
         assert v["rpd"] == 40                          # 20 + 20
         assert v["exceeds"] is True
-        assert v["suggestion"] == "gemma-4-26b-a4b-it"
+        assert v["suggestion"] == "gemini-3.5-flash-lite"
 
 
 class TestWarning:
@@ -149,7 +159,7 @@ class TestWarning:
         assert msg is not None
         assert "gemini-2.5-flash" in msg
         assert "20" in msg
-        assert "gemma-4-26b-a4b-it" in msg
+        assert "gemini-3.5-flash-lite" in msg
 
     def test_no_warning_within_cap(self):
         assert gl.format_free_tier_warning("gemini-2.5-flash", 10) is None
@@ -168,9 +178,12 @@ class TestWarning:
 
     def test_suggestion_quotes_the_capacity_it_ranked_by(self):
         # Not the RPD: recommending gemma "(14,400/day)" is how a user ends up
-        # with a queue five times the size of what arrives.
+        # with a queue five times the size of what arrives. And the pace beside
+        # it, since that suggestion trades speed for the larger day (#228).
+        msg = gl.format_free_tier_warning("gemini-2.5-flash", 600)
+        assert "BATCH_MODEL=gemma-4-26b-a4b-it (~2,425/day, ~1.7 a minute)" in msg
         msg = gl.format_free_tier_warning("gemini-2.5-flash", 50)
-        assert "BATCH_MODEL=gemma-4-26b-a4b-it (~2,425/day)" in msg
+        assert "BATCH_MODEL=gemini-3.5-flash-lite (~500/day, ~15 a minute)" in msg
 
 
 class TestConforming:
@@ -455,12 +468,37 @@ class TestPacedCaller:
 
 
 class TestBatchRecommendation:
-    """What we steer batch users toward. Ranked by honest capacity, because the
-    constant this replaced ranked by RPD and therefore recommended a model on the
-    strength of a number its TPM makes unreachable (#143)."""
+    """What we steer batch users toward, and what a blank Gemini model becomes in
+    Setup: the fastest model that gets through a normal day. Ranking on capacity
+    alone picked gemma, which clears ~2,425 a day at ~1.7 a minute, so the
+    default daily spent more Actions minutes than a free account has (#228)."""
 
-    def test_default_table_recommends_gemma(self):
-        assert gl.batch_recommendation() == "gemma-4-26b-a4b-it"
+    def test_default_table_recommends_flash_lite(self):
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
+
+    def test_a_month_of_the_default_fits_the_free_actions_minutes(self):
+        from pipeline.daily_digest import MONTHLY_MINUTES, RUNS_PER_MONTH
+        row = gl.effective_limits()[gl.batch_recommendation()]
+        tokens = gl.NOMINAL_PROMPT_TOKENS + gl._RESERVED_OUTPUT_TOKENS
+        a_run = 200 * max(1 / row["rpm"], tokens / row["tpm"])
+        assert a_run * RUNS_PER_MONTH < MONTHLY_MINUTES
+
+    def test_a_bigger_queue_moves_it_to_a_model_that_can_clear_it(self):
+        assert gl.batch_recommendation(500) == "gemini-3.5-flash-lite"
+        assert gl.batch_recommendation(501) == "gemma-4-26b-a4b-it"
+        # Nothing clears this in a day: the model that gets through most of it.
+        assert gl.batch_recommendation(20_000) == "gemma-4-26b-a4b-it"
+
+    def test_a_small_queue_never_picks_below_a_normal_day(self, tmp_path, monkeypatch):
+        # Fast, and enough for today's 50, but it would run out tomorrow.
+        point_at(tmp_path, monkeypatch,
+                 '{"sprinter": {"rpm": 1000, "tpm": null, "rpd": 199}}')
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
+        assert gl.batch_recommendation(50) == "gemini-3.5-flash-lite"
+        # A normal day is 200: one more a day and it covers one.
+        point_at(tmp_path, monkeypatch,
+                 '{"sprinter": {"rpm": 1000, "tpm": null, "rpd": 200}}')
+        assert gl.batch_recommendation() == "sprinter"
 
     def test_a_huge_rpd_does_not_win_on_its_own(self, tmp_path, monkeypatch):
         # 100,000 RPD is seven times gemma's — and 1,000 TPM pays for ~150
@@ -468,14 +506,16 @@ class TestBatchRecommendation:
         point_at(tmp_path, monkeypatch,
                  '{"paper-tiger": {"rpm": 30, "tpm": 1000, "rpd": 100000}}')
         assert gl.effective_limits()["paper-tiger"]["rpd"] == 100_000
-        assert gl.batch_recommendation() == "gemma-4-26b-a4b-it"
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
+        assert gl.batch_recommendation(5_000) == "gemma-4-26b-a4b-it"
 
     def test_a_huge_rpd_behind_a_slow_rate_does_not_win_either(self, tmp_path, monkeypatch):
         # The RPM twin of the paper tiger above: unlimited tokens, one request a
-        # minute, a six-figure quota. 1,440/day, so gemma still wins.
+        # minute, a six-figure quota. 1,440/day, so gemma still has the larger day.
         point_at(tmp_path, monkeypatch,
                  '{"slowpoke": {"rpm": 1, "tpm": null, "rpd": 100000}}')
-        assert gl.batch_recommendation() == "gemma-4-26b-a4b-it"
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
+        assert gl.batch_recommendation(5_000) == "gemma-4-26b-a4b-it"
 
     def test_a_users_own_numbers_change_the_advice(self, tmp_path, monkeypatch):
         # The point of computing it: on a paid project the free-tier ranking is
@@ -484,15 +524,44 @@ class TestBatchRecommendation:
                  '{"gemini-2.5-flash": {"rpm": 1000, "tpm": null, "rpd": 50000}}')
         assert gl.batch_recommendation() == "gemini-2.5-flash"
 
+    def test_a_users_smaller_numbers_change_it_too(self, tmp_path, monkeypatch):
+        # Their 3.5 row can't cover a day, whatever the built-in one says.
+        point_at(tmp_path, monkeypatch, '{"gemini-3.5-flash-lite": {"rpd": 100}}')
+        assert gl.batch_recommendation() == "gemini-3.1-flash-lite"
+
+    def test_the_newer_of_two_equal_models_wins(self, tmp_path, monkeypatch):
+        """The two Flash-Lite rows carry identical limits, so the rule is the
+        version in the ID, read as numbers: as text 3.10 sorts below 3.5."""
+        limits = gl.effective_limits()
+        assert limits["gemini-3.1-flash-lite"] == limits["gemini-3.5-flash-lite"]
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
+        point_at(tmp_path, monkeypatch,
+                 '{"gemini-3.10-flash-lite": {"rpm": 15, "tpm": 250000, "rpd": 500}}')
+        assert gl.batch_recommendation() == "gemini-3.10-flash-lite"
+        # An ID with no number says nothing about its age, so it never wins the tie.
+        point_at(tmp_path, monkeypatch,
+                 '{"flash-lite-latest": {"rpm": 15, "tpm": 250000, "rpd": 500}}')
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
+
+    def test_more_room_beats_newer_at_the_same_pace(self, tmp_path, monkeypatch):
+        point_at(tmp_path, monkeypatch, '{"gemini-3.1-flash-lite": {"rpd": 1000}}')
+        assert gl.batch_recommendation() == "gemini-3.1-flash-lite"
+
     def test_ties_break_deterministically(self, monkeypatch):
-        # gemma-4-26b-a4b-it and gemma-4-31b-it carry identical rows, so the
+        # The two Flash-Lite rows, and the two Gemma ones, are identical, so the
         # advice must not depend on which one the table lists first. Asserting
-        # against the table as shipped proves nothing — min() is stable, so the
-        # expected model wins on insertion order whether or not the model id is
-        # in the sort key. Reverse the table and the tiebreak has to do the work.
+        # against the table as shipped proves nothing, since the expected model
+        # could be winning on insertion order. Reverse the table and the
+        # tiebreaks have to do the work.
         reversed_table = dict(reversed(list(gl.GEMINI_FREE_TIER_LIMITS.items())))
         monkeypatch.setattr(gl, "GEMINI_FREE_TIER_LIMITS", reversed_table)
-        assert gl.batch_recommendation() == "gemma-4-26b-a4b-it"
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
+        assert gl.batch_recommendation(5_000) == "gemma-4-26b-a4b-it"
+
+    def test_show_names_it_with_the_numbers_the_warning_quotes(self, capsys):
+        assert gl._main(["--show"]) == 0
+        assert ("recommended for batch runs: gemini-3.5-flash-lite "
+                "(~500/day, ~15 a minute)") in capsys.readouterr().out
 
 
 class TestUserOverrides:

@@ -778,22 +778,6 @@ if _lan_enabled():
               f"{', '.join(sorted(_OWNER_READS))}.")
 
 
-def _effective_statuses(rows: list[dict]) -> dict:
-    """Put on `rows` the statuses the board shows, and return the pending
-    overrides it applied: each pushed status until an artifact catches up,
-    then each pending one — local kanban drags, recheck discards and handoff
-    outcomes not yet pushed — on the row it targets, placed by the
-    company/role and posting URL it was recorded with (data.row_locator), so
-    a Refresh that renumbered the row does not move the status onto whichever
-    row took the number. The board's view, the re-check's (a status a person
-    set is never Discarded over) and an apply kit's (_resolve_row's
-    `overlaid`) are this one function."""
-    state_sync.apply_pushed_overlay(rows)
-    overrides = data.load_status_overrides()
-    data.apply_pending_overlay(rows, overrides)
-    return overrides
-
-
 @app.get("/api/jobs")
 def list_jobs() -> JSONResponse:
     """Return tracker rows as JSON. Prefers the merged applications.md, falls
@@ -801,7 +785,7 @@ def list_jobs() -> JSONResponse:
     un-pushed status overrides so the board reflects pending edits across page
     reloads. Response: {"rows": [...], "source": ..., "pending": N}."""
     payload = data.load_jobs(_career_ops())
-    payload["pending"] = len(_effective_statuses(payload["rows"]))
+    payload["pending"] = len(state_sync.effective_statuses(payload["rows"]))
     return JSONResponse(payload)
 
 
@@ -816,14 +800,14 @@ def _resolve_row(num, company: str | None = None, role: str | None = None,
     mark, or build and pay for a kit for, a stranger's row. The sentence asks
     the page to reload and the person to do it `again`. `rows`, when given,
     are judged as they are; otherwise the tracker is read, and `overlaid`
-    reads it as the board shows it (_effective_statuses: the pending and
-    pushed status overlays applied, a lifted evaluator Skip with them) for a
+    reads it as the board shows it (state_sync.effective_statuses: the pending
+    and pushed status overlays applied, a lifted evaluator Skip with them) for a
     reader that judges by its status (an apply kit); a status write judges
     the tracker's own row."""
     if rows is None:
         rows = data.load_jobs(_career_ops())["rows"]
         if overlaid:
-            _effective_statuses(rows)
+            state_sync.effective_statuses(rows)
     row = data.target_row(rows, num, company, role, url, req)
     if row is None:
         raise HTTPException(
@@ -1374,10 +1358,10 @@ def _run_recheck() -> None:
         # self-limits to a single sweep when there are <= budget roles), so a
         # backlog larger than one budget is fully gone through from the UI
         # instead of stopping at one budget with hundreds deferred. Each row is
-        # read as the board shows it (_effective_statuses), so a status set
+        # read as the board shows it (effective_statuses), so a status set
         # here and not yet in the tracker is never Discarded over.
         summary = recheck.drain(_career_ops(), progress=_progress,
-                                overlay=_effective_statuses)
+                                overlay=state_sync.effective_statuses)
         error = _recheck_error(summary.get("error"))
         with _recheck_state_lock:
             # A drain that hit an error mid-way still returns the completed

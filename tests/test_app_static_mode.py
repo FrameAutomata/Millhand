@@ -1219,6 +1219,313 @@ class TestLeavingTheProviderStep:
         assert seen == {"go": True, "posts": 0}
 
 
+_LOCAL_STEP_DOM = """
+const __byName = {}, __byId = {}, __sections = [];
+function __make(tag, a) {
+  const on = {}, classes = new Set();
+  let options = (a.options || []).map(([value, textContent]) => ({value, textContent}));
+  let picked = options[0];
+  const el = {
+    id: a.id, name: a.name, type: a.type, dataset: a.dataset || {}, hidden: false,
+    disabled: false, checked: false, value: "", textContent: "", className: "", files: [],
+    children: [],
+    classList: { add: (c) => classes.add(c), contains: (c) => classes.has(c),
+                 toggle: (c, yes) => (yes ? classes.add(c) : classes.delete(c)) },
+    closest: () => null, removeAttribute() {}, focus() {},
+    addEventListener: (type, fn) => (on[type] ||= []).push(fn),
+    fire: (type) => Promise.all((on[type] || []).map((fn) => fn({ currentTarget: el }))),
+    appendChild(c) {
+      if (tag !== "select") return this.children.push(c);
+      options.push(c);
+      picked ||= c;
+    },
+    querySelector: (sel) => __byName[/name="([^"]+)"/.exec(sel)[1]] || null,
+    querySelectorAll: () => [],
+  };
+  // A select holds one of its options' values or "", so setting it to anything
+  // else reads back as "".
+  if (tag === "select") Object.defineProperties(el, {
+    value: { get: () => (picked ? picked.value : ""),
+             set: (v) => { picked = options.find((o) => o.value === v); } },
+    selectedOptions: { get: () => (picked ? [picked] : []) },
+    innerHTML: { set: (html) => {
+      options = html ? [{ value: "", textContent: "auto" }] : [];
+      picked = options[0];
+    } },
+  });
+  return el;
+}
+for (const a of %(page)s) {
+  const el = __make(a.tag, a);
+  if (a.id) __byId[a.id] = el;
+  if (a.name) __byName[a.name] = el;
+  if (a.dataset.name) __sections.push(el);
+}
+const document = {
+  getElementById: (id) => __byId[id] || null,
+  createElement: (tag) => __make(tag, {}),
+  querySelectorAll: (sel) => (sel === ".step" ? __sections : []),
+};
+class FormData {
+  entries() {
+    return Object.values(__byName).filter((e) => e.type !== "checkbox").map((e) => [e.name, e.value]);
+  }
+}
+// The server: what .env holds, as /api/onboard/providers reports it.
+let __mode = { kind: "local" };
+let __providersUp = true;
+let __warning = "";
+const __env = { batch_provider: "", batch_model: "", tailor_provider: "", tailor_model: "",
+                batch_cli: "opencode", handoff_submit_policy: "stop-before-submit",
+                handoff_out_dir: "" };
+const __posts = [];
+async function fetch(url, opts) {
+  const answer = (status, body) => ({ ok: status < 400, status, redirected: false,
+                                      json: async () => body });
+  if (url === "/api/capabilities") return answer(200, { mode: __mode });
+  if (url === "/api/onboard/providers") {
+    if (!__providersUp) return answer(500, {});
+    return answer(200, {
+      current: { ...__env },
+      api_providers: ["gemini", "openai"].map((name) => ({ name, configured: true })),
+      cli_tools: [{ id: "opencode", label: "OpenCode", tier: "free", installed: true, default: true },
+                  { id: "claude", label: "Claude Code", tier: "paid", installed: true }],
+      submit_policies: [{ id: "stop-before-submit", gloss: "", default: true },
+                        { id: "submit-all", gloss: "" }],
+    });
+  }
+  if (url === "/api/onboard/local-config") {
+    const body = JSON.parse(opts.body);
+    __posts.push(body);
+    for (const k of Object.keys(__env)) if (k in body) __env[k] = body[k];
+    return answer(200, { ok: true, updated: ["BATCH_CLI"], warning: __warning });
+  }
+  return answer(404, {});       // the status and saved-config reads: nothing to say here
+}
+const __settle = () => new Promise((r) => setTimeout(r, 5));
+const __set = async (id, value) => { __byId[id].value = value; await __byId[id].fire("change"); };
+const __press = async (id) => { await __byId[id].fire("click"); await __settle(); };
+const __open = async (name) => { showStep(stepNamed(name)); await __settle(); };
+const __review = () => document.getElementById("review").textContent;
+"""
+
+
+def _local_step(scenario: str, before: str = "") -> list:
+    """The whole of onboard.js on a stub of onboard.html, so a scenario presses
+    the page's own buttons. `before` runs ahead of the script's first requests."""
+    parser = _Tags()
+    parser.feed(_onboard_html())
+    page = []
+    for tag, a, _ in parser.tags:
+        page.append({"tag": tag, "id": a.get("id"), "name": a.get("name"), "type": a.get("type"),
+                     "dataset": ({"name": a["data-name"], "title": a["data-title"],
+                                  **({"localOnly": ""} if "data-local-only" in a else {})}
+                                 if "data-name" in a else {})})
+        if tag == "option":
+            select = next(p for p in reversed(page) if p["tag"] == "select")
+            select.setdefault("options", []).append([a["value"], a["value"]])
+    return _run_node(_LOCAL_STEP_DOM % {"page": json.dumps(page)} + before + "\n" + _onboard_js(),
+                     "await __settle();\n" + scenario)
+
+
+class TestReviewSaysWhatTheLocalStepDidNotSave:
+    """The Local settings step is written by its own button and by nothing else,
+    while Review listed its agent CLI and Submit policy as if the wizard's Save
+    wrote them (#199): a choice made there and left with Next was shown on Review
+    and stored nowhere."""
+
+    CHOOSE = """
+      await __open("local");
+      await __set("local-cli-select", "claude");
+      await __set("local-submit-policy", "submit-all");
+      __byId["local-handoff-dir"].value = "/work/orders";
+    """
+
+    @staticmethod
+    def _line(review: str, label: str) -> str:
+        return next(ln for ln in review.splitlines() if ln.startswith(label))
+
+    def test_a_choice_left_without_saving_is_marked(self):
+        (review,) = _local_step(self.CHOOSE + """
+          await __press("next-btn");
+          __out.push(__review());
+        """)
+        assert "Claude Code" in self._line(review, "Agent CLI:")
+        assert self._line(review, "Agent CLI:").endswith("not saved")
+        assert self._line(review, "At Submit:").endswith("submit-all ⚠ not saved")
+        # The folder has no line of its own, so the closing note is where it is said.
+        note = review.splitlines()[-1]
+        assert "agent CLI, Submit choice and handoff folder" in note
+        assert "Save to .env" in note and "Back" in note
+
+    def test_each_control_is_noticed_on_its_own_and_kept(self):
+        alone = [("local-provider-select", "openai", "evaluation settings"),
+                 ("local-model-input", "model-x", "evaluation settings"),
+                 ("local-api-key", "sk-test", "evaluation settings"),
+                 ("local-tailor-provider", "openai", "tailoring settings"),
+                 ("local-tailor-model", "model-x", "tailoring settings"),
+                 ("local-tailor-key", "sk-test", "tailoring settings"),
+                 ("local-cli-select", "claude", "agent CLI"),
+                 ("local-submit-policy", "submit-all", "Submit choice"),
+                 ("local-handoff-dir", "/work/orders", "handoff folder")]
+        seen = _local_step("for (const [id, value] of " + json.dumps(alone) + """) {
+          await __open("local");
+          const was = __byId[id].value;
+          await __set(id, value);
+          await __press("next-btn");
+          const review = __review();
+          await __press("back-btn");
+          __out.push([review, __byId[id].value]);
+          await __set(id, was);
+        }""")
+        for (control, value, setting), (review, after) in zip(alone, seen, strict=True):
+            assert f"Not saved: {setting}. " in review, control
+            assert after == value, control
+
+    def test_a_typed_key_is_unsaved_until_the_button(self):
+        typed, saved = _local_step("""
+          await __open("local");
+          await __set("local-provider-select", "openai");
+          __byId["local-api-key"].value = "sk-test";
+          await __press("next-btn");
+          __out.push(__review());
+          await __press("back-btn");
+          await __press("save-local-btn");
+          await __press("next-btn");
+          __out.push(__review());
+        """)
+        assert "Not saved: evaluation settings." in typed and "sk-test" not in typed
+        assert "not saved" not in saved.lower()
+
+    def test_a_saved_key_leaves_its_box(self):
+        """Left there, the next press wrote it under the provider chosen since,
+        over that provider's own key; and emptying the box by hand read as a
+        setting not saved."""
+        (seen,) = _local_step("""
+          await __open("local");
+          await __set("local-provider-select", "openai");
+          __byId["local-api-key"].value = "sk-test";
+          __byId["local-tailor-key"].value = "sk-tailor";
+          await __press("save-local-btn");
+          const boxes = [__byId["local-api-key"].value, __byId["local-tailor-key"].value];
+          await __press("next-btn");
+          const review = __review();
+          await __press("back-btn");
+          await __set("local-provider-select", "gemini");
+          await __press("save-local-btn");
+          __out.push({boxes, review, posts: __posts});
+        """)
+        first, second = seen["posts"]
+        assert (first["api_key"], first["tailor_api_key"]) == ("sk-test", "sk-tailor")
+        assert seen["boxes"] == ["", ""]
+        assert "not saved" not in seen["review"].lower()
+        assert second["batch_provider"] == "gemini"
+        assert (second["api_key"], second["tailor_api_key"]) == ("", "")
+
+    def test_what_is_saved_is_not_marked(self):
+        """Nor what the person never chose: a provider spelled by hand in .env
+        in a way the list doesn't have, or a stray space, which the button
+        trims."""
+        walked, saved = _local_step("""
+          await __open("local");
+          __byId["local-handoff-dir"].value = " ";
+          await __press("next-btn");
+          __out.push(__review());
+        """ + self.CHOOSE + """
+          await __press("save-local-btn");
+          await __press("next-btn");
+          __out.push(__review());
+        """, before='__env.batch_provider = "Gemini";')
+        assert self._line(walked, "Agent CLI:").endswith("OpenCode — free ✓ installed")
+        assert "Claude Code" in self._line(saved, "Agent CLI:")
+        for review in (walked, saved):
+            assert "not saved" not in review.lower()
+
+    def test_going_back_to_save_finds_the_choices_still_there(self):
+        """Review sends the person back to press the button, and showing the step
+        reads .env again: that put the old values back, and the button then
+        saved those. A setting they did not touch does take what .env says now."""
+        (seen,) = _local_step(self.CHOOSE + """
+          await __press("next-btn");
+          __env.batch_provider = "openai";       // the Provider step's own save
+          await __press("back-btn");
+          await __press("save-local-btn");
+          await __press("next-btn");
+          __out.push({post: __posts[0], review: __review()});
+        """)
+        assert seen["post"]["batch_cli"] == "claude"
+        assert seen["post"]["handoff_submit_policy"] == "submit-all"
+        assert seen["post"]["handoff_out_dir"] == "/work/orders"
+        assert seen["post"]["batch_provider"] == "openai"
+        assert "not saved" not in seen["review"].lower()
+
+    def test_a_provider_keeps_its_own_model(self):
+        """An unsaved provider beside a model read from .env would be a pair
+        nobody chose."""
+        (seen,) = _local_step("""
+          await __open("local");
+          await __set("local-provider-select", "openai");
+          Object.assign(__env, {batch_provider: "gemini", batch_model: "gemini-x"});
+          await __open("local");
+          __out.push([__byId["local-provider-select"].value, __byId["local-model-input"].value]);
+        """)
+        assert seen == ["openai", ""]
+
+    def test_settings_that_could_not_be_read_are_not_listed_as_saved(self):
+        """The controls then hold the page's first options, not this copy's: no
+        answer to list, and none to keep over what a later read brings."""
+        review, provider = _local_step("""
+          __env.batch_provider = "openai";
+          await __open("local");
+          __byId["local-api-key"].value = "sk-test";
+          await __press("next-btn");
+          __out.push(__review());
+          __providersUp = true;
+          await __press("back-btn");
+          __out.push(__byId["local-provider-select"].value);
+        """, before="__providersUp = false;")
+        for label in ("Agent CLI:", "At Submit:"):
+            assert self._line(review, label).endswith("(couldn't read what's saved)")
+        assert provider == "openai"
+
+    def test_the_owner_is_told_nothing_of_a_step_they_do_not_have(self):
+        (review,) = _local_step("""
+          await __open("review");
+          __out.push(__review());
+        """, before='__mode = {kind: "owner", refused_fields: {}}; __env.batch_cli = "claude";')
+        assert "Agent CLI" not in review and "At Submit" not in review
+        assert ".env" not in review and "not saved" not in review.lower()
+
+    def test_the_save_says_what_the_server_warned_of(self):
+        """A handoff folder that could not be created came back as a plain
+        green "Saved"."""
+        warned, clean = _local_step("""
+          const said = () => ({text: __byId["local-save-msg"].textContent,
+                               kind: __byId["local-save-msg"].className});
+          await __open("local");
+          __warning = "couldn't create /work/orders";
+          await __press("save-local-btn");
+          __out.push(said());
+          __warning = "";
+          await __press("save-local-btn");
+          __out.push(said());
+        """)
+        assert warned["text"].startswith("Saved to .env (BATCH_CLI).")
+        assert warned["text"].endswith("Note: couldn't create /work/orders")
+        assert warned["kind"] == "action-msg warn"
+        assert "Note" not in clean["text"] and clean["kind"] == "action-msg ok"
+
+    def test_every_control_on_the_step_is_compared(self):
+        """One added to the step and not to LOCAL_SETTINGS would be lost on
+        leaving it with nothing said."""
+        controls = {a["id"] for tag, a, ancestors in _wizard_tags().tags
+                    if tag in ("input", "select", "textarea")
+                    and any(x.get("data-name") == "local" for x in ancestors)}
+        block = re.search(r"^const LOCAL_SETTINGS = \{(.*?)^\};", _onboard_js(), re.S | re.M)
+        assert block, "LOCAL_SETTINGS did not parse"
+        assert controls == set(re.findall(r'"(local-[\w-]+)"', block.group(1)))
+
+
 _BOARD_KEY_DOM = """
 const __hint = { hidden: true, textContent: "" };
 const document = { getElementById: (id) => (id === "board-key-hint" ? __hint : null) };

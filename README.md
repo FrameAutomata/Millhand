@@ -8,7 +8,7 @@
 >
 > No user data is committed to this repository. All runtime state lives in GitHub Actions Cache (per-copy, invisible) and per-run Artifacts (downloadable from your private copy's Actions tab).
 >
-> Running the pipeline **locally** has no such concern — nothing about your search goes to GitHub. Either way, each evaluation (and each tailored résumé or cover letter) sends your profile and résumé text to the AI provider you choose, which on a free tier may keep it; a model you run yourself (a local [Ollama](https://ollama.com), or your own endpoint) keeps it on your machine.
+> Running the pipeline **locally** has no such concern — nothing about your search goes to GitHub. Either way, each evaluation (and each tailored résumé, cover letter or application your agent prepares) sends your profile and résumé text to the AI provider you choose, which on a free tier may keep it or train on it ([OpenCode's free models](#opencodes-free-models-and-your-data) included); a model you run yourself (a local [Ollama](https://ollama.com), or your own endpoint) keeps it on your machine.
 
 ## Using this template
 
@@ -44,7 +44,7 @@ Setup ends by printing the next step for your machine: this wizard when the GitH
 
 1. Install the [GitHub CLI](https://cli.github.com) and run `gh auth login`. The wizard uses it to write secrets, so without it the wizard walks every step and then cannot save anything.
 2. From inside your private copy, run `./run-ui.sh` (in Git Bash on Windows), open http://localhost:8000, and click **⚙ Setup**.
-3. Walk through the wizard (resume → about → roles/comp → search settings → optional narrative → provider + API key + [daily digest](#the-daily-digest) → local settings, including your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs) → review). On submit it generates your profile and writes every required secret to *this* repo. It refuses to write to a public repo.
+3. Walk through the wizard (resume → about → roles/comp → search settings → optional narrative → provider + API key + [daily digest](#the-daily-digest) → local settings, including your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs) → review). The local settings step has its own **Save to .env** button: press it if you change anything there. On submit it generates your profile and writes every required secret to *this* repo. It refuses to write to a public repo.
 
 See [Guided onboarding](#guided-onboarding-onboard) below and the [QUICKSTART setup steps](QUICKSTART.md#step-2--create-your-profile) for the full walkthrough.
 
@@ -101,6 +101,22 @@ git push
 
 Conflicts only happen if you've edited the same files locally — your data lives in cache/secrets/artifacts, not in tracked files.
 
+The **Update from Template** workflow (every Monday, if you ticked the wizard's weekly box) does the same merge for you.
+
+**When an update changes a workflow file.** GitHub doesn't let the **Update from Template** workflow change files in `.github/workflows`. When an update includes one, the run fails, names the files and updates nothing, and so does every weekly run after it, until you do one of these:
+
+- **Update from your computer.** In your copy's folder, run:
+
+  ```bash
+  git pull
+  git fetch https://github.com/FrameAutomata/Millhand.git main
+  git merge --no-edit --allow-unrelated-histories FETCH_HEAD
+  git push
+  ```
+
+  If git says your local changes to `package-lock.json` would be overwritten, an older setup changed that file: run `git checkout package-lock.json` once, then all four commands again.
+- **Give the workflow a token**, and updates like this go through by themselves from then on. On GitHub, open your account's **Settings → Developer settings → Personal access tokens → Fine-grained tokens** and generate one for your copy only (**Only select repositories**), with **Contents** and **Workflows** both set to **Read and write**. Save it in your copy as the repository secret `TEMPLATE_UPDATE_TOKEN` (**Settings → Secrets and variables → Actions**). Once it expires, every run of the workflow fails until you save a new one or delete the secret.
+
 ### For maintainers of this template
 
 If you're maintaining this template (rather than using it for a job search), no action needed — the cron triggers fire here too, but the `preflight` job detects `is_template: true` via the GitHub API and exits cleanly with `should_run=false`. The Actions tab stays clean.
@@ -152,7 +168,7 @@ For unattended cloud runs, see [Using this template](#using-this-template) above
 | `RESUME_PATH` | auto-detected | Path to your resume (Markdown / DOCX / ODT / PDF). Unset → auto-discovers `resumes/resume.{md,pdf,docx,odt}`, Markdown first |
 | `SEARCH_CONFIG` | `config/search.yml` | Path to search config |
 | `BATCH_CLI` | `opencode` | The agent CLI that applies for you and runs `--batch`. See [Choosing an agent CLI](#choosing-an-agent-cli); `python -m pipeline.agent_cli --list` prints the ids, tiers and what's installed. |
-| `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, on both paths (the hand-off command and `--batch`). Unset, each CLI uses its own default — except `gemini`, which gets a model with a workable free-tier quota. |
+| `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, in `--batch` and in the commands the UI's career skills give you (not in a session you start yourself). Unset, each CLI uses its own default — except `gemini`, which gets a model with a workable free-tier quota. With `opencode`, [choose one](#opencodes-free-models-and-your-data): its default can be a free model that keeps or trains on your CV. |
 | `HANDOFF_SUBMIT_POLICY` | `stop-before-submit` | What the browser agent does at the Submit button. See [Applying to jobs](#applying-to-jobs). |
 | `BATCH_PROVIDER` | auto-detect | LLM provider for `--evaluate-batch` (overrides auto-detection) |
 | `BATCH_MODEL` | per-provider default | Model override for `--evaluate-batch` |
@@ -304,6 +320,10 @@ exceptions: `ready-to-submit`, and a `claimed` row nothing else replaced, which 
 forgotten after 12 hours (`HANDOFF_CLAIM_TTL_HOURS`) so the roles of a session
 that crashed come back on their own.
 
+The work-order goes by the statuses on your board, whether or not you have pushed
+them: a role you marked Applied there isn't offered, and one you moved back to
+Evaluated is, unless the agent has already recorded what it did with it.
+
 ### Choosing an agent CLI
 
 `BATCH_CLI` picks the agent CLI used for applying and for `--batch` evaluation.
@@ -311,7 +331,7 @@ Free options come first, and the default needs no API key at all:
 
 | CLI | Tier | What that means | Install |
 |---|---|---|---|
-| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all; or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. `--prompt` pre-fills the prompt and you press Enter. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
+| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all, but [some keep or train on what they are sent](https://opencode.ai/docs/console/models/), which is your CV and profile, and OpenCode picks one unless you do: [choose one first](#opencodes-free-models-and-your-data). Or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications; Google may use those prompts too). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
 | `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows, in PowerShell: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
 | `gemini` — Gemini CLI | free | Google stopped serving **personal logins** on 2026-06-18; the CLI still runs on a `GEMINI_API_KEY` from AI Studio at the API's free-tier limits. The launcher starts it on `gemini-3.1-flash-lite` (~500 requests/day) because the CLI's own default Flash model gets ~20 a day on a free key. Free-tier prompts may be used to improve Google's products. | `npm install -g @google/gemini-cli`, then put a key from [aistudio.google.com](https://aistudio.google.com) in `.env` |
 | `claude` — Claude Code | paid | A Claude Pro subscription or API credits; no free tier. The strongest at driving a browser through a long application form. | `npm install -g @anthropic-ai/claude-code` |
@@ -330,6 +350,37 @@ installed:
 ```bash
 .venv/bin/python -m pipeline.agent_cli --register-mcp        # Windows (Git Bash): .venv/Scripts/python.exe -m ...
 ```
+
+#### OpenCode's free models and your data
+
+Applying and `--batch` send your CV and profile to the model. Some of OpenCode's
+free models keep what they are sent or train on it, some ask not to be sent
+personal data at all, and if you don't choose a model, OpenCode chooses one. So
+choose before you run anything (the UI's career-skill commands send their prompt
+as soon as OpenCode opens):
+
+1. Find a free model that the Privacy section of
+   [OpenCode's page](https://opencode.ai/docs/console/models/) doesn't list as an
+   exception.
+2. For applying, start `opencode`, type `/models` and choose that model. OpenCode
+   remembers it for the sessions you open later, **🤝 Hand off** and career skills
+   alike.
+3. For `--batch`, name it: `AGENT_MODEL=opencode/<model> ./run.sh --batch`
+   (`opencode models` prints the names). If that model is gone, the jobs fail
+   rather than go to another one.
+
+The list changes often, and when the model you chose with `/models` leaves it,
+OpenCode goes back to choosing for you. So look at the model named under the
+message box before you paste a Hand off prompt.
+
+`AGENT_MODEL` can go in `.env` too, but it doesn't reach a session you start
+yourself, and OpenCode 2 then refuses the career-skill commands
+(`Unrecognized flag: --model`).
+
+On 2026-12-25 that page said the providers of DeepSeek V4.1 Flash 1214 Free and
+Hy4.1 flash Free keep nothing and don't train on it. OpenCode 1.19.6 and 2.6.7,
+with no key and nothing chosen, opened on Big Pickle, which may be trained on
+what it is sent.
 
 ### Applying by hand: the apply kit
 
@@ -375,7 +426,7 @@ Point it at either your local `career-ops/` directory (if you run the pipeline l
 - **▶ Run now** — starts a `daily-pipeline` run on GitHub (`gh workflow run`), the same search the daily runs. Before anything starts it asks GitHub what is running and says when your last run finished and roughly how many of your account's 2,000 free Actions minutes it took; it refuses, saying what is in the way and since when, while the daily, a Push's **Edit Tracker** or a **Seed Reports** run is queued or running: GitHub would cancel one already waiting, and behind one that is running a second search would only wait, run straight after it and spend the minutes again. It executes on GitHub; click Refresh once it finishes.
 - **⇧ Push N changes** — appears once you've made status edits on the board. Pushes them to the cloud tracker via the `edit-tracker` workflow. It first refreshes the latest tracker and applies your changes on top, so roles the pipeline added since your last refresh aren't clobbered. A change to a role only this board has (added here, from a local run, or a second opening for a title the cloud has) is saved on this board instead, since the cloud tracker has no row for it; until the board has pulled the cloud tracker once (a Refresh after the daily has run), Push sends nothing and keeps your changes. Push and Refresh are refused — try again shortly; the message says what is running — while another Push or Refresh, a local run, a liveness re-check, a work-order build or an Add-Job evaluation is writing the tracker, and a local run, a work-order build or an Add-Job asked for during a Push or Refresh is refused in turn, since each rewrites the same tracker. `edit-tracker` shares a concurrency group with the daily pipeline, so a Push during a run **queues** behind it instead of racing it — but GitHub keeps only one queued run per group and cancels it for the next, so Push refuses, and keeps your changes, while a run of the group is already waiting to start; press it again once that run has started. A Push sent while a run is going waits behind it for as long as that run lasts (up to a couple of hours for the daily), and Push says so: a run started from outside the board before then — the scheduled daily, or one from the Actions tab — cancels it. The board goes on showing those statuses either way, so if a queued **Edit Tracker** run shows up cancelled in the Actions tab, re-drag those cards and Push again.
 - **⚙ Setup** — opens the guided onboarding wizard (see below).
-- **⬆ Update available** — appears only when the maintainer's template has changes your copy doesn't have yet. Clicking merges the template's latest `main` into your local clone and pushes to your copy — updating both the local UI and the cloud copy in one step (restart `run-ui` afterward to load the new code). On a merge conflict it leaves your tree clean and tells you to resolve it manually. Cloud-only users can instead run the **Update from Template** workflow from the Actions tab. Neither one touches `career-ops/`, which is a separate clone — if yours was cloned from the maintainer's fork, it keeps tracking the fork until you re-point it, and re-running `./setup.sh` prints the commands.
+- **⬆ Update available** — appears only when the maintainer's template has changes your copy doesn't have yet. Clicking merges the template's latest `main` into your local clone and pushes to your copy — updating both the local UI and the cloud copy in one step (restart `run-ui` afterward to load the new code). On a merge conflict it leaves your tree clean and tells you to resolve it manually. Cloud-only users can instead run the **Update from Template** workflow from the Actions tab, which needs a token when an update [changes a workflow file](#pulling-updates-from-the-template-later). Neither one touches `career-ops/`, which is a separate clone — if yours was cloned from the maintainer's fork, it keeps tracking the fork until you re-point it, and re-running `./setup.sh` prints the commands.
 
 `gh` targets the repo of the directory you launch from; set `JOB_SEARCH_REPO=owner/name` to override.
 
@@ -718,27 +769,34 @@ The default configuration costs nothing: GitHub Actions' free minutes, Gemini's
 free API tier for evaluation, a Discord webhook for delivery, and a free agent CLI
 for applying. Each of those has a ceiling, and the ones that bite are these:
 
-- **Evaluation capacity** isn't the requests-per-day number. On the recommended
-  free-tier model the tokens-per-minute budget binds first — an evaluation is a
-  whole job description plus your profile — which works out to roughly **2,400
-  evaluations a day**, ten times what a daily scrape produces. That is not the
-  constraint.
+- **Evaluation capacity** is about **500 evaluations a day** on
+  `gemini-3.5-flash-lite`, the model ⚙ Setup gives your daily run when you leave
+  the Gemini model blank. That is more than twice what a daily scrape usually
+  produces, so it is not the constraint.
 - **Actions minutes are.** The Free plan gives **2,000 Linux minutes a month per
   account**, shared by every private copy under it, and what makes a run long is
   pacing to Gemini's free tier — so a copy's cost is its model's pace times its
-  volume. On the recommended model the token budget allows about 1.7 evaluations
-  a minute: 160–190 evaluations take **95–115 minutes** of runner time, around
-  3,000 minutes a month, which doesn't fit even alone. `gemini-3.5-flash-lite` is
-  paced by its 15 requests a minute instead: two copies measured over a month at
-  64–110 evaluations a run took about 10 minutes a run on average (7–8 at the
-  median), about **345 billed minutes a month each** once GitHub's per-job
-  rounding and the maintenance workflows are counted — both together about a
-  third of the budget. Count minutes, not copies.
-- **The fix is your own numbers.** The built-in rate-limit table is a hand-copied
-  snapshot of the free tier and is only the fallback. Put your project's real
-  limits from [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)
+  volume. `gemini-3.5-flash-lite` is paced by its 15 requests a minute: two copies
+  measured over a month at 64–110 evaluations a run took about 10 minutes a run
+  on average (7–8 at the median), about **345 billed minutes a month each** once
+  GitHub's per-job rounding and the maintenance workflows are counted — both
+  together about a third of the budget. Count minutes, not copies.
+- **`gemma-4-26b-a4b-it` gets through more in a day, but slowly.** Its
+  tokens-per-minute budget binds first (an evaluation is a whole job description
+  plus your profile): roughly 2,400 evaluations a day, at about 1.7 a minute. A
+  run suggests it when more than 500 jobs are waiting. Use it for a big queue on
+  your own machine, not for the daily: there 160–190 evaluations take **95–115
+  minutes**, around 3,000 a month, which doesn't fit the budget even alone, and
+  GitHub stops the job at 150 minutes, losing that run's evaluations.
+- **A copy keeps the model it saved**, and a blank model used to mean Gemma. If
+  your digest projects too many minutes, look at `BATCH_MODEL` under Settings →
+  Secrets and variables → Actions → **Variables**: if it names a Gemma model,
+  change it to `gemini-3.5-flash-lite`.
+- **For shorter runs, use your own numbers.** The built-in rate-limit table is a
+  hand-copied snapshot of the free tier and is only the fallback. Put your
+  project's real limits from [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)
   into the Setup wizard's RPM/TPM/RPD boxes — they're usually more generous than
-  the snapshot, and a looser token budget is a shorter run at the same quota.
+  the snapshot, and a looser per-minute limit is a shorter run at the same quota.
   Failing that, shrink the run: fewer search passes, a smaller `results_wanted`, a
   higher `min_score`. `python -m pipeline.gemini_limits --show` prints what's in
   effect and which limit is binding.
@@ -759,7 +817,7 @@ end to end.
 - **On Windows: [Git for Windows](https://git-scm.com/download/win)**, which installs Git Bash. Every script here is a bash script, and Windows runs the same ones macOS and Linux do, in Git Bash — there are no PowerShell scripts, so no execution-policy step. (WSL works too, being Linux, but isn't required.)
 - Python 3.12 (jobspy pins `numpy==1.26.3`, which has no Python 3.13 wheel). `setup.sh` picks 3.12 itself: `python3.12` where it is on PATH, else on Windows the `py -3.12` launcher that the [python.org](https://www.python.org/downloads/) installer adds — so on Windows install it from there.
 - Node.js 20+ (career-ops and profile setup — career-ops pins `playwright@1.62.1`, which requires Node 20)
-- An agent CLI, for applying and for `--batch` — see [Choosing an agent CLI](#choosing-an-agent-cli). The default is free and needs no API key.
+- An agent CLI, for applying and for `--batch` — see [Choosing an agent CLI](#choosing-an-agent-cli). The default is free and needs no API key, but [choose its model first](#opencodes-free-models-and-your-data): some of the free ones keep or train on your CV.
 - *Optional:* LibreOffice, to render PDFs — `--handoff-tailor`'s per-job résumés, and the upload PDF for a Markdown résumé. On Windows its installer leaves it off PATH; setup and the pipeline look under `C:\Program Files` for it too (or set `SOFFICE_PATH`).
 
 ## License

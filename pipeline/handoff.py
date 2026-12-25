@@ -18,9 +18,9 @@ Two moving parts:
 2. A work-order per job site (``next-roles-<board>.jsonl`` + ``.md``) — the scored
    queue minus everything already in the tracker, partitioned by the site each
    posting URL belongs to and ranked best-first within each site, every row
-   carrying a suggested resume base and an empty ``status`` column the agent
-   writes back. One session per site lets the agent log into each site once and
-   work its roles, then move on. The tracker (1) is shared across all sessions.
+   carrying an empty ``status`` column the agent writes back. One session per
+   site lets the agent log into each site once and work its roles, then move on.
+   The tracker (1) is shared across all sessions.
    One tracked status is NOT subtracted: ``ready-to-submit`` (the form is filled
    and the agent stopped before Submit, per the submit policy) comes back at the
    TOP of its site's session, status pre-filled, until the person records
@@ -49,6 +49,7 @@ from pathlib import Path
 
 import yaml
 
+from pipeline import state_sync
 from pipeline._batch_common import (
     APPLY_MIN_SCORE, EVIDENCE_HEADINGS, STANDING_ANSWERS_HEADING, atomic_write_text, env_float,
     env_int, has_non_latin_letter, identity_key as _name_key, name_form, normalize_company,
@@ -247,8 +248,6 @@ def policy_line(policy: str | None = None) -> str:
     policy = _resolve_policy(policy)
     return f"Submit policy: `{policy}` — {SUBMIT_POLICIES[policy]}."
 
-RESUME_BASE_AI = "content_adhoc"       # AI / agentic / backend / full-stack / general SWE
-RESUME_BASE_STANDARD = "content_standard"  # production-support / SRE / mainframe / devops / pure-frontend
 
 # A row is actionable ONLY while still "Evaluated" — an allowlist, matching
 # role_select._PENDING_STATUSES. A denylist here failed OPEN: it silently
@@ -306,7 +305,6 @@ class WorkOrderItem:
     role: str
     board: str
     url: str
-    resume_base: str
     status: str = ""         # agent writes back: claimed | ready-to-submit | applied | handoff | skip:<reason>
     resume_pdf: str = ""     # optional: pre-tailored resume file (--tailor enrichment)
     report: str = ""         # career-ops-relative eval report path (proof-points for tailoring)
@@ -788,6 +786,9 @@ def load_queue_from_tracker(career_ops: Path) -> list[QueueRole]:
     scored-export jsonl exists (nothing in the repo produces one; it's an
     optional out-of-band artifact), so --handoff works on a fresh install.
     Rows without a score or URL are skipped — they aren't actionable rows.
+    Statuses are the board's (state_sync.board_rows, #194): a role marked
+    Applied there is out at once, pushed or not, and one moved back to
+    Evaluated, or whose Skip was overruled, is in.
 
     An Evaluated row the evaluator decided to Skip (#183) stays in the queue,
     flagged: `skip_decided` is derived by the tracker parser from the row's own
@@ -799,7 +800,7 @@ def load_queue_from_tracker(career_ops: Path) -> list[QueueRole]:
     if not tracker.exists():
         return []
     out: list[QueueRole] = []
-    for row in _data.parse_applications(tracker):
+    for row in state_sync.board_rows(tracker):
         score = row.get("score_value")
         url = _data.extract_url(row.get("notes", ""))
         if score is None or not url:
@@ -1145,17 +1146,23 @@ def reconcile(
 _TRACKER_STATUS = {"applied": "Applied", "skipped": "SKIP"}
 
 
-def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
+def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
+                          recorded: dict[str, str] | None = None) -> int:
     """Reflect newly-actioned agent outcomes into career-ops' applications.md —
     the tracker the UI renders and the cloud maintains: applied -> Applied,
-    skip -> SKIP. Only a role whose applications.md row is still ACTIONABLE
-    (Evaluated) is transitioned, so this NEVER downgrades or clobbers a
-    further-along status (Applied/Responded/Interview/Offer/Rejected/Discarded/
-    SKIP) — however it was set (agent, Kanban drag, cloud Refresh) — and it is
-    idempotent (an already-reflected row is no longer Evaluated). Rows are matched
-    on the SAME normalized identity the handoff dedups on (role_key), so a
-    legal-suffix / decoration difference between the writeback and the tracker
-    (e.g. "Ryan, LLC / SWE - Remote" vs "Ryan / SWE") still resolves. Reuses the
+    skip -> SKIP. Only a role whose row is still ACTIONABLE (Evaluated) as the
+    board shows it (state_sync.board_rows) is transitioned, so this NEVER
+    downgrades or clobbers a further-along status (Applied/Responded/Interview/
+    Offer/Rejected/Discarded/SKIP) — however it was set (agent, Kanban drag not
+    yet pushed, cloud Refresh) — and it is idempotent (an already-reflected row
+    is no longer Evaluated). A card the person moved back to Evaluated is open
+    to a new outcome only: an old one, read again because a build for one site
+    leaves the other sites' files alone, is not written over the move.
+    `recorded` is {key: status}, the ledger as it was before this run.
+    Rows are matched on the SAME normalized identity the handoff dedups on
+    (role_key), so a legal-suffix / decoration difference between the writeback
+    and the tracker (e.g. "Ryan, LLC / SWE - Remote" vs "Ryan / SWE") still
+    resolves. Reuses the
     UI's record_status_changes, so the local Status cell is rewritten AND a
     pending cloud override — anchored on the tracker row's own identity, so it
     re-resolves against the cloud tracker — is queued (dispatched via the
@@ -1181,8 +1188,10 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
     # the write is gated on it (never trust role-status.jsonl, which non-handoff
     # channels don't update).
     tracker: dict[str, list[dict]] = {}
-    for r in _data.parse_applications(applications_md):
+    for r in state_sync.board_rows(applications_md):
         tracker.setdefault(role_key(r["company"], r["role"]), []).append(r)
+    # And each Status cell as the file has it, to tell a card moved back.
+    in_file = {r["num"]: r["status_canonical"] for r in _data.parse_applications(applications_md)}
     changes, unplaced = [], []
     for t in pending:
         row = _writeback_row(tracker.get(t.key, []), t.url, _TRACKER_STATUS[t.status])
@@ -1191,7 +1200,15 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
             continue
         if row is None or row.get("status_canonical") != _ACTIONABLE_STATUS:
             continue                       # absent, or no longer actionable (don't clobber)
-        changes.append((row["num"], _TRACKER_STATUS[t.status], row["company"], row["role"]))
+        outcome, cell = _TRACKER_STATUS[t.status], in_file.get(row["num"])
+        had = (recorded or {}).get(t.key, "")
+        # Old: the ledger had it or, where it keeps a status that ranks higher
+        # (a skip that followed a `handoff`), the cell already says it.
+        outranked = STATUS_PRECEDENCE.get(had, 0) > STATUS_PRECEDENCE[t.status]
+        old = had == t.status or (outranked and cell == outcome)
+        if old and (row.get("pending") or cell != _ACTIONABLE_STATUS):
+            continue                       # and the person has moved the card back
+        changes.append((row["num"], outcome, row["company"], row["role"]))
     _data.record_status_changes(applications_md, changes)   # no-ops on []
     if unplaced:
         said = "; ".join(
@@ -1236,21 +1253,6 @@ def _writeback_row(rows: list[dict], url: str, status: str):
 
 
 # ── Work-order ─────────────────────────────────────────────────────────────────
-# Titles routed to the non-AI base per RUN_BOOK Step 5: production-support /
-# SRE / mainframe / devops / pure-frontend. Everything else uses the AI base.
-_STANDARD_BASE_RE = re.compile(
-    r"production\s*support|prod\s*support|site\s*reliability|\bsre\b|mainframe|"
-    r"dev\s*ops|devops|front[\s-]*end|frontend",
-    re.IGNORECASE,
-)
-
-
-def suggest_resume_base(role: str) -> str:
-    """RUN_BOOK Step 5 base picker: content_standard for production-support /
-    SRE / mainframe / devops / pure-frontend titles, else content_adhoc."""
-    return RESUME_BASE_STANDARD if _STANDARD_BASE_RE.search(role or "") else RESUME_BASE_AI
-
-
 def build_work_order(
     queue: list[QueueRole],
     tracker: list[TrackedRole],
@@ -1260,7 +1262,7 @@ def build_work_order(
     skipped: list[QueueRole] | None = None,
 ) -> list[WorkOrderItem]:
     """The scored queue minus every key already in the tracker, board-filtered,
-    ranked by score descending, numbered from 1, each with a resume-base hint.
+    ranked by score descending, numbered from 1.
 
     One tracked status is re-emitted rather than subtracted: a queue role whose
     tracker key carries READY_STATUS (the agent filled and reviewed the form
@@ -1357,7 +1359,7 @@ def build_work_order(
     return [
         WorkOrderItem(
             rank=i + 1, num=q.num, score=q.score, company=q.company, role=q.role,
-            board=q.board, url=q.url, resume_base=suggest_resume_base(q.role),
+            board=q.board, url=q.url,
             status=resume_from, report=q.report, report_num=q.report_num,
             easy_apply=q.easy_apply, resume_from=resume_from, area=q.area,
         )
@@ -1572,8 +1574,8 @@ READY_AGENT_NOTE = (
 READY_HEADING = "## Waiting for you: form filled — open it, check it, click Submit"
 EASY_APPLY_TAG = "Easy Apply"
 _MD_TABLE_HEAD = (
-    "| # | Score | Company | Role | Board | Apply | Where | Resume base | URL |",
-    "|---|-------|---------|------|-------|-------|-------|-------------|-----|",
+    "| # | Score | Company | Role | Board | Apply | Where | URL |",
+    "|---|-------|---------|------|-------|-------|-------|-----|",
 )
 
 
@@ -1583,7 +1585,7 @@ def _md_row(i: WorkOrderItem) -> str:
     # most rows is wallpaper, and these sort last anyway.
     where = f"{OUT_OF_AREA_TAG} — {i.area}" if i.area else ""
     return (f"| {i.rank} | {i.score:g} | {i.company} | {i.role} | {i.board} | {tag} | "
-            f"{where} | {i.resume_base} | {i.url} |")
+            f"{where} | {i.url} |")
 
 
 def _out_of_area_note(fresh: list[WorkOrderItem]) -> list[str]:
@@ -1626,9 +1628,9 @@ def render_work_order_md(items: list[WorkOrderItem], *, board: str = "both",
         *_out_of_area_note(fresh),
         policy_line(policy),
         "",
-        "For each role: open the URL, qualify it against the profile, tailor the resume",
-        f"(suggested base in the `resume base` column), apply per the submit policy, then record",
-        f"the outcome in `{jsonl_name}` by setting that row's `status` field:",
+        "For each role: open the URL, qualify it against the profile, tailor the resume,",
+        f"apply per the submit policy, then record the outcome in `{jsonl_name}` by setting",
+        "that row's `status` field:",
         "",
         *_status_legend_md(),
         "",
@@ -2417,7 +2419,7 @@ def kickoff_prompt(work_order: Path, board: str = "", *, policy: str | None = No
         "posting has changed.\n\n"
         "Go top to bottom. For each row: open its url, judge fit from the live "
         "posting (the score only sets reading order), tailor the resume "
-        "(resume_base names a base; a non-empty resume_pdf is pre-tailored), "
+        "(a non-empty resume_pdf is pre-tailored), "
         "fill the application through the browser, and submit or stop per the "
         "policy above (easy_apply marks a board-hosted one-click application).\n\n"
         f"For a row whose resume_pdf is empty, "
@@ -2671,7 +2673,12 @@ def run(
         queue = load_queue(queue_path)
     else:
         queue = load_queue_from_tracker(co)
-        if not queue:
+        # Roles it could offer with none left open is a build with nothing to
+        # offer, not an error: stopping here left the last work-orders on disk,
+        # still offering a role since marked Applied on the board.
+        if not queue and not any(
+                r.get("score_value") is not None and r.get("posting_url")
+                for r in _data.parse_applications(co / "data" / "applications.md")):
             print(f"[handoff] no queue: neither {queue_path} nor "
                   f"{co / 'data' / 'applications.md'} has scored roles")
             return 1
@@ -2713,6 +2720,7 @@ def run(
     before: dict[str, list[TrackedRole]] = {}
     existing = load_tracker(tracker_path, before=before)
     ready_keys = frozenset(t.key for t in existing if t.status == READY_STATUS)
+    recorded = {t.key: t.status for t in existing}
     shared: dict[str, list[tuple[str, str]]] = {}
     if before:
         apps = co / "data" / "applications.md"
@@ -2751,8 +2759,7 @@ def run(
     if skipped:
         print(f"[handoff] evaluator Skip: {len(skipped)} of {len(queue)} queued roles not "
               "offered as fresh roles (tagged in the UI, where dropping the card on "
-              "Evaluated overrules it; an overrule shows here after Push, the next "
-              "daily run and a Refresh)")
+              "Evaluated overrules it, for the next build)")
     if not _is_combined(board):
         sessions = {board: sessions.get(board, [])}
 
@@ -2802,9 +2809,9 @@ def run(
 
     # Reflect newly applied/skipped roles into career-ops' applications.md so they
     # surface in the UI Kanban and, via the queued override -> edit-tracker push,
-    # the cloud. Gated on the tracker row still being Evaluated (never clobbers a
-    # further-along status); role-status.jsonl stays the dedup ledger regardless.
-    synced = sync_tracker_statuses(late, co / "data" / "applications.md")
+    # the cloud. Gated on the row still being Evaluated on the board (never clobbers
+    # a further-along status); role-status.jsonl stays the dedup ledger regardless.
+    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded)
     if synced:
         print(f"[handoff] applications.md: marked {synced} role(s) from agent writeback")
 

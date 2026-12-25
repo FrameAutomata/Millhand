@@ -63,7 +63,7 @@ from pipeline._batch_common import (   # the #163 marks, a separate block on pur
     liveness_closed_mark, reopened_mark,
 )
 from pipeline._batch_common import (   # the #183 mark
-    DECISION_SKIP_MARK, _report_marks, is_skip_decision, skip_decided,
+    DECISION_SKIP_MARK, _report_marks, is_skip_decision, SKIP_BELOW, skip_decided,
 )
 from pipeline import _batch_common
 from tests.conftest import (
@@ -720,18 +720,35 @@ class TestWriteJobResult:
         assert "APPLY" in cells[8]
         assert cells[9] == ""          # the `url` column: the URL lives in Notes
 
-    def test_url_injection_skipped_when_notes_already_have_a_url(self, tmp_path):
-        # Don't double up if the LLM already included a URL.
-        reports = tmp_path / "reports"; reports.mkdir()
-        tracker = tmp_path / "tracker"; tracker.mkdir()
-        existing = "https://other.example/posting"
-        tracker_row = f"1\t2026-01-01\tAcme\tEng\tEvaluada\t4.0/5\tnull\t[001](reports/001-acme-2026-01-01.md)\t{existing}"
-        meta = {"id": "42", "report_num": "001", "company": "Acme",
-                "url": "https://canonical.example/job"}
-        write_job_result(self._make_response(tracker=tracker_row), meta, reports, tracker, "2026-01-01")
-        notes = _data_cells(tracker / "42.tsv")[8]
-        # Existing URL is preserved; we don't append the canonical one.
-        assert notes == existing
+    def _notes_written(self, tmp_path, url, notes):
+        reports, tracker = tmp_path / "reports", tmp_path / "tracker"
+        reports.mkdir()
+        tracker.mkdir()
+        write_job_result(self._make_response(tracker=_tracker_row(notes=notes)),
+                         {"id": "42", "report_num": "001", "company": "Acme", "url": url},
+                         reports, tracker, "2026-01-01")
+        return _data_cells(tracker / "42.tsv")[8]
+
+    def test_a_site_the_note_cites_is_not_taken_for_the_posting(self, tmp_path):
+        """#305: any URL already in the cell counted as the posting's, so a note
+        citing a pay page left the row with no link to the job, and the board,
+        the re-check and the hand-off all took the pay page for it."""
+        from pipeline.app.data import extract_url
+        url = "https://www.linkedin.com/jobs/view/222"
+        cited = "APPLY - strong fit, pay in range per https://www.levels.fyi/companies/acme"
+        notes = self._notes_written(tmp_path, url, cited)
+        assert notes == f"{url} — {cited}"
+        assert extract_url(notes) == url
+
+    @pytest.mark.parametrize("url, written", [
+        ("https://www.linkedin.com/jobs/view/222",
+         "https://www.linkedin.com/jobs/view/sre-at-acme-222/?trackingId=x"),
+        ("https://www.indeed.com/viewjob?jk=abc", "https://www.indeed.com/viewjob?from=serp&jk=abc"),
+        ("https://careers.example.com/jobs/7", "https://careers.example.com/jobs/7/."),
+    ])
+    def test_the_postings_own_link_is_not_written_twice(self, tmp_path, url, written):
+        # Compared as postings, not as strings (`screen.posting_key`).
+        assert self._notes_written(tmp_path, url, f"APPLY: {written}") == f"APPLY: {written}"
 
     def test_url_injection_no_op_when_meta_lacks_url(self, tmp_path):
         # Older callers / legacy state may pass meta without a url field.
@@ -770,6 +787,98 @@ class TestWriteJobResult:
                          reports, tracker, "2026-01-01")
         assert _label_line(tracker / "42.tsv") == ADDITION_LABEL_LINE
         assert _data_cells(tracker / "42.tsv")[5:7] == ["N/A", _PROMPT_PDF_CELL]
+
+
+class TestStatusFollowsTheScore:
+    """#219: what `write_job_result` files a scored row under is decided by its
+    score, so SKIP on one means "scored below SKIP_BELOW" and nothing else. The
+    model writes both cells and can contradict itself; a 3.8 it marked NO
+    APLICAR never reached the work-order, the digest or a letter, because each
+    of those takes only Evaluated rows."""
+
+    def _written(self, tmp_path, row, report="report content"):
+        reports, tracker = tmp_path / "reports", tmp_path / "tracker"
+        reports.mkdir()
+        tracker.mkdir()
+        write_job_result(TestWriteJobResult()._make_response(report=report, tracker=row),
+                         {"id": "42", "report_num": "001", "company": "Acme"},
+                         reports, tracker, "2026-01-01")
+        return headed_addition_row(read_addition(tracker / "42.tsv"))
+
+    @pytest.mark.parametrize("status, score, filed", [
+        pytest.param("NO APLICAR", "3.8/5", "Evaluated", id="skip-above-the-line"),
+        pytest.param("Evaluada", "1.5/5", "SKIP", id="evaluated-below-it"),
+        pytest.param("NO APLICAR", f"{SKIP_BELOW}/5", "Evaluated", id="on-the-line"),
+        pytest.param("Evaluada", "2.9", "SKIP", id="a-score-the-chain-repaired"),
+        pytest.param("CONSIDER", "3.4/5", "Evaluated", id="not-a-tracker-state"),
+        pytest.param("—", "4.2/5", "Evaluated", id="a-dash"),
+    ])
+    def test_a_status_that_contradicts_the_score_is_rewritten(self, tmp_path, status, score, filed):
+        assert self._written(tmp_path, _tracker_row(score=score, status=status))["status"] == filed
+
+    @pytest.mark.parametrize("status, score", [("Evaluada", "4.0/5"), ("NO APLICAR", "1.5/5")])
+    def test_one_that_agrees_stays_in_the_models_word(self, tmp_path, status, score):
+        assert self._written(tmp_path, _tracker_row(score=score, status=status))["status"] == status
+
+    @pytest.mark.parametrize("score", ["unknown", "8/10", "N/A", "—", ""])
+    def test_with_no_score_the_status_is_the_models(self, tmp_path, score):
+        assert self._written(tmp_path, _tracker_row(score=score, status="NO APLICAR"))[
+            "status"] == "NO APLICAR"
+
+    @pytest.mark.parametrize("score", ["4.2/5", "4.2"])
+    def test_a_pair_written_the_other_way_round(self, tmp_path, score):
+        """`labelled_addition` puts the pair into label order afterwards, so the
+        status to correct is the one in the score cell."""
+        row = self._written(tmp_path, _tracker_row(score="NO APLICAR", status=score))
+        assert (row["status"], row["score"]) == ("Evaluated", "4.2/5")
+
+    def test_a_report_cell_that_is_no_link_does_not_hold_it_up(self, tmp_path):
+        """The writer sets that link itself, so the row merges, under whatever
+        status it was left with."""
+        row = _tracker_row(score="3.8/5", status="NO APLICAR").replace(
+            "[003](reports/003-x.md)", "reports/003-x.md")
+        written = self._written(tmp_path, row)
+        assert (written["status"], written["report"]) == (
+            "Evaluated", "[001](reports/001-acme-2026-01-01.md)")
+
+    @pytest.mark.parametrize("status, score", [("4.2/5", "3/5"), ("N/A", "4.2")])
+    def test_two_scores_name_neither_as_the_status(self, status, score):
+        """`N/A` is a score cell to merge-tracker too, so the number beside it
+        is not known to be this row's score."""
+        row = sanitize_addition(_tracker_row(score=score, status=status), status_from_score=True)
+        assert row.split("\t")[4:6] == [status, score]
+
+    def test_a_row_whose_columns_are_not_in_place_is_left_for_merge_tracker_to_refuse(self):
+        # The location in two extra cells, and no PDF or Notes: nine cells, and
+        # the role's "3D" where the score belongs.
+        shifted = ("11\t2026-09-01\tAcme\tDallas\tTX\t3D Artist\tEvaluada\t4.2/5\t"
+                   "[229](reports/229-acme.md)")
+        out = sanitize_addition(shifted, report_file="229-acme.md", status_from_score=True)
+        assert out.split("\t")[4] == "TX"
+
+    def test_the_evaluators_own_skip_still_travels_as_the_mark(self, tmp_path):
+        """A Skip above the line is the report's `final_decision`, which every
+        reader takes from the mark (#183), so nothing is lost by the status."""
+        row = self._written(tmp_path, _tracker_row(score="3.8/5", status="NO APLICAR"),
+                            report="# R\n\n## Machine Summary\n\n```yaml\nfinal_decision: Skip\n```\n")
+        assert row["status"] == "Evaluated" and skip_decided(row["notes"])
+
+    def test_only_the_writer_does_it(self, tmp_path):
+        """The merge-time pass also reads rows `--batch`'s agent wrote, whose
+        prompt sets that cell by its own rule, so their status stands."""
+        row = _tracker_row(score="3.8/5", status="NO APLICAR")
+        assert sanitize_addition(row) == row
+        additions = tmp_path / "batch" / "tracker-additions"
+        additions.mkdir(parents=True)
+        (additions / "7.tsv").write_text(row, encoding="utf-8")
+        _sanitize_pending_additions(tmp_path, additions)
+        assert "\tNO APLICAR\t3.8/5\t" in read_addition(additions / "7.tsv")
+
+    def test_the_merge_time_pass_leaves_what_the_writer_wrote(self):
+        once = sanitize_addition(_tracker_row(score="3.8", status="NO APLICAR"),
+                                 status_from_score=True)
+        assert sanitize_addition(once) == once
+        assert sanitize_addition(once, status_from_score=True) == once
 
 
 class TestNodeEnv:
@@ -1182,6 +1291,11 @@ class TestLabelledAddition:
         cells = self._cells(labelled_addition(_tracker_row(score="Evaluated", status="4.2/5")))
         assert (cells["status"], cells["score"]) == ("Evaluated", "4.2/5")
 
+    def test_so_does_a_swapped_pair_whose_score_the_chain_repaired(self):
+        cells = self._cells(labelled_addition(sanitize_addition(
+            _tracker_row(score="Evaluated", status="4.2"))))
+        assert (cells["status"], cells["score"]) == ("Evaluated", "4.2/5")
+
     def test_a_blank_pdf_gets_what_the_prompt_asks_for(self):
         """The headed parser refuses a blank required cell ("present but empty"),
         which the headerless one never checked: a model that left PDF empty
@@ -1445,8 +1559,8 @@ class TestEvalSystemPrompt:
     def test_target_roles_come_from_profile_yml_under_a_master(self, tmp_path, monkeypatch):
         """PROFILE.md supersedes profile.yml as the candidate profile, but a master
         seeded before #209 names only two target roles, so the list still comes
-        from profile.yml (#209). The one level setup guesses for every role is
-        not stated."""
+        from profile.yml (#209). The one level setup guessed for every role
+        before #212 is not stated."""
         co = self._career_ops(tmp_path, (
             "target_roles:\n  primary: [Outreach, Translation]\n  archetypes:\n"
             "    - {name: Outreach, level: staff/principal, fit: primary}\n"
@@ -1684,6 +1798,33 @@ class TestScoreNormalizationDoesNotInvent:
         have merged: the loss this function exists to prevent, caused by it."""
         swapped = _tracker_row("Evaluated", status="4.2/5")
         assert _normalize_score_cell(swapped) == swapped
+
+    @pytest.mark.parametrize("raw, score", [
+        ("4.2", "4.2/5"), ("(4.5/5)", "4.5/5"), ("**4,2 / 5**", "4.2/5"), ("4/5.0", "4/5"),
+    ])
+    @pytest.mark.parametrize("state", ["Evaluated", "NO APLICAR"])
+    def test_a_swapped_score_written_loosely_is_repaired_where_it_is(self, raw, score, state):
+        """#242: only an exact `N/5` in the status cell was known for a swapped
+        pair. A bare `4.2` there had N/A written over the status beside it, and
+        the evaluation was refused with its real score under `status`. The pair
+        stays swapped: `labelled_addition` puts a headerless row's in order."""
+        out = _normalize_score_cell(_tracker_row(state, status=raw))
+        assert out == _tracker_row(state, status=score)
+        assert _normalize_score_cell(out) == out
+
+    @pytest.mark.parametrize("status, score, report", [
+        pytest.param("3D Artist", "Evaluated", "[003](reports/003-x.md)", id="not-only-a-score"),
+        pytest.param("8", "Evaluated", "[003](reports/003-x.md)", id="another-scale"),
+        pytest.param("5.5", "Evaluated", "[003](reports/003-x.md)", id="just-over-five"),
+        pytest.param("4.2", "good fit", "[003](reports/003-x.md)", id="no-status-beside-it"),
+        pytest.param("4", "Evaluated", "4.2/5", id="columns-not-in-place"),
+    ])
+    def test_what_only_resembles_a_swapped_pair_is_not_given_a_score(self, status, score, report):
+        """Each of these is refused by merge-tracker, and must still be: a
+        score written in the status cell is one the row then merges with."""
+        row = _tracker_row(score, status=status).replace("[003](reports/003-x.md)", report)
+        cells = _normalize_score_cell(row).split("\t")
+        assert cells[4:6] == [status, "N/A"]
 
 
 class TestEmptyTrailingCell:
@@ -2580,6 +2721,27 @@ class TestSanitizePendingAdditions:
         assert cells[5] == "4.2/5"
         assert "req " not in cells[8]                  # no JD to read one from
 
+    def test_the_queued_url_goes_in_front_of_a_site_the_note_cites(self, tmp_path):
+        """The writer's rule (#305) on a row an agent CLI wrote."""
+        cited = "pay per https://www.levels.fyi/companies/acme"
+        co, additions = self._tree(tmp_path, rows={"7.tsv": _tracker_row(notes=cited)})
+        _sanitize_pending_additions(co, additions)
+        assert self._cells(additions)[8] == f"req 88214 — https://x/j/7 — {cited}"
+        once = (additions / "7.tsv").read_bytes()
+        _sanitize_pending_additions(co, additions)
+        assert (additions / "7.tsv").read_bytes() == once
+
+    @pytest.mark.parametrize("label", ["", ADDITION_LABEL_LINE + "\n"])
+    def test_the_rows_own_url_does_not_displace_the_writers(self, tmp_path, label):
+        """Add-Job's rows are in no queue, so all this pass has for one is the
+        `url` cell, which the model typed; the link in Notes is the one the
+        person pasted."""
+        notes = "https://www.linkedin.com/jobs/view/222 — APPLY"
+        text = label + _tracker_row(notes=notes) + "\thttps://www.linkedin.com/jobs/view/22"
+        co, additions = self._tree(tmp_path, rows={"manual-3.tsv": text}, queued=False)
+        _sanitize_pending_additions(co, additions)
+        assert self._cells(additions, "manual-3.tsv")[8] == notes
+
     def test_the_queued_url_wins_over_the_rows_own(self, tmp_path):
         co, additions = self._tree(tmp_path, rows={"7.tsv": self.CLI_ROW + "\thttps://own/j/9"})
         _sanitize_pending_additions(co, additions)
@@ -3209,6 +3371,17 @@ class TestSanitizeAddition:
         once = sanitize_addition(raw, "https://x/j", "Job ID: 88214")
         assert sanitize_addition(once, "https://x/j", "Job ID: 88214") == once
 
+    @pytest.mark.parametrize("url", [
+        "https://www.linkedin.com/jobs/view/222",
+        "https://careers.example.com/jobs/Engineer-(Remote)",   # read back without its bracket
+        "HTTPS://careers.example.com/jobs/7",                   # not read back at all
+    ])
+    def test_the_posting_url_goes_in_front_of_a_cited_site_once(self, url):
+        raw = _tracker_row(notes="APPLY, pay per https://www.levels.fyi/companies/acme")
+        once = sanitize_addition(raw, url, "Job ID: 88214")
+        assert once.split("\t")[8].startswith(f"req 88214 — {url} — APPLY")
+        assert sanitize_addition(once, url, "Job ID: 88214") == once
+
     def test_declines_a_row_whose_columns_are_not_in_place(self):
         assert sanitize_addition(_SHIFTED_ROW, "https://x/j", "Job ID: 5") == _SHIFTED_ROW
         assert sanitize_addition(_SHIFTED_ROW, "https://x/j", "Job ID: 5",
@@ -3503,6 +3676,16 @@ class TestRecoverRefusedAdditions:
         assert (row["score"], row["report"], row["url"]) == ("4.2/5", "—", "https://own/j/9")
         assert row["notes"] == "https://own/j/9 — closed"
         assert "recovered 1 evaluation" in capsys.readouterr().out
+
+    def test_the_rows_own_url_does_not_displace_the_one_in_notes(self, tmp_path):
+        """Recovery asks `_sanitize_pending_additions`' question of the `url`
+        cell: with no queued URL, a link already in Notes stands."""
+        notes = "https://www.linkedin.com/jobs/view/222 — APPLY"
+        text = (ADDITION_LABEL_LINE + "\n" + _tracker_row(score="4.2", notes=notes)
+                + "\thttps://www.linkedin.com/jobs/view/22")
+        co, additions = self._tree(tmp_path, {"manual-3.tsv": text})
+        _recover_refused_additions(co, additions)
+        assert headed_addition_row(read_addition(additions / "manual-3.tsv"))["notes"] == notes
 
     def test_a_headed_row_with_a_readable_score_is_not_retried(self, tmp_path, capsys):
         # The readable-score rule holds through a label line too: refused with

@@ -406,11 +406,16 @@ function renderReview() {
   const digestLabel = channels.length ? channels.join(" · ")
     : "(unchanged — whatever this repo already has)";
   // The two Local-step selects have no form name (they save to .env on their
-  // own button), so Review reads them from the DOM.
+  // own button, never with this page's Save), so Review reads them from the DOM
+  // and says which hold a choice that button has not saved.
+  const unsaved = unsavedLocal();
+  const localLabel = (id, name, shown) => (id in localSaved
+    ? shown + (unsaved.includes(name) ? " ⚠ not saved" : "") : "(couldn't read what's saved)");
   const cliSelectEl = document.getElementById("local-cli-select");
-  const cliLabel = cliSelectEl
-    ? (cliSelectEl.selectedOptions[0]?.textContent || cliSelectEl.value) : "(default)";
-  const policyLabel = document.getElementById("local-submit-policy")?.value || "(default)";
+  const cliLabel = localLabel("local-cli-select", "agent CLI",
+                              cliSelectEl.selectedOptions[0]?.textContent || cliSelectEl.value);
+  const policyLabel = localLabel("local-submit-policy", "Submit choice",
+                                 localValue("local-submit-policy"));
   const lines = [
     `Resume:        ${resumeLabel}`,
     `Name:          ${f.name || "(default)"}`,
@@ -433,6 +438,10 @@ function renderReview() {
   // The two Local-step answers, only where that step is shown.
   if (!skippedSteps.has(stepNamed("local"))) {
     lines.push(`Agent CLI:     ${cliLabel}`, `At Submit:     ${policyLabel}`);
+    if (unsaved.length) {
+      lines.push("", `⚠ Not saved: ${listWords(unsaved)}. This page doesn't save `
+                     + 'Local settings: press "← Back", then "Save to .env".');
+    }
   }
   // Review is the last screen before Save rewrites `searches:`, so the warning
   // has to be here too — not only on a step the user may never open.
@@ -1058,7 +1067,29 @@ function showBoardKey() {
 }
 
 // ── Local settings — .env (step 6): eval provider, tailoring, handoff folder ──
-// Also what wires the Provider step's hints, so it runs at load in every mode.
+
+// The step's controls, under the name Review gives each setting. A provider,
+// its model and its key are one setting, since a model belongs to a provider.
+const LOCAL_SETTINGS = {
+  "evaluation settings": ["local-provider-select", "local-model-input", "local-api-key"],
+  "tailoring settings": ["local-tailor-provider", "local-tailor-model", "local-tailor-key"],
+  "agent CLI": ["local-cli-select"],
+  "Submit choice": ["local-submit-policy"],
+  "handoff folder": ["local-handoff-dir"],
+};
+// What .env holds for each control, as last read or saved here. Empty until the
+// first read, and then nothing can be called unsaved.
+const localSaved = {};
+
+const localValue = (id) => document.getElementById(id)?.value.trim() || "";
+
+// The settings whose controls differ from what .env holds.
+function unsavedLocal() {
+  return Object.keys(LOCAL_SETTINGS).filter((name) => LOCAL_SETTINGS[name]
+    .some((id) => id in localSaved && localValue(id) !== localSaved[id]));
+}
+
+// Fills the step, and wires the Provider step's hints, so it runs at load in every mode.
 // A board's owner gets no agent CLIs, submit policies or server paths in the
 // payload (their step is skipped), so each of those is read as possibly absent.
 
@@ -1078,6 +1109,19 @@ async function loadLocalProviders() {
     boardProviders = Array.isArray(d.api_providers) ? d.api_providers : [];
     d.current = d.current || {};
     d.provider_defaults = d.provider_defaults || {};
+
+    // This runs again each time the step is shown. A setting changed there and
+    // not saved keeps what the person chose; the rest take what .env says now.
+    const kept = {};
+    for (const id of unsavedLocal().flatMap((name) => LOCAL_SETTINGS[name])) kept[id] = localValue(id);
+    const show = (el, saved) => {
+      el.value = saved;
+      localSaved[el.id] = localValue(el.id);   // read back: a select blanks a name it doesn't list
+      if (el.id in kept) el.value = kept[el.id];
+    };
+    // A saved key is never sent back, so one typed here is unsaved until the button is pressed.
+    localSaved["local-api-key"] ??= "";
+    localSaved["local-tailor-key"] ??= "";
 
     // Build detection summary.
     const apiLines = boardProviders.map((p) => {
@@ -1105,10 +1149,10 @@ async function loadLocalProviders() {
       if (!p.configured) opt.disabled = true;
       select.appendChild(opt);
     }
-    if (d.current.batch_provider) select.value = d.current.batch_provider;
+    show(select, d.current.batch_provider || "");
 
     // Current model.
-    modelInput.value = d.current.batch_model || "";
+    show(modelInput, d.current.batch_model || "");
 
     // Tailoring provider/model (optional — blank inherits the eval provider/model).
     // Every provider is selectable (a key can be supplied below), so none disabled.
@@ -1122,9 +1166,9 @@ async function loadLocalProviders() {
         opt.textContent = optionName(p) + (p.configured ? " ✓" : ` (${p.missing || "needs key"})`);
         tailorSelect.appendChild(opt);
       }
-      if (d.current.tailor_provider) tailorSelect.value = d.current.tailor_provider;
+      show(tailorSelect, d.current.tailor_provider || "");
     }
-    if (tailorModel) tailorModel.value = d.current.tailor_model || "";
+    if (tailorModel) show(tailorModel, d.current.tailor_model || "");
 
     // A model name is one provider's, and an agent CLI's and an API's never
     // match: choosing across that line leaves the box blank, or back on the
@@ -1144,7 +1188,7 @@ async function loadLocalProviders() {
                  d.current.tailor_provider || "", d.current.tailor_model || "");
 
     const handoffDirInput = document.getElementById("local-handoff-dir");
-    if (handoffDirInput) handoffDirInput.value = d.current.handoff_out_dir || "";
+    if (handoffDirInput) show(handoffDirInput, d.current.handoff_out_dir || "");
 
     // Current Gemini free-tier opt-in.
     const freeTierCb = document.getElementById("gemini-free-tier");
@@ -1232,7 +1276,7 @@ async function loadLocalProviders() {
         // Hosted, a blank Gemini model is the same pick on the board too
         // (save_local_config), not the provider default's 20 requests a day.
         cloudHint.textContent = isGemini && rec
-          ? `Blank = ${rec} on Gemini's free tier (the highest-capacity row your limits allow)`
+          ? `Blank = ${rec} on Gemini's free tier (the fastest model whose limits cover a normal day's jobs)`
             + (ownerPage() ? ", on this board and in the cloud" : "") + "; "
             + "other providers use their own default. The cloud's provider and model are "
             + "rewritten only when you paste a key above — leave it blank to keep the saved "
@@ -1273,9 +1317,9 @@ async function loadLocalProviders() {
         cliSelect.appendChild(opt);
       }
     }
-    cliSelect.value = d.current.batch_cli
+    show(cliSelect, d.current.batch_cli
       || (cliTools.find((c) => c.default) || {}).id
-      || cliSelect.value;
+      || cliSelect.value);
 
     // The hint is the registry's own tier note, verbatim — it is where the free
     // tier's real cost lives (daily/weekly quota, data use) — plus the install
@@ -1309,7 +1353,7 @@ async function loadLocalProviders() {
         opt.textContent = p.id + (p.default ? " (default)" : "");
         policySelect.appendChild(opt);
       }
-      if (chosen) policySelect.value = chosen;
+      show(policySelect, chosen || policySelect.value);
       const showPolicy = () => {
         const found = d.submit_policies.find((p) => p.id === policySelect.value);
         if (policyHint) policyHint.textContent = found ? found.gloss : "";
@@ -1334,6 +1378,8 @@ document.getElementById("save-local-btn")?.addEventListener("click", async () =>
   const tailorModel    = document.getElementById("local-tailor-model")?.value.trim() || "";
   const tailorKey      = document.getElementById("local-tailor-key")?.value || "";
   const handoffDir     = document.getElementById("local-handoff-dir")?.value.trim() || "";
+  const sent = {};       // the same answers by control, for Review to compare with
+  for (const id of Object.values(LOCAL_SETTINGS).flat()) sent[id] = localValue(id);
 
   // The Gemini free-tier answers are NOT sent from here. The checkbox and the
   // three rate-limit boxes moved to the Provider step, which posts them as the
@@ -1355,8 +1401,15 @@ document.getElementById("save-local-btn")?.addEventListener("click", async () =>
     });
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(body.detail || "save failed");
-    msgEl.textContent = `Saved to .env (${body.updated.join(", ")}). Changes take effect immediately.`;
-    msgEl.className = "action-msg ok";
+    Object.assign(localSaved, sent);
+    // The keys are in .env now. One left in its box would be written again by
+    // the next press, under whichever provider is chosen by then.
+    for (const id of ["local-api-key", "local-tailor-key"]) {
+      document.getElementById(id).value = localSaved[id] = "";
+    }
+    msgEl.textContent = `Saved to .env (${body.updated.join(", ")}). Changes take effect immediately.`
+      + (body.warning ? ` Note: ${body.warning}` : "");
+    msgEl.className = "action-msg " + (body.warning ? "warn" : "ok");
   } catch (e) {
     msgEl.textContent = String(e.message || e);
     msgEl.className = "action-msg error";

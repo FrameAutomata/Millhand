@@ -39,8 +39,8 @@ from tests.test_workflow_artifacts import (
 JOB = "scrape-and-evaluate"
 
 # The daily's job may not exceed this. The workflow's value (150) sits above
-# the real run length rather than at the budget: on Gemini's free tier the
-# recommended row (16,000 TPM, ~9,500 tokens a call) paces 160–190 evaluations
+# the real run length rather than at the budget: on Gemini's free tier a Gemma
+# row (16,000 TPM, ~9,500 tokens a call) paces 160–190 evaluations
 # to ~95–115 minutes on their own, and a timeout cancel does not delay those
 # evaluations, it loses them — the batch exits before the merge and
 # tracker-additions is not cached (see the comment on the job). The budget is
