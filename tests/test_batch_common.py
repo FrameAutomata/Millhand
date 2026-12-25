@@ -841,9 +841,12 @@ class TestStatusFollowsTheScore:
         assert (written["status"], written["report"]) == (
             "Evaluated", "[001](reports/001-acme-2026-01-01.md)")
 
-    def test_two_scores_name_neither_as_the_status(self, tmp_path):
-        row = self._written(tmp_path, _tracker_row(score="3/5", status="4.2/5"))
-        assert (row["status"], row["score"]) == ("4.2/5", "3/5")
+    @pytest.mark.parametrize("status, score", [("4.2/5", "3/5"), ("N/A", "4.2")])
+    def test_two_scores_name_neither_as_the_status(self, status, score):
+        """`N/A` is a score cell to merge-tracker too, so the number beside it
+        is not known to be this row's score."""
+        row = sanitize_addition(_tracker_row(score=score, status=status), status_from_score=True)
+        assert row.split("\t")[4:6] == [status, score]
 
     def test_a_row_whose_columns_are_not_in_place_is_left_for_merge_tracker_to_refuse(self):
         # The location in two extra cells, and no PDF or Notes: nine cells, and
