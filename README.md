@@ -703,9 +703,9 @@ already saved", never "unset it".
 **Set up with a Word, PDF or ODT résumé in an older version? Check your CV.** It
 could leave out your jobs, certifications or volunteer work, and every evaluation,
 letter and résumé is written from it. Open `career-ops/cv.md`. If something is
-missing, open **⚙ Setup** and Save again: it rebuilds the CV from the résumé on
-file, with no new upload, and updates your GitHub copy. If you set up in the
-terminal, run `node setup-profile.mjs` again, then replace the `CV_MD_B64` and
+missing, open **⚙ Setup**, upload your résumé again and Save: that rebuilds the CV
+and updates your GitHub copy. If you set up in the terminal, run
+`node setup-profile.mjs` and then `./setup.sh` again, and replace the `CV_MD_B64` and
 `PROFILE_MASTER_B64` secrets if you added them. `PROFILE.md` in your handoff folder
 follows, unless you or your agent changed it: then add what is missing under its
 "Role fact bank" yourself. Roles already scored keep their old scores. Setup now says

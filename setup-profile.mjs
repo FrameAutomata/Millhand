@@ -1021,9 +1021,9 @@ ${narrative.portfolio.length > 0 ? narrative.portfolio.map(p => `- ${p}`).join('
 // achievements", "Training") are left out on purpose: a heading missed here
 // stays where it is as an ordinary line, and nothing is lost.
 const RESUME_TITLES = [
-  ['experience', true, '(?:(?:professional|work|employment|career|job) )?experience|(?:professional|work|employment|career|job) (?:history|background)|employment|career|work'],
-  ['experience', false, '(?:relevant|related|other|outside|additional|prior|previous|recent|selected|industry|clinical|nursing|healthcare|teaching|military|leadership|research|internship) (?:(?:work|professional) )?experience|internships?|externships?|clinical rotations?|military service'],
-  ['summary', true, '(?:(?:professional|career|executive|personal|profile) )?(?:summary|profile)|(?:professional|career) overview|summary of qualifications|qualifications summary|about(?: me)?|(?:personal|professional) statement'],
+  ['experience', true, '(?:(?:professional|work|professional work|employment|career|job) )?experience|(?:professional|work|employment|career|job) (?:history|background)|employment|career|work'],
+  ['experience', false, '(?:relevant|related|other|outside|additional|prior|previous|recent|selected|industry|clinical|nursing|healthcare|teaching|military|leadership|research|internship|retail|administrative|office|warehouse|hospitality|restaurant|driving|medical|past|paid) (?:(?:(?:work|professional) )?experience|(?:work|employment|job) history|employment)|internships?|externships?|clinical rotations?|military service'],
+  ['summary', true, '(?:(?:professional|career|executive|personal|profile) )?(?:summary|profile)|(?:professional|career) overview|(?:summary|highlights) of qualifications|qualifications summary|about(?: me)?|(?:personal|professional) statement'],
   ['skills', true, '(?:(?:technical|core|key|professional|relevant|additional|computer|clinical|administrative|software|transferable|job|special|soft|hard|other) )?(?:skills|competenc(?:y|ies)|proficiencies)|skills? (?:summary|sets?)|summary of skills|areas of expertise|(?:(?:technical|core|key) )?(?:expertise|strengths)|technologies'],
   ['projects', true, '(?:(?:personal|selected|academic|relevant|side|notable|professional|independent) )?projects?|project experience|open source(?: (?:projects|contributions))?'],
   ['education', true, 'education|education(?:al)? (?:background|history)|academic (?:background|history|qualifications)'],
@@ -1032,9 +1032,9 @@ const RESUME_TITLES = [
   ['other', false, '(?:volunteer(?:ing)?|community|charity|civic) (?:work|experience|service|activities|history|involvement|engagement|leadership)|volunteering|extracurricular activities'],
   ['languages', false, '(?:foreign )?languages'],
   ['other', false, '(?:selected )?(?:awards|honou?rs|publications)|patents|(?:relevant )?coursework|(?:personal )?interests|hobbies|references'],
-  ['other', false, '(?:(?:career|professional|job|employment) )?objectives?|career goals?|(?:(?:key|core|professional) )?qualifications|(?:additional|other|personal) (?:information|details)|security clearances?'],
+  ['other', false, '(?:(?:career|professional|job|employment) )?objectives?|career goals?|(?:(?:key|core|professional) )?qualifications|(?:additional|other|personal) (?:information|details)|contact(?: (?:me|info(?:rmation)?|details))?|security clearances?'],
   // Only a heading beside one of the above: "Education & Training".
-  ['with', false, 'abilities|tools|software|training|development|activities|leadership|presentations|achievements|accomplishments|recognition|scholarships|equipment|research|volunteer|community'],
+  ['with', false, 'abilities|tools|software|training|development|activities|leadership|presentations|achievements|accomplishments|recognition|scholarships|equipment|endorsements|research|volunteer|community'],
   // A space is optional, for a letterspaced heading ("S K I L L S").
 ].map(([kind, plain, titles]) => [kind, plain, new RegExp(`^(?:${titles.replaceAll(' ', ' ?')})$`)]);
 
@@ -1046,6 +1046,11 @@ const USUAL_TITLE = {
   education: 'Education',
 };
 
+// Where a line of the extracted text ends, as Python's splitlines has it: it
+// reads cv.md, and the JSON line a quoted résumé line travels in.
+const LINE_END_RE = /\r\n?|[\n\v\f\x85\u2028\u2029]/;
+const isCaps = (text) => text === text.toUpperCase();
+
 const LABELS_INSIDE = { experience: ['skills', 'projects'], skills: ['skills', 'languages'] };
 
 /** The heading a résumé line is, as {kind, plain, title, colon}, else null.
@@ -1054,8 +1059,9 @@ function resumeHeading(line) {
   if (line.length > 200) return null;
   const bare = line.trim().replace(/^(?:#+\s*|[-_=–—]{2,}\s*)/, '').replace(/\s*[-_=–—]{2,}$/, '');
   const title = bare.replace(/\s*:$/, '');
-  const words = (/^(?:\S )+\S$/.test(title) ? title.replace(/ /g, '') : title)
-    .toLowerCase().replace(/\s+/g, ' ');
+  // NFKC, for the "fi" some PDFs write as one character ("Pro\uFB01le").
+  const words = (/^(?:\S\s+)+\S$/.test(title) ? title.replace(/\s/g, '') : title)
+    .normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
   const parts = words.split(/\s*[,/&]\s*(?:and )?| and /).map((part) => RESUME_TITLES.find(([, , re]) => re.test(part)));
   const named = parts.filter((p) => p && p[0] !== 'with');
   if (parts.includes(undefined) || !named.length) return null;
@@ -1070,7 +1076,7 @@ function resumeHeading(line) {
  *  first is what stands above the first heading (kind "lead"). Every line is in
  *  exactly one of them. Shared by generateCV and the narrative defaults below. */
 function extractResumeSections(resumeText) {
-  const lines = String(resumeText || '').split(/\r\n?|[\n\v\f\u2028]/);
+  const lines = String(resumeText || '').split(LINE_END_RE);
   const headings = lines.map(resumeHeading);
   // Where the headings carry capitals, a lone lower-case "experience" is a
   // sentence a PDF wrapped.
@@ -1079,9 +1085,10 @@ function extractResumeSections(resumeText) {
   lines.forEach((line, i) => {
     const heading = headings[i];
     const open = sections[sections.length - 1];
-    // "Skills:" inside a job, or "Languages:" inside the skills, under a heading
-    // that itself has no colon, labels a few lines of that section.
-    const label = heading && heading.colon && !open.colon && LABELS_INSIDE[open.kind]?.includes(heading.kind);
+    // "Skills:" inside a job, or "Languages:" inside the skills, labels a few
+    // lines of that section when its own heading has no colon or is in capitals.
+    const label = heading && heading.colon && LABELS_INSIDE[open.kind]?.includes(heading.kind)
+      && !isCaps(heading.title) && (!open.colon || isCaps(open.title));
     if (heading && !label && (!capitals || /[A-Z]/.test(line))) sections.push({ ...heading, lines: [] });
     else open.lines.push(line);
   });
@@ -1146,7 +1153,8 @@ function firstTargetRole(criteria) {
  */
 function resolveNarrative(narrative, criteria, resumeText) {
   const n = { ...(narrative || {}) };
-  const summary = extractResumeSections(resumeText).find((s) => s.kind === 'summary' && s.body)?.body;
+  const summary = extractResumeSections(withoutSelfId(resumeText).kept)
+    .find((s) => s.kind === 'summary' && s.body)?.body;
   const role = firstTargetRole(criteria);
   const typedHeadline = String(n.headline || '').trim();
   const typedStory = String(n.exitStory || '').trim();
@@ -1183,15 +1191,19 @@ function cvFromMarkdown(markdown) {
 // A self-identification answer in a résumé ("Gender: Female"), up to the next
 // "|", ";" or "•" or the next "Label:". It never reaches career-ops (#227) or
 // the model that scores the person (#165).
-const SELF_ID_RE = /(?<=^|[|;•·,\t]\s*)[-*•·]?\s*(?:gender(?: identity)?|sex|race(?:\s*(?:\/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|disability status|(?:preferred )?pronouns)\s*:(?:(?!,\s*[\w /]+:)[^|;•·\n])*/gim;
-const PRONOUNS_RE = /\(?\b(?:she|he|they)\s*\/\s*(?:her|him|them)s?(?:\s*\/\s*\w+)?\b\)?/gi;
+const SELF_ID_RE = /(?<=^|[|;•·,\t]\s*)[-*•·]?\s*(?:gender(?: identity)?|sex|race(?:\s*(?:\/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=\s*:\s*(?:yes|no|none|n\/a|i)\b))\s*:(?:(?!,\s*[\w /]+:)[^|;•·])*/gi;
+const PRONOUNS_RE = / ?\(?\b(?:she|he|they)\s*\/\s*(?:her|him|them)s?(?:\s*\/\s*\w+)?\b\)?/gi;
 
+/** A résumé's text as {kept, left}: without those answers, and the answers. */
 function withoutSelfId(text) {
-  return text.split('\n').flatMap((line) => {
-    const kept = line.replace(SELF_ID_RE, '').replace(PRONOUNS_RE, '');
-    if (kept === line) return [line];
-    return /[\p{L}\p{N}]/u.test(kept) ? [kept.replace(/^[\s|;•·,]+|[\s|;•·,]+$/g, '')] : [];
+  const left = [];
+  const take = (answer) => { left.push(answer.trim()); return ''; };
+  const kept = String(text || '').split(LINE_END_RE).flatMap((line) => {
+    const rest = line.replace(SELF_ID_RE, take).replace(PRONOUNS_RE, take);
+    if (rest === line) return [line];
+    return /[\p{L}\p{N}]/u.test(rest) ? [rest.replace(/^[\s|;•·,]+|[\s|;•·,]+$/g, '')] : [];
   }).join('\n').trim();
+  return { kept, left };
 }
 
 /** The lines above the first heading that say more than the name and contact
@@ -1206,7 +1218,7 @@ function beyondContact(lead, info) {
     info.phone && literal(info.phone) + '|\\+?\\d?[\\s.(-]*\\d{3}[\\s.)-]*\\d{3}[\\s.-]*\\d{4}\\b',
     info.linkedin && '(?:https?://)?(?:www\\.)?linkedin\\.com/\\S+',
     info.github && '(?:https?://)?(?:www\\.)?github\\.com/\\S+',
-    '\\b(?:e-?mail|(?:tele|cell|mobile )?phone|tel|cell|mobile|linkedin|github|address|location|curriculum vitae|cv)\\b',
+    '\\b(?:e-?mail|(?:tele|cell|mobile )?phone|tel|cell|mobile|linkedin|github|address|location|curriculum vitae|cv)\\b|r[eé]sum[eé]',
   ].filter(Boolean);
   const contact = new RegExp(carried.join('|'), 'gi');
   return lead.split('\n').filter((line) => !line.trim() || /[\p{L}\p{N}]/u.test(line.replace(contact, ''))).join('\n').trim();
@@ -1214,7 +1226,7 @@ function beyondContact(lead, info) {
 
 /** cv.md from a résumé's plain text: every section it has, in its own order. */
 function generateCV(resumeText, info) {
-  const [lead, ...sections] = extractResumeSections(withoutSelfId(String(resumeText || '')));
+  const [lead, ...sections] = extractResumeSections(withoutSelfId(resumeText).kept);
 
   // Build markdown CV
   let cv = `# ${info.name}\n\n`;
@@ -1249,28 +1261,33 @@ function generateCV(resumeText, info) {
 /** What the person should know about the cv.md just built from their résumé, as
  *  sentences for the wizard's Save and the command line. */
 function resumeWarnings(resumeText, info, cv) {
-  const text = String(resumeText || '');
-  const kept = withoutSelfId(text);
+  const { kept, left } = withoutSelfId(resumeText);
+  if (!kept && !left.length) {
+    return ['No text could be read from your résumé, so your CV holds only your name and contact details. A '
+      + 'scanned or photographed résumé has no text in it: use the Word or PDF file it was printed from, or type '
+      + 'it into a text file, and set up again.'];
+  }
   const [lead, ...sections] = extractResumeSections(kept);
   const warnings = [];
   if (!sections.some((s) => s.kind === 'experience' && s.body)) {
     warnings.push('No work experience heading was found in your résumé. Your text was kept, but your jobs may be '
       + 'under the wrong heading. If you have work experience, put "Work Experience" on a line of its own above it '
-      + 'in your résumé, then set up again with that file.');
+      + 'in a résumé with one column, then set up again with that file.');
   }
   // A check on generateCV, not a step of it: a line it dropped is named here.
   const written = new Set(cv.split('\n').map((line) => line.trim()));
   const above = new Set(lead.body.split('\n').map((line) => line.trim()));
-  const lost = kept.split(/\r\n?|[\n\v\f\u2028]/).filter((line) => line.trim() && !written.has(line.trim())
+  const lost = kept.split('\n').filter((line) => line.trim() && !written.has(line.trim())
     && !resumeHeading(line) && !(above.has(line.trim()) && !beyondContact(line, info)));
   if (lost.length) {
     warnings.push(`${lost.length} line${lost.length > 1 ? 's' : ''} of your résumé did not reach your CV, starting `
-      + `with "${lost[0].trim().slice(0, 80)}". Save your résumé as a Markdown (.md) file and set up again with `
-      + 'that: it is copied as written.');
+      + `with "${[...lost[0].trim()].slice(0, 80).join('')}". Save your résumé as a Markdown (.md) file and set up `
+      + 'again with that: it is copied as written.');
   }
-  if (kept !== text.trim()) {
-    warnings.push('Your résumé states your gender, race, veteran status, disability or pronouns. That was left out '
-      + 'of your CV, so the AI that scores jobs never sees it. There is nothing to do.');
+  if (left.length) {
+    warnings.push(`Left out of your CV, so the AI that scores jobs never sees it: "${left.join('", "')}". If that is `
+      + 'not about your own gender, race, veteran status, disability or pronouns, reword it in your résumé and '
+      + 'set up again.');
   }
   return warnings;
 }

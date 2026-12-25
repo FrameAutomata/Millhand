@@ -1850,32 +1850,37 @@ def _cv_section_body(cv_md: str, name: str) -> str:
     return "\n".join(lines[start + 1:end]).strip()
 
 
-# A self-identification answer above a Markdown résumé's first job. The fact bank
-# is read by the model that scores the candidate (#165), and redact_profile_master
+# A self-identification answer, or pronouns, above a Markdown résumé's first job
+# (setup-profile.mjs takes them out of any other résumé's cv.md). The fact bank is
+# read by the model that scores the candidate (#165), and redact_profile_master
 # keeps everything there but a bold-labelled bullet.
-_SELF_ID_LINE_RE = re.compile(
-    r"^\W*(gender( identity)?|sex|race(\W+(and\W+)?ethnicity)?|ethnicity|(protected )?veteran status|"
-    r"disability status|(preferred )?pronouns)\W*:", re.IGNORECASE)
+_SELF_ID_RE = re.compile(
+    r"(?:^|(?<=[|;·•,\t]))[\s>*_-]*(?:gender(?: identity)?|sex|race(?:\s*(?:/|&|and)\s*ethnicity)?|ethnicity|"
+    r"(?:protected )?veteran status|disability status|(?:preferred )?pronouns|"
+    r"(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b))"
+    r"[\s*_]*:(?:(?!,\s*[\w /]+:)[^|;·•])*|"
+    r" ?\(?\b(?:she|he|they)\s*/\s*(?:her|him|them)s?(?:\s*/\s*\w+)?\b\)?", re.IGNORECASE)
 
 
 def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str]) -> str:
     """What the cv.md holds above its first experience/projects marker that no other
     section of the seed carries: education or certifications listed first, an
     objective, a heading nobody expected. Left out are the title, the line of
-    `contact` details, and the `carried` sections (Summary, Skills)."""
+    `contact` details, the `carried` sections (Summary, Skills), self-identification
+    answers and HTML comments, which are the person's notes to themselves."""
     m = _EXPERIENCE_MARKERS.search(cv_md)
     if not m:
         return ""                   # _cv_experience_body has the whole body
     lines = cv_md.splitlines()
-    skip = {i for i, ln in enumerate(lines) if _SELF_ID_LINE_RE.match(ln)}
+    skip: set[int] = set()
     for name in carried:
         skip |= set(range(*_cv_section_span(lines, name)))
     out = []
     for i, ln in enumerate(cv_md[:m.start()].splitlines()):
         parts = re.split(r"\s*[|·•]\s*", re.sub(r"\[[^\]]*\]\((?:https?://)?([^)]*)\)", r"\1", ln.strip()))
         if i not in skip and not (ln.strip() and contact.issuperset(parts)):
-            out.append(ln)
-    return _strip_h1("\n".join(out))
+            out.append(_SELF_ID_RE.sub("", ln))
+    return _strip_h1(re.sub(r"(?s)<!--.*?-->", "", "\n".join(out)))
 
 
 def _cv_experience_body(cv_md: str) -> str:

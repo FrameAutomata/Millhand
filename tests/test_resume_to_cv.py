@@ -78,6 +78,11 @@ LAYOUTS = {
         ("Clinical Experience", "Clinical Experience", ["Med-surg rotation, 180 hours"]),
         ("Professional Experience", "Professional Experience", ["Mercy Hospital, RN, 2020 to 2025"]),
         ("Volunteer Work", "Volunteer Work", ["Free clinic, two Saturdays a month"])],
+    "truck driver": [
+        ("HIGHLIGHTS OF QUALIFICATIONS", "Professional Summary", ["Clean driving record, 6 years."]),
+        ("LICENSES AND ENDORSEMENTS", "LICENSES AND ENDORSEMENTS", ["CDL-A, hazmat, tanker"]),
+        ("DRIVING EXPERIENCE", "DRIVING EXPERIENCE", ["Lone Star Freight, OTR Driver, 2019 to 2025"]),
+        ("OTHER WORK HISTORY", "OTHER WORK HISTORY", ["Hardware store, Lot Associate, 2016 to 2019"])],
     "warehouse, colons": [
         ("Objective:", "Objective", ["A steady first-shift job close to home."]),
         ("Employment History:", "Professional Experience",
@@ -101,6 +106,11 @@ LAYOUTS = {
         ("Experience", "Professional Experience", ["Acme, Clerk, 2020 to 2025"]),
         ("EXPERIENCE", "EXPERIENCE", ["Globex, Cashier, 2016 to 2020"]),
         ("Education & Certifications", "Education & Certifications", ["GED, 2015", "Food handler card"])],
+    "career changer, contact details under a heading": [
+        ("CONTACT", "CONTACT", ["Cell 214-555-0142"]),
+        ("EDUCATION", "Education", ["GED, 2015"]),
+        ("RETAIL EXPERIENCE", "RETAIL EXPERIENCE", ["Corner Market, Cashier, 2019 to 2025"]),
+        ("OTHER EXPERIENCE", "OTHER EXPERIENCE", ["Lawn care, 2015 to 2019"])],
     "letterspaced": [
         ("P R O F I L E", "Professional Summary", ["Patient line cook."]),
         ("W O R K E X P E R I E N C E", "Professional Experience", ["Corner Diner, Line Cook, 2017 to 2025"]),
@@ -170,7 +180,7 @@ class TestEveryLineArrives:
         assert all(line in got.block for line in body)
 
     def test_the_name_and_contact_lines_are_not_repeated(self, setup):
-        got = setup(["PAT EXAMPLE", "Phone: (214) 555-0142 • Email: pat@example.com",
+        got = setup(["Résumé", "PAT EXAMPLE", "Phone: (214) 555-0142 • Email: pat@example.com",
                      "Dallas, TX 75201", "Work Experience", "Acme"])
         assert "About" not in _sections(got.cv)
         # A credential beside the name, and a detail the form does not hold, stay.
@@ -206,6 +216,14 @@ class TestABodyLineIsNoHeading:
         got = setup([*TOP, "Skills", *skills, "Work Experience", "Acme"])
         assert _sections(got.cv)["Skills"] == skills
 
+    @pytest.mark.parametrize("work, skills", [("WORK EXPERIENCE:", "SKILLS:"), ("WORK EXPERIENCE", "SKILLS:"),
+                                              ("Work Experience", "SKILLS:")])
+    def test_a_label_in_a_job_is_told_from_a_heading_in_capitals(self, setup, work, skills):
+        got = setup([*TOP, work, "Acme, 2018 to 2025", "Skills:", "Phones", "Globex, 2015 to 2018", skills, "Epic"])
+        assert _sections(got.cv)["Professional Experience"] == [
+            "Acme, 2018 to 2025", "Skills:", "Phones", "Globex, 2015 to 2018"]
+        assert _sections(got.cv)["Skills"] == ["Epic"]
+
     def test_a_word_that_only_looks_like_a_heading_is_not_dropped(self, setup):
         got = setup([*TOP, "Work Experience", "Acme", "Interests", "Volunteering", "Languages"])
         assert "## Interests" in got.cv and "## Volunteering" in got.cv and "## Languages" in got.cv
@@ -232,13 +250,30 @@ class TestSelfIdentificationStaysOut:
                      "Served 2,000 veterans", "Clean driving record"):
             assert kept in got.cv and kept in got.prompt, kept
         (warning,) = got.warnings
-        assert "left out of your CV" in warning
+        assert warning.startswith("Left out of your CV") and '"Gender: Female"' in warning
+
+    def test_answers_do_not_reach_the_derived_headline(self, setup):
+        """The headline and exit story are the summary's first sentence, and
+        profile.yml is in every prompt."""
+        got = setup([*TOP, "Summary", "Disability: None", "Calm nurse (she/her) with 6 years in clinics.",
+                     "Work Experience", "Acme"])
+        assert "headline: Calm nurse with 6 years in clinics." in got.profile
+        assert "she/her" not in got.prompt and "Disability" not in got.cv
+
+    @pytest.mark.parametrize("end", ["\r\n", "\r", "\v", "\x85"])
+    def test_an_answer_ends_with_its_line_whatever_ends_it(self, setup, end):
+        got = setup(end.join(["Pat Example", "Gender: Female", "Work Experience", "Acme, 2020", "Served clients"]))
+        assert _sections(got.cv)["Professional Experience"] == ["Acme, 2020", "Served clients"]
+        assert "Female" not in got.cv and len(got.warnings) == 1
 
     def test_a_markdown_resumes_answers_do_not_reach_the_fact_bank(self, setup):
-        md = "# Pat Example\n\nGender: Female\n\nNotary public\n\n## Experience\n- Acme\n"
+        md = ("# Pat Example\n\nGender: Female\n\nPlano, TX | **Pronouns:** she/her\n\n<!-- say less\nabout Acme -->\n\n"
+              "Notary public (they/them)\n\nServed 2,000 veterans\n\n## Experience\n- Acme\n")
         got = setup("Pat Example", markdown=md)
-        assert "Female" not in got.master and "Female" not in got.block
-        assert "Notary public" in got.block
+        for gone in ("Female", "she/her", "they/them", "say less", "about Acme"):
+            assert gone not in got.master and gone not in got.block, gone
+        for kept in ("Plano, TX", "Notary public", "Served 2,000 veterans"):
+            assert kept in got.block, kept
 
 
 @needs_npm_packages
@@ -253,10 +288,20 @@ class TestWarnings:
 
     @pytest.mark.parametrize("heading", [
         "Work Experience", "PROFESSIONAL EXPERIENCE", "Employment History", "Employment:", "Work History",
-        "Career History", "Relevant Experience", "Experience & Projects", "## Experience", "EXPERIENCE _____",
+        "Career History", "Professional Work Experience", "W O R K   E X P E R I E N C E", "Relevant Experience", "Experience & Projects", "## Experience", "EXPERIENCE _____",
         "Military Service", "Internships"])
     def test_a_work_heading_is_found_however_it_is_written(self, setup, heading):
         assert setup([*TOP, heading, "Acme, 2020 to 2025"]).warnings == []
+
+    def test_a_heading_with_a_joined_letter_is_still_one(self, setup):
+        got = setup([*TOP, "Pro\uFB01le", "Calm.", "Work Experience", "Acme", "Certi\uFB01cations", "CHAA"])
+        assert _sections(got.cv)["Professional Summary"] == ["Calm."]
+        assert _sections(got.cv)["Professional Experience"] == ["Acme"]
+
+    def test_a_resume_with_no_text_is_not_said_to_be_kept(self, setup):
+        """What a scanned PDF gives the command line; the wizard refuses it."""
+        (warning,) = setup("\n\n").warnings
+        assert warning.startswith("No text could be read from your résumé")
 
     def test_a_markdown_resume_is_copied_and_warns_of_nothing(self, setup):
         md = "# Pat Example\n\n## Where I have worked\n- Acme\n"
