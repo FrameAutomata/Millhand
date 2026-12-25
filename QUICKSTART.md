@@ -70,7 +70,7 @@ The wizard generates your profile **and** writes it to your private repo's GitHu
    - **Career narrative** *(optional, improves evaluations)* — transition story, deal-breakers, portfolio
    - **AI evaluation provider** — pick a provider and paste its API key (piped straight to a GitHub secret; never logged or stored locally). Gemini users also get the free-tier boxes here: tick "I'm on the free tier" and paste your project's RPM / TPM / RPD from [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit), and both local and cloud runs pace themselves to those numbers instead of 429-ing
    - **Daily digest** — where each run's results should be delivered: a Discord webhook URL, an email address, or both (see [The daily digest](#the-daily-digest))
-   - **Local settings** — your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs), the handoff folder, and a **Register browser bridge** button that sets up Playwright for whichever CLI you picked
+   - **Local settings** — your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs), the handoff folder, and a **Register browser bridge** button that sets up Playwright for whichever CLI you picked. Press **Save to .env** if you change anything here: the final save doesn't write this step, and Review marks what you left unsaved
    - **Review & submit** — generates the profile artifacts locally and, when `gh` targets a **private** repo, writes them plus your API key as encrypted GitHub secrets. It refuses to write to a public repo. On the last step the **Finish** button returns you to the triage UI.
 
 #### Option B — terminal prompts
