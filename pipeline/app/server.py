@@ -1052,10 +1052,11 @@ def run_status() -> JSONResponse:
 
 @app.get("/api/template/status")
 def template_status() -> JSONResponse:
-    """Whether the maintainer's template has updates this copy doesn't have yet.
-    Drives the UI's 'update available' badge. Read-only."""
+    """Whether the maintainer's template has updates this copy, or the clone this
+    UI runs from, doesn't have yet. Drives the UI's 'update available' badge.
+    Read-only."""
     try:
-        return JSONResponse(self_update.update_available())
+        return JSONResponse(self_update.update_available(ROOT))
     except gh.GhError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -1063,8 +1064,8 @@ def template_status() -> JSONResponse:
 @app.post("/api/template/update")
 def template_update() -> JSONResponse:
     """Pull the template's latest main into the local clone and push to origin —
-    updating both the local UI and the cloud copy. 409 on a merge conflict so the
-    user resolves it manually (the working tree is left clean)."""
+    updating both the local UI and the cloud copy. 409 on a merge conflict, whose
+    detail says how to resolve it by hand (the clone is left as it was)."""
     result = self_update.apply_update(ROOT)
     if result.get("ok"):
         return JSONResponse(result)
