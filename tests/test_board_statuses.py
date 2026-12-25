@@ -171,8 +171,11 @@ class TestTheWorkOrder:
         assert _hand_off(co, tmp_path) == 0
         assert _offered(tmp_path) == []
 
-    def test_a_tracker_with_no_scored_role_is_still_an_error(self, board, tmp_path):
-        assert _hand_off(board(), tmp_path) == 1
+    @pytest.mark.parametrize("rows", [
+        (), (_row(1, "Acme").replace("https://www.linkedin.com/jobs/view/1", "no link"),),
+    ], ids=["no role", "none with a link"])
+    def test_a_tracker_with_nothing_it_could_offer_is_still_an_error(self, board, tmp_path, rows):
+        assert _hand_off(board(*rows), tmp_path) == 1
 
 
 class TestAnotherFolder:
@@ -218,14 +221,22 @@ class TestAnAgentsOutcome:
         assert _pending() == ({} if push else {"Acme": "Interview"})
         assert _offered(tmp_path) == ["Globex"]
 
-    def test_it_lands_on_a_role_the_person_reopened(self, board, tmp_path):
+    @pytest.mark.parametrize("cell, before, outcome, shown", [
+        ("Rejected", None, "applied", "Applied"),
+        ("Applied", "handoff", "applied", "Applied"),
+        ("Rejected", "handoff", "skip: closed", "SKIP"),
+    ])
+    def test_it_lands_on_a_role_the_person_reopened(self, board, tmp_path, cell, before,
+                                                    outcome, shown):
         """The agent was handed the role because the board shows it Evaluated,
-        so what came of it belongs on the board."""
-        co = board(_row(1, "Acme", "Rejected"), _row(2, "Globex"))
+        so what came of it belongs on the board, a `handoff` in between or not."""
+        co = board(_row(1, "Acme", cell), _row(2, "Globex"))
         _drag(co, 1, "Evaluated")
-        _agent_wrote(tmp_path, 1, "Acme", "applied")
+        if before:
+            _recorded(tmp_path, "Acme", before)
+        _agent_wrote(tmp_path, 1, "Acme", outcome)
         assert _hand_off(co, tmp_path) == 0
-        assert _cells(co)["Acme"] == "Applied" and _pending() == {"Acme": "Applied"}
+        assert _cells(co)["Acme"] == shown and _pending() == {"Acme": shown}
 
     @either_side_of_a_push
     def test_an_old_one_is_not_written_again_over_a_card_moved_back(self, board, tmp_path, push):
@@ -240,6 +251,41 @@ class TestAnAgentsOutcome:
             _pushed()
         assert _hand_off(co, tmp_path, board="linkedin") == 0
         assert _pending() == ({} if push else {"Acme": "Evaluated"})
+
+    def test_nor_once_a_refresh_has_put_the_cell_back(self, board, tmp_path):
+        """The cloud never had the outcome, so a Refresh leaves the cell
+        Evaluated: only the pending change says the person moved the card."""
+        rows = [_row(1, "Acme"), _row(2, "Globex")]
+        co = board(*rows)
+        _agent_wrote(tmp_path, 1, "Acme", "applied", site="indeed")
+        assert _hand_off(co, tmp_path, board="linkedin") == 0
+        _apps(co).write_text(HEAD + "".join(rows), encoding="utf-8")
+        _drag(co, 1, "Evaluated")
+        assert _hand_off(co, tmp_path, board="linkedin") == 0
+        assert _cells(co)["Acme"] == "Evaluated" and _pending() == {"Acme": "Evaluated"}
+
+    @pytest.mark.parametrize("before", ["handoff", "drafted", "applied"])
+    def test_nor_a_skip_the_ledger_never_records(self, board, tmp_path, before):
+        """These outrank a skip in the ledger, so the skip that followed one is
+        never recorded there and would look new on every build."""
+        co = board(_row(1, "Acme"), _row(2, "Globex"))
+        _recorded(tmp_path, "Acme", before)
+        _agent_wrote(tmp_path, 1, "Acme", "skip: closed", site="indeed")
+        assert _hand_off(co, tmp_path, board="linkedin") == 0
+        assert _cells(co)["Acme"] == "SKIP"             # the first time, it lands
+        _drag(co, 1, "Evaluated")
+        assert _hand_off(co, tmp_path, board="linkedin") == 0
+        assert _pending() == {"Acme": "Evaluated"}
+
+    def test_one_a_stopped_build_never_wrote_still_lands(self, board, tmp_path):
+        """The ledger is written before the résumés are tailored and the
+        tracker after, so a build stopped in between has recorded the outcome
+        without showing it."""
+        co = board(_row(1, "Acme"), _row(2, "Globex"))
+        _recorded(tmp_path, "Acme", "applied")
+        _agent_wrote(tmp_path, 1, "Acme", "applied")
+        assert _hand_off(co, tmp_path) == 0
+        assert _cells(co)["Acme"] == "Applied" and _pending() == {"Acme": "Applied"}
 
 
 class TestTheSelector:
@@ -259,8 +305,8 @@ class TestTheSelector:
 
 
 class TestTheRecheck:
-    """orchestrate's --recheck-liveness, which `run.sh` and the UI's local run
-    start: the UI's own button already read the board."""
+    """orchestrate's --recheck-liveness, as `./run.sh --recheck-liveness` starts
+    it: the UI's own Re-check button already read the board."""
 
     @either_side_of_a_push
     @pytest.mark.parametrize("flags", [(), ("--recheck-drain",)], ids=["sweep", "drain"])

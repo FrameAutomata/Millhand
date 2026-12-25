@@ -24,8 +24,8 @@ sweep, a work-order build or an Add-Job) and turn a SyncError into an
 HTTPException with the same status and detail.
 
 Here too is what the board shows until those have run: effective_statuses puts
-the statuses set on it, pushed or not, on the tracker's rows. The stages
-outside the UI read the tracker through it with board_rows (#194).
+the statuses set on it, pushed or not, on the tracker's rows. The work-order,
+the selector and orchestrate's re-check read the tracker through it (#194).
 """
 
 import contextlib

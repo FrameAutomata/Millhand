@@ -1147,7 +1147,7 @@ _TRACKER_STATUS = {"applied": "Applied", "skipped": "SKIP"}
 
 
 def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
-                          recorded: frozenset = frozenset()) -> int:
+                          recorded: dict[str, str] | None = None) -> int:
     """Reflect newly-actioned agent outcomes into career-ops' applications.md —
     the tracker the UI renders and the cloud maintains: applied -> Applied,
     skip -> SKIP. Only a role whose row is still ACTIONABLE (Evaluated) as the
@@ -1156,9 +1156,9 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
     Offer/Rejected/Discarded/SKIP) — however it was set (agent, Kanban drag not
     yet pushed, cloud Refresh) — and it is idempotent (an already-reflected row
     is no longer Evaluated). A card the person moved back to Evaluated is open
-    to a new outcome only: `recorded` holds the (key, status) pairs the ledger
-    had before this run, and one of those, read again because a build for one
-    site leaves the other sites' files alone, is not written over the move.
+    to a new outcome only: an old one, read again because a build for one site
+    leaves the other sites' files alone, is not written over the move.
+    `recorded` is {key: status}, the ledger as it was before this run.
     Rows are matched on the SAME normalized identity the handoff dedups on
     (role_key), so a legal-suffix / decoration difference between the writeback
     and the tracker (e.g. "Ryan, LLC / SWE - Remote" vs "Ryan / SWE") still
@@ -1200,9 +1200,15 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
             continue
         if row is None or row.get("status_canonical") != _ACTIONABLE_STATUS:
             continue                       # absent, or no longer actionable (don't clobber)
-        if (t.key, t.status) in recorded and in_file.get(row["num"]) != _ACTIONABLE_STATUS:
-            continue                       # an old outcome, and the person moved the card back
-        changes.append((row["num"], _TRACKER_STATUS[t.status], row["company"], row["role"]))
+        outcome, cell = _TRACKER_STATUS[t.status], in_file.get(row["num"])
+        had = (recorded or {}).get(t.key, "")
+        # Old: the ledger had it or, where it keeps a status that ranks higher
+        # (a skip that followed a `handoff`), the cell already says it.
+        outranked = STATUS_PRECEDENCE.get(had, 0) > STATUS_PRECEDENCE[t.status]
+        old = had == t.status or (outranked and cell == outcome)
+        if old and (row.get("pending") or cell != _ACTIONABLE_STATUS):
+            continue                       # and the person has moved the card back
+        changes.append((row["num"], outcome, row["company"], row["role"]))
     _data.record_status_changes(applications_md, changes)   # no-ops on []
     if unplaced:
         said = "; ".join(
@@ -2667,11 +2673,12 @@ def run(
         queue = load_queue(queue_path)
     else:
         queue = load_queue_from_tracker(co)
-        # Scored roles with none left open is a build with nothing to offer,
-        # not an error: stopping here left the last work-orders on disk, still
-        # offering a role since marked Applied on the board.
-        if not queue and all(r.get("score_value") is None for r in
-                             _data.parse_applications(co / "data" / "applications.md")):
+        # Roles it could offer with none left open is a build with nothing to
+        # offer, not an error: stopping here left the last work-orders on disk,
+        # still offering a role since marked Applied on the board.
+        if not queue and not any(
+                r.get("score_value") is not None and r.get("posting_url")
+                for r in _data.parse_applications(co / "data" / "applications.md")):
             print(f"[handoff] no queue: neither {queue_path} nor "
                   f"{co / 'data' / 'applications.md'} has scored roles")
             return 1
@@ -2713,7 +2720,7 @@ def run(
     before: dict[str, list[TrackedRole]] = {}
     existing = load_tracker(tracker_path, before=before)
     ready_keys = frozenset(t.key for t in existing if t.status == READY_STATUS)
-    recorded = frozenset((t.key, t.status) for t in existing)
+    recorded = {t.key: t.status for t in existing}
     shared: dict[str, list[tuple[str, str]]] = {}
     if before:
         apps = co / "data" / "applications.md"
