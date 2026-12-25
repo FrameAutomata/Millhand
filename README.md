@@ -8,7 +8,7 @@
 >
 > No user data is committed to this repository. All runtime state lives in GitHub Actions Cache (per-copy, invisible) and per-run Artifacts (downloadable from your private copy's Actions tab).
 >
-> Running the pipeline **locally** has no such concern — nothing about your search goes to GitHub. Either way, each evaluation (and each tailored résumé or cover letter) sends your profile and résumé text to the AI provider you choose, which on a free tier may keep it; a model you run yourself (a local [Ollama](https://ollama.com), or your own endpoint) keeps it on your machine.
+> Running the pipeline **locally** has no such concern — nothing about your search goes to GitHub. Either way, each evaluation (and each tailored résumé, cover letter or application your agent prepares) sends your profile and résumé text to the AI provider you choose, which on a free tier may keep it or train on it ([OpenCode's free models](#opencodes-free-models-and-your-data) included); a model you run yourself (a local [Ollama](https://ollama.com), or your own endpoint) keeps it on your machine.
 
 ## Using this template
 
@@ -152,7 +152,7 @@ For unattended cloud runs, see [Using this template](#using-this-template) above
 | `RESUME_PATH` | auto-detected | Path to your resume (Markdown / DOCX / ODT / PDF). Unset → auto-discovers `resumes/resume.{md,pdf,docx,odt}`, Markdown first |
 | `SEARCH_CONFIG` | `config/search.yml` | Path to search config |
 | `BATCH_CLI` | `opencode` | The agent CLI that applies for you and runs `--batch`. See [Choosing an agent CLI](#choosing-an-agent-cli); `python -m pipeline.agent_cli --list` prints the ids, tiers and what's installed. |
-| `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, on both paths (the hand-off command and `--batch`). Unset, each CLI uses its own default — except `gemini`, which gets a model with a workable free-tier quota. |
+| `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, in `--batch` and in the commands the UI's career skills give you (not in a session you start yourself). Unset, each CLI uses its own default — except `gemini`, which gets a model with a workable free-tier quota. With `opencode`, [choose one](#opencodes-free-models-and-your-data): its default can be a free model that keeps or trains on your CV. |
 | `HANDOFF_SUBMIT_POLICY` | `stop-before-submit` | What the browser agent does at the Submit button. See [Applying to jobs](#applying-to-jobs). |
 | `BATCH_PROVIDER` | auto-detect | LLM provider for `--evaluate-batch` (overrides auto-detection) |
 | `BATCH_MODEL` | per-provider default | Model override for `--evaluate-batch` |
@@ -311,7 +311,7 @@ Free options come first, and the default needs no API key at all:
 
 | CLI | Tier | What that means | Install |
 |---|---|---|---|
-| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all; or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. `--prompt` pre-fills the prompt and you press Enter. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
+| `opencode` — OpenCode **(default)** | free | Its Zen gateway's rotating free hosted models need no key at all, but [some keep or train on what they are sent](https://opencode.ai/docs/console/models/), which is your CV and profile, and OpenCode picks one unless you do: [choose one first](#opencodes-free-models-and-your-data). Or bring a free AI Studio Gemini key (`gemini-3.1-flash-lite`, ~500 requests/day ≈ 6–12 prepared applications; Google may use those prompts too). A paid Anthropic or OpenAI key plugs into the same CLI, so this is also the upgrade path. `--prompt` pre-fills the prompt and you press Enter. | `curl -fsSL https://opencode.ai/install \| bash` (or `npm install -g opencode-ai`) |
 | `agy` — Antigravity CLI | free | Google's successor to Gemini CLI for individuals. The free Individual tier has a **weekly** agent quota (small — reports of ~20 requests/day and multi-day cooldowns), so expect a few prepared applications a week, not a day. Google may use your prompts — which include your profile — to improve its products unless you opt out in Antigravity's privacy settings. **Apply only:** career-ops' batch runner can't run it at the version this copy pins, so `--batch` refuses it before the scrape. Name another CLI in the shell for that run (`BATCH_CLI=opencode ./run.sh --batch`, plus `AGENT_MODEL` if yours names a model for `agy`), which leaves `.env` — and the CLI that applies for you — as it is, or use `--evaluate-batch`. | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` (Windows, in PowerShell: `irm https://antigravity.google/cli/install.ps1 \| iex`) |
 | `gemini` — Gemini CLI | free | Google stopped serving **personal logins** on 2026-06-18; the CLI still runs on a `GEMINI_API_KEY` from AI Studio at the API's free-tier limits. The launcher starts it on `gemini-3.1-flash-lite` (~500 requests/day) because the CLI's own default Flash model gets ~20 a day on a free key. Free-tier prompts may be used to improve Google's products. | `npm install -g @google/gemini-cli`, then put a key from [aistudio.google.com](https://aistudio.google.com) in `.env` |
 | `claude` — Claude Code | paid | A Claude Pro subscription or API credits; no free tier. The strongest at driving a browser through a long application form. | `npm install -g @anthropic-ai/claude-code` |
@@ -330,6 +330,26 @@ installed:
 ```bash
 .venv/bin/python -m pipeline.agent_cli --register-mcp        # Windows (Git Bash): .venv/Scripts/python.exe -m ...
 ```
+
+#### OpenCode's free models and your data
+
+Applying and `--batch` send your CV and profile to the model. Some of OpenCode's
+free models keep what they are sent or train on it, some ask not to be sent
+personal data at all, and if you don't choose a model, OpenCode chooses one. The
+list changes often, so look at [OpenCode's page](https://opencode.ai/docs/console/models/)
+for one that does none of these, then choose it in both places:
+
+- **In OpenCode**, type `/models` before you paste a **🤝 Hand off** prompt.
+  `AGENT_MODEL` doesn't reach a session you start yourself.
+- **In `.env`**, set `AGENT_MODEL=opencode/<model>` for `--batch` and the
+  commands the UI's career skills give you. `opencode models` prints the names.
+  (OpenCode 2 stops those commands with `Unrecognized flag: --model`: take
+  `--model` and the name after it out, and choose inside OpenCode instead.)
+
+On 2026-12-25 that page said the providers of DeepSeek V4.1 Flash 1214 Free and
+Hy4.1 flash Free keep nothing and don't train on it. OpenCode 1.19.6 and 2.6.7,
+with no key and nothing chosen, opened on Big Pickle, which may be trained on
+what it is sent.
 
 ### Applying by hand: the apply kit
 
@@ -759,7 +779,7 @@ end to end.
 - **On Windows: [Git for Windows](https://git-scm.com/download/win)**, which installs Git Bash. Every script here is a bash script, and Windows runs the same ones macOS and Linux do, in Git Bash — there are no PowerShell scripts, so no execution-policy step. (WSL works too, being Linux, but isn't required.)
 - Python 3.12 (jobspy pins `numpy==1.26.3`, which has no Python 3.13 wheel). `setup.sh` picks 3.12 itself: `python3.12` where it is on PATH, else on Windows the `py -3.12` launcher that the [python.org](https://www.python.org/downloads/) installer adds — so on Windows install it from there.
 - Node.js 20+ (career-ops and profile setup — career-ops pins `playwright@1.62.1`, which requires Node 20)
-- An agent CLI, for applying and for `--batch` — see [Choosing an agent CLI](#choosing-an-agent-cli). The default is free and needs no API key.
+- An agent CLI, for applying and for `--batch` — see [Choosing an agent CLI](#choosing-an-agent-cli). The default is free and needs no API key, but [choose its model first](#opencodes-free-models-and-your-data): some of the free ones keep or train on your CV.
 - *Optional:* LibreOffice, to render PDFs — `--handoff-tailor`'s per-job résumés, and the upload PDF for a Markdown résumé. On Windows its installer leaves it off PATH; setup and the pipeline look under `C:\Program Files` for it too (or set `SOFFICE_PATH`).
 
 ## License

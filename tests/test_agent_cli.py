@@ -1249,6 +1249,54 @@ class TestDocsMirror:
         assert "claude mcp add" not in text, name
 
 
+class TestFreeModelsSayWhatTheyDoWithACv:
+    """Applying and --batch send the CV and profile to the CLI's model, and some
+    of OpenCode's free models keep or train on what they are sent (#281). Every
+    place that sells the default as free and keyless has to say so, and where to
+    check: the roster changes, so none of them can be the list."""
+
+    URL = "https://opencode.ai/docs/console/models/"
+    SECTION = "#opencodes-free-models-and-your-data"
+
+    @pytest.mark.parametrize("cid", [c.id for c in AGENT_CLIS.values() if c.tier == "free"])
+    def test_every_free_note_says_what_the_prompts_may_be_used_for(self, cid):
+        assert re.search(r"\b(train|improve)\b", AGENT_CLIS[cid].tier_note), cid
+
+    def test_opencode_note_states_the_terms_and_both_ways_to_choose(self):
+        # The wizard and the UI show this note verbatim.
+        note = AGENT_CLIS["opencode"].tier_note
+        assert "some keep or train on your CV and profile" in note
+        assert "OpenCode picks one unless you do" in note
+        assert "/models" in note and AGENT_MODEL_ENV in note
+        assert self.URL in note
+
+    @pytest.mark.parametrize("name", TestDocsMirror.DOCS)
+    def test_the_docs_row_states_the_terms_beside_no_key(self, name):
+        _, _, row = TestDocsMirror._rows(name)["opencode"]
+        assert "keep or train on" in row and self.URL in row, name
+        assert self.SECTION in row, name
+
+    def test_the_readme_section_covers_both_kinds_of_session(self):
+        text = TestDocsMirror._text("README.md")
+        heading = "#### OpenCode's free models and your data\n"
+        assert heading in text
+        section = text.split(heading, 1)[1].split("\n#", 1)[0]
+        assert self.URL in section
+        # AGENT_MODEL never reaches a session the person starts, which is where
+        # a Hand off prompt is pasted.
+        assert f"{AGENT_MODEL_ENV}=opencode/" in section and "`/models`" in section
+        # A model is named only beside the date its terms were read.
+        assert re.search(r"\b20\d\d-\d\d-\d\d\b", section)
+
+    def test_env_example_states_the_terms_where_the_model_is_chosen(self):
+        _, line = TestEnvExampleMirror._rows()["opencode"]
+        assert "keep or train on" in line and AGENT_MODEL_ENV in line
+        text = TestEnvExampleMirror.text
+        block = text[:text.index(f"# {AGENT_MODEL_ENV}=")].rsplit("\n\n", 1)[-1]
+        assert "keep or train on" in block and self.URL in block
+        assert "/models" in block
+
+
 class TestNoKeyStrippingAnywhere:
     """The M1 rule that stripped GEMINI_API_KEY/GOOGLE_API_KEY from the CLI's
     environment is retired: the key is the only way an individual runs Gemini
