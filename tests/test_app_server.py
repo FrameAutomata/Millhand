@@ -26,7 +26,7 @@ from tests.test_agent_cli import _which
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from tests.test_app_onboard import RETIRED_FORM_VALUES  # noqa: E402
+from tests.test_app_onboard import RETIRED_FORM_VALUES, _node_workdir, needs_npm_packages  # noqa: E402
 
 
 @pytest.fixture
@@ -3822,6 +3822,50 @@ class TestOnboardMarkdownResume:
         assert r.json()["warnings"] == []
 
 
+class TestTheCvComesFromTheWholeResume:
+    """What the Save says about cv.md, and what an edit-mode Save does for a copy
+    whose cv.md an older setup built without the jobs."""
+
+    def test_what_the_generator_says_reaches_the_person(self, md_wizard):
+        said = "No work experience heading was found in your résumé."
+        md_wizard["gen"].return_value = {"ok": True, "warnings": [said]}
+        resumes = md_wizard["root"] / "resumes"
+        resumes.mkdir()
+        (resumes / "resume.txt").write_text("Jane\nAcme", encoding="utf-8")
+        r = md_wizard["client"].post("/api/onboard", data={"form": '{"name": "Jane"}'})
+        assert r.status_code == 200 and r.json()["warnings"] == [said], r.text
+
+    @needs_npm_packages
+    def test_an_edit_mode_save_rebuilds_a_short_cv(self, md_wizard, mocker, monkeypatch):
+        """No upload: cv.md is built again from the résumé on file, and a
+        PROFILE.md nobody edited follows it; an edited one is the person's."""
+        from pipeline import handoff
+        from pipeline.app import server
+        root = md_wizard["root"]
+        mocker.stop(md_wizard["gen"])                # the real generator
+        _node_workdir(root)
+        co, out = root / "career-ops", root / "handoff"
+        monkeypatch.setenv("CAREER_OPS_PATH", str(co))
+        monkeypatch.setenv("HANDOFF_OUT_DIR", str(out))
+        monkeypatch.setattr(server, "_maybe_generate_article_digest", lambda *a, **k: None)
+        (root / "resumes").mkdir()
+        (root / "resumes" / "resume.txt").write_text(
+            "Jane\nWork Experience\nBirch Clinic, 2021 to 2025\nCertifications\nCHAA\n", encoding="utf-8")
+        (co / "cv.md").write_text("# Jane\n\n## Skills\n\nEpic\n", encoding="utf-8")
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+
+        def save():
+            r = md_wizard["client"].post("/api/onboard", data={"form": '{"name": "Jane"}'})
+            assert r.status_code == 200 and r.json()["warnings"] == [], r.text
+            return ((co / "cv.md").read_text(encoding="utf-8"),
+                    (out / "PROFILE.md").read_text(encoding="utf-8"))
+
+        for text in save():
+            assert "Birch Clinic, 2021 to 2025" in text and "CHAA" in text
+        (out / "PROFILE.md").write_text("# Mine\n", encoding="utf-8")
+        assert save()[1] == "# Mine\n"
+
+
 class TestExtractTextEndpoint:
     """POST /api/onboard/extract-text — the tailoring-guidance import. The text
     comes back for the wizard to put in the box; nothing is written."""
@@ -4409,6 +4453,16 @@ class TestOwnerSave:
                             lambda root, path, **k: self.PDF_FAILED)
         r = saving.post(resume=("resume.md", b"# Pat\n"))
         assert r.status_code == 200 and r.json()["warnings"] == [self.PDF_FAILED]
+
+    def test_what_the_generator_says_about_the_cv(self, hosted_save, monkeypatch, capsys):
+        """The owner's own résumé, so said as it is, and never logged: it can
+        quote a line of it."""
+        said = "No work experience heading was found in your résumé."
+        monkeypatch.setattr(hosted_save.server.onboard, "run_generation",
+                            lambda *a, **k: {"ok": True, "warnings": [said]})
+        r = hosted_save.post(hosted_save.c)
+        assert r.status_code == 200 and r.json()["warnings"] == [said], r.text
+        assert said not in capsys.readouterr().out
 
     def test_a_generator_failure_is_a_sentence(self, hosted_save, capsys):
         hosted_save.generate_error = "profile generation failed: TypeError at /srv/x.mjs:12"

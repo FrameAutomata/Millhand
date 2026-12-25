@@ -1952,6 +1952,41 @@ class TestProfileFactBankNeverDrops:
         assert "Shipped X to 5M users" in md               # experience survives
 
 
+class TestNothingAboveTheFirstJobIsLost:
+    """The fact bank began at the first experience/projects heading, and only the
+    Summary and Skills above it were carried elsewhere: a CV that lists its
+    education, licences or an objective first lost them from the master that
+    supersedes cv.md in evaluation."""
+
+    CV = ("# Jane Doe\n\n+1 (555) 010-2030 | jane@example.com | Dallas, TX | "
+          "[LinkedIn](https://linkedin.com/in/jane-doe)\n\n"
+          "Notary public\n\n## Objective\nA steady day shift.\n\n## Summary\nCalm nurse.\n\n"
+          "## Licenses\nRN, Texas\n\n## Skills\nEpic\n\n## Education\nTWU, BSN\n\n"
+          "## Experience\nMercy Hospital\nSkills:\nTriage\n\n## Awards\nDaisy Award\n")
+
+    def _parts(self, cv):
+        md = handoff.render_profile_md(cv_md=cv, profile=_FIXTURE_PROFILE)
+        bank = md.split("## Role fact bank")[1].split("## Skills inventory")[0]
+        return md, bank, md.split("## Skills inventory")[1].split("## Standing answers")[0]
+
+    def test_what_stands_above_the_first_job_reaches_the_fact_bank(self):
+        md, bank, skills = self._parts(self.CV)
+        for line in ("Notary public", "A steady day shift.", "RN, Texas", "TWU, BSN", "Mercy Hospital",
+                     "Daisy Award"):
+            assert bank.count(line) == 1, line
+        # Carried by sections of their own, so not repeated here.
+        assert md.count("Calm nurse.") == 1 and "Epic" in skills and "Epic" not in bank
+        assert "# Jane Doe" not in bank.splitlines() and "jane@example.com" not in bank
+
+    def test_a_skills_label_inside_a_job_is_not_the_skills_section(self):
+        _, bank, skills = self._parts("## Experience\nMercy\nSkills:\nTriage\n\n## Skills\nEpic\n")
+        assert "Triage" in bank and "Triage" not in skills and "Epic" in skills
+
+    def test_a_skills_line_with_its_skills_on_it_is_kept(self):
+        md, bank, _ = self._parts("# Jane\n\nSkills: Epic, Excel\nCHAA\n\n## Experience\nMercy\n")
+        assert "Skills: Epic, Excel" in bank and "CHAA" in bank
+
+
 class TestProfileRobustToMalformedYaml:
     """render_profile_md must not crash or emit garbage on a hand-edited /
     alternate-schema profile.yml (the docstring promises graceful degradation)."""

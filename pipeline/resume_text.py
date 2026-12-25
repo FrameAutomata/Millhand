@@ -192,16 +192,33 @@ def _from_pdf(path: Path) -> str:
 
 
 def _from_docx(path: Path) -> str:
-    # Paragraphs plus table cells — skills/tech are frequently laid out in a
-    # borderless table, which doc.paragraphs alone would miss.
+    # Every paragraph in the body, in document order, read off the XML:
+    # python-docx's own lists skip what Word's résumé templates are made of
+    # (content controls, text boxes, a table inside a table) and repeat a merged
+    # cell once per row it spans.
     from docx import Document
-    doc = Document(str(path))
-    parts = [p.text for p in doc.paragraphs]
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                parts.append(cell.text)
-    return "\n".join(parts)
+    from docx.oxml.ns import qn
+    text = {qn("w:tab"): "\t", qn("w:br"): "\n", qn("w:cr"): "\n", qn("w:noBreakHyphen"): "-"}
+    # Formatting (its w:tab is a tab stop), text moved away by a tracked change,
+    # and a text box's second copy for older versions of Word.
+    skip = {qn("w:pPr"), qn("w:moveFrom"),
+            "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"}
+    lines: list[list[str]] = []
+
+    def walk(node, line: list[str]) -> None:
+        for child in node:
+            if child.tag == qn("w:p"):
+                lines.append([])
+                walk(child, lines[-1])
+            elif child.tag == qn("w:t"):
+                line.append(child.text or "")
+            elif child.tag in text:
+                line.append(text[child.tag])
+            elif child.tag not in skip:
+                walk(child, line)
+
+    walk(Document(str(path)).element.body, [])
+    return "\n".join("".join(line) for line in lines)
 
 
 def _from_odt(path: Path) -> str:

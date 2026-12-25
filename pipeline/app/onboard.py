@@ -660,8 +660,7 @@ def build_onboarding_json(form: dict, resume_text: str, resume_markdown: str = "
     `resume_markdown` is the résumé as written when it is Markdown. It rides
     beside the extracted text rather than replacing it: the generator seeds
     career-ops/cv.md from the Markdown itself — it already IS a Markdown CV, and
-    rebuilding one from section-matched plain text would drop every section the
-    matcher does not know and every bullet and bold it strips — while the
+    rebuilding one from plain text would lose every bullet and bold — while the
     contact autofill and the narrative defaults keep reading plain text."""
     distance = int(form.get("distance") or 50)
     entries = []
@@ -863,7 +862,8 @@ def markdown_resume(path) -> str:
 
 def run_generation(root: Path, payload: dict, timeout: int = 120) -> dict:
     """Write the payload to a temp file and run setup-profile.mjs --from-json.
-    Returns the parsed result line ({ok, profileFile, ...})."""
+    Returns the parsed result line ({ok, profileFile, ..., warnings}); `warnings`
+    are sentences about the résumé's cv.md, for the person."""
     fd, tmp = tempfile.mkstemp(suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -875,7 +875,8 @@ def run_generation(root: Path, payload: dict, timeout: int = 120) -> dict:
             # beside the board's GitHub token.
             r = subprocess.run(
                 ["node", str(_SCRIPT), "--from-json", tmp],
-                cwd=str(root), capture_output=True, text=True, timeout=timeout,
+                cwd=str(root), capture_output=True, timeout=timeout,
+                encoding="utf-8", errors="replace",   # node's, whatever Windows' is
                 env=node_env(),
             )
         except FileNotFoundError:

@@ -700,6 +700,17 @@ Re-opening it later prefills from the files a run actually uses, so it doubles a
 an editor: change one answer and Save. A blank secret field means "keep the one I
 already saved", never "unset it".
 
+**Set up with a Word, PDF or ODT résumé in an older version? Check your CV.** It
+could leave out your jobs, certifications or volunteer work, and every evaluation,
+letter and résumé is written from it. Open `career-ops/cv.md`. If something is
+missing, open **⚙ Setup**, upload your résumé again and Save: that rebuilds the CV
+and updates your GitHub copy. If you set up in the terminal, run
+`node setup-profile.mjs` and then `./setup.sh` again, and replace the `CV_MD_B64` and
+`PROFILE_MASTER_B64` secrets if you added them. `PROFILE.md` in your handoff folder
+follows, unless you or your agent changed it: then add what is missing under its
+"Role fact bank" yourself. Roles already scored keep their old scores. Setup now says
+so when it finds no work experience heading in a résumé.
+
 It **refuses to write to a public repo** (same privacy guard as the workflows),
 and the status line up top shows the target repo, its visibility, and whether
 it's already configured. After onboarding, click **▶ Run now** to kick off your

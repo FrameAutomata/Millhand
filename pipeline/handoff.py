@@ -1825,21 +1825,134 @@ _EXPERIENCE_MARKERS = re.compile(
 )
 
 
+def _cv_section_span(lines: list[str], name: str) -> tuple[int, int]:
+    """Where a `## <name>` section sits, else one headed by a line that is only
+    `<NAME>`: its heading's index and the index of the next markdown heading or
+    experience marker. (0, 0) without one. The markdown heading is looked for first,
+    and "Skills:" or "Skills: Epic" is no heading: it can label a line of a job."""
+    heads = (rf"^\s*#{{1,6}}\s*{re.escape(name)}\b", rf"^\s*{re.escape(name)}\s*$")
+    stop = re.compile(r"^\s*#{1,6}\s+\S")
+    start = next((i for head in heads for i, ln in enumerate(lines)
+                  if re.match(head, ln, re.IGNORECASE)), None)
+    if start is None:
+        return 0, 0
+    end = next((i for i in range(start + 1, len(lines))
+                if stop.match(lines[i]) or _EXPERIENCE_MARKERS.match(lines[i])), len(lines))
+    return start, end
+
+
 def _cv_section_body(cv_md: str, name: str) -> str:
     """The lines under a `## <name>` (or bare `<NAME>`) heading, up to the next
     markdown heading or experience marker. Best-effort — an unrecognized layout
     returns "" (the content is still carried whole by _cv_experience_body)."""
-    head = re.compile(rf"^\s*#{{0,6}}\s*{re.escape(name)}\b", re.IGNORECASE)
-    stop = re.compile(r"^\s*#{1,6}\s+\S")
-    out, capturing = [], False
-    for ln in cv_md.splitlines():
-        if not capturing:
-            capturing = bool(head.match(ln))
-            continue
-        if stop.match(ln) or _EXPERIENCE_MARKERS.match(ln):
-            break
-        out.append(ln)
-    return "\n".join(out).strip()
+    lines = cv_md.splitlines()
+    start, end = _cv_section_span(lines, name)
+    return "\n".join(lines[start + 1:end]).strip()
+
+
+# How a résumé writes a date of birth, an age and a marital status: the same
+# patterns as setup-profile.mjs, which says what each is for.
+# tests/test_resume_to_cv.py holds the two to one list of lines.
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}"
+_DAY = r"\d\d?(?:st|nd|rd|th)?"
+_YEAR = r"(?:19[3-9]\d|200\d)"
+_GAP = r"[\s.,/-]*"
+_DATE = (r"(?:\d{1,4}(?:\s?[./-]\s?|\s)\d\d?(?:\s?[./-]\s?|\s)\d{2,4}|\d{8}|"
+         rf"{_DAY}(?:\s+of)?{_GAP}{_MONTH}{_GAP}['’]?(?:\d{{4}}|\d\d)|\d{{4}}{_GAP}{_MONTH}{_GAP}{_DAY}|"
+         rf"{_MONTH}{_GAP}{_DAY}[\s.,-]+(?:\d{{4}}|['’]\d\d))(?!\w)")
+_PART_DATE = (rf"(?:{_YEAR}|\d\d?[./-](?:{_YEAR}|\d\d?)|{_MONTH}{_GAP}(?:{_YEAR}|{_DAY})|"
+              rf"{_DAY}{_GAP}{_MONTH})(?!\w)")
+_BIRTH = (r"(?:(?:(?:date|year)[\s-]+of[\s-]+birth|birth\s*(?:date|day|year)|d[./]?\s?o[./]?\s?b)\b|"
+          r"(?:birth|born)(?=[\s*_]*:))"
+          r"(?:\s*(?:[/&]|and)\s*(?:age|sex|gender|place(?:\s+of\s+birth)?)\b)?(?:\s*\([^()|]{0,30}\))?")
+_BIRTH_AND_PLACE = r"(?:date\s*(?:[/&]|and)\s*place|place\s*(?:[/&]|and)\s*date)\s+of\s+birth"
+_MARITAL = r"(?:mar(?:it|ti|iti)al|civil|family|relationship)\s+status"
+_AGE = (r"(?:aged?[\s*_:=|–-]*(?:1[89]|[2-9]\d)(?:[\s-]*(?:years?|yrs?)(?:[\s-]*old)?)?|"
+        r"(?:1[89]|[2-9]\d)[\s-]*(?:years?|yrs?)[\s-]*old)")
+_BIRTH_VALUE = rf"(?:{_DATE}|{_PART_DATE})(?:\s+in\s+[^|;•·,\d]{{1,30}})?"
+_BORN = rf"born(?:\s+(?:in|on))?[\s*_:-]*{_BIRTH_VALUE}"
+_STATUS = (r"(?:single|separated|(?:(?:happily|newly|never)\s+)?(?:un-?)?married(?:\s+since\s+\d{4})?|"
+           r"divorced|widow(?:ed|er)?|(?:civil|domestic)\s+partner(?:ship)?)\b"
+           r"(?![\s,./&|;•·-]+(?:(?:and|or)\s+)?(?:single|married|divorced|widow|separated))")
+_JOIN = r"[\s,./&+()*_–—-]+(?:(?:and|with)\s+)?"
+_BESIDE = (rf"{_JOIN}(?:{_STATUS}|{_AGE}|{_BORN}|(?:(?:\d|no|one|two|three|four|five|six)\s+)?"
+           r"(?:child(?:ren)?|kids?|sons?|daughters?)|\d\d(?:\s*(?:years?|yrs?))?)\b")
+_START = r"(?:^|(?<=[|;•·,\t]))[ \xa0\u2000-\u200a>*_(–-]*"
+_END = rf"(?:{_BESIDE})*[\s*_).]*(?=$|[|;•·,\t]|\s[^|;•·,:]{{1,30}}:)"
+_FILL = r"[\s*_:.=|–—-]*"
+
+
+def _labelled(label: str) -> str:
+    return rf"(?:{_START}| ?\(| ?\b(?={label}[\s*_.]*:)){label}{_FILL}"
+
+
+# A self-identification answer, a date of birth, an age, a marital status or
+# pronouns above a Markdown résumé's first job (setup-profile.mjs takes them out of
+# any other résumé's cv.md; a Markdown one's is a copy and keeps them). The fact
+# bank is read by the model that scores the candidate (#165), and
+# redact_profile_master keeps everything there but a bold-labelled bullet.
+_SELF_ID_RE = re.compile("|".join((
+    rf"{_labelled(_BIRTH)}(?:{_BIRTH_VALUE}{_END}|{_DATE}[*_).]*)",
+    rf"{_START}{_BIRTH_AND_PLACE}{_FILL}(?:[^|;•·:\d]{{0,40}}[\s,])?{_DATE}",
+    rf"{_labelled(_MARITAL)}{_STATUS}{_END}",
+    _START + r"(?:gender(?: identity)?|sex|race(?:\s*(?:/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|"
+    r"disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b))"
+    r"[\s*_.]*:(?:(?!,[\s*]*\w[\w /]*:)[^|;•·])*",
+)), re.IGNORECASE)
+_PRONOUNS_RE = re.compile(r" ?\(?\b(?:she|he|they)\s*/\s*(?:her|him|them)s?(?:\s*/\s*\w+)?\b\)?", re.IGNORECASE)
+_PERSONAL_RE = re.compile("|".join((
+    rf"{_START}(?:{_AGE}|{_BORN})\b{_END}",
+    rf"(?:^|(?<=[|;•·]))[\s>*_(–-]*(?!(?:single|separated)\b(?!{_BESIDE})){_STATUS}{_END}(?=$|[|;•·,\t])",
+    rf"{_START}(?:(?:[a-z]{{1,20}}\s*[/&]\s*)?{_MARITAL}[\s*_]*:[^|;•·,:\d]{{0,30}}(?!,)|status[\s*_]*:[\s*_]*{_STATUS}){_END}",
+)), re.IGNORECASE)
+_PERSONAL_HEADING_RE = re.compile("personal|contact|about|information|details", re.IGNORECASE)
+_BESIDE_RE = re.compile(rf"{_START}(?:{_STATUS}|{_AGE}|{_BORN})\b{_END}", re.IGNORECASE)
+_LABEL_LINE_RE = re.compile(
+    rf"^([^\S\n]*[*_]*(?:{_BIRTH_AND_PLACE}|{_BIRTH}|{_MARITAL}|age|gender|sex))[ \t.:*_]*\n[\s:]*"
+    rf"(?={_DATE}|(?:{_PART_DATE}|{_STATUS}|\d\d|(?:fe)?male)(?:{_BESIDE})*[^\S\n]*$)", re.IGNORECASE | re.MULTILINE)
+
+
+def _without_self_id(text: str) -> str:
+    """The top of a Markdown résumé, its title line first, without those answers, as
+    setup-profile.mjs's withoutSelfId."""
+    out, personal = [], True
+    for i, line in enumerate(_LABEL_LINE_RE.sub(r"\1: ", text).split("\n")):
+        if i and re.match(r"\s*#", line):
+            personal = bool(_PERSONAL_HEADING_RE.search(line))
+        rest = _PRONOUNS_RE.sub("", _SELF_ID_RE.sub("", line))
+        if personal:
+            rest = _PERSONAL_RE.sub("", rest)
+        if rest != line:
+            rest = _BESIDE_RE.sub("", _SELF_ID_RE.sub("", rest))
+            rest = re.sub(r"([|;•·,])(?:\s*[|;•·,])+", r"\1", rest).strip(" \t\xa0|;•·,")
+            rest = rest if re.search(r"[^\W_]", rest) else ""
+        out.append(rest)
+    return "\n".join(out)
+
+
+def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str]) -> str:
+    """What the cv.md holds above its first experience/projects marker that no other
+    section of the seed carries: education or certifications listed first, an
+    objective, a heading nobody expected. Left out are the title, the line of
+    `contact` details, the `carried` sections (Summary, Skills), what
+    `_without_self_id` takes out and HTML comments, which are the person's notes to
+    themselves."""
+    m = _EXPERIENCE_MARKERS.search(cv_md)
+    if not m:
+        return ""                   # _cv_experience_body has the whole body
+    lines = cv_md.splitlines()
+    skip: set[int] = set()
+    for name in carried:
+        skip |= set(range(*_cv_section_span(lines, name)))
+    # Comments first, each leaving its line breaks: an answer inside one could take
+    # its "-->" along, and the rest of the comment would be read as text.
+    above = re.sub(r"(?s)<!--.*?-->", lambda c: "\n" * (len(c[0].splitlines()) - 1), cv_md[:m.start()])
+    out = []
+    for i, ln in enumerate(above.splitlines()):
+        parts = re.split(r"[|·•]", re.sub(r"\[[^][]*\]\((?:https?://)?([^()]*)\)", r"\1", ln))
+        if i not in skip and not (ln.strip() and contact.issuperset(p.strip() for p in parts)):
+            out.append(ln)
+    return _strip_h1(_without_self_id("\n".join(out).strip()))
 
 
 def _cv_experience_body(cv_md: str) -> str:
@@ -2018,9 +2131,12 @@ def render_profile_md(*, cv_md: str = "", profile: dict | None = None,
         cand.get("email"), cand.get("phone"), cand.get("location"),
         cand.get("linkedin"), cand.get("github")) if v)
     superpowers = _slist(narr.get("superpowers"))
-    summary = _cv_section_body(cv_md, "Professional Summary") or _cv_section_body(cv_md, "Summary")
+    summary_name = "Professional Summary" if _cv_section_body(cv_md, "Professional Summary") else "Summary"
+    summary = _cv_section_body(cv_md, summary_name)
     skills = _cv_section_body(cv_md, "Skills")
-    experience = _cv_experience_body(cv_md)
+    experience = "\n\n".join(filter(None, (
+        _cv_before_experience(cv_md, (summary_name, "Skills"), {str(v).strip() for v in cand.values()}),
+        _cv_experience_body(cv_md))))
     # Fold the two extra sources verbatim, but nest their headings (demote) and
     # drop _profile.md's sections that just duplicate profile.yml (section-select).
     positioning_ctx = _demote_headings(_select_profile_md(profile_md))
