@@ -576,7 +576,7 @@ class TestNarrativeDefaults:
         ("Community Outreach Lead", "Mobile Phlebotomist", "Staff Assistant"),
         # An engineering word is not enough by itself: these are other trades.
         ("Lead Business Developer", "Mobile Maintenance Engineer", "Backend Billing Specialist"),
-        ("Assistant Principal", "Leadership Trainer", "Staff Development Coordinator"),
+        ("Assistant Principal", "Leadership Trainer", "Staff Developer"),
     ])
     def test_a_role_outside_engineering_gets_no_engineering_text(self, tmp_path, monkeypatch, roles):
         """"Lead", "Mobile" and "Staff" are ordinary words, and the generator read
@@ -615,11 +615,14 @@ class TestNarrativeDefaults:
     def test_the_ways_an_engineering_title_is_written(self, tmp_path):
         roles = {"Senior Full-Stack Engineer": "Full-Stack Engineer",
                  "Mobile App Developer": "Mobile/Cross-Platform Engineer",
+                 "Mobile Application Developer": "Mobile/Cross-Platform Engineer",
                  "Backend Go Developer": "Backend Engineer",
                  "Frontend Engineering Manager": "Frontend Engineer",
                  "DevOps Lead": "Cloud/DevOps Engineer",
                  "Lead Engineer": "Technical Lead", "Engineering Lead": "Technical Lead",
-                 "Principal Software Engineer": "Principal/Staff Engineer"}
+                 "Principal Software Engineer": "Principal/Staff Engineer",
+                 # "Lead" only as a word: this one keeps its own name.
+                 "Leadership Tools Software Engineer": "Leadership Tools Software Engineer"}
         _, _, md = self._generate(tmp_path, {**self.FORM, "target_roles": ", ".join(roles)}, self.RESUME)
         rows = md.split("## Your Target Roles")[1].split("## ")[0]
         assert re.findall(r"^\| \*\*(.+?)\*\* \|", rows, re.M) == list(roles.values())

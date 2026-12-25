@@ -867,7 +867,9 @@ const ENGINEERING_ROLE_RE = new RegExp('\\b(?:' + [
   // Words other trades use too, so only right beside the job: not "Mobile
   // Maintenance Engineer" or "Lead Business Developer".
   '(?:software|web|app|mobile|cloud|platform|data)\\s+(?:engineer(?:s|ing)?|develop(?:ers?|ment)|programmers?)',
-  '(?:senior|staff|lead|principal)\\s+(?:engineers?|developers?)|engineering\\s+lead',
+  // No "Staff Developer": in a school or a hospital that is who trains the staff.
+  '(?:senior|staff|lead|principal)\\s+engineers?|engineering\\s+lead',
+  '(?:senior|lead|principal|applications?)\\s+developers?',
 ].join('|') + ')\\b', 'i');
 
 /** `table`'s entry for the first of its keys an engineering role names as a
