@@ -739,8 +739,8 @@ for applying. Each of those has a ceiling, and the ones that bite are these:
   GitHub stops the job at 150 minutes, losing that run's evaluations.
 - **A copy keeps the model it saved**, and a blank model used to mean Gemma. If
   your digest projects too many minutes, look at `BATCH_MODEL` under Settings →
-  Secrets and variables → Actions → **Variables**, and set it to
-  `gemini-3.5-flash-lite`.
+  Secrets and variables → Actions → **Variables**: if it names a Gemma model,
+  change it to `gemini-3.5-flash-lite`.
 - **For shorter runs, use your own numbers.** The built-in rate-limit table is a
   hand-copied snapshot of the free tier and is only the fallback. Put your
   project's real limits from [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)

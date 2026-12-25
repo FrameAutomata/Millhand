@@ -453,9 +453,9 @@ The ceilings that actually bite:
   daily: there 160–190 evaluations take **95–115 minutes**, ~3,000 a month, which
   does not fit even alone, and GitHub stops the job at 150 minutes.
 - **A copy keeps the model it saved**, and a blank model used to mean Gemma. If
-  your digest projects too many minutes, set the repository variable
-  `BATCH_MODEL` (Settings → Secrets and variables → Actions → **Variables**) to
-  `gemini-3.5-flash-lite`.
+  your digest projects too many minutes, look at the repository variable
+  `BATCH_MODEL` (Settings → Secrets and variables → Actions → **Variables**): if
+  it names a Gemma model, change it to `gemini-3.5-flash-lite`.
 - **For shorter runs, use your own rate limits.** The built-in table is a
   hand-copied snapshot of the free tier and is only a fallback. Put your
   project's real numbers from

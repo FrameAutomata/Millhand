@@ -495,6 +495,10 @@ class TestBatchRecommendation:
                  '{"sprinter": {"rpm": 1000, "tpm": null, "rpd": 199}}')
         assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
         assert gl.batch_recommendation(50) == "gemini-3.5-flash-lite"
+        # A normal day is 200: one more a day and it covers one.
+        point_at(tmp_path, monkeypatch,
+                 '{"sprinter": {"rpm": 1000, "tpm": null, "rpd": 200}}')
+        assert gl.batch_recommendation() == "sprinter"
 
     def test_a_huge_rpd_does_not_win_on_its_own(self, tmp_path, monkeypatch):
         # 100,000 RPD is seven times gemma's — and 1,000 TPM pays for ~150
@@ -534,6 +538,10 @@ class TestBatchRecommendation:
         point_at(tmp_path, monkeypatch,
                  '{"gemini-3.10-flash-lite": {"rpm": 15, "tpm": 250000, "rpd": 500}}')
         assert gl.batch_recommendation() == "gemini-3.10-flash-lite"
+        # An ID with no number says nothing about its age, so it never wins the tie.
+        point_at(tmp_path, monkeypatch,
+                 '{"flash-lite-latest": {"rpm": 15, "tpm": 250000, "rpd": 500}}')
+        assert gl.batch_recommendation() == "gemini-3.5-flash-lite"
 
     def test_more_room_beats_newer_at_the_same_pace(self, tmp_path, monkeypatch):
         point_at(tmp_path, monkeypatch, '{"gemini-3.1-flash-lite": {"rpd": 1000}}')
