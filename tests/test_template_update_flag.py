@@ -16,6 +16,7 @@ convention. Without this, the README silently kept handing users the command
 that fails, months after the code stopped failing.
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -28,6 +29,16 @@ FLAG = "--allow-unrelated-histories"
 def test_self_update_passes_the_flag():
     src = (ROOT / "pipeline" / "app" / "self_update.py").read_text(encoding="utf-8")
     assert FLAG in src, "the UI's Update button would refuse a copy's first merge"
+
+
+def test_setup_leaves_the_lockfile_alone():
+    """setup.sh runs `npm install`, which rewrites a tracked package-lock.json
+    whose root entry disagrees with package.json, and the Update button then
+    refuses the changed clone until the file is put back (#236)."""
+    pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    lock = json.loads((ROOT / "package-lock.json").read_text(encoding="utf-8"))
+    for field in ("name", "version", "dependencies", "engines"):
+        assert lock["packages"][""][field] == pkg[field], field
 
 
 def _merge_invocations(text: str) -> list[str]:
