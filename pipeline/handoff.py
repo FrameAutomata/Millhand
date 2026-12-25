@@ -43,7 +43,7 @@ import math
 import os
 import re
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date as _date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -56,6 +56,7 @@ from pipeline._batch_common import (
     notes_urls, read_text,
 )
 from pipeline.app import data as _data
+from pipeline.remote_signal import _LOG_LIMIT
 from pipeline.resume_text import upload_resume_path
 from pipeline.work_location import OUT_OF_AREA_TAG, commutable_area
 from pipeline.tracker_layout import SEPARATOR_RE, split_row
@@ -982,17 +983,48 @@ def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None,
 
 
 def load_all_writeback(out_dir, *, now: datetime | None = None,
-                       ready_keys: frozenset[str] | None = None) -> list[TrackedRole]:
+                       ready_keys: frozenset[str] | None = None,
+                       every: list[TrackedRole] | None = None) -> list[TrackedRole]:
     """Harvest agent-written statuses from EVERY work-order file in out_dir: each
     per-site next-roles-<board>.jsonl plus the legacy combined next-roles.jsonl
     (an agent may still be finishing one written before the per-site upgrade).
-    Deduped by key via merge_tracked."""
+    Deduped by key via merge_tracked; `every`, when given, is filled with the
+    rows as written, before that (sync_tracker_statuses)."""
     groups = [load_writeback(p, now=now, ready_keys=ready_keys) for p in _work_order_jsonls(out_dir)]
+    if every is not None:
+        every += [replace(t) for g in groups for t in g]      # merge_tracked edits its own
     return merge_tracked(*groups) if groups else []
 
 
+def _opening(t) -> tuple[str, str]:
+    """(role_key, posting) of a queue row, a work-order item or a tracked role:
+    what tells several openings of one title apart where the key cannot."""
+    return getattr(t, "key", "") or role_key(t.company, t.role), _data._posting(t.url)
+
+
+def waiting_forms(tracked: list[TrackedRole],
+                  written: list[TrackedRole] = ()) -> set[tuple[str, str]]:
+    """Each _opening whose filled form still waits for the person's Submit. The
+    ledger (`tracked`) keeps one status per title, so for several openings of
+    one the work-orders' own rows (`written`) say it: a pre-fill stays there
+    from build to build. Not once anything else is written for its posting, or
+    the ledger has another status that is not the agent's for another posting:
+    a JOB_LOG line may well be about this one."""
+    ledger = {t.key: t for t in tracked}
+
+    def _settled(t: TrackedRole) -> bool:
+        said = ledger.get(t.key, t)
+        return said.status != READY_STATUS and (
+            said.source != "writeback" or not said.url or _opening(said) == _opening(t))
+
+    moved = {_opening(t) for t in written if t.status != READY_STATUS}
+    return {_opening(t) for t in [*tracked, *written]
+            if t.status == READY_STATUS and t.url and not _settled(t)} - moved
+
+
 def drop_late_writeback(items: list[WorkOrderItem], out_dir: Path, *,
-                        late: list[TrackedRole] | None = None) -> tuple[list[WorkOrderItem], list[TrackedRole]]:
+                        late: list[TrackedRole] | None = None,
+                        every: list[TrackedRole] = ()) -> tuple[list[WorkOrderItem], list[TrackedRole]]:
     """Re-read the on-disk work-orders right before overwriting them and drop any
     item whose row gained a status since the run started. A browser agent may
     be working the previous work-order(s) WHILE this run tailors for minutes —
@@ -1015,18 +1047,25 @@ def drop_late_writeback(items: list[WorkOrderItem], out_dir: Path, *,
         (applied / handoff / skip) during the window: DROP it;
       - `resume_from == ""` (a fresh row) whose key is in `late` at all → DROP,
         as before — including a late `ready-to-submit`, which the tracker
-        receives now and the next build re-emits at the top."""
+        receives now and the next build re-emits at the top.
+    A pre-fill is judged by what `every` (the rows `late` was merged from) says
+    of its own posting, where it says anything: `late` holds one status per
+    key, which may be another opening's of the same title."""
     if late is None:
         late = load_all_writeback(out_dir)
     if not late:
         return items, []
     late_by_key = {t.key: t.status for t in late}
+    of_posting: dict[tuple[str, str], set[str]] = {}
+    for t in every:
+        of_posting.setdefault(_opening(t), set()).add(t.status)
 
     def _survives(item: WorkOrderItem) -> bool:
         late_status = late_by_key.get(role_key(item.company, item.role))
         if late_status is None:
             return True
-        return item.resume_from == READY_STATUS and late_status == READY_STATUS
+        return (item.resume_from == READY_STATUS
+                and of_posting.get(_opening(item), {late_status}) == {READY_STATUS})
 
     kept = [i for i in items if _survives(i)]
     for rank, item in enumerate(kept, start=1):
@@ -1147,7 +1186,8 @@ _TRACKER_STATUS = {"applied": "Applied", "skipped": "SKIP"}
 
 
 def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
-                          recorded: dict[str, str] | None = None) -> int:
+                          recorded: dict[str, str] | None = None,
+                          every: list[TrackedRole] = ()) -> int:
     """Reflect newly-actioned agent outcomes into career-ops' applications.md —
     the tracker the UI renders and the cloud maintains: applied -> Applied,
     skip -> SKIP. Only a role whose row is still ACTIONABLE (Evaluated) as the
@@ -1176,13 +1216,16 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
     nothing is written or said. Where none of that decides, nothing is written
     and the outcome is named, where it once went onto whichever such row the
     tracker listed last.
-    role-status.jsonl records it either way. Returns the number of tracker
-    rows updated."""
+    role-status.jsonl records it either way. `harvested` holds one outcome per
+    role_key, so with `every` (the rows it was merged from) an outcome written
+    back for another opening of the same title also reaches its row, when its
+    posting names one. Returns the number of tracker rows updated."""
     applications_md = Path(applications_md)
     if not applications_md.exists():
         return 0
     pending = [t for t in harvested if t.status in _TRACKER_STATUS]
-    if not pending:
+    folded = _folded_outcomes(harvested, every)
+    if not pending and not folded:
         return 0
     # Index the tracker by role_key -> row, reading each row's CURRENT status so
     # the write is gated on it (never trust role-status.jsonl, which non-handoff
@@ -1193,8 +1236,13 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
     # And each Status cell as the file has it, to tell a card moved back.
     in_file = {r["num"]: r["status_canonical"] for r in _data.parse_applications(applications_md)}
     changes, unplaced = [], []
-    for t in pending:
-        row = _writeback_row(tracker.get(t.key, []), t.url, _TRACKER_STATUS[t.status])
+    for i, t in enumerate(pending + folded):
+        rows = tracker.get(t.key, [])
+        if i >= len(pending):              # one of several openings: its own row or none
+            marked = {num for num, *_ in changes}
+            rows = [r for r in rows if len(rows) > 1 and r["num"] not in marked
+                    and _data._posting(_data._row_url(r)) == _data._posting(t.url)]
+        row = _writeback_row(rows, t.url, _TRACKER_STATUS[t.status])
         if isinstance(row, list):
             unplaced.append((t, row))
             continue
@@ -1219,6 +1267,19 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
               "several Evaluated rows share the role and the posting written back names none "
               f"of them, or several; set each on the board: {said}")
     return len(changes)
+
+
+def _folded_outcomes(harvested: list[TrackedRole],
+                     every: list[TrackedRole]) -> list[TrackedRole]:
+    """The outcomes in `every` that `merge_tracked` folded into another
+    posting's under one role_key, one for each posting."""
+    kept = {_opening(t) for t in harvested}
+    apart: dict[tuple[str, str], list[TrackedRole]] = {}
+    for t in every:
+        if t.url and _opening(t) not in kept:
+            apart.setdefault(_opening(t), []).append(t)
+    merged = [merge_tracked(ts)[0] for ts in apart.values()]
+    return [t for t in merged if t.status in _TRACKER_STATUS]
 
 
 def _writeback_row(rows: list[dict], url: str, status: str):
@@ -1260,6 +1321,7 @@ def build_work_order(
     limit: int | None = None,
     *,
     skipped: list[QueueRole] | None = None,
+    forms: set[tuple[str, str]] | None = None,
 ) -> list[WorkOrderItem]:
     """The scored queue minus every key already in the tracker, board-filtered,
     ranked by score descending, numbered from 1.
@@ -1274,6 +1336,12 @@ def build_work_order(
     queue is what is still actionable, so a ready role whose tracker row has
     since moved on (Applied by hand, Discarded by the re-check) stays in
     role-status.jsonl and is not sent back to the agent.
+
+    Of several openings with one title, which share a key, every one whose
+    form is filled (`forms`, from waiting_forms; the tracker's own when not
+    given) comes back. Only where there is none is one offered, the
+    best-ranked: a second application to one job is worse than an opening
+    left to the person, whom `run` names the others to (other_openings).
 
     A role the evaluator decided to Skip (#183) is never a fresh role: the
     evaluation's own verdict is that the candidate should not apply, which is
@@ -1310,8 +1378,11 @@ def build_work_order(
 
     ready: list[QueueRole] = []
     fresh: list[QueueRole] = []
-    seen: set[str] = set()
-    for q in queue:
+    seen: set[str | tuple[str, str]] = set()
+    if forms is None:
+        forms = waiting_forms(tracker)
+    # Filled forms first, then best-ranked: `seen` leaves out the rest of a title.
+    for q in sorted(queue, key=lambda q: (_opening(q) not in forms, bool(q.area), -q.score)):
         if not q.company or not q.role:
             continue
         # The queue's own status column is a second signal (rows can carry
@@ -1327,7 +1398,11 @@ def build_work_order(
             continue
         if board != "both" and q.board != board:
             continue
-        key = role_key(q.company, q.role)
+        key, opening = role_key(q.company, q.role), _opening(q)
+        if opening in forms and opening not in seen:
+            seen.update((key, opening))
+            ready.append(q)
+            continue
         if key in seen:
             continue
         if key in ready_keys:            # exact key only — a fuzzy cousin is a different form
@@ -1367,22 +1442,61 @@ def build_work_order(
     ]
 
 
+def other_openings(queue: list[QueueRole], tracker: list[TrackedRole],
+                   offered: list[WorkOrderItem]) -> list[QueueRole]:
+    """The queue rows left out of the work-orders because another posting has
+    their role_key and is `offered`, or in the ledger. That key cannot tell two
+    openings of one title from two copies of one, and a second application is
+    the worse mistake, so none is offered; but each may be a separate opening
+    nobody has applied to, so `run` names them."""
+    named: dict[str, set[str]] = {}
+    for key, posting in map(_opening, [*offered, *tracker]):
+        if posting:
+            named.setdefault(key, set()).add(posting)
+    out = []
+    for q in queue:
+        key, posting = _opening(q)
+        status = _data.canonical_status(q.status) or _ACTIONABLE_STATUS
+        if (key in named and posting not in named[key]
+                and not q.skip_decided and status == _ACTIONABLE_STATUS):
+            out.append(q)
+    return out
+
+
+def _without_sent_forms(queue: list[QueueRole], tracked: list[TrackedRole],
+                        forms: set[tuple[str, str]], applications_md: Path) -> list[QueueRole]:
+    """`queue` less the openings that would come back as a form nobody filled:
+    the ledger's `ready-to-submit` for their title is another posting's, whose
+    own card has left Evaluated (the person clicked Submit and marked it), and
+    which therefore is not in the queue to come back itself. They are
+    `other_openings`'s to name."""
+    cards: dict[tuple[str, str], set[str]] = {}
+    for r in state_sync.board_rows(applications_md) if applications_md.exists() else []:
+        at = role_key(r["company"], r["role"]), _data._posting(_data._row_url(r))
+        cards.setdefault(at, set()).add(r.get("status_canonical", ""))
+    sent = {t.key for t in tracked if t.status == READY_STATUS
+            and _ACTIONABLE_STATUS not in cards.get(_opening(t), {_ACTIONABLE_STATUS})}
+    return [q for q in queue if _opening(q)[0] not in sent or _opening(q) in forms]
+
+
 def build_sessions(
     queue: list[QueueRole],
     tracker: list[TrackedRole],
     limit: int | None = None,
     *,
     skipped: list[QueueRole] | None = None,
+    forms: set[tuple[str, str]] | None = None,
 ) -> dict[str, list[WorkOrderItem]]:
     """Partition the fresh work-order into one session per site the scraper
     searches from — so a browser agent can log into each site once and work its
     roles. Reuses build_work_order (all the dedup/fuzzy/status logic and its
     tests) to get the globally-deduped, score-descending list, then groups by
     board and applies `limit` PER SESSION (each site capped independently),
-    renumbering ranks 1..N within each session. A company::role key appears in
+    renumbering ranks 1..N within each session. A fresh company::role key appears in
     exactly one session because build_work_order dedups globally first.
-    `skipped` is build_work_order's, passed through."""
-    ranked = build_work_order(queue, tracker, board="both", limit=None, skipped=skipped)
+    `skipped` and `forms` are build_work_order's, passed through."""
+    ranked = build_work_order(queue, tracker, board="both", limit=None, skipped=skipped,
+                              forms=forms)
     sessions: dict[str, list[WorkOrderItem]] = {}
     for item in ranked:                       # already score-descending
         sessions.setdefault(item.board, []).append(item)
@@ -2694,7 +2808,8 @@ def role_prompt(company: str, role: str, url: str, *,
     lines += [
         "",
         _writeback_contract(work_order),
-        f"If the role isn't listed there, append a JSON line: {fallback_row}",
+        # By posting: another opening with the same title may be listed there.
+        f"If no row there has this posting's URL, append a JSON line: {fallback_row}",
     ]
     return "\n".join(lines)
 
@@ -2846,7 +2961,8 @@ def run(
     # Fold in any statuses the agent wrote into the previous work-order(s) — one
     # per site now, plus a legacy combined file if one predates the upgrade —
     # before we overwrite them.
-    writeback = load_all_writeback(out_dir, now=now, ready_keys=ready_keys)
+    written_back: list[TrackedRole] = []
+    writeback = load_all_writeback(out_dir, now=now, ready_keys=ready_keys, every=written_back)
     known = {norm_company(q.company) for q in queue if q.company}
 
     tracked = reconcile(job_log_text, existing, writeback=writeback, known_companies=known)
@@ -2868,7 +2984,10 @@ def run(
     # One session per site the scraper searches from (ranked + limited within
     # each site). A specific --board narrows the build to that one site.
     skipped: list[QueueRole] = []
-    sessions = build_sessions(queue, tracked, limit=limit, skipped=skipped)
+    forms = waiting_forms(tracked, written_back)
+    sessions = build_sessions(
+        _without_sent_forms(queue, tracked, forms, co / "data" / "applications.md"),
+        tracked, limit=limit, skipped=skipped, forms=forms)
     # #183: said, because a role that silently stops appearing is the failure
     # this build is careful to name. Counted by the build itself, so a Skip that
     # was tracked already or comes back as a filled form is not in it.
@@ -2876,6 +2995,7 @@ def run(
         print(f"[handoff] evaluator Skip: {len(skipped)} of {len(queue)} queued roles not "
               "offered as fresh roles (tagged in the UI, where dropping the card on "
               "Evaluated overrules it, for the next build)")
+    offered = [i for items in sessions.values() for i in items]
     if not _is_combined(board):
         sessions = {board: sessions.get(board, [])}
 
@@ -2913,10 +3033,11 @@ def run(
     # than re-judging it: the first pass aged it by the ledger's first-seen
     # stamp, which this read cannot see.
     pruned = {t.key for t in stale}
-    late = [t for t in load_all_writeback(out_dir, now=now, ready_keys=ready_keys)
+    every: list[TrackedRole] = []
+    late = [t for t in load_all_writeback(out_dir, now=now, ready_keys=ready_keys, every=every)
             if not (t.status == "claimed" and t.key in pruned)]
     for b in list(sessions):
-        sessions[b], _ = drop_late_writeback(sessions[b], out_dir, late=late)
+        sessions[b], _ = drop_late_writeback(sessions[b], out_dir, late=late, every=every)
     if late:
         # Same newer-wins rule as reconcile: a ready pre-fill the agent moved on
         # during the window must not outrank the status it typed over it.
@@ -2927,9 +3048,23 @@ def run(
     # surface in the UI Kanban and, via the queued override -> edit-tracker push,
     # the cloud. Gated on the row still being Evaluated on the board (never clobbers
     # a further-along status); role-status.jsonl stays the dedup ledger regardless.
-    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded)
+    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded,
+                                   every=every)
     if synced:
         print(f"[handoff] applications.md: marked {synced} role(s) from agent writeback")
+    # An outcome written just now for one of them is on the board already, and
+    # any other status is said, since the ledger may hold only another's.
+    settled = [t for t in every if t.status in _TRACKER_STATUS]
+    if held := other_openings(queue, [*tracked, *settled], offered):
+        status_of = {_opening(t): f", written back as {t.status}" for t in every}
+        print(f"[handoff] not offered: {len(held)} role(s) with the same company and title as one "
+              "already offered or recorded, so that nobody applies to one job twice. If one is a "
+              "separate opening, use Hand off or Apply kit on its card:")
+        for q in held[:_LOG_LIMIT]:
+            print(f"[handoff]   {q.company} - {q.role} (row {q.num}, {q.score:g}/5"
+                  f"{status_of.get(_opening(q), '')}): {q.url}")
+        if len(held) > _LOG_LIMIT:
+            print(f"[handoff]   and {len(held) - _LOG_LIMIT} more")
 
     # Write one next-roles-<site>.{jsonl,md} per session. The md's "excluded"
     # counter is the tracked roles NOT in a session — every status but
