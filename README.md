@@ -44,7 +44,7 @@ Setup ends by printing the next step for your machine: this wizard when the GitH
 
 1. Install the [GitHub CLI](https://cli.github.com) and run `gh auth login`. The wizard uses it to write secrets, so without it the wizard walks every step and then cannot save anything.
 2. From inside your private copy, run `./run-ui.sh` (in Git Bash on Windows), open http://localhost:8000, and click **⚙ Setup**.
-3. Walk through the wizard (resume → about → roles/comp → search settings → optional narrative → provider + API key + [daily digest](#the-daily-digest) → local settings, including your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs) → review). On submit it generates your profile and writes every required secret to *this* repo. It refuses to write to a public repo.
+3. Walk through the wizard (resume → about → roles/comp → search settings → optional narrative → provider + API key + [daily digest](#the-daily-digest) → local settings, including your [agent CLI](#choosing-an-agent-cli) and [submit policy](#applying-to-jobs) → review). The local settings step has its own **Save to .env** button: press it if you change anything there. On submit it generates your profile and writes every required secret to *this* repo. It refuses to write to a public repo.
 
 See [Guided onboarding](#guided-onboarding-onboard) below and the [QUICKSTART setup steps](QUICKSTART.md#step-2--create-your-profile) for the full walkthrough.
 
