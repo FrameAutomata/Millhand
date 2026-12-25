@@ -72,7 +72,9 @@ _NOUN = r"(?:job|position|role|posting|listing|opening|vacancy|requisition|adver
 _POSTING = rf"{_NOUN}(?: (?:posting|listing|opening|advert))?"
 _GONE = (r"(?:(?:is|was|has|have)(?: been)?(?: now)?"
          r" (?:closed|filled|removed|withdrawn|expired|unavailable)"
-         r"|(?:(?:is|was) )?no longer (?:available|open|active|offered|advertised|exists?"
+         r"|(?:(?:is|was) )?no longer (?:exists?|hiring|recruiting"
+         r"|(?:being )?(?:available|open|active|valid|vacant|live|current|offered|advertised"
+         r"|recruited|posted|listed)"
          r"|(?:accepting|taking)(?: new| job)* (?:applications?|applicants?|candidates?)))")
 _MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
 _HARD_EXPIRED = [
@@ -82,6 +84,7 @@ _HARD_EXPIRED = [
     re.compile(rf"\bthe {_POSTING} you(?:.re| are) [\w ]{{1,30}}? for {_GONE}", re.I),
     re.compile(rf"^job(?: (?:posting|listing|opening))? {_GONE}", re.I | re.M),
     re.compile(r"job (?:is )?no longer available", re.I),
+    re.compile(r"job posting has expired", re.I),
     re.compile(r"job(?:(?!job)[^.!?\n])*?no longer open", re.I),
     re.compile(r"position has been filled(?: with)?", re.I),
     re.compile(r"no longer accepting (?:new )?applications", re.I),
@@ -101,21 +104,24 @@ _HARD_EXPIRED = [
 # A clause that says when or on what condition, up to ten words of it: what it
 # holds has not happened. A clause stops at the next one, so each word is read
 # once.
-_CONDITION = r"(?:until|till|once|when|whenever|after|before|unless|if|whether|as soon as)"
+_CONDITION = (r"(?:until|till|once|when|whenever|after|before|unless|if|whether|as soon as"
+              r"|in case|in the event)")
 _CONDITION_RE = re.compile(
     rf"\b{_CONDITION}(?: (?!{_CONDITION}\b)[^\s.,;:!?…|•·]+){{1,10}}", re.I)
 
 # What may follow closure wording that closes the posting to nobody, or only to
 # some: a question, a longer word ("closed-loop"), or a place, channel or group
 # ("available in London", "applications via email", "open to agencies"), unless
-# it names everybody ("open to new applicants"), the posting itself or a date.
+# it names everybody ("open to new applicants"), the posting itself, the site it
+# is on ("available on our website") or a date.
 _GROUP = r"(?:applications?|applicants?|candidates?|anyone|everyone|public)"
 _SOME_OF = r"(?: (?:in|from|who|that|with|without|within|outside|based|living|located|only)\b)"
 _LIMITED_RE = re.compile(
     r"-?\w| ?\?| (?:remotely|hybrid|onsite)\b| by (?:e-?mail|mail|post|phone|fax)\b"
     rf"| for (?:(?:external|internal) {_GROUP}\b|{_GROUP}{_SOME_OF})"
     r"| (?:in|on|at|near|via|through|using|to|from|with|outside)\b"
-    rf"(?! (?:\d|{_MONTH} \d|this (?:time|moment)\b|(?:this|the) {_POSTING}\b|any channel\b"
+    rf"(?! (?:\d|{_MONTH} \d|this (?:time|moment)\b|(?:this|the) {_POSTING}\b|any channel\b|apply\b"
+    r"|(?:this|our) (?:\w+ )?(?:site|website|system)\b"
     rf"|(?:(?:any|all|new|job|further|the) )*{_GROUP}\b(?!{_SOME_OF})))", re.I)
 
 _LISTING_PAGE = [
@@ -630,14 +636,14 @@ def classify_liveness(status: int, final_url: str, body: str) -> tuple[str, str]
         closed = _stated_closure(body)
     else:
         # LinkedIn says a job is closed in its own banner, above the
-        # description, so what an employer wrote is never read as LinkedIn
-        # saying it. Should LinkedIn rename the banner, its wording still
-        # counts, but not beside an apply control: the row is then kept.
+        # description, and drops its apply control, so what an employer wrote
+        # is never read as LinkedIn saying it. Should it rename the banner, the
+        # wording there still counts. Beside an apply control neither does, as
+        # in career-ops: that is a page we do not know, and the row is kept.
         page = _LINKEDIN_DESCRIPTION_RE.split(body, maxsplit=1)[0]
-        if _LINKEDIN_CLOSED_RE.search(body):
-            closed = "LinkedIn's closed banner"
-        elif not _LINKEDIN_APPLY_RE.search(body):
-            closed = _stated_closure(page)
+        if not _LINKEDIN_APPLY_RE.search(body):
+            closed = ("LinkedIn's closed banner" if _LINKEDIN_CLOSED_RE.search(body)
+                      else _stated_closure(page))
     if closed:
         return "expired", f"body: {closed}"
     if any(p.search(body) for p in _APPLY):

@@ -272,6 +272,7 @@ LIVE_SENTENCES = [
     "This posting will come down once we are no longer accepting applications.",
     "We will contact shortlisted candidates once applications have closed.",
     "If this job is no longer available, search our careers page.",
+    "In the event the position has been filled, we will keep your resume on file.",
     "This job is closed when we have enough applicants.",
     "This role no longer requires a degree.",
     "This position no longer reports to the CTO.",
@@ -291,7 +292,8 @@ LIVE_SENTENCES = [
 
 CLOSED_SENTENCES = [
     "This job is no longer available.",
-    "This job is<!-- --> no longer available&nbsp;in this role.",
+    "This job is<!-- --> no&nbsp;longer available in this role.",
+    "This job is no longer available to agencies. This job is no longer available.",
     "Sorry, the position you are looking for has been filled.",
     "This position has been filled by another candidate.",
     "Applications will be accepted until the position has been filled. This position has been filled.",
@@ -304,6 +306,11 @@ CLOSED_SENTENCES = [
     "This job listing is closed as of today.",
     "This job is closed until further notice.",
     "This posting is closed.",
+    "We're sorry, the job posting has expired.",
+    "This role is no longer being advertised.",
+    "This position is no longer vacant.",
+    "This job is no longer available on our website.",
+    "This job is no longer available to apply for.",
     "This vacancy has been filled.",
     "Applications for this job are now closed.",
     "Posted 27 Oct 2026 Closed on 26 Nov 2026",
@@ -335,9 +342,14 @@ class TestClosureIsThePostingsOwn:
         result, reason = classify_liveness(200, GUEST_URL, page)
         assert result == "expired"
         assert reason.startswith("body:")       # what the board's own sentence reads
+        reworded = page.replace("No longer accepting applications", "Candidatures closes")
+        assert classify_liveness(200, GUEST_URL, reworded)[0] == "expired"
 
-    def test_a_renamed_banner_closes_only_with_no_apply_control(self):
-        banner = "<p class='renamed'>No longer accepting applications</p>"
+    @pytest.mark.parametrize("banner", [
+        CLOSED_BANNER, "<p class='renamed'>No longer accepting applications</p>"])
+    def test_a_banner_beside_an_apply_control_closes_nothing(self, banner):
+        """LinkedIn drops the control when it closes a job, so both on one page
+        is a layout we do not know, and it may be on every live page."""
         closed = linkedin_page("We are hiring.", banner)
         assert classify_liveness(200, GUEST_URL, closed)[0] == "expired"
         both = linkedin_page("We are hiring.", banner + APPLY_BUTTON)

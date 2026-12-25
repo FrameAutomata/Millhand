@@ -144,9 +144,9 @@ def load_seen(
 
     `expire_days` maps a scan-history status to the number of days after which
     its lines stop counting as seen — default SCAN_HISTORY_EXPIRY, so an
-    off-site drop is re-fetched once after sixty days while `added` and
-    `screened-dead` stay permanent (bar LinkedIn lines from before
-    LINKEDIN_DEAD_TRUSTED_FROM). Pass {} for the older read-everything
+    off-site drop is re-fetched once after sixty days while `added` and,
+    LINKEDIN_DEAD_TRUSTED_FROM's exception aside,
+    `screened-dead` stay permanent. Pass {} for the older read-everything
     behaviour. `today` is for tests."""
     urls: set[str] = set()
     roles: set[str] = set()
