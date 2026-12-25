@@ -790,11 +790,11 @@ class TestWriteJobResult:
 
 
 class TestStatusFollowsTheScore:
-    """#219: what `write_job_result` files a row under is decided by its score,
-    so SKIP means "scored below SKIP_BELOW" and nothing else. The model writes
-    both cells and can contradict itself; a 3.8 it marked NO APLICAR never
-    reached the work-order, the digest or a letter, because each of those takes
-    only Evaluated rows."""
+    """#219: what `write_job_result` files a scored row under is decided by its
+    score, so SKIP on one means "scored below SKIP_BELOW" and nothing else. The
+    model writes both cells and can contradict itself; a 3.8 it marked NO
+    APLICAR never reached the work-order, the digest or a letter, because each
+    of those takes only Evaluated rows."""
 
     def _written(self, tmp_path, row, report="report content"):
         reports, tracker = tmp_path / "reports", tmp_path / "tracker"
@@ -831,6 +831,15 @@ class TestStatusFollowsTheScore:
         status to correct is the one in the score cell."""
         row = self._written(tmp_path, _tracker_row(score="NO APLICAR", status=score))
         assert (row["status"], row["score"]) == ("Evaluated", "4.2/5")
+
+    def test_a_report_cell_that_is_no_link_does_not_hold_it_up(self, tmp_path):
+        """The writer sets that link itself, so the row merges, under whatever
+        status it was left with."""
+        row = _tracker_row(score="3.8/5", status="NO APLICAR").replace(
+            "[003](reports/003-x.md)", "reports/003-x.md")
+        written = self._written(tmp_path, row)
+        assert (written["status"], written["report"]) == (
+            "Evaluated", "[001](reports/001-acme-2026-01-01.md)")
 
     def test_two_scores_name_neither_as_the_status(self, tmp_path):
         row = self._written(tmp_path, _tracker_row(score="3/5", status="4.2/5"))
@@ -1803,6 +1812,7 @@ class TestScoreNormalizationDoesNotInvent:
     @pytest.mark.parametrize("status, score, report", [
         pytest.param("3D Artist", "Evaluated", "[003](reports/003-x.md)", id="not-only-a-score"),
         pytest.param("8", "Evaluated", "[003](reports/003-x.md)", id="another-scale"),
+        pytest.param("5.5", "Evaluated", "[003](reports/003-x.md)", id="just-over-five"),
         pytest.param("4.2", "good fit", "[003](reports/003-x.md)", id="no-status-beside-it"),
         pytest.param("4", "Evaluated", "4.2/5", id="columns-not-in-place"),
     ])
@@ -3663,6 +3673,16 @@ class TestRecoverRefusedAdditions:
         assert (row["score"], row["report"], row["url"]) == ("4.2/5", "—", "https://own/j/9")
         assert row["notes"] == "https://own/j/9 — closed"
         assert "recovered 1 evaluation" in capsys.readouterr().out
+
+    def test_the_rows_own_url_does_not_displace_the_one_in_notes(self, tmp_path):
+        """Recovery asks `_sanitize_pending_additions`' question of the `url`
+        cell: with no queued URL, a link already in Notes stands."""
+        notes = "https://www.linkedin.com/jobs/view/222 — APPLY"
+        text = (ADDITION_LABEL_LINE + "\n" + _tracker_row(score="4.2", notes=notes)
+                + "\thttps://www.linkedin.com/jobs/view/22")
+        co, additions = self._tree(tmp_path, {"manual-3.tsv": text})
+        _recover_refused_additions(co, additions)
+        assert headed_addition_row(read_addition(additions / "manual-3.tsv"))["notes"] == notes
 
     def test_a_headed_row_with_a_readable_score_is_not_retried(self, tmp_path, capsys):
         # The readable-score rule holds through a label line too: refused with
