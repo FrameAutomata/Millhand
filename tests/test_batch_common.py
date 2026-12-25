@@ -3633,6 +3633,19 @@ class TestReportHeaderUrl:
         assert _batch_common.report_header_url(_our_report(r"https://x/j/a\_b\-c")) == \
             "https://x/j/a_b-c"
 
+    @pytest.mark.parametrize("value", [
+        "[https://x/j/7](https://x/j/7)",
+        "[https://x/j/…](https://x/j/7)",              # the text shortened, the target whole
+        "**[https://x/j/7](https://x/j/7)**",
+    ])
+    def test_a_link_to_itself_is_its_target(self, value):
+        assert _batch_common.report_header_url(_our_report(value)) == "https://x/j/7"
+
+    def test_an_escaped_ampersand_is_unescaped_and_no_other_entity_is_read(self):
+        """`&copy=` is a parameter, though HTML reads it as a copyright sign."""
+        assert _batch_common.report_header_url(
+            _our_report("https://x/j?a=1&amp;gh_jid=2&copy=3")) == "https://x/j?a=1&gh_jid=2&copy=3"
+
     def test_an_asterisk_inside_the_url_stays(self):
         """Only the ends are stripped: `*` is a legal URL character."""
         assert _batch_common.report_header_url(_our_report("https://x/j/a*b")) == "https://x/j/a*b"

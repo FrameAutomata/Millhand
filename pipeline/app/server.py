@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import socket
+import string
 import threading
 import time
 import urllib.parse
@@ -69,6 +70,7 @@ from pipeline._batch_common import (
     max_tracker_num,
     read_addition,
     read_text,
+    report_header_url,
     scrub_profile_yml_files,
     tail_text,
     write_job_result,
@@ -947,9 +949,15 @@ def push_status() -> JSONResponse:
         return _sync(state_sync.push_pending)
 
 
+# Where a report's own posting URL travels: the body is the report's HTML.
+POSTING_URL_HEADER = "X-Posting-Url"
+
+
 @app.get("/api/reports/{report_num}", response_class=HTMLResponse)
 def get_report(report_num: str) -> HTMLResponse:
-    """Return a single report rendered to HTML, looked up by its number. A
+    """Return a single report rendered to HTML, looked up by its number, with
+    the posting its header names (`report_header_url`) in POSTING_URL_HEADER:
+    what "Open posting" opens for a row whose Notes hold no URL (#256). A
     report the cloud's tracker links and this install does not have yet is a
     404 that says so in a sentence (`not_here_yet`), which the report pane
     shows: on a board attached mid-history that is most rows until an Export
@@ -962,7 +970,11 @@ def get_report(report_num: str) -> HTMLResponse:
             return JSONResponse(status_code=404, content={
                 "detail": state_sync.REPORT_NOT_HERE_YET, "not_here_yet": True})
         raise HTTPException(status_code=404, detail=f"No report found for #{report_num}")
-    return HTMLResponse(data.render_report_html(report_file))
+    url = report_header_url(report_file.read_text(encoding="utf-8"))
+    # Percent-encoded, what is encoded already left alone: a header is latin-1,
+    # and a URL a model wrote need not be.
+    return HTMLResponse(data.render_report_html(report_file), headers={
+        POSTING_URL_HEADER: urllib.parse.quote(url, safe=string.punctuation)} if url else None)
 
 
 @app.get("/api/health")

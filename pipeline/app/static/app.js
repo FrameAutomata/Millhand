@@ -331,11 +331,20 @@ async function openReport(job) {
   // now (a key saved in ⚙ Setup since), so a blocked kit asks again.
   if (kitBlocked(kitFeature())) refreshKitFeature();
   render();
-  els.reportLink.href = extractUrl(job) || "#";
+  // The posting the row's newest evaluation read, as the server picks it out of
+  // Notes (data.extract_url): a re-evaluated row still lists its old one first.
+  showPostingLink(job.posting_url);
   els.reportStatus.value = STATES.includes(job.status_canonical) ? job.status_canonical : STATES[0];
   els.reportPane.hidden = false;
   loadPrepFor(job);
   await showReportBody(job);
+}
+
+// "Open posting", shown only when the posting is known: with no address the
+// link would open a second copy of the board.
+function showPostingLink(url) {
+  els.reportLink.hidden = !url;
+  els.reportLink.href = url || "#";
 }
 
 // What the report area shows: bumped by each thing put there, so a report that
@@ -356,13 +365,9 @@ async function showReportBody(job) {
     linksOpenAside(els.reportBody);
     // Fallback: rows evaluated before the URL-into-notes splice landed (or
     // produced by a provider that ignored the splice) have no URL in the
-    // tracker's notes cell, so extractUrl returned null and the link is "#".
-    // Every report's markdown header carries a "**URL:** ..." line, so once
-    // the report body is in the DOM we can recover the link from there.
-    if (resp.ok && els.reportLink.getAttribute("href") === "#") {
-      const m = (els.reportBody.textContent || "").match(/https?:\/\/[^\s<>"')]+/);
-      if (m) els.reportLink.href = m[0];
-    }
+    // tracker's notes cell, so posting_url is "" and the link is hidden. The
+    // server sends the posting the report's own header names with the report.
+    if (resp.ok && els.reportLink.hidden) showPostingLink(resp.headers.get("X-Posting-Url"));
   } catch (e) {
     if (shown !== reportBodyShown) return;
     els.reportBody.innerHTML = `<p class='empty'>Error loading report: ${escapeHtml(String(e))}</p>`;
@@ -387,14 +392,6 @@ function linksOpenAside(root) {
 async function reportMissing(resp) {
   const body = await resp.json().catch(() => ({}));
   return body.not_here_yet && body.detail ? body.detail : "Report not found.";
-}
-
-// The report URL isn't a tracker column; pull the first http(s) link out of
-// the notes cell if present. (The full URL also lives in the report header,
-// recovered as a fallback in openReport above.)
-function extractUrl(job) {
-  const m = (job.notes || "").match(/https?:\/\/\S+/);
-  return m ? m[0] : null;
 }
 
 function escapeHtml(s) {

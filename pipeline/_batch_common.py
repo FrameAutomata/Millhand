@@ -863,13 +863,18 @@ _REPORT_URL_RE = re.compile(
 # last Re-eval marker it is the one `extract_url` reads from then on, so the
 # re-check fetches it and Discards a live role.
 _MD_URL_WRAP = "*`<>"
+# A URL a model wrote as a markdown link to itself, `[https://x/1](https://x/1)`:
+# its target is the URL, since the text may be shortened. Anchored, so a value
+# of nothing but `[https://` is not scanned again from each one.
+_MD_SELF_LINK_RE = re.compile(r"\A[*`<]*\[https?://[^\]\s]*\]\((https?://\S+)\)")
 _MD_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
 
 
 def report_header_url(report_text: str) -> str:
     """The posting URL a report's header names, or "" when it names no http(s)
     URL — no `**URL:**` line, or a value such as `N/A`, a placeholder the model
-    left unfilled or a markdown link. Only the first `**URL:**` line counts, and
+    left unfilled or a markdown link whose text is not itself a URL
+    (`_MD_SELF_LINK_RE`). Only the first `**URL:**` line counts, and
     only above the header's end — the first `---` or `## ` heading after the
     report's title line, whatever level the title was written at.
     Unescaped and unwrapped (`_MD_URL_WRAP`), then trimmed of the trailing
@@ -886,7 +891,10 @@ def report_header_url(report_text: str) -> str:
         return ""
     # The backslash in the strip is what the capture keeps of an escaped pipe
     # (`…/1\|`): it stops at the pipe, and no URL ends in a backslash.
-    token = (_MD_ESCAPE_RE.sub(r"\1", m.group(1)).lstrip(_MD_URL_WRAP)
+    token = _MD_SELF_LINK_RE.sub(r"\1", _MD_ESCAPE_RE.sub(r"\1", m.group(1)))
+    # `&amp;` as a model writes `&` in the XML it answers in. Only that one:
+    # html.unescape would also read `&copy=1` in a query as a copyright sign.
+    token = (token.replace("&amp;", "&").lstrip(_MD_URL_WRAP)
              .rstrip(_MD_URL_WRAP + _URL_TRAILING + "\\"))
     return _first_url(token) if _NOTES_URL_RE.match(token) else ""
 
@@ -1791,11 +1799,11 @@ def _inject_url_into_notes(tracker_tsv: str, url: str) -> str:
     works.
 
     The LLM generates the notes cell freely — per our prompt it's a
-    one-sentence summary, not the URL. The UI's report pane resolves the
-    "Open posting" target by regex-matching the first http(s) URL in the notes
-    cell ([app.js:extractUrl]), so without this the link has nothing to point
-    at and renders as `#`. Splicing the URL here keeps the prompt unchanged
-    and works for every provider / model.
+    one-sentence summary, not the URL. The UI's report pane opens the row's
+    `posting_url`, which is read out of the notes cell (`data.extract_url`), so
+    without this the link has only the report's own header to fall back to.
+    Splicing the URL here keeps the prompt unchanged and works for every
+    provider / model.
 
     If the LLM already put a URL in notes, leave it alone."""
     return _prepend_to_notes(tracker_tsv, url, has_notes_url)
@@ -2368,7 +2376,7 @@ def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
     the model authors that cell from a shape alone and invents the slug (#162).
     The `work_location` and `decision` marks go in BEFORE the URL and the req id
     so they land after them in the cell: those two are read by machines that take
-    the first match (merge-tracker's `extractReqNumber`, the UI's "Open posting"),
+    the first match (merge-tracker's `extractReqNumber`, `data.extract_url`),
     and the marks are read by regexes that do not care where they sit. The
     decision goes in first, so the cell reads `req — url — Work location — Decision`.
 
