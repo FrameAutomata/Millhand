@@ -855,6 +855,30 @@ async function promptForCareerNarrative(autoMode, _info, criteria, resumeText = 
 // Generate _profile.md
 // ============================================================
 
+// Does a target role name a software job (#212)? The keys of the tables below,
+// and the words the seniority guess reads, are ordinary ones elsewhere —
+// Community Outreach Lead, Mobile Phlebotomist, Staff Assistant — so engineering
+// text needs this as well as its key. Unsure is a no: the neutral text suits
+// any role, an engineer's included.
+const ENGINEERING_ROLE_RE = new RegExp('\\b(?:' + [
+  'devops|sre',
+  // Software words, with the job anywhere after them: "Backend Go Developer".
+  '(?:full[\\s-]?stack|(?:back|front)[\\s-]?end|ios|android)\\b.*\\b(?:engineer(?:s|ing)?|developers?|programmers?)',
+  // Words other trades use too, so only right beside the job: not "Mobile
+  // Maintenance Engineer" or "Lead Business Developer".
+  '(?:software|web|app|mobile|cloud|platform|data)\\s+(?:engineer(?:s|ing)?|develop(?:ers?|ment)|programmers?)',
+  // No "Staff Developer": in a school or a hospital that is who trains the staff.
+  '(?:senior|staff|lead|principal)\\s+engineers?|engineering\\s+lead',
+  '(?:senior|lead|principal|applications?)\\s+developers?',
+].join('|') + ')\\b', 'i');
+
+/** `table`'s entry for the first of its keys an engineering role names as a
+ *  whole word; undefined for any other role, whose caller has neutral text. */
+function engineeringText(role, table) {
+  if (!ENGINEERING_ROLE_RE.test(role)) return undefined;
+  return table[Object.keys(table).find(key => new RegExp(`\\b${key}\\b`, 'i').test(role))];
+}
+
 function generateProfileMarkdown(info, criteria, narrative) {
   let markdown = `# User Profile Context -- career-ops
 
@@ -887,20 +911,10 @@ function generateProfileMarkdown(info, criteria, narrative) {
       'principal': '| **Principal/Staff Engineer** | Architecture, strategy, organizational impact | Someone who shapes the future of the platform |',
     };
 
-    let found = false;
-    for (const [key, desc] of Object.entries(roleDescriptions)) {
-      if (role.toLowerCase().includes(key)) {
-        markdown += desc + '\n';
-        found = true;
-        break;
-      }
-    }
-
-    if (!found) {
-      // Role-agnostic on purpose (#161): the keyed rows above only fire on
-      // engineering words, so this is what every other candidate reads.
-      markdown += `| **${role}** | The strengths your résumé shows for this work | Someone with a track record in this domain |\n`;
-    }
+    // Role-agnostic on purpose (#161): the keyed rows above are only for an
+    // engineering role, so this is what every other candidate reads.
+    markdown += (engineeringText(role, roleDescriptions)
+      || `| **${role}** | The strengths your résumé shows for this work | Someone with a track record in this domain |`) + '\n';
   });
 
   markdown += `
@@ -922,13 +936,7 @@ function generateProfileMarkdown(info, criteria, narrative) {
       'principal': 'Organizational impact, architectural vision, strategic influence',
     };
 
-    let emphasisText = 'Your unique strengths and experience';
-    for (const [key, val] of Object.entries(emphasis)) {
-      if (role.toLowerCase().includes(key)) {
-        emphasisText = val;
-        break;
-      }
-    }
+    const emphasisText = engineeringText(role, emphasis) || 'Your unique strengths and experience';
 
     markdown += `| ${role} | ${emphasisText} | cv.md |\n`;
   });
@@ -950,13 +958,7 @@ ${criteria.targetRoles.slice(0, 3).map((role) => {
     'lead': '"I elevate teams through technical leadership and mentorship."',
   };
 
-  let frame = `"I bring a proven track record to ${role} work."`;
-  for (const [key, val] of Object.entries(frames)) {
-    if (role.toLowerCase().includes(key)) {
-      frame = val;
-      break;
-    }
-  }
+  const frame = engineeringText(role, frames) || `"I bring a proven track record to ${role} work."`;
 
   return `- **For ${role} roles:** ${frame}`;
 }).join('\n')}
@@ -1178,8 +1180,11 @@ function generateCV(resumeText, info) {
 // ============================================================
 
 function generateProfile(info, criteria, narrative) {
-  // Detect seniority level from target and negative roles
-  const targetRolesLower = criteria.targetRoles.map(r => r.toLowerCase()).join(' ');
+  // Detect seniority level from target and negative roles. The ladder is an
+  // engineering one, so only the engineering roles are read for it and given
+  // it: "Staff Assistant" is not senior/staff (#212).
+  const isEngineering = role => ENGINEERING_ROLE_RE.test(role);
+  const targetRolesLower = criteria.targetRoles.filter(isEngineering).map(r => r.toLowerCase()).join(' ');
   const negativeRolesLower = criteria.negativeRoles.map(r => r.toLowerCase()).join(' ');
 
   let seniority = 'mid';
@@ -1194,7 +1199,7 @@ function generateProfile(info, criteria, narrative) {
   // Create archetypes from user's target roles
   const archetypes = criteria.targetRoles.map((role, idx) => ({
     name: role,
-    level: seniority,
+    ...(isEngineering(role) ? { level: seniority } : {}),
     fit: idx === 0 ? 'primary' : 'secondary',
   }));
 

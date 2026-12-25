@@ -72,5 +72,14 @@ jobs:
       - name: Install UI dependencies
         run: pip install -r requirements-ui.txt
 
+      # What setup-profile.mjs imports, so the tests that run the real script run
+      # here too. They skip on a machine without the packages; the variable below
+      # makes a missing one fail instead (tests/test_app_onboard.py). `ci`, not
+      # `install`: it takes the lockfile as it is and never rewrites it.
+      - name: Install npm packages
+        run: npm ci --ignore-scripts
+
       - name: Run tests
+        env:
+          MILLHAND_REQUIRE_NPM_PACKAGES: '1'
         run: pytest tests/ -v --tb=short
