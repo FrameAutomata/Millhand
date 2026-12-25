@@ -813,6 +813,19 @@ class TestScanHistoryExpiry:
         self._hist(career_ops_dir, f"https://old\t2020-01-01\tjobspy\tRep\tAcme\t{status}")
         assert bridge_mod.load_seen_urls(career_ops_dir, today=date(2026, 9, 9)) == {"https://old"}
 
+    def test_a_linkedin_closure_from_before_the_fix_is_looked_at_again(self, career_ops_dir):
+        """Screen read a closure out of the description until then, and a line
+        does not say why it was written. Once recorded again it is permanent."""
+        url = "https://www.linkedin.com/jobs/view/4419521927"
+        dead = [f"{url}\t{day}\tjobspy\tRep\tAcme\tscreened-dead"
+                for day in ("2026-12-20", bridge_mod.LINKEDIN_DEAD_TRUSTED_FROM.isoformat())]
+        self._hist(career_ops_dir, dead[0], "https://elsewhere\t2026-12-20\tjobspy\tRep\tAcme\tscreened-dead")
+        assert bridge_mod.load_seen_urls(career_ops_dir) == {"https://elsewhere"}
+        self._hist(career_ops_dir, *dead)
+        assert bridge_mod.load_seen_urls(career_ops_dir) == {url}
+        self._hist(career_ops_dir, dead[0].replace("screened-dead", "added"))
+        assert bridge_mod.load_seen_urls(career_ops_dir) == {url}
+
     def test_an_unparseable_date_is_permanent(self, career_ops_dir):
         self._hist(career_ops_dir, "https://odd\tyesterday\tjobspy\tRep\tAcme\tscreened-offsite")
         assert bridge_mod.load_seen_urls(career_ops_dir, today=date(2026, 9, 9)) == {"https://odd"}

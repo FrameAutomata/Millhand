@@ -3184,8 +3184,8 @@ class _JdUnreadable(Exception):
 
 
 def _closed_because(reason: str) -> str:
-    """classify_liveness's reason for "expired", said for a person: its body and
-    listing-page reasons quote the pattern that matched. An unknown shape is
+    """classify_liveness's reason for "expired", said for a person: its body
+    reason quotes the page and its listing-page one a pattern. An unknown shape is
     passed through, so a reason screen.py adds later still says something."""
     if reason.startswith("body:"):
         return "the page says it's no longer open"
