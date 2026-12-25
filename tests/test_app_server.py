@@ -1520,8 +1520,8 @@ class TestDigestAndUpdateVariables:
 class TestCloudFreeTierDefaults:
     """A blank model on Gemini is not the provider default. PROVIDER_DEFAULTS'
     Flash row is ~20 requests a day on a free key — a 180-role daily exhausts it
-    before the first coffee — so a blank box resolves to the highest-capacity
-    row the limits table knows, computed, never a baked string."""
+    before the first coffee — so a blank box resolves to the fastest row in the
+    limits table that covers a normal day, computed, never a baked string."""
 
     def test_blank_gemini_model_resolves_to_the_recommendation(self, cloud_wizard):
         from pipeline import gemini_limits

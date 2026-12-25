@@ -718,27 +718,34 @@ The default configuration costs nothing: GitHub Actions' free minutes, Gemini's
 free API tier for evaluation, a Discord webhook for delivery, and a free agent CLI
 for applying. Each of those has a ceiling, and the ones that bite are these:
 
-- **Evaluation capacity** isn't the requests-per-day number. On the recommended
-  free-tier model the tokens-per-minute budget binds first — an evaluation is a
-  whole job description plus your profile — which works out to roughly **2,400
-  evaluations a day**, ten times what a daily scrape produces. That is not the
-  constraint.
+- **Evaluation capacity** is about **500 evaluations a day** on
+  `gemini-3.5-flash-lite`, the model ⚙ Setup gives your daily run when you leave
+  the Gemini model blank. That is more than twice what a daily scrape usually
+  produces, so it is not the constraint.
 - **Actions minutes are.** The Free plan gives **2,000 Linux minutes a month per
   account**, shared by every private copy under it, and what makes a run long is
   pacing to Gemini's free tier — so a copy's cost is its model's pace times its
-  volume. On the recommended model the token budget allows about 1.7 evaluations
-  a minute: 160–190 evaluations take **95–115 minutes** of runner time, around
-  3,000 minutes a month, which doesn't fit even alone. `gemini-3.5-flash-lite` is
-  paced by its 15 requests a minute instead: two copies measured over a month at
-  64–110 evaluations a run took about 10 minutes a run on average (7–8 at the
-  median), about **345 billed minutes a month each** once GitHub's per-job
-  rounding and the maintenance workflows are counted — both together about a
-  third of the budget. Count minutes, not copies.
-- **The fix is your own numbers.** The built-in rate-limit table is a hand-copied
-  snapshot of the free tier and is only the fallback. Put your project's real
-  limits from [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)
+  volume. `gemini-3.5-flash-lite` is paced by its 15 requests a minute: two copies
+  measured over a month at 64–110 evaluations a run took about 10 minutes a run
+  on average (7–8 at the median), about **345 billed minutes a month each** once
+  GitHub's per-job rounding and the maintenance workflows are counted — both
+  together about a third of the budget. Count minutes, not copies.
+- **`gemma-4-26b-a4b-it` gets through more in a day, but slowly.** Its
+  tokens-per-minute budget binds first (an evaluation is a whole job description
+  plus your profile): roughly 2,400 evaluations a day, at about 1.7 a minute. A
+  run suggests it when more than 500 jobs are waiting. Use it for a big queue on
+  your own machine, not for the daily: there 160–190 evaluations take **95–115
+  minutes**, around 3,000 a month, which doesn't fit the budget even alone, and
+  GitHub stops the job at 150 minutes, losing that run's evaluations.
+- **A copy keeps the model it saved**, and a blank model used to mean Gemma. If
+  your digest projects too many minutes, look at `BATCH_MODEL` under Settings →
+  Secrets and variables → Actions → **Variables**, and set it to
+  `gemini-3.5-flash-lite`.
+- **For shorter runs, use your own numbers.** The built-in rate-limit table is a
+  hand-copied snapshot of the free tier and is only the fallback. Put your
+  project's real limits from [aistudio.google.com/rate-limit](https://aistudio.google.com/rate-limit)
   into the Setup wizard's RPM/TPM/RPD boxes — they're usually more generous than
-  the snapshot, and a looser token budget is a shorter run at the same quota.
+  the snapshot, and a looser per-minute limit is a shorter run at the same quota.
   Failing that, shrink the run: fewer search passes, a smaller `results_wanted`, a
   higher `min_score`. `python -m pipeline.gemini_limits --show` prints what's in
   effect and which limit is binding.
