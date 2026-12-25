@@ -290,6 +290,9 @@ you applied to on LinkedIn never comes back on Indeed — except `ready-to-submi
 and a `claimed` row nothing else replaced: that is forgotten after 12 hours
 (`HANDOFF_CLAIM_TTL_HOURS`), so the roles of a session that crashed come back.
 
+The work-order goes by the statuses on your board, whether or not you have pushed
+them: a role you marked Applied there isn't offered.
+
 ### Choosing an agent CLI
 
 `BATCH_CLI` picks the agent CLI used for applying and for `--batch` evaluation.

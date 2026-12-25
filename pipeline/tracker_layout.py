@@ -13,11 +13,11 @@ after Company, migrated in with `node merge-tracker.mjs --migrate-via`:
 Reading either one positionally works for exactly one of them. Against the other,
 every column past the insertion point is off by one — and the cell that lands in
 `role` is the agency name, which is the worst possible place for the error:
-`company::role` is the key bridge dedups on, handoff's `role_key`, the
-résumé-base picker, and the role a tailored résumé is built for. career-ops'
-own readers avoid this by mapping columns from the header row
-(`tracker-parse.mjs:detectColumns`), and its `tracker-aliases.json` exists
-because two of its readers once disagreed about what a header row even is.
+`company::role` is the key bridge dedups on, handoff's `role_key`, and the role
+a tailored résumé is built for. career-ops' own readers avoid this by mapping
+columns from the header row (`tracker-parse.mjs:detectColumns`), and its
+`tracker-aliases.json` exists because two of its readers once disagreed about
+what a header row even is.
 
 So this module is the single answer here too. It is a dependency-free leaf
 (stdlib only) on the same terms as `sites.py` and `rowio.py`, because both

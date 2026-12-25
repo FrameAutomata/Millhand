@@ -5,8 +5,8 @@ This is the signed-off spec. It covers four concerns:
   2. Parsing JOB_LOG.md into a structured status tracker (exact for the tables,
      precision-first best-effort for prose skips).
   3. Reconcile precedence + the agent writeback loop.
-  4. Building the work-order (queue minus tracker, ranked, board-filtered,
-     resume-base hinted) and the CLI wiring.
+  4. Building the work-order (queue minus tracker, ranked, board-filtered)
+     and the CLI wiring.
 """
 
 import json
@@ -346,21 +346,27 @@ class TestReconcile:
         assert handoff.load_tracker(tmp_path / "nope.jsonl") == []
 
 
-# ── 4. Resume-base hint + work-order ───────────────────────────────────────────
-class TestSuggestResumeBase:
-    @pytest.mark.parametrize("role", [
-        "AI Engineer", "Backend Engineer", "Full Stack Software Engineer",
-        "Software Engineer", "Forward Deployed Engineer",
-    ])
-    def test_ai_fullstack_roles_use_adhoc(self, role):
-        assert handoff.suggest_resume_base(role) == handoff.RESUME_BASE_AI
+# ── 4. Work-order ──────────────────────────────────────────────────────────────
+class TestNoResumeBase:
+    """#213: every row told the agent to start from `content_adhoc` or
+    `content_standard`, two résumés of the maintainer's own that no copy has,
+    chosen by an engineering-title pattern whatever the person's field."""
 
-    @pytest.mark.parametrize("role", [
-        "Production Support Engineer", "Site Reliability Engineer",
-        "DevOps Engineer", "Mainframe Developer",
-    ])
-    def test_ops_roles_use_standard(self, role):
-        assert handoff.suggest_resume_base(role) == handoff.RESUME_BASE_STANDARD
+    def test_nothing_the_agent_reads_names_one(self, tmp_path):
+        queue = tmp_path / "queue.jsonl"
+        queue.write_text(json.dumps({
+            "num": "1", "score": 4.5, "company": "Mercy", "role": "Mobile Phlebotomist",
+            "url": "https://www.linkedin.com/jobs/view/1", "status": "Evaluated"}) + "\n",
+            encoding="utf-8")
+        out = tmp_path / "out"
+        assert handoff.run(queue_path=queue, out_dir=out) == 0
+        jsonl, md = handoff.work_order_paths(out, "linkedin")
+        read = {"row": jsonl.read_text(encoding="utf-8"),
+                "table and header": md.read_text(encoding="utf-8"),
+                "kickoff": handoff.session_summaries(out)[0]["kickoff"]}
+        assert "Phlebotomist" in read["row"] and "Phlebotomist" in read["table and header"]
+        named = re.compile(r"resume[_ ]base|suggested base|content_(adhoc|standard)", re.I)
+        assert {k: m.group() for k, v in read.items() if (m := named.search(v))} == {}
 
 
 class TestBuildWorkOrder:
@@ -373,13 +379,6 @@ class TestBuildWorkOrder:
         assert companies == ["Curri", "Crogl", "Oddball", "Solugenix"]
         assert [i.rank for i in items] == [1, 2, 3, 4]
         assert all(i.status == "" for i in items)
-
-    def test_resume_base_hint_attached(self, queue_file):
-        queue = handoff.load_queue(queue_file)
-        tracker = handoff.reconcile(SAMPLE_JOB_LOG, existing=[])
-        by_company = {i.company: i for i in handoff.build_work_order(queue, tracker)}
-        assert by_company["Crogl"].resume_base == handoff.RESUME_BASE_AI
-        assert by_company["Solugenix"].resume_base == handoff.RESUME_BASE_STANDARD
 
     def test_board_filter(self, queue_file):
         queue = handoff.load_queue(queue_file)
@@ -474,7 +473,7 @@ class TestRender:
         lines = handoff.render_work_order_jsonl(items).strip().splitlines()
         assert len(lines) == 4
         first = json.loads(lines[0])
-        assert {"rank", "company", "role", "board", "url", "score", "resume_base", "status"} <= set(first)
+        assert {"rank", "company", "role", "board", "url", "score", "status"} <= set(first)
 
     def test_md_is_agent_agnostic_and_lists_roles(self, queue_file):
         queue = handoff.load_queue(queue_file)
@@ -681,17 +680,13 @@ class TestEnrichEveryRowAtTheLine:
     def _items(self):
         return [
             handoff.WorkOrderItem(rank=1, num="1", score=4.8, company="JPMC",
-                                  role="SWE III - AWS", board="indeed", url="u1",
-                                  resume_base="content_adhoc"),
+                                  role="SWE III - AWS", board="indeed", url="u1"),
             handoff.WorkOrderItem(rank=2, num="2", score=4.6, company="JPMC",
-                                  role="SWE III - Java", board="indeed", url="u2",
-                                  resume_base="content_adhoc"),
+                                  role="SWE III - Java", board="indeed", url="u2"),
             handoff.WorkOrderItem(rank=3, num="3", score=4.5, company="Acme",
-                                  role="Backend Engineer", board="linkedin", url="u3",
-                                  resume_base="content_adhoc"),
+                                  role="Backend Engineer", board="linkedin", url="u3"),
             handoff.WorkOrderItem(rank=4, num="4", score=3.5, company="Acme",
-                                  role="Intern", board="linkedin", url="u4",
-                                  resume_base="content_adhoc"),
+                                  role="Intern", board="linkedin", url="u4"),
         ]
 
     def test_two_roles_at_one_company_each_get_their_own(self):
@@ -707,7 +702,7 @@ class TestEnrichEveryRowAtTheLine:
         key), so both are tailored."""
         page = "https://careers.acme.example/jobs"
         items = [handoff.WorkOrderItem(rank=n, num=str(n), score=s, company="Acme", role=r,
-                                       board="other", url=u, resume_base="content_adhoc")
+                                       board="other", url=u)
                  for n, (s, r, u) in enumerate([(4.8, "Backend", page), (4.6, "Data", page + "/"),
                                                 (4.5, "QA", page + "/qa")], start=1)]
         handoff.enrich_with_resumes(items, lambda i: f"{i.role}.pdf", min_score=4.0)
@@ -719,7 +714,7 @@ class TestEnrichEveryRowAtTheLine:
         row gets it."""
         post = "https://www.linkedin.com/jobs/view/42"
         items = [handoff.WorkOrderItem(rank=n, num=str(n), score=s, company="Acme", role=r,
-                                       board="linkedin", url=u, resume_base="content_adhoc")
+                                       board="linkedin", url=u)
                  for n, (s, r, u) in enumerate([(4.8, "Backend", post),
                                                 (4.6, "Backend Engineer", post + "/?refId=x"),
                                                 (4.5, "QA", "https://www.linkedin.com/jobs/view/43")],
@@ -746,11 +741,9 @@ class TestEnrichEveryRowAtTheLine:
             return resume_build.BuildResult(pdf=pdf, scale=1.0, fit=None), ""
         monkeypatch.setattr(resume_content, "_build", build)
         items = [handoff.WorkOrderItem(rank=1, num="1", score=4.8, company="JPMC", role="AWS",
-                                       board="linkedin", url="https://www.linkedin.com/jobs/view/1",
-                                       resume_base="content_adhoc"),
+                                       board="linkedin", url="https://www.linkedin.com/jobs/view/1"),
                  handoff.WorkOrderItem(rank=2, num="2", score=4.6, company="JPMC", role="Java",
-                                       board="linkedin", url="https://www.linkedin.com/jobs/view/2",
-                                       resume_base="content_adhoc")]
+                                       board="linkedin", url="https://www.linkedin.com/jobs/view/2")]
         handoff.enrich_with_resumes(items, handoff._make_tailor_fn(co, handoff_dir), min_score=4.0)
         assert [Path(i.resume_pdf) for i in items] == [
             kit_files.kit_dir(co, i.url, i.role) / kit_files.RESUME_PDF for i in items]
@@ -817,11 +810,9 @@ class TestLateWritebackFold:
         }) + "\n", encoding="utf-8")
         items = [
             handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="Acme", role="SWE",
-                                  board="linkedin", url="https://www.linkedin.com/jobs/view/1",
-                                  resume_base="content_adhoc"),
+                                  board="linkedin", url="https://www.linkedin.com/jobs/view/1"),
             handoff.WorkOrderItem(rank=2, num="2", score=4.0, company="Globex", role="Dev",
-                                  board="indeed", url="https://www.indeed.com/viewjob?jk=b",
-                                  resume_base="content_adhoc"),
+                                  board="indeed", url="https://www.indeed.com/viewjob?jk=b"),
         ]
         kept, late = handoff.drop_late_writeback(items, tmp_path)
         assert [i.company for i in kept] == ["Globex"]
@@ -830,7 +821,7 @@ class TestLateWritebackFold:
 
     def test_no_writeback_is_noop(self, tmp_path):
         items = [handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="Acme", role="SWE",
-                                       board="linkedin", url="u", resume_base="content_adhoc")]
+                                       board="linkedin", url="u")]
         kept, late = handoff.drop_late_writeback(items, tmp_path)
         assert kept == items and late == []
 
@@ -843,11 +834,9 @@ class TestLateWritebackFold:
         }) + "\n", encoding="utf-8")
         items = [
             handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="Acme", role="SWE",
-                                  board="linkedin", url="https://www.linkedin.com/jobs/view/1",
-                                  resume_base="content_adhoc"),
+                                  board="linkedin", url="https://www.linkedin.com/jobs/view/1"),
             handoff.WorkOrderItem(rank=2, num="2", score=4.0, company="Globex", role="Dev",
-                                  board="indeed", url="https://www.indeed.com/viewjob?jk=b",
-                                  resume_base="content_adhoc"),
+                                  board="indeed", url="https://www.indeed.com/viewjob?jk=b"),
         ]
         kept, late = handoff.drop_late_writeback(items, tmp_path)
         assert [i.company for i in kept] == ["Globex"]
@@ -1016,7 +1005,7 @@ class TestSharedTailorCaller:
                             lambda co, job, caller=None, **kw: captured.append(caller) or None)
         fn = handoff._make_tailor_fn(tmp_path)
         item = handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="A", role="R",
-                                     board="linkedin", url="u", resume_base="content_adhoc")
+                                     board="linkedin", url="u")
         fn(item); fn(item)
         # Every row shares ONE caller object…
         assert captured[0] is captured[1]
@@ -1043,7 +1032,7 @@ class TestSharedTailorCaller:
                             lambda co, job, caller=None, **kw: captured.append(caller) or None)
         fn = handoff._make_tailor_fn(tmp_path)
         fn(handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="A", role="R",
-                                 board="linkedin", url="u", resume_base="content_adhoc"))
+                                 board="linkedin", url="u"))
         for _ in range(3):
             with pytest.raises(RuntimeError, match="not signed in"):
                 captured[0]("sys", "user")
@@ -1059,7 +1048,7 @@ class TestSharedTailorCaller:
         handoff_dir = tmp_path / "handoff"
         fn = handoff._make_tailor_fn(tmp_path / "career-ops", handoff_dir)
         item = handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="Acme", role="SWE",
-                                     board="linkedin", url="u", resume_base="content_adhoc")
+                                     board="linkedin", url="u")
         assert fn(item) == "Acme.pdf"
         assert calls["profile_dir"] == handoff_dir
         assert calls["career_ops"] == tmp_path / "career-ops"
@@ -2743,7 +2732,7 @@ class TestReportPathThreaded:
                             lambda co, job, **kw: seen.update(report_path=job.report_path) or None)
         fn = handoff._make_tailor_fn(tmp_path)
         fn(handoff.WorkOrderItem(rank=1, num="1", score=4.5, company="Acme", role="AI Engineer",
-                                 board="linkedin", url="u", resume_base="content_adhoc",
+                                 board="linkedin", url="u",
                                  report="reports/001-acme.md"))
         assert seen["report_path"] == "reports/001-acme.md"
 
@@ -2851,7 +2840,7 @@ READY = handoff.READY_STATUS
 def _item(company, role, url, *, score=4.0, rank=1, resume_from="", easy_apply=False):
     return handoff.WorkOrderItem(
         rank=rank, num="1", score=score, company=company, role=role,
-        board=handoff.board_of(url), url=url, resume_base="content_adhoc",
+        board=handoff.board_of(url), url=url,
         status=resume_from, resume_from=resume_from, easy_apply=easy_apply,
     )
 

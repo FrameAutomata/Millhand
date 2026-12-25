@@ -1786,8 +1786,8 @@ class TestViaColumnLayout:
     """career-ops supports an optional `Via` column (the agency a role comes
     through) after Company, migrated in with `merge-tracker.mjs --migrate-via`.
     Read positionally, the extra cell puts the agency where Role should be — and
-    company::role is the key bridge dedup, handoff's role_key, the résumé-base
-    picker and the tailored role all run on."""
+    company::role is the key bridge dedup, handoff's role_key and the tailored
+    role all run on."""
 
     VIA = (
         "| # | Date | Company | Via | Role | Score | Status | PDF | Report | Notes |\n"

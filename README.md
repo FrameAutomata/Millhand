@@ -320,6 +320,10 @@ exceptions: `ready-to-submit`, and a `claimed` row nothing else replaced, which 
 forgotten after 12 hours (`HANDOFF_CLAIM_TTL_HOURS`) so the roles of a session
 that crashed come back on their own.
 
+The work-order goes by the statuses on your board, whether or not you have pushed
+them: a role you marked Applied there isn't offered, and one you moved back to
+Evaluated is, unless the agent has already recorded what it did with it.
+
 ### Choosing an agent CLI
 
 `BATCH_CLI` picks the agent CLI used for applying and for `--batch` evaluation.

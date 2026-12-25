@@ -223,8 +223,8 @@ function skipTag(j) {
     "The evaluation decided Skip, so the work-order and the cover-letter and " +
     "résumé runs leave this role out. To overrule it, drop this card on " +
     "Evaluated again on the board (or pick another status and then Evaluated " +
-    "in the report pane), then Push; local work-orders follow after the next " +
-    "daily run and a Refresh."
+    "in the report pane). The next work-order built here includes it; Push " +
+    "sends the change to the cloud."
   )}">Evaluator: Skip</span>`;
 }
 

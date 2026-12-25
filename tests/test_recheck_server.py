@@ -234,7 +234,7 @@ class TestRecheckWorker:
         monkeypatch.setattr(recheck_mod, "drain", fake_drain)
         client.post("/api/recheck-liveness")
         _wait_done(client)
-        assert seen["overlay"] is server_mod._effective_statuses
+        assert seen["overlay"] is server_mod.state_sync.effective_statuses
 
     def test_the_indeed_roles_it_left_are_counted(self, client, monkeypatch):
         monkeypatch.setattr(recheck_mod, "drain", lambda co, **kw: {
