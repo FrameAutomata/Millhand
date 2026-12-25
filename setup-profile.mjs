@@ -1188,27 +1188,71 @@ function cvFromMarkdown(markdown) {
   return String(markdown).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '').trimEnd() + '\n';
 }
 
-// A self-identification answer in a résumé ("Gender: Female"), up to the next
-// "|", ";" or "•" or the next "Label:". It never reaches career-ops (#227) or
-// the model that scores the person (#165).
-const SELF_ID_RE = /(?<=^|[|;•·,\t]\s*)[-*•·]?\s*(?:gender(?: identity)?|sex|race(?:\s*(?:\/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=\s*:\s*(?:yes|no|none|n\/a|i)\b))\s*:(?:(?!,\s*[\w /]+:)[^|;•·])*/gi;
+// How a résumé writes a date of birth, an age and a marital status. Python has the
+// same patterns (pipeline/handoff.py) for what is above a Markdown résumé's first
+// job, and tests/test_resume_to_cv.py holds the two to one list of lines.
+const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])';
+const DAY = String.raw`['’]?\d\d?(?:st|nd|rd|th)?`;
+const DATE = String.raw`(?:\d{1,4}(?:\s?[./-]\s?|\s)\d\d?(?:\s?[./-]\s?|\s)\d{2,4}|\d\d?[./-]\d{4}|\d{8}|`
+  + String.raw`(?:\d{4}|${DAY}(?:\s+of)?)[\s.,/-]*${MONTH}(?:[\s.,/-]*(?:\d{4}|${DAY}))?|`
+  + String.raw`${MONTH}[\s.,/-]*(?:\d{4}|${DAY}(?:[\s.,-]+(?:\d{4}|['’]\d\d))?))(?!\w)`;
+const YEAR = String.raw`(?:19\d\d|200\d)(?!\w)`;
+const BIRTH = String.raw`(?:(?:date|year)\s+of\s+birth|birth\s*(?:date|year)|d\.?o\.?b)\b(?:\s*\([^()|]{0,30}\))?`;
+const MARITAL = String.raw`(?:mar(?:it|ti)al|civil|family|relationship)\s+status`;
+const AGE = String.raw`(?:aged?[\s*_:=|-]*(?:1[89]|[2-9]\d)(?:[\s-]*(?:years?|yrs?)(?:[\s-]*old)?)?|(?:1[89]|[2-9]\d)[\s-]*(?:years?|yrs?)[\s-]*old)`;
+const ANSWER = String.raw`(?:(?:(?:happily|never)\s+)?(?:un)?married|divorced|widow(?:ed|er)?|${AGE}|born(?:\s+(?:in|on))?[\s*_:-]*(?:${DATE}|${YEAR}))\b`;
+// Only beside another answer: "Single" alone may be a song or a bed.
+const BESIDE = String.raw`(?:single|separated|engaged|(?:(?:\d|no|one|two|three|four|five|six)\s+)?(?:child(?:ren)?|kids?|sons?|daughters?))\b`;
+const JOIN = String.raw`[\s,./&+()*_–—-]+(?:(?:and|with)\s+)?`;
+const MORE = String.raw`(?:${JOIN}(?:${ANSWER}|${BESIDE}))*`;
+// Where an answer can start and end: at a separator, a comma, or the next
+// "Label:"; or as all there is between two separators (FIELD).
+const START = String.raw`(?:^|(?<=[|;•·,\t]))[ \xa0\u2000-\u200a>*_(–-]*`;
+const END = String.raw`[\s*_).]*(?=$|[|;•·,\t]|\b\w[\w ]{0,30}:)`;
+const FIELD = String.raw`(?:^|(?<=[|;•·]))[\s>*_(–-]*`;
+const FIELD_END = String.raw`[\s*_).,]*(?=$|[|;•·])`;
+
+// A self-identification answer in a résumé ("Gender: Female"), a date of birth,
+// an age or a marital status. None of them reaches career-ops (#227) or the model
+// that scores the person (#165). A line of work can name one ("Verified date of
+// birth and insurance"), so a birth label counts only with a date after it, and a
+// marital status with no label only when nothing else stands beside it.
+const SELF_ID_RE = new RegExp([
+  String.raw`${FIELD}(?:${ANSWER}|(?:single|separated|engaged)(?=${JOIN}(?:${ANSWER}|${BESIDE})))${MORE}${FIELD_END}`,
+  String.raw`(?:${START}| ?\(?\b)${BIRTH}[\s*_:.=|–—-]*(?:(?:${DATE}|${YEAR})${MORE}${END}|${DATE}(?:\s*\(\d\d\))?[*_).]*)`,
+  String.raw`${FIELD}(?:birthday[\s*_:.–—-]*|born\s+(?:on\s+)?)${DATE}[*_).]*`,
+  String.raw`(?:${START}| ?\(?\b)${MARITAL}[\s*_:.=|–—-]*(?:${ANSWER}|${BESIDE})${MORE}${END}`,
+  String.raw`${START}(?=aged?[\s*_]*:)${AGE}${END}`,
+  // "Label:" and all that follows, up to the next "|", ";" or "•" or the next
+  // "Label:" after a comma.
+  String.raw`${START}(?:gender(?: identity)?|sex|race(?:\s*(?:/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|`
+    + String.raw`disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b)|`
+    + String.raw`${MARITAL}|(?:${BIRTH}|birthday|born|(?:date|place)\s*(?:and|&|/)\s*(?:date|place)\s+of\s+birth)`
+    + String.raw`(?=[\s*_.]*:[^|;•·]{0,40}?(?:\d{4}|\d[./-]\d)))[\s*_.]*:(?:(?!,[\s*]*\w[\w /]*:)[^|;•·])*`,
+].join('|'), 'gi');
 const PRONOUNS_RE = / ?\(?\b(?:she|he|they)\s*\/\s*(?:her|him|them)s?(?:\s*\/\s*\w+)?\b\)?/gi;
+// What else gives one away on a line that held one: "DOB: 03/12/1961 | Single".
+const BESIDE_RE = new RegExp(String.raw`${START}(?!child|kid|son|daughter)(?:${ANSWER}|${BESIDE})${MORE}${END}`, 'gi');
+// A Word table's cells are lines of their own: "Date of birth", "12 March 1961".
+const LABEL_LINE_RE = new RegExp(String.raw`^([^\S\n]*(?:${BIRTH}|${MARITAL}|age)[ .:]*)\n\s*(?=(?:${DATE}|${YEAR}|${ANSWER}|${BESIDE}|\d\d)${MORE}[^\S\n]*$)`, 'gim');
 
 /** A résumé's text as {kept, left}: without those answers, and the answers. */
 function withoutSelfId(text) {
   const left = [];
   const take = (answer) => { left.push(answer.trim()); return ''; };
-  const kept = String(text || '').split(LINE_END_RE).flatMap((line) => {
-    const rest = line.replace(SELF_ID_RE, take).replace(PRONOUNS_RE, take);
+  const lines = String(text || '').split(LINE_END_RE).join('\n').replace(LABEL_LINE_RE, '$1 ').split('\n');
+  const kept = lines.flatMap((line) => {
+    let rest = line.replace(SELF_ID_RE, take).replace(PRONOUNS_RE, take);
     if (rest === line) return [line];
-    return /[\p{L}\p{N}]/u.test(rest) ? [rest.replace(/^[\s|;•·,]+|[\s|;•·,]+$/g, '')] : [];
+    rest = rest.replace(SELF_ID_RE, take).replace(BESIDE_RE, take).replace(/([|;•·,])(?:\s*[|;•·,])+/g, '$1');
+    return /[\p{L}\p{N}]/u.test(rest) ? [rest.replace(/^[\s|;•·,]+|(?<![\s|;•·,])[\s|;•·,]+$/g, '')] : [];
   }).join('\n').trim();
   return { kept, left };
 }
 
 /** The lines above the first heading that say more than the name and contact
  *  details cv.md opens with. A detail the form left blank is not in that line,
- *  so its résumé line is kept. */
+ *  so its résumé line is kept, and so is a line too long to be contact details. */
 function beyondContact(lead, info) {
   const literal = (text) => String(text).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
   const carried = [
@@ -1221,7 +1265,8 @@ function beyondContact(lead, info) {
     '\\b(?:e-?mail|(?:tele|cell|mobile )?phone|tel|cell|mobile|linkedin|github|address|location|curriculum vitae|cv)\\b|r[eé]sum[eé]',
   ].filter(Boolean);
   const contact = new RegExp(carried.join('|'), 'gi');
-  return lead.split('\n').filter((line) => !line.trim() || /[\p{L}\p{N}]/u.test(line.replace(contact, ''))).join('\n').trim();
+  return lead.split('\n').filter((line) => !line.trim() || line.length > 500
+    || /[\p{L}\p{N}]/u.test(line.replace(contact, ''))).join('\n').trim();
 }
 
 /** cv.md from a résumé's plain text: every section it has, in its own order. */
@@ -1286,8 +1331,8 @@ function resumeWarnings(resumeText, info, cv) {
   }
   if (left.length) {
     warnings.push(`Left out of your CV, so the AI that scores jobs never sees it: "${left.join('", "')}". If that is `
-      + 'not about your own gender, race, veteran status, disability or pronouns, reword it in your résumé and '
-      + 'set up again.');
+      + 'not about your own gender, race, veteran status, disability, pronouns, date of birth, age or marital '
+      + 'status, reword it in your résumé and set up again.');
   }
   return warnings;
 }

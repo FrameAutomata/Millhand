@@ -1850,24 +1850,72 @@ def _cv_section_body(cv_md: str, name: str) -> str:
     return "\n".join(lines[start + 1:end]).strip()
 
 
-# A self-identification answer, or pronouns, above a Markdown résumé's first job
-# (setup-profile.mjs takes them out of any other résumé's cv.md). The fact bank is
-# read by the model that scores the candidate (#165), and redact_profile_master
-# keeps everything there but a bold-labelled bullet.
-_SELF_ID_RE = re.compile(
-    r"(?:^|(?<=[|;·•,\t]))[\s>*_-]*(?:gender(?: identity)?|sex|race(?:\s*(?:/|&|and)\s*ethnicity)?|ethnicity|"
-    r"(?:protected )?veteran status|disability status|(?:preferred )?pronouns|"
-    r"(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b))"
-    r"[\s*_]*:(?:(?!,\s*[\w /]+:)[^|;·•])*|"
-    r" ?\(?\b(?:she|he|they)\s*/\s*(?:her|him|them)s?(?:\s*/\s*\w+)?\b\)?", re.IGNORECASE)
+# How a résumé writes a date of birth, an age and a marital status: the same
+# patterns as setup-profile.mjs, which says what each is for.
+# tests/test_resume_to_cv.py holds the two to one list of lines.
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|"
+          r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])")
+_DAY = r"['’]?\d\d?(?:st|nd|rd|th)?"
+_DATE = (r"(?:\d{1,4}(?:\s?[./-]\s?|\s)\d\d?(?:\s?[./-]\s?|\s)\d{2,4}|\d\d?[./-]\d{4}|\d{8}|"
+         r"(?:\d{4}|" + _DAY + r"(?:\s+of)?)[\s.,/-]*" + _MONTH + r"(?:[\s.,/-]*(?:\d{4}|" + _DAY + r"))?|"
+         + _MONTH + r"[\s.,/-]*(?:\d{4}|" + _DAY + r"(?:[\s.,-]+(?:\d{4}|['’]\d\d))?))(?!\w)")
+_YEAR = r"(?:19\d\d|200\d)(?!\w)"
+_BIRTH = (r"(?:(?:date|year)\s+of\s+birth|birth\s*(?:date|year)|d\.?o\.?b)\b"
+          r"(?:\s*\([^()|]{0,30}\))?")
+_MARITAL = r"(?:mar(?:it|ti)al|civil|family|relationship)\s+status"
+_AGE = (r"(?:aged?[\s*_:=|-]*(?:1[89]|[2-9]\d)(?:[\s-]*(?:years?|yrs?)(?:[\s-]*old)?)?|"
+        r"(?:1[89]|[2-9]\d)[\s-]*(?:years?|yrs?)[\s-]*old)")
+_ANSWER = (r"(?:(?:(?:happily|never)\s+)?(?:un)?married|divorced|widow(?:ed|er)?|" + _AGE
+           + r"|born(?:\s+(?:in|on))?[\s*_:-]*(?:" + _DATE + "|" + _YEAR + r"))\b")
+_BESIDE = (r"(?:single|separated|engaged|(?:(?:\d|no|one|two|three|four|five|six)\s+)?"
+           r"(?:child(?:ren)?|kids?|sons?|daughters?))\b")
+_JOIN = r"[\s,./&+()*_–—-]+(?:(?:and|with)\s+)?"
+_MORE = r"(?:" + _JOIN + r"(?:" + _ANSWER + "|" + _BESIDE + r"))*"
+_START = r"(?:^|(?<=[|;•·,\t]))[ \xa0\u2000-\u200a>*_(–-]*"
+_END = r"[\s*_).]*(?=$|[|;•·,\t]|\b\w[\w ]{0,30}:)"
+_FIELD = r"(?:^|(?<=[|;•·]))[\s>*_(–-]*"
+_FIELD_END = r"[\s*_).,]*(?=$|[|;•·])"
+
+# A self-identification answer, a date of birth, an age, a marital status or
+# pronouns above a Markdown résumé's first job (setup-profile.mjs takes them out of
+# any other résumé's cv.md; a Markdown one's is a copy and keeps them). The fact
+# bank is read by the model that scores the candidate (#165), and
+# redact_profile_master keeps everything there but a bold-labelled bullet.
+_SELF_ID_RE = re.compile("|".join((
+    _FIELD + r"(?:" + _ANSWER + r"|(?:single|separated|engaged)(?=" + _JOIN + r"(?:" + _ANSWER + "|" + _BESIDE
+    + r")))" + _MORE + _FIELD_END,
+    r"(?:" + _START + r"| ?\(?\b)" + _BIRTH + r"[\s*_:.=|–—-]*(?:(?:" + _DATE + "|" + _YEAR + r")" + _MORE + _END
+    + "|" + _DATE + r"(?:\s*\(\d\d\))?[*_).]*)",
+    _FIELD + r"(?:birthday[\s*_:.–—-]*|born\s+(?:on\s+)?)" + _DATE + r"[*_).]*",
+    r"(?:" + _START + r"| ?\(?\b)" + _MARITAL + r"[\s*_:.=|–—-]*(?:" + _ANSWER + "|" + _BESIDE + r")" + _MORE + _END,
+    _START + r"(?=aged?[\s*_]*:)" + _AGE + _END,
+    _START + r"(?:gender(?: identity)?|sex|race(?:\s*(?:/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|"
+    r"disability status|(?:preferred )?pronouns|(?:(?:protected )?veteran|disability)(?=[\s*_]*:[\s*_]*(?:yes|no|none|n/a|i)\b)|"
+    + _MARITAL + r"|(?:" + _BIRTH + r"|birthday|born|(?:date|place)\s*(?:and|&|/)\s*(?:date|place)\s+of\s+birth)"
+    r"(?=[\s*_.]*:[^|;•·]{0,40}?(?:\d{4}|\d[./-]\d)))[\s*_.]*:(?:(?!,[\s*]*\w[\w /]*:)[^|;•·])*",
+)), re.IGNORECASE)
+_PRONOUNS_RE = re.compile(r" ?\(?\b(?:she|he|they)\s*/\s*(?:her|him|them)s?(?:\s*/\s*\w+)?\b\)?", re.IGNORECASE)
+_BESIDE_RE = re.compile(
+    _START + r"(?!child|kid|son|daughter)(?:" + _ANSWER + "|" + _BESIDE + r")" + _MORE + _END, re.IGNORECASE)
+
+
+def _without_self_id(line: str) -> str:
+    """A résumé line without those answers, as setup-profile.mjs's withoutSelfId."""
+    rest = _PRONOUNS_RE.sub("", _SELF_ID_RE.sub("", line))
+    if rest == line:
+        return line
+    rest = _BESIDE_RE.sub("", _SELF_ID_RE.sub("", rest))
+    rest = re.sub(r"([|;•·,])(?:\s*[|;•·,])+", r"\1", rest).strip(" \t\xa0|;•·,")
+    return rest if re.search(r"[^\W_]", rest) else ""
 
 
 def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str]) -> str:
     """What the cv.md holds above its first experience/projects marker that no other
     section of the seed carries: education or certifications listed first, an
     objective, a heading nobody expected. Left out are the title, the line of
-    `contact` details, the `carried` sections (Summary, Skills), self-identification
-    answers and HTML comments, which are the person's notes to themselves."""
+    `contact` details, the `carried` sections (Summary, Skills), what
+    `_without_self_id` takes out and HTML comments, which are the person's notes to
+    themselves."""
     m = _EXPERIENCE_MARKERS.search(cv_md)
     if not m:
         return ""                   # _cv_experience_body has the whole body
@@ -1875,12 +1923,15 @@ def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str
     skip: set[int] = set()
     for name in carried:
         skip |= set(range(*_cv_section_span(lines, name)))
+    # Comments first, each leaving its line breaks: an answer inside one could take
+    # its "-->" along, and the rest of the comment would be read as text.
+    above = re.sub(r"(?s)<!--.*?-->", lambda c: "\n" * (len(c[0].splitlines()) - 1), cv_md[:m.start()])
     out = []
-    for i, ln in enumerate(cv_md[:m.start()].splitlines()):
-        parts = re.split(r"\s*[|·•]\s*", re.sub(r"\[[^\]]*\]\((?:https?://)?([^)]*)\)", r"\1", ln.strip()))
-        if i not in skip and not (ln.strip() and contact.issuperset(parts)):
-            out.append(_SELF_ID_RE.sub("", ln))
-    return _strip_h1(re.sub(r"(?s)<!--.*?-->", "", "\n".join(out)))
+    for i, ln in enumerate(above.splitlines()):
+        parts = re.split(r"[|·•]", re.sub(r"\[[^][]*\]\((?:https?://)?([^()]*)\)", r"\1", ln))
+        if i not in skip and not (ln.strip() and contact.issuperset(p.strip() for p in parts)):
+            out.append(_without_self_id(ln))
+    return _strip_h1("\n".join(out))
 
 
 def _cv_experience_body(cv_md: str) -> str:
