@@ -136,7 +136,6 @@ class TestRegistry:
         assert "rotating" in note
         assert "Gemini API key" in note and "requests/day" in note
         assert "Paid keys" in note
-        assert "--prompt" in note
 
     def test_qwen_is_paid_since_its_free_login_ended(self):
         assert AGENT_CLIS["qwen"].tier == "paid"
@@ -1247,6 +1246,76 @@ class TestDocsMirror:
         assert REGISTER_MCP_CMD in text, name
         # The retired line told every reader to run the paid CLI's form.
         assert "claude mcp add" not in text, name
+
+
+class TestFreeModelsSayWhatTheyDoWithACv:
+    """Applying and --batch send the CV and profile to the CLI's model, and some
+    of OpenCode's free models keep or train on what they are sent (#281). Every
+    place that sells the default as free and keyless has to say so, and where to
+    check: the roster changes, so none of them can be the list."""
+
+    URL = "https://opencode.ai/docs/console/models/"
+    SECTION = "#opencodes-free-models-and-your-data"
+
+    @pytest.mark.parametrize("cid", [c.id for c in AGENT_CLIS.values() if c.tier == "free"])
+    def test_every_free_note_says_what_the_prompts_may_be_used_for(self, cid):
+        assert re.search(r"\b(train|improve)\b", AGENT_CLIS[cid].tier_note), cid
+
+    def test_opencode_note_states_the_terms_and_how_to_choose(self):
+        # The wizard and the UI show this note verbatim.
+        note = AGENT_CLIS["opencode"].tier_note
+        assert "some keep or train on your CV and profile" in note
+        assert "OpenCode picks one unless you do" in note
+        assert "type /models" in note and f"{AGENT_MODEL_ENV} for --batch" in note
+        assert self.URL in note
+
+    def test_nothing_promises_a_pause_to_choose_in(self):
+        # OpenCode sends a `--prompt` as soon as it opens, so a reader told to
+        # "press Enter" would think there was still time to pick a model.
+        texts = [AGENT_CLIS["opencode"].tier_note]
+        texts += [TestDocsMirror._rows(name)["opencode"][2] for name in TestDocsMirror.DOCS]
+        for text in texts:
+            assert "press enter" not in text.lower(), text
+
+    @pytest.mark.parametrize("name", TestDocsMirror.DOCS)
+    def test_the_docs_row_states_the_terms_beside_no_key(self, name):
+        _, _, row = TestDocsMirror._rows(name)["opencode"]
+        assert "keep or train on" in row and self.URL in row, name
+        assert self.SECTION in row, name
+
+    @pytest.mark.parametrize("name", TestDocsMirror.DOCS)
+    def test_the_settings_row_says_what_agent_model_does_not_reach(self, name):
+        row = re.search(rf"^\| `{AGENT_MODEL_ENV}` \|.*$", TestDocsMirror._text(name), re.M)
+        assert row, name
+        assert "not in a session you start yourself" in row.group(0), name
+        assert self.SECTION in row.group(0), name
+
+    def test_the_readme_section_says_how_to_choose_and_dates_every_model(self):
+        text = TestDocsMirror._text("README.md")
+        heading = "#### OpenCode's free models and your data\n"
+        assert heading in text
+        section = text.split(heading, 1)[1].split("\n#", 1)[0]
+        assert self.URL in section
+        # Neither covers the other: AGENT_MODEL never reaches a session the
+        # person starts, where a Hand off prompt is pasted, and OpenCode 2's
+        # `run` (--batch) does not read a /models choice.
+        assert "type `/models`" in section
+        assert f"{AGENT_MODEL_ENV}=opencode/<model> ./run.sh --batch" in section
+        # A model is named only beside the date its terms were read.
+        named = [p for p in section.split("\n\n")
+                 if re.search(r"Big Pickle|DeepSeek|Hy\d", p)]
+        assert named
+        for paragraph in named:
+            assert re.search(r"\b20\d\d-\d\d-\d\d\b", paragraph), paragraph
+
+    def test_env_example_states_the_terms_where_the_model_is_chosen(self):
+        _, line = TestEnvExampleMirror._rows()["opencode"]
+        assert "keep or train on" in line and AGENT_MODEL_ENV in line
+        text = TestEnvExampleMirror.text
+        block = text[:text.index(f"# {AGENT_MODEL_ENV}=")].rsplit("\n\n", 1)[-1]
+        assert "keep or train on" in block and self.URL in block
+        # "type", because the URL ends in /models too.
+        assert "type /models" in block and "session you start yourself" in block
 
 
 class TestNoKeyStrippingAnywhere:
