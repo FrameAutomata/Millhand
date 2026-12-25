@@ -49,6 +49,7 @@ from pathlib import Path
 
 import yaml
 
+from pipeline import state_sync
 from pipeline._batch_common import (
     APPLY_MIN_SCORE, EVIDENCE_HEADINGS, STANDING_ANSWERS_HEADING, atomic_write_text, env_float,
     env_int, has_non_latin_letter, identity_key as _name_key, name_form, normalize_company,
@@ -788,6 +789,9 @@ def load_queue_from_tracker(career_ops: Path) -> list[QueueRole]:
     scored-export jsonl exists (nothing in the repo produces one; it's an
     optional out-of-band artifact), so --handoff works on a fresh install.
     Rows without a score or URL are skipped — they aren't actionable rows.
+    Statuses are the board's (state_sync.board_rows, #194): a role marked
+    Applied there is out at once, pushed or not, and one moved back to
+    Evaluated, or whose Skip was overruled, is in.
 
     An Evaluated row the evaluator decided to Skip (#183) stays in the queue,
     flagged: `skip_decided` is derived by the tracker parser from the row's own
@@ -799,7 +803,7 @@ def load_queue_from_tracker(career_ops: Path) -> list[QueueRole]:
     if not tracker.exists():
         return []
     out: list[QueueRole] = []
-    for row in _data.parse_applications(tracker):
+    for row in state_sync.board_rows(tracker):
         score = row.get("score_value")
         url = _data.extract_url(row.get("notes", ""))
         if score is None or not url:
@@ -1145,17 +1149,23 @@ def reconcile(
 _TRACKER_STATUS = {"applied": "Applied", "skipped": "SKIP"}
 
 
-def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
+def sync_tracker_statuses(harvested: list[TrackedRole], applications_md, *,
+                          recorded: frozenset = frozenset()) -> int:
     """Reflect newly-actioned agent outcomes into career-ops' applications.md —
     the tracker the UI renders and the cloud maintains: applied -> Applied,
-    skip -> SKIP. Only a role whose applications.md row is still ACTIONABLE
-    (Evaluated) is transitioned, so this NEVER downgrades or clobbers a
-    further-along status (Applied/Responded/Interview/Offer/Rejected/Discarded/
-    SKIP) — however it was set (agent, Kanban drag, cloud Refresh) — and it is
-    idempotent (an already-reflected row is no longer Evaluated). Rows are matched
-    on the SAME normalized identity the handoff dedups on (role_key), so a
-    legal-suffix / decoration difference between the writeback and the tracker
-    (e.g. "Ryan, LLC / SWE - Remote" vs "Ryan / SWE") still resolves. Reuses the
+    skip -> SKIP. Only a role whose row is still ACTIONABLE (Evaluated) as the
+    board shows it (state_sync.board_rows) is transitioned, so this NEVER
+    downgrades or clobbers a further-along status (Applied/Responded/Interview/
+    Offer/Rejected/Discarded/SKIP) — however it was set (agent, Kanban drag not
+    yet pushed, cloud Refresh) — and it is idempotent (an already-reflected row
+    is no longer Evaluated). A card the person moved back to Evaluated is open
+    to a new outcome only: `recorded` holds the (key, status) pairs the ledger
+    had before this run, and one of those, read again because a build for one
+    site leaves the other sites' files alone, is not written over the move.
+    Rows are matched on the SAME normalized identity the handoff dedups on
+    (role_key), so a legal-suffix / decoration difference between the writeback
+    and the tracker (e.g. "Ryan, LLC / SWE - Remote" vs "Ryan / SWE") still
+    resolves. Reuses the
     UI's record_status_changes, so the local Status cell is rewritten AND a
     pending cloud override — anchored on the tracker row's own identity, so it
     re-resolves against the cloud tracker — is queued (dispatched via the
@@ -1181,8 +1191,10 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
     # the write is gated on it (never trust role-status.jsonl, which non-handoff
     # channels don't update).
     tracker: dict[str, list[dict]] = {}
-    for r in _data.parse_applications(applications_md):
+    for r in state_sync.board_rows(applications_md):
         tracker.setdefault(role_key(r["company"], r["role"]), []).append(r)
+    # And each Status cell as the file has it, to tell a card moved back.
+    in_file = {r["num"]: r["status_canonical"] for r in _data.parse_applications(applications_md)}
     changes, unplaced = [], []
     for t in pending:
         row = _writeback_row(tracker.get(t.key, []), t.url, _TRACKER_STATUS[t.status])
@@ -1191,6 +1203,8 @@ def sync_tracker_statuses(harvested: list[TrackedRole], applications_md) -> int:
             continue
         if row is None or row.get("status_canonical") != _ACTIONABLE_STATUS:
             continue                       # absent, or no longer actionable (don't clobber)
+        if (t.key, t.status) in recorded and in_file.get(row["num"]) != _ACTIONABLE_STATUS:
+            continue                       # an old outcome, and the person moved the card back
         changes.append((row["num"], _TRACKER_STATUS[t.status], row["company"], row["role"]))
     _data.record_status_changes(applications_md, changes)   # no-ops on []
     if unplaced:
@@ -2671,7 +2685,11 @@ def run(
         queue = load_queue(queue_path)
     else:
         queue = load_queue_from_tracker(co)
-        if not queue:
+        # Scored roles with none left open is a build with nothing to offer,
+        # not an error: stopping here left the last work-orders on disk, still
+        # offering a role since marked Applied on the board.
+        if not queue and all(r.get("score_value") is None for r in
+                             _data.parse_applications(co / "data" / "applications.md")):
             print(f"[handoff] no queue: neither {queue_path} nor "
                   f"{co / 'data' / 'applications.md'} has scored roles")
             return 1
@@ -2713,6 +2731,7 @@ def run(
     before: dict[str, list[TrackedRole]] = {}
     existing = load_tracker(tracker_path, before=before)
     ready_keys = frozenset(t.key for t in existing if t.status == READY_STATUS)
+    recorded = frozenset((t.key, t.status) for t in existing)
     shared: dict[str, list[tuple[str, str]]] = {}
     if before:
         apps = co / "data" / "applications.md"
@@ -2751,8 +2770,7 @@ def run(
     if skipped:
         print(f"[handoff] evaluator Skip: {len(skipped)} of {len(queue)} queued roles not "
               "offered as fresh roles (tagged in the UI, where dropping the card on "
-              "Evaluated overrules it; an overrule shows here after Push, the next "
-              "daily run and a Refresh)")
+              "Evaluated overrules it, for the next build)")
     if not _is_combined(board):
         sessions = {board: sessions.get(board, [])}
 
@@ -2802,9 +2820,9 @@ def run(
 
     # Reflect newly applied/skipped roles into career-ops' applications.md so they
     # surface in the UI Kanban and, via the queued override -> edit-tracker push,
-    # the cloud. Gated on the tracker row still being Evaluated (never clobbers a
-    # further-along status); role-status.jsonl stays the dedup ledger regardless.
-    synced = sync_tracker_statuses(late, co / "data" / "applications.md")
+    # the cloud. Gated on the row still being Evaluated on the board (never clobbers
+    # a further-along status); role-status.jsonl stays the dedup ledger regardless.
+    synced = sync_tracker_statuses(late, co / "data" / "applications.md", recorded=recorded)
     if synced:
         print(f"[handoff] applications.md: marked {synced} role(s) from agent writeback")
 

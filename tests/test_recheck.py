@@ -827,8 +827,8 @@ class TestOverlay:
         assert [app_data.override_status(v) for v in _overrides().values()] == ["Applied"]
 
     def test_without_an_overlay_the_cells_are_read_as_before(self, tracker, fake_fetch):
-        """orchestrate's --recheck-liveness passes none: the cloud has no
-        pending changes, and a local run's are the UI's to read."""
+        """state_sync.board_overlay is None for a career-ops folder that is not
+        the board's, whose pending changes these rows are not."""
         co, apps = tracker
         fake_fetch["results"] = {"111": ("expired", "HTTP 404")}
         assert recheck.run(co, applications_md=apps)["discarded"] == 1

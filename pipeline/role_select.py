@@ -1,8 +1,9 @@
 """Select evaluated tracker roles for downstream per-role work.
 
-Reads the application tracker (the same parser the UI uses), keeps rows that
-scored well enough and are still pending a decision, and pulls the posting URL
-out of the notes column. Resume tailoring and cover letters use this to pick
+Reads the application tracker as the board shows it (state_sync.board_rows: a
+status set there counts before a Push and a Refresh bring it back), keeps rows
+that scored well enough and are still pending a decision, and pulls the posting
+URL out of the notes column. Resume tailoring and cover letters use this to pick
 which roles to build artifacts for; the browser-agent handoff selects from the
 scored queue instead (pipeline/handoff.py)."""
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from pipeline import state_sync
 from pipeline._batch_common import APPLY_MIN_SCORE
 from pipeline.app import data as _data
 
@@ -83,7 +85,7 @@ def select(
     applications_md: tracker to read; defaults to career_ops/data/applications.md
         (an override seam for callers holding a merged/refreshed copy)."""
     tracker = Path(applications_md) if applications_md else Path(career_ops) / "data" / "applications.md"
-    rows = _data.parse_applications(tracker)
+    rows = state_sync.board_rows(tracker)
 
     jobs: list[ApplyJob] = []
     for row in rows:
