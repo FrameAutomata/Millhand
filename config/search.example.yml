@@ -176,6 +176,23 @@ searches:
     easy_apply: true
 
 
+# ── The career-ops Map ───────────────────────────────────────────────────────
+# A third source: career-ops' index of jobs on employers' own hiring pages. Off
+# unless you turn it on, because each run then sends your job titles (from
+# target_titles below), your country and a date to career-ops' server. Your
+# résumé, name and city are never sent.
+#
+# The passes above decide the rest. A job is kept when its town is within a
+# pass's `distance` of its `location`, or when the pass is remote and so is the
+# job. It must be posted within the longest `hours_old` above, or the last 7 days
+# if that is longer. Each run uses at most `per_company` jobs from one employer,
+# and the others wait for later runs. Needs Node.js and a career-ops from
+# December 2026 or later (cd career-ops && git pull && npm install --ignore-scripts).
+career_ops_map:
+  enabled: false
+  per_company: 5
+
+
 filter:
   # Drop jobs older than this many hours, measured against date_posted.
   # Useful for passes (e.g. is_remote) that can't use hours_old on the scraper

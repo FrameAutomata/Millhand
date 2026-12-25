@@ -91,6 +91,7 @@ You'll be prompted for:
 - **Max results** per site per search term (default 100)
 - **Which job boards** to scrape — Indeed and/or LinkedIn, the only two supported boards (Glassdoor/ZipRecruiter are Cloudflare-blocked; Google Jobs drops connections that crash the scraper)
 - Whether to include an **easy-apply pass** (runs in the same once-a-day cloud run as every other pass)
+- Whether to search the **career-ops Map** too: jobs from employers' own hiring pages. Off unless you say yes, because it sends your job titles, your country and a date to career-ops' server ([README](README.md#the-career-ops-map-a-third-source-off-by-default))
 
 ### What setup produces
 

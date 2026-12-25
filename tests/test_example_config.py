@@ -11,7 +11,9 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
+from pipeline import career_ops_map
 from pipeline.scrape import load_searches
 from pipeline.sites import MUTEX_GROUPS, SUPPORTED_SITES, limitation_conflict, resolve_sites
 
@@ -60,6 +62,12 @@ def test_no_pass_breaks_the_mutex_rule(passes):
     outright. Either way, shipping it teaches the wrong shape."""
     conflicts = [c for c in (limitation_conflict(cfg) for cfg in passes) if c]
     assert not conflicts, "\n".join(conflicts)
+
+
+def test_the_career_ops_map_ships_off():
+    """It sends the search to career-ops' server, so a person turns it on."""
+    section = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))[career_ops_map.KEY]
+    assert section == {"enabled": False, "per_company": career_ops_map.PER_COMPANY}
 
 
 def test_limitation_headings_match_the_boards_that_have_a_rule():

@@ -19,6 +19,7 @@ from pipeline._batch_common import (
     recheck_discarded, req_identity,
 )
 from pipeline.app.data import _load_states
+from pipeline.career_ops_map import is_unread
 from pipeline.remote_signal import _LOG_LIMIT, describe_dropped
 from pipeline.rowio import read_rows
 from pipeline.tracker_layout import data_rows
@@ -347,6 +348,7 @@ def run(career_ops_path: Path) -> list[dict]:
     seen_urls, _ = load_seen(career_ops_path, req_ids=known)
 
     new_postings = []
+    unread = 0
     ids_here: dict[str, set[str]] = {}      # the same, for this run's postings alone
     easy_apply_urls = []
     for row in rows:
@@ -362,6 +364,9 @@ def run(career_ops_path: Path) -> list[dict]:
         if not url or not title or not company:
             continue
         if url in seen_urls:
+            continue
+        if is_unread(row):              # a --skip-screen run, or liveness off
+            unread += 1
             continue
         seen_urls.add(url)
         key = f"{company.lower()}::{title.lower()}"
@@ -396,6 +401,9 @@ def run(career_ops_path: Path) -> list[dict]:
 
     append_easy_apply_urls(career_ops_path, easy_apply_urls)
     _report_repeats(repeats)
+    if unread:
+        print(f"[bridge] left out {unread} career-ops Map job(s) with no description yet; "
+              "the screen stage reads those, and it did not run")
 
     if not new_offers:
         print("[bridge] no new offers to add (all duplicates)")
