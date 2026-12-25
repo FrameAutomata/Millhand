@@ -46,8 +46,7 @@ def html():
 @functools.cache
 def _node_deps_available() -> bool:
     """True only if node AND the npm packages setup-profile.mjs imports
-    (yaml, pdf-parse) resolve. CI has node but doesn't `npm install`, so the
-    round-trip test skips there; it runs locally where setup has installed deps."""
+    (yaml, pdf-parse) resolve: setup installs them, and so does tests.yml."""
     if shutil.which("node") is None:
         return False
     repo = Path(__file__).resolve().parent.parent
@@ -59,6 +58,23 @@ def _node_deps_available() -> bool:
         return r.returncode == 0
     except Exception:
         return False
+
+
+# Set to "1" by tests.yml. The tests that run the real generator skip on a
+# machine without the packages, which in CI meant they never ran (#236): with
+# this set they run whatever is installed, so a missing package fails them. Its
+# own name rather than MILLHAND_REQUIRE_CONTRACT (tests/conftest.py), which would
+# fail the career-ops modules tests.yml has no checkout for.
+REQUIRE_NPM_ENV = "MILLHAND_REQUIRE_NPM_PACKAGES"
+
+
+def _skip_generator_tests() -> bool:
+    return os.environ.get(REQUIRE_NPM_ENV) != "1" and not _node_deps_available()
+
+
+needs_npm_packages = pytest.mark.skipif(
+    _skip_generator_tests(),
+    reason="node or setup-profile.mjs's npm packages are not installed (`npm ci --ignore-scripts`)")
 
 
 class TestParseLocations:
@@ -214,8 +230,7 @@ def _node_workdir(tmp_path) -> Path:
     return tmp_path
 
 
-@pytest.mark.skipif(not _node_deps_available(),
-                    reason="node or its npm deps (yaml/pdf-parse) not installed")
+@needs_npm_packages
 class TestNodeRoundTrip:
     """Guards against the interactive and --from-json paths drifting: run the
     real generator on a fixture and assert the four artifacts appear."""
@@ -365,8 +380,28 @@ class TestNodeRoundTrip:
             assert leak not in text, leak
 
 
-@pytest.mark.skipif(not _node_deps_available(),
-                    reason="needs node + npm deps (local install)")
+class TestCiRunsTheGenerator:
+    """The tests marked needs_npm_packages are what ties derive_form and the
+    title splitting to the real generator, and CI skipped them all (#236)."""
+
+    @pytest.mark.parametrize("value, skips", [(None, True), ("1", False)])
+    def test_the_switch_stops_a_missing_package_from_skipping(self, monkeypatch, value, skips):
+        monkeypatch.setitem(globals(), "_node_deps_available", lambda: False)
+        monkeypatch.delenv(REQUIRE_NPM_ENV, raising=False)
+        if value:
+            monkeypatch.setenv(REQUIRE_NPM_ENV, value)
+        assert _skip_generator_tests() is skips
+
+    def test_tests_yml_installs_the_packages_and_sets_the_switch(self):
+        from tests.test_workflow_artifacts import _steps
+        steps = _steps("tests.yml", "test")
+        runs = [str(s.get("run") or "") for s in steps]
+        pytest_at = next(i for i, run in enumerate(runs) if run.startswith("pytest"))
+        assert "npm ci --ignore-scripts" in runs[:pytest_at], runs
+        assert (steps[pytest_at].get("env") or {}).get(REQUIRE_NPM_ENV) == "1"
+
+
+@needs_npm_packages
 class TestGroupedRoles:
     """Both real wizard-configured copies typed their target roles as
     slash-grouped alternatives, and the wizard passed each string through
@@ -444,8 +479,7 @@ class TestExtractResumeText:
             onboard.extract_resume_text(b"x", "resume.rtf")
 
 
-@pytest.mark.skipif(not _node_deps_available(),
-                    reason="needs node + npm deps (local install)")
+@needs_npm_packages
 class TestNarrativeDefaults:
     """The Narrative step is optional, and what filled its blanks was an
     engineer's prose — written into profile.yml and _profile.md for every
