@@ -12,6 +12,7 @@ This is the signed-off spec. It covers four concerns:
 import json
 import os
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1364,6 +1365,86 @@ class TestSeveralOpeningsOfOneTitle:
         for _ in range(2):
             assert self._build(co, out) == [(self._url(1), handoff.READY_STATUS)]
 
+    def test_every_filled_form_comes_back(self, tmp_path):
+        """The log sends the person to the other openings' cards, so several
+        forms can wait at once, where the ledger holds one status for them."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4, 3: 4.2})
+        forms = {n: (self._url(n), handoff.READY_STATUS) for n in (1, 2)}
+        self._write_back(out, dict.fromkeys(forms, handoff.READY_STATUS))
+        for _ in range(2):
+            assert self._build(co, out) == [forms[1], forms[2]]
+        # One is sent, written under its pre-fill rather than over it.
+        rows = self._rows(out)
+        handoff.work_order_paths(out, "linkedin")[0].write_text("".join(
+            json.dumps(r) + "\n" for r in [*rows, {**rows[1], "status": "applied"}]), encoding="utf-8")
+        for _ in range(2):
+            assert self._build(co, out) == [forms[1]]
+        assert self._board(co) == {"1": "Evaluated", "2": "Applied", "3": "Evaluated"}
+
+    def test_a_sent_form_is_not_another_openings(self, tmp_path, capsys):
+        """The person clicks Submit and marks the card, which the ledger never
+        hears of: the title's other openings must not come back as the form."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4, 3: 4.5})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        self._build(co, out)
+        app_data.record_status_changes(co / "data" / "applications.md", [
+            ("1", "Applied", "Birch Health", "Patient Access Representative")])
+        capsys.readouterr()
+        assert self._build(co, out) == []
+        assert "not offered: 2 role(s)" in capsys.readouterr().out
+        # Handed off from its own card, the next one's form does.
+        self._write_back(out, {2: handoff.READY_STATUS})
+        for _ in range(2):
+            assert self._build(co, out) == [(self._url(2), handoff.READY_STATUS)]
+
+    def test_a_form_follows_its_role_to_a_new_posting(self, tmp_path):
+        """No card is left for the posting it was filled for: that is the row's
+        own re-evaluation on a re-post, not a form that was sent."""
+        co, out = self._setup(tmp_path, {1: 4.6})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        self._build(co, out)
+        apps = co / "data" / "applications.md"
+        apps.write_text(apps.read_text(encoding="utf-8").replace(self._url(1), self._url(9)),
+                        encoding="utf-8")
+        assert self._build(co, out) == [(self._url(9), handoff.READY_STATUS)]
+
+    @pytest.mark.parametrize("source, waiting", [("writeback", True), ("applied_table", False)])
+    def test_whose_status_the_ledger_holds(self, source, waiting):
+        """Another opening's outcome leaves this form waiting only when the agent
+        wrote it, and so knew the posting."""
+        said, form = (_tracked("Birch Health", "Patient Access Representative", status, self._url(n))
+                      for n, status in ((2, "applied"), (1, handoff.READY_STATUS)))
+        said.source = source
+        assert handoff.waiting_forms([said], [form]) == ({handoff._opening(form)} if waiting else set())
+        moved = replace(form, status="skipped")
+        assert handoff.waiting_forms([said], [form, moved]) == set()
+
+    def test_a_job_log_line_settles_a_filled_form(self, tmp_path):
+        """It names no posting, so it may be this one: offered again, the form
+        would be a second application."""
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: handoff.READY_STATUS})
+        self._build(co, out)
+        log = tmp_path / "JOB_LOG.md"
+        log.write_text("## Applied\n| Date | Company | Role | Location | Board | Method |\n"
+                       "|---|---|---|---|---|---|\n| 2026-12-20 | Birch Health "
+                       "| Patient Access Representative | Dallas | LinkedIn | Easy Apply |\n",
+                       encoding="utf-8")
+        assert handoff.run(queue_path=co / "none.jsonl", out_dir=out, career_ops=co, job_log=log) == 0
+        assert self._rows(out) == []
+
+    def test_a_status_the_ledger_has_no_room_for_is_said(self, tmp_path, capsys):
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: "applied", 2: "handoff"})
+        assert self._build(co, out) == []
+        assert f"(row 2, 4.4/5, written back as handoff): {self._url(2)}" in capsys.readouterr().out
+
+    def test_the_per_role_prompt_finds_its_row_by_posting(self):
+        """The work-order may list another opening under the same title, whose
+        row an agent told to look for the role would write the outcome on."""
+        prompt = handoff.role_prompt("Birch Health", "Patient Access Representative", self._url(2))
+        assert "If no row there has this posting's URL, append a JSON line: " in prompt
+
     @pytest.mark.parametrize("first, second, board", [
         ("applied", "applied", ["Applied", "Applied"]),
         ("applied", "skip: too far", ["Applied", "SKIP"]),
@@ -1377,6 +1458,12 @@ class TestSeveralOpeningsOfOneTitle:
         self._build(co, out)
         assert list(self._board(co).values()) == board
         assert "not offered" not in capsys.readouterr().out      # both were just worked
+
+    def test_an_outcome_whose_posting_has_no_row_marks_no_other(self, tmp_path):
+        co, out = self._setup(tmp_path, {1: 4.6, 2: 4.4})
+        self._write_back(out, {1: "applied", 9: "applied"})
+        self._build(co, out)
+        assert self._board(co) == {"1": "Applied", "2": "Evaluated"}
 
     def test_two_copies_of_one_role_still_take_one_outcome(self, tmp_path):
         """Only an outcome whose posting is another row's own is added: with one

@@ -789,10 +789,11 @@ class TestSameTitleOpenings:
         monkeypatch.setattr(bridge_mod, "FILTERED_PATH", filtered)
         return [o["url"] for o in bridge_mod.run(career_ops)]
 
+    @pytest.mark.parametrize("openings", [2, 3])
     def test_openings_with_their_own_ids_are_all_kept(
-            self, career_ops_dir, monkeypatch, tmp_path, capsys):
+            self, career_ops_dir, monkeypatch, tmp_path, capsys, openings):
         cities = [(self._li(n), city, f"**Job ID:** 700{n}\n\nRegister patients.")
-                  for n, city in ((1, "Dallas, TX"), (2, "Plano, TX"), (3, "Irving, TX"))]
+                  for n, city in ((1, "Dallas, TX"), (2, "Plano, TX"), (3, "Irving, TX"))][:openings]
         # One stating no id is listed first, and must not fold them into itself.
         no_id = ("https://www.indeed.com/viewjob?jk=9f", "Texas", "Register patients.")
         kept = self._run(career_ops_dir, monkeypatch, tmp_path, [no_id, *cities])
@@ -805,6 +806,8 @@ class TestSameTitleOpenings:
         ("Register patients.", "Register patients."),
         ("**Job ID:** 7001", "Register patients."),
         ("Register patients.", "**Job ID:** 7001"),
+        # Ids merge-tracker cannot read back: kept, it would fold the two.
+        ("**Job ID:** 2026_1234", "**Job ID:** 2026_1235"),
     ])
     def test_anything_else_is_one_job_and_said(
             self, career_ops_dir, monkeypatch, tmp_path, capsys, first, second):
