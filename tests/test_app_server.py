@@ -120,7 +120,7 @@ def test_a_report_still_in_the_cloud_says_so(client):
 def test_the_report_pane_shows_the_not_here_yet_sentence():
     js = (Path(__file__).resolve().parent.parent / "pipeline" / "app" / "static" / "app.js"
           ).read_text(encoding="utf-8")
-    pane = js[js.index("async function openReport("):js.index("function reportHeaderUrl(")]
+    pane = js[js.index("async function openReport("):js.index("function escapeHtml(")]
     assert "reportMissing(resp)" in pane and "body.not_here_yet" in pane
     assert "escapeHtml(await reportMissing(resp))" in pane     # the sentence is text, not markup
     assert '"Report not found."' in pane                       # everything else, as before
@@ -130,19 +130,32 @@ def test_jobs_carry_the_newest_evaluations_posting(client):
     """What the report pane's "Open posting" opens (#256). merge-tracker keeps
     a re-evaluated row's old Notes first, so the first URL in the cell is the
     posting that died; the #190 backfill puts the live one at the very end."""
-    from pipeline.app import server
-    (server._career_ops_local() / "data" / "applications.md").write_text(
-        "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
-        "|---|------|---------|------|-------|--------|-----|--------|-------|\n"
-        "| 1 | 2026-05-27 | Acme | Eng | 4.2/5 | Evaluated | ❌ | [001](reports/001-a.md) "
-        "| https://a/old — APPLY. Re-eval 2026-09-08 (4.1→4.2): https://a/new — APPLY |\n"
-        "| 2 | 2026-05-27 | Beta | QA | 4.7/5 | Evaluated | ❌ | [002](reports/002-b.md) "
-        "| https://b/old — APPLY. Re-eval 2026-09-08 (4.1→4.7): CONSIDER — https://b/new |\n"
-        "| 3 | 2026-05-27 | Gamma | PM | 4.0/5 | Evaluated | ❌ | [003](reports/003-g.md) | APPLY |\n",
-        encoding="utf-8")
+    _add_local_only_row(2, "Beta", notes="https://b/old — APPLY. "
+                        "Re-eval 2026-09-08 (4.1→4.2): https://b/new — APPLY")
+    _add_local_only_row(3, "Gamma", notes="https://c/old — APPLY. "
+                        "Re-eval 2026-09-08 (4.1→4.7): CONSIDER — https://c/new")
     rows = client.get("/api/jobs").json()["rows"]
     assert {r["company"]: r["posting_url"] for r in rows} == {
-        "Acme": "https://a/new", "Beta": "https://b/new", "Gamma": ""}
+        "Acme": "", "Beta": "https://b/new", "Gamma": "https://c/new"}
+
+
+@pytest.mark.parametrize("header, body, sent", [
+    ("**URL:** https://x/j/7", "See https://y/8", "https://x/j/7"),
+    ("**URL:** N/A", "Pay: https://www.levels.fyi/x", None),
+    # A job description archived below the header, with the employer's own line.
+    ("**Score:** 4.1/5", "URL: https://acme.example/careers", None),
+    # A header is latin-1, which no Japanese path is; %20 stays as written.
+    ("**URL:** https://x/求人?a=%20b&c=1#d", "", "https://x/%E6%B1%82%E4%BA%BA?a=%20b&c=1#d"),
+])
+def test_a_report_comes_with_the_posting_its_header_names(client, header, body, sent):
+    """What "Open posting" opens for a row with no URL in its Notes. It was
+    the first link anywhere in the report, a pay site's included (#256)."""
+    from pipeline.app import server
+    (server._career_ops_local() / "reports" / "001-acme.md").write_text(
+        f"# Acme — Eng\n\n{header}\n\n---\n\n{body}\n", encoding="utf-8")
+    r = client.get("/api/reports/001")
+    assert r.status_code == 200 and "Acme — Eng" in r.text
+    assert r.headers.get(server.POSTING_URL_HEADER) == sent
 
 
 def test_index_served(client):

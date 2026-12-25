@@ -358,12 +358,10 @@ async function showReportBody(job) {
     linksOpenAside(els.reportBody);
     // Fallback: rows evaluated before the URL-into-notes splice landed (or
     // produced by a provider that ignored the splice) have no URL in the
-    // tracker's notes cell, so posting_url is "" and the link is "#". A
-    // report's header names the posting on its "**URL:** ..." line, so once
-    // the report body is in the DOM we can recover the link from there.
+    // tracker's notes cell, so posting_url is "" and the link is "#". The
+    // server sends the posting the report's own header names with the report.
     if (resp.ok && els.reportLink.getAttribute("href") === "#") {
-      const url = reportHeaderUrl(els.reportBody.textContent);
-      if (url) els.reportLink.href = url;
+      els.reportLink.href = resp.headers.get("X-Posting-Url") || "#";
     }
   } catch (e) {
     if (shown !== reportBodyShown) return;
@@ -389,17 +387,6 @@ function linksOpenAside(root) {
 async function reportMissing(resp) {
   const body = await resp.json().catch(() => ({}));
   return body.not_here_yet && body.detail ? body.detail : "Report not found.";
-}
-
-// The posting a report's text names on its own "URL:" line, or null. The label
-// starts a line or follows a "|", and only the first one counts, as in
-// _batch_common.report_header_url: when it says "N/A", a link further down (a
-// pay site, a careers page) is not the posting. The markers let past are those
-// of a report shown as its raw markdown, on a server without that package.
-function reportHeaderUrl(text) {
-  const line = (text || "").match(/(?:^|\|)[ \t*+-]*URL[ \t*]*:[ \t*<]*([^\s|]*)/im);
-  const m = line && line[1].match(/^https?:\/\/[^\s<>"')]+/);
-  return m ? m[0] : null;
 }
 
 function escapeHtml(s) {

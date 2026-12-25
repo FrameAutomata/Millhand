@@ -1791,11 +1791,11 @@ def _inject_url_into_notes(tracker_tsv: str, url: str) -> str:
     works.
 
     The LLM generates the notes cell freely — per our prompt it's a
-    one-sentence summary, not the URL. The UI's report pane resolves the
-    "Open posting" target by regex-matching the first http(s) URL in the notes
-    cell ([app.js:extractUrl]), so without this the link has nothing to point
-    at and renders as `#`. Splicing the URL here keeps the prompt unchanged
-    and works for every provider / model.
+    one-sentence summary, not the URL. The UI's report pane opens the row's
+    `posting_url`, which is read out of the notes cell (`data.extract_url`), so
+    without this the link has only the report's own header to fall back to.
+    Splicing the URL here keeps the prompt unchanged and works for every
+    provider / model.
 
     If the LLM already put a URL in notes, leave it alone."""
     return _prepend_to_notes(tracker_tsv, url, has_notes_url)
@@ -2368,7 +2368,7 @@ def sanitize_addition(tracker_tsv: str, url: str = "", jd_text: str = "",
     the model authors that cell from a shape alone and invents the slug (#162).
     The `work_location` and `decision` marks go in BEFORE the URL and the req id
     so they land after them in the cell: those two are read by machines that take
-    the first match (merge-tracker's `extractReqNumber`, the UI's "Open posting"),
+    the first match (merge-tracker's `extractReqNumber`, `data.extract_url`),
     and the marks are read by regexes that do not care where they sit. The
     decision goes in first, so the cell reads `req — url — Work location — Decision`.
 
