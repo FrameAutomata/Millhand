@@ -1011,34 +1011,81 @@ ${narrative.portfolio.length > 0 ? narrative.portfolio.map(p => `- ${p}`).join('
 // Résumé sections
 // ============================================================
 
-/** The résumé's summary/experience/projects/education/skills blocks, by header.
- *  Shared by generateCV and the narrative defaults below. */
+// The headings a résumé read as plain text (PDF, DOCX, ODT) is split at, as
+// [kind, plain, pattern]. A line is a heading only when the whole line is one of
+// these, or several joined ("Licenses & Certifications"), so "Education
+// Coordinator" stays a job title. A `plain` one is written under cv.md's usual
+// name for its kind (USUAL_TITLE), which is what cv.md's readers look for;
+// any other keeps the person's words, so clinical rotations never turn into
+// "Professional Experience". Words that also head part of one job ("Key
+// achievements", "Training") are left out on purpose: a heading missed here
+// stays where it is as an ordinary line, and nothing is lost.
+const RESUME_TITLES = [
+  ['experience', true, '(?:(?:professional|work|employment|career|job) )?experience|(?:professional|work|employment|career|job) (?:history|background)|employment|career|work'],
+  ['experience', false, '(?:relevant|related|other|outside|additional|prior|previous|recent|selected|industry|clinical|nursing|healthcare|teaching|military|leadership|research|internship) (?:(?:work|professional) )?experience|internships?|externships?|clinical rotations?|military service'],
+  ['summary', true, '(?:(?:professional|career|executive|personal|profile) )?(?:summary|profile)|(?:professional|career) overview|summary of qualifications|qualifications summary|about(?: me)?|(?:personal|professional) statement'],
+  ['skills', true, '(?:(?:technical|core|key|professional|relevant|additional|computer|clinical|administrative|software|transferable|job|special|soft|hard|other) )?(?:skills|competenc(?:y|ies)|proficiencies)|skills? (?:summary|sets?)|summary of skills|areas of expertise|(?:(?:technical|core|key) )?(?:expertise|strengths)|technologies'],
+  ['projects', true, '(?:(?:personal|selected|academic|relevant|side|notable|professional|independent) )?projects?|project experience|open source(?: (?:projects|contributions))?'],
+  ['education', true, 'education|education(?:al)? (?:background|history)|academic (?:background|history|qualifications)'],
+  ['other', false, '(?:(?:professional|technical|clinical|nursing|medical|industry|current) )?(?:certifications?|certificates?|licen[sc](?:es?|ures?|ing)|credentials)'],
+  ['other', false, 'professional (?:affiliations?|memberships?|associations?|organi[sz]ations?|development|training|activities)|affiliations?|memberships?|continuing education'],
+  ['other', false, '(?:volunteer(?:ing)?|community|charity|civic) (?:work|experience|service|activities|history|involvement|engagement|leadership)|volunteering|extracurricular activities'],
+  ['languages', false, '(?:foreign )?languages'],
+  ['other', false, '(?:selected )?(?:awards|honou?rs|publications)|patents|(?:relevant )?coursework|(?:personal )?interests|hobbies|references'],
+  ['other', false, '(?:(?:career|professional|job|employment) )?objectives?|career goals?|(?:(?:key|core|professional) )?qualifications|(?:additional|other|personal) (?:information|details)|security clearances?'],
+  // Only a heading beside one of the above: "Education & Training".
+  ['with', false, 'abilities|tools|software|training|development|activities|leadership|presentations|achievements|accomplishments|recognition|scholarships|equipment|research|volunteer|community'],
+  // A space is optional, for a letterspaced heading ("S K I L L S").
+].map(([kind, plain, titles]) => [kind, plain, new RegExp(`^(?:${titles.replaceAll(' ', ' ?')})$`)]);
+
+const USUAL_TITLE = {
+  summary: 'Professional Summary',
+  skills: 'Skills',
+  experience: 'Professional Experience',
+  projects: 'Projects',
+  education: 'Education',
+};
+
+const LABELS_INSIDE = { experience: ['skills', 'projects'], skills: ['skills', 'languages'] };
+
+/** The heading a résumé line is, as {kind, plain, title, colon}, else null.
+ *  Any letter case, an optional trailing colon; `#` and drawn rules ignored. */
+function resumeHeading(line) {
+  if (line.length > 200) return null;
+  const bare = line.trim().replace(/^(?:#+\s*|[-_=–—]{2,}\s*)/, '').replace(/\s*[-_=–—]{2,}$/, '');
+  const title = bare.replace(/\s*:$/, '');
+  const words = (/^(?:\S )+\S$/.test(title) ? title.replace(/ /g, '') : title)
+    .toLowerCase().replace(/\s+/g, ' ');
+  const parts = words.split(/\s*[,/&]\s*(?:and )?| and /).map((part) => RESUME_TITLES.find(([, , re]) => re.test(part)));
+  const named = parts.filter((p) => p && p[0] !== 'with');
+  if (parts.includes(undefined) || !named.length) return null;
+  const kind = named.some(([k]) => k === 'experience') ? 'experience' : named[0][0];
+  // Nothing but skills ("Skills & Abilities") is still the Skills section; any
+  // other joined heading keeps its words, or "& Certifications" would go.
+  const plain = kind === 'skills' ? named.every(([k]) => k === kind) : parts.length === 1 && named[0][1];
+  return { kind, plain, title, colon: bare !== title };
+}
+
+/** The résumé as its sections in its own order, {kind, plain, title, body}. The
+ *  first is what stands above the first heading (kind "lead"). Every line is in
+ *  exactly one of them. Shared by generateCV and the narrative defaults below. */
 function extractResumeSections(resumeText) {
-  const sections = {
-    summary: '',
-    experience: '',
-    projects: '',
-    education: '',
-    skills: '',
-  };
-
-  // Match both markdown headers and all-caps section headers
-  const sectionRegex = /(?:^#+\s*|^)((?:PROFESSIONAL\s+)?SUMMARY|EXPERIENCE|PROJECTS?|(?:PROJECTS\s+&\s+OUTSIDE\s+)?EXPERIENCE|EDUCATION|SKILLS|CERTIFICATIONS?)\s*\n/im;
-  const splits = String(resumeText || '').split(sectionRegex);
-
-  for (let i = 0; i < splits.length - 1; i += 2) {
-    const header = (splits[i + 1] || '').toLowerCase();
-    const content = (splits[i + 2] || '').trim();
-
-    if (
-      header.includes('summary')
-    ) sections.summary = content;
-    else if (header.includes('experience')) sections.experience = content;
-    else if (header.includes('project')) sections.projects = content;
-    else if (header.includes('education')) sections.education = content;
-    else if (header.includes('skill')) sections.skills = content;
-  }
-  return sections;
+  const lines = String(resumeText || '').split(/\r\n?|[\n\v\f\u2028]/);
+  const headings = lines.map(resumeHeading);
+  // Where the headings carry capitals, a lone lower-case "experience" is a
+  // sentence a PDF wrapped.
+  const capitals = lines.some((line, i) => headings[i] && /[A-Z]/.test(line));
+  const sections = [{ kind: 'lead', lines: [] }];
+  lines.forEach((line, i) => {
+    const heading = headings[i];
+    const open = sections[sections.length - 1];
+    // "Skills:" inside a job, or "Languages:" inside the skills, under a heading
+    // that itself has no colon, labels a few lines of that section.
+    const label = heading && heading.colon && !open.colon && LABELS_INSIDE[open.kind]?.includes(heading.kind);
+    if (heading && !label && (!capitals || /[A-Z]/.test(line))) sections.push({ ...heading, lines: [] });
+    else open.lines.push(line);
+  });
+  return sections.map(({ lines: body, ...section }) => ({ ...section, body: body.join('\n').trim() }));
 }
 
 // ============================================================
@@ -1099,7 +1146,7 @@ function firstTargetRole(criteria) {
  */
 function resolveNarrative(narrative, criteria, resumeText) {
   const n = { ...(narrative || {}) };
-  const summary = extractResumeSections(resumeText).summary;
+  const summary = extractResumeSections(resumeText).find((s) => s.kind === 'summary' && s.body)?.body;
   const role = firstTargetRole(criteria);
   const typedHeadline = String(n.headline || '').trim();
   const typedStory = String(n.exitStory || '').trim();
@@ -1126,16 +1173,48 @@ function resolveNarrative(narrative, criteria, resumeText) {
 /**
  * cv.md for a Markdown resume: the Markdown itself. It already is a Markdown
  * CV, so its own headings, bullets and emphasis are kept, and nothing is
- * dropped — generateCV keeps only the five sections extractResumeSections
- * recognises, rebuilt from plain text, which is right for a PDF or DOCX and a
- * loss for a document that was structured to begin with.
+ * dropped, where generateCV rebuilds a CV from plain text, which is right for a
+ * PDF or DOCX and a loss for a document that was structured to begin with.
  */
 function cvFromMarkdown(markdown) {
   return String(markdown).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '').trimEnd() + '\n';
 }
 
+// A self-identification answer in a résumé ("Gender: Female"), up to the next
+// "|", ";" or "•" or the next "Label:". It never reaches career-ops (#227) or
+// the model that scores the person (#165).
+const SELF_ID_RE = /(?<=^|[|;•·,\t]\s*)[-*•·]?\s*(?:gender(?: identity)?|sex|race(?:\s*(?:\/|&|and)\s*ethnicity)?|ethnicity|(?:protected )?veteran status|disability status|(?:preferred )?pronouns)\s*:(?:(?!,\s*[\w /]+:)[^|;•·\n])*/gim;
+const PRONOUNS_RE = /\(?\b(?:she|he|they)\s*\/\s*(?:her|him|them)s?(?:\s*\/\s*\w+)?\b\)?/gi;
+
+function withoutSelfId(text) {
+  return text.split('\n').flatMap((line) => {
+    const kept = line.replace(SELF_ID_RE, '').replace(PRONOUNS_RE, '');
+    if (kept === line) return [line];
+    return /[\p{L}\p{N}]/u.test(kept) ? [kept.replace(/^[\s|;•·,]+|[\s|;•·,]+$/g, '')] : [];
+  }).join('\n').trim();
+}
+
+/** The lines above the first heading that say more than the name and contact
+ *  details cv.md opens with. A detail the form left blank is not in that line,
+ *  so its résumé line is kept. */
+function beyondContact(lead, info) {
+  const literal = (text) => String(text).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  const carried = [
+    info.name && literal(info.name),
+    info.location && `${literal(info.location)}(?:,?\\s+\\d{5}(?:-\\d{4})?)?`,
+    info.email && '[\\w.+-]+@[\\w.-]+\\w',
+    info.phone && literal(info.phone) + '|\\+?\\d?[\\s.(-]*\\d{3}[\\s.)-]*\\d{3}[\\s.-]*\\d{4}\\b',
+    info.linkedin && '(?:https?://)?(?:www\\.)?linkedin\\.com/\\S+',
+    info.github && '(?:https?://)?(?:www\\.)?github\\.com/\\S+',
+    '\\b(?:e-?mail|(?:tele|cell|mobile )?phone|tel|cell|mobile|linkedin|github|address|location|curriculum vitae|cv)\\b',
+  ].filter(Boolean);
+  const contact = new RegExp(carried.join('|'), 'gi');
+  return lead.split('\n').filter((line) => !line.trim() || /[\p{L}\p{N}]/u.test(line.replace(contact, ''))).join('\n').trim();
+}
+
+/** cv.md from a résumé's plain text: every section it has, in its own order. */
 function generateCV(resumeText, info) {
-  const sections = extractResumeSections(resumeText);
+  const [lead, ...sections] = extractResumeSections(withoutSelfId(String(resumeText || '')));
 
   // Build markdown CV
   let cv = `# ${info.name}\n\n`;
@@ -1152,27 +1231,48 @@ function generateCV(resumeText, info) {
     cv += contact.join(' | ') + '\n\n';
   }
 
-  if (sections.summary) {
-    cv += '## Professional Summary\n\n' + sections.summary + '\n\n';
-  }
+  const about = beyondContact(lead.body, info);
+  if (about) sections.unshift({ title: 'About', body: about });
 
-  if (sections.skills) {
-    cv += '## Skills\n\n' + sections.skills + '\n\n';
-  }
-
-  if (sections.experience) {
-    cv += '## Professional Experience\n\n' + sections.experience + '\n\n';
-  }
-
-  if (sections.projects) {
-    cv += '## Projects\n\n' + sections.projects + '\n\n';
-  }
-
-  if (sections.education) {
-    cv += '## Education\n\n' + sections.education + '\n\n';
+  const used = new Set();
+  for (const { kind, plain, title, body } of sections) {
+    // The first of its kind only: "Soft Skills" after "Technical Skills" stays.
+    const usual = plain && !used.has(kind) && USUAL_TITLE[kind];
+    if (usual) used.add(kind);
+    // An empty one is written too: it may be a word from a list, not a heading.
+    cv += `## ${usual || title}\n\n` + (body ? body + '\n\n' : '');
   }
 
   return cv;
+}
+
+/** What the person should know about the cv.md just built from their résumé, as
+ *  sentences for the wizard's Save and the command line. */
+function resumeWarnings(resumeText, info, cv) {
+  const text = String(resumeText || '');
+  const kept = withoutSelfId(text);
+  const [lead, ...sections] = extractResumeSections(kept);
+  const warnings = [];
+  if (!sections.some((s) => s.kind === 'experience' && s.body)) {
+    warnings.push('No work experience heading was found in your résumé. Your text was kept, but your jobs may be '
+      + 'under the wrong heading. If you have work experience, put "Work Experience" on a line of its own above it '
+      + 'in your résumé, then set up again with that file.');
+  }
+  // A check on generateCV, not a step of it: a line it dropped is named here.
+  const written = new Set(cv.split('\n').map((line) => line.trim()));
+  const above = new Set(lead.body.split('\n').map((line) => line.trim()));
+  const lost = kept.split(/\r\n?|[\n\v\f\u2028]/).filter((line) => line.trim() && !written.has(line.trim())
+    && !resumeHeading(line) && !(above.has(line.trim()) && !beyondContact(line, info)));
+  if (lost.length) {
+    warnings.push(`${lost.length} line${lost.length > 1 ? 's' : ''} of your résumé did not reach your CV, starting `
+      + `with "${lost[0].trim().slice(0, 80)}". Save your résumé as a Markdown (.md) file and set up again with `
+      + 'that: it is copied as written.');
+  }
+  if (kept !== text.trim()) {
+    warnings.push('Your résumé states your gender, race, veteran status, disability or pronouns. That was left out '
+      + 'of your CV, so the AI that scores jobs never sees it. There is nothing to do.');
+  }
+  return warnings;
 }
 
 // ============================================================
@@ -1585,8 +1685,8 @@ function writeProfileMarkdown(markdown) {
  * eligibleForRemote (bool). Omit them and country-neutral defaults are derived
  * from the candidate's home country.
  *
- * Emits a final JSON line ({ok, ...paths}) on stdout so the caller can parse the
- * result deterministically.
+ * Emits a final JSON line ({ok, ...paths, warnings}) on stdout so the caller can
+ * parse the result deterministically. `warnings` are resumeWarnings' sentences.
  */
 async function runFromJson(jsonPath) {
   if (!fs.existsSync(jsonPath)) {
@@ -1654,6 +1754,7 @@ async function runFromJson(jsonPath) {
 
   const profile = generateProfile(info, criteria, narrative);
   const cv = payload.resumeMarkdown ? cvFromMarkdown(payload.resumeMarkdown) : generateCV(resumeText, info);
+  const warnings = payload.resumeMarkdown ? [] : resumeWarnings(resumeText, info, cv);
   const profileMarkdown = generateProfileMarkdown(info, criteria, narrative);
 
   // Written only when the payload carries the field (the wizard always does): a
@@ -1673,7 +1774,7 @@ async function runFromJson(jsonPath) {
   if (tailoringFile) success(`Tailoring guidance saved: ${tailoringFile}`);
 
   // Machine-readable result line for the orchestrator.
-  console.log(JSON.stringify({ ok: true, profileFile, cvFile, profileMdFile, searchFile, tailoringFile }));
+  console.log(JSON.stringify({ ok: true, profileFile, cvFile, profileMdFile, searchFile, tailoringFile, warnings }));
 }
 
 // ============================================================
@@ -1736,7 +1837,7 @@ async function main() {
     const aiExtracted = await extractResumeViaAI(resumePath, args.cli);
     if (aiExtracted) {
       parsed = aiExtracted;
-      resumeText = JSON.stringify(aiExtracted); // For CV generation
+      resumeText = '';   // the file holds no text for cv.md
     } else {
       error('Could not extract text from resume.');
       rl.close();
@@ -1767,6 +1868,7 @@ async function main() {
   const cv = isMarkdownResume(resumePath)
     ? cvFromMarkdown(fs.readFileSync(resumePath, 'utf-8'))
     : generateCV(resumeText, info);
+  const warnings = isMarkdownResume(resumePath) ? [] : resumeWarnings(resumeText, info, cv);
   const profileMarkdown = generateProfileMarkdown(info, criteria, narrative);
 
   // Write files. The interview asks nothing about tailoring guidance, so it
@@ -1829,6 +1931,8 @@ async function main() {
   console.log(`  Your CLI's batch/pipeline command (see career-ops/AGENTS.md)\n`);
   console.log(`💡 Your profile, CV, and career narrative are ready to go.`);
   console.log(`   Career-ops will use them automatically for evaluation.\n`);
+  // Last, or the list above scrolls them away.
+  warnings.forEach(warn);
   console.log();
 
   rl.close();

@@ -1,0 +1,296 @@
+"""A résumé's way into career-ops/cv.md and on to what the evaluator reads.
+
+setup-profile.mjs used to know six headings, each only in one spelling, and threw
+away everything above the first of them: a Word or PDF résumé that opened with
+"Work Experience" gave a cv.md with no jobs, exit 0 and no warning, and that cv.md
+is what PROFILE.md, every evaluation, letter and résumé, and the cloud read. These
+drive the REAL generator, then the PROFILE.md seed and the evaluator's candidate
+block built from what it wrote.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pipeline import handoff
+from pipeline._batch_common import candidate_profile_for_prompt, eval_system_prompt
+from pipeline.app import onboard
+from pipeline.resume_text import extract_resume_text
+from tests.test_app_onboard import _node_workdir, needs_npm_packages
+from tests.test_resume_text import _make_docx, _make_odt
+
+ROOT = Path(__file__).resolve().parent.parent
+FORM = {"name": "Pat Example", "email": "pat@example.com", "phone": "+1 (214) 555-0142",
+        "location": "Dallas, TX", "target_roles": "Patient Access Representative",
+        "locations": "Dallas, TX", "sites": ["indeed"]}
+TOP = ["Pat Example", "Dallas, TX 75201 | 214-555-0142 | pat@example.com"]
+NO_JOBS = "No work experience heading was found in your résumé."
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    """`setup(lines)` runs the generator on a résumé and bootstraps the handoff
+    folder, as a Save does: cv.md, PROFILE.md, the evaluator's candidate block and
+    the generator's warnings."""
+    work = _node_workdir(tmp_path)
+    co, out = work / "career-ops", tmp_path / "handoff"
+    monkeypatch.setenv("HANDOFF_OUT_DIR", str(out))
+
+    def run(resume, markdown=""):
+        text = resume if isinstance(resume, str) else "\n".join(resume)
+        result = onboard.run_generation(work, onboard.build_onboarding_json(FORM, text, markdown))
+        handoff.bootstrap_handoff_dir(out, career_ops=co)
+        return SimpleNamespace(
+            cv=(co / "cv.md").read_text(encoding="utf-8"),
+            master=(out / "PROFILE.md").read_text(encoding="utf-8"),
+            block=candidate_profile_for_prompt(co), prompt=eval_system_prompt(co),
+            profile=(co / "config" / "profile.yml").read_text(encoding="utf-8"),
+            warnings=result.get("warnings"), work=work)
+    return run
+
+
+def _sections(cv: str) -> dict[str, list[str]]:
+    """cv.md as {heading: its non-empty lines}, the first part under ""."""
+    parts = re.split(r"(?m)^## (.+)$", cv)
+    out = {"": parts[0].split("\n")}
+    for title, body in zip(parts[1::2], parts[2::2]):
+        out.setdefault(title, []).extend(body.split("\n"))
+    return {title: [ln for ln in body if ln.strip()] for title, body in out.items()}
+
+
+# Each layout as (the résumé's heading, the heading cv.md files it under, lines).
+# None as the heading is text above the first one.
+LAYOUTS = {
+    "front desk, work first": [
+        ("WORK EXPERIENCE", "Professional Experience",
+         ["Birch Clinic, Patient Access Representative, 2021 to 2025", "• Registered 60 patients a day"]),
+        ("EDUCATION", "Education", ["Dallas College, Associate of Arts, 2019"]),
+        ("SKILLS", "Skills", ["Epic, scheduling, insurance verification"]),
+        ("CERTIFICATIONS", "CERTIFICATIONS", ["CHAA, 2022"])],
+    "nurse, licences first": [
+        ("Licenses & Certifications", "Licenses & Certifications", ["RN, Texas Board of Nursing", "BLS and ACLS"]),
+        ("Education and Training", "Education and Training", ["Texas Woman's University, BSN"]),
+        ("Clinical Experience", "Clinical Experience", ["Med-surg rotation, 180 hours"]),
+        ("Professional Experience", "Professional Experience", ["Mercy Hospital, RN, 2020 to 2025"]),
+        ("Volunteer Work", "Volunteer Work", ["Free clinic, two Saturdays a month"])],
+    "warehouse, colons": [
+        ("Objective:", "Objective", ["A steady first-shift job close to home."]),
+        ("Employment History:", "Professional Experience",
+         ["Acme Freight, Forklift Operator, 2018 to 2025", "Loaded 40 trucks a week"]),
+        ("Core Competencies:", "Skills", ["Reach truck, pallet jack, RF scanner"]),
+        ("Licences:", "Licences", ["Forklift licence, renewed 2024"]),
+        ("References:", "References", ["Available on request"])],
+    "teacher, lower case": [
+        ("about me", "Professional Summary", ["Second grade teacher who runs a calm room."]),
+        ("teaching experience", "teaching experience", ["Oak Elementary, 2015 to 2025"]),
+        ("work history", "Professional Experience", ["YMCA, Camp Counselor, 2012 to 2015"]),
+        ("honors & awards", "honors & awards", ["Teacher of the Year, 2022"]),
+        ("languages", "languages", ["English and Spanish"])],
+    "text above the headings, and one nobody expected": [
+        (None, "About", ["Bilingual dental assistant", "patexample.com", "Seven years chairside."]),
+        ("Work Experience", "Professional Experience", ["Smile Dental, Lead Assistant, 2019 to 2025"]),
+        ("Things I Am Proud Of", None, ["Trained nine new assistants"]),
+        ("Technical Skills", "Skills", ["Dentrix, digital x-rays"]),
+        ("Soft Skills", "Soft Skills", ["Calming nervous patients"])],
+    "the same heading on page two": [
+        ("Experience", "Professional Experience", ["Acme, Clerk, 2020 to 2025"]),
+        ("EXPERIENCE", "EXPERIENCE", ["Globex, Cashier, 2016 to 2020"]),
+        ("Education & Certifications", "Education & Certifications", ["GED, 2015", "Food handler card"])],
+    "letterspaced": [
+        ("P R O F I L E", "Professional Summary", ["Patient line cook."]),
+        ("W O R K E X P E R I E N C E", "Professional Experience", ["Corner Diner, Line Cook, 2017 to 2025"]),
+        ("E D U C A T I O N", "Education", ["El Centro, Culinary Arts"])],
+}
+
+
+def _lines(layout) -> list[str]:
+    return TOP + [ln for heading, _, body in layout for ln in ([heading] if heading else []) + body]
+
+
+def _assert_everything_arrives(layout, got):
+    sections = _sections(got.cv)
+    filed = [title for _, title, _ in layout if title]
+    assert list(sections)[1:] == list(dict.fromkeys(filed))       # the résumé's own order
+    under = ""
+    for heading, title, body in layout:
+        under = title or under
+        for line in body + ([heading] if not title else []):
+            assert line in sections[under], line
+            assert line in got.master, line
+            assert line in got.block and line in got.prompt, line
+    assert got.warnings == []
+
+
+@needs_npm_packages
+class TestEveryLineArrives:
+    @pytest.mark.parametrize("name", LAYOUTS)
+    def test_from_text(self, setup, name):
+        _assert_everything_arrives(LAYOUTS[name], setup(_lines(LAYOUTS[name])))
+
+    @pytest.mark.parametrize("name", ["front desk, work first", "nurse, licences first"])
+    def test_from_docx_and_odt(self, setup, tmp_path, name):
+        lines = _lines(LAYOUTS[name])
+        docx = _make_docx(tmp_path / "r.docx", lines)
+        odt = _make_odt(tmp_path / "r.odt", [("p", ln) for ln in lines])
+        for path in (docx, odt):
+            _assert_everything_arrives(LAYOUTS[name], setup(extract_resume_text(path)))
+
+    def test_from_pdf(self, setup, tmp_path):
+        from pipeline.resume_tailor import find_soffice, render_pdf
+        if find_soffice() is None:
+            pytest.skip("LibreOffice (soffice) not installed")
+        layout = LAYOUTS["warehouse, colons"]
+        pdf = render_pdf(_make_docx(tmp_path / "r.docx", _lines(layout)), tmp_path / "pdf")
+        _assert_everything_arrives(layout, setup(extract_resume_text(pdf)))
+
+    def test_jobs_laid_out_in_a_docx_table_stay_under_their_heading(self, setup, tmp_path):
+        from docx import Document
+        doc = Document()
+        for line in [*TOP, "Work Experience"]:
+            doc.add_paragraph(line)
+        row = doc.add_table(rows=1, cols=2).rows[0]
+        row.cells[0].text, row.cells[1].text = "2021 to 2025", "Birch Clinic, Receptionist"
+        doc.add_paragraph("Education")
+        doc.add_paragraph("Dallas College")
+        doc.save(str(tmp_path / "r.docx"))
+        got = setup(extract_resume_text(tmp_path / "r.docx"))
+        sections = _sections(got.cv)
+        assert sections["Professional Experience"] == ["2021 to 2025", "Birch Clinic, Receptionist"]
+        assert sections["Education"] == ["Dallas College"]
+
+    def test_a_resume_with_no_headings_is_kept_whole(self, setup):
+        body = ["Birch Clinic, Receptionist, 2021 to 2025", "Answered 90 calls a day", "CHAA, 2022"]
+        got = setup(TOP + body)
+        assert _sections(got.cv)["About"] == body
+        assert all(line in got.block for line in body)
+
+    def test_the_name_and_contact_lines_are_not_repeated(self, setup):
+        got = setup(["PAT EXAMPLE", "Phone: (214) 555-0142 • Email: pat@example.com",
+                     "Dallas, TX 75201", "Work Experience", "Acme"])
+        assert "About" not in _sections(got.cv)
+        # A credential beside the name, and a detail the form does not hold, stay.
+        got = setup(["Pat Example, RN, BSN", "linkedin.com/in/pat | pat@example.com",
+                     "Work Experience", "Acme"])
+        assert _sections(got.cv)["About"] == ["Pat Example, RN, BSN", "linkedin.com/in/pat | pat@example.com"]
+
+    def test_the_headline_comes_from_a_summary_under_any_of_its_names(self, setup):
+        got = setup([*TOP, "Career Profile", "Calm front desk lead with 6 years in clinics.",
+                     "Work Experience", "Acme"])
+        assert "headline: Calm front desk lead with 6 years in clinics." in got.profile
+        # An objective says what the person wants, not who they are.
+        got = setup([*TOP, "Objective", "To obtain a front desk position.", "Work Experience", "Acme"])
+        assert "headline: Patient Access Representative candidate" in got.profile
+
+
+@needs_npm_packages
+class TestABodyLineIsNoHeading:
+    @pytest.mark.parametrize("line", [
+        "Education Coordinator", "• Skills:", "- Projects", "Skills:", "Experience in triage",
+        "Key Achievements", "Training", "Volunteer", "Skills: Epic, Excel", "experience",
+        "Director, Patient Experience", "Certifications tracked for 40 staff"])
+    def test_inside_a_job(self, setup, line):
+        job = ["Birch Clinic", line, "Registered 60 patients a day"]
+        got = setup([*TOP, "WORK EXPERIENCE", *job, "EDUCATION", "Dallas College"])
+        assert _sections(got.cv)["Professional Experience"] == job
+        assert _sections(got.cv)["Education"] == ["Dallas College"]
+        inventory = got.master.split("## Skills inventory")[1].split("## Standing answers")[0]
+        assert "Registered 60 patients" not in inventory
+
+    def test_labels_inside_the_skills(self, setup):
+        skills = ["Languages:", "Spanish, English", "Software:", "Epic"]
+        got = setup([*TOP, "Skills", *skills, "Work Experience", "Acme"])
+        assert _sections(got.cv)["Skills"] == skills
+
+    def test_a_word_that_only_looks_like_a_heading_is_not_dropped(self, setup):
+        got = setup([*TOP, "Work Experience", "Acme", "Interests", "Volunteering", "Languages"])
+        assert "## Interests" in got.cv and "## Volunteering" in got.cv and "## Languages" in got.cv
+
+
+@needs_npm_packages
+class TestSelfIdentificationStaysOut:
+    """Text above the first heading used to be thrown away, self-identification
+    answers with it. Keeping that text must not put them in career-ops (#227) or
+    in front of the model that scores the person (#165)."""
+
+    ANSWERS = ("Female", "Hispanic", "not a protected veteran", "she/her", "I have a disability")
+
+    def test_answers_are_left_out_and_said(self, setup):
+        got = setup(["Pat Example (she/her)", "Gender: Female | patexample.com",
+                     "Race/Ethnicity: Hispanic or Latino, Nationality: Canadian",
+                     "Veteran Status: I am not a protected veteran", "Work Experience",
+                     "EEO Specialist, City of Dallas", "Served 2,000 veterans",
+                     "Personal Information", "Disability status: Yes, I have a disability",
+                     "Clean driving record"])
+        for answer in self.ANSWERS:
+            assert answer not in got.cv and answer not in got.master and answer not in got.prompt, answer
+        for kept in ("patexample.com", "Nationality: Canadian", "EEO Specialist, City of Dallas",
+                     "Served 2,000 veterans", "Clean driving record"):
+            assert kept in got.cv and kept in got.prompt, kept
+        (warning,) = got.warnings
+        assert "left out of your CV" in warning
+
+    def test_a_markdown_resumes_answers_do_not_reach_the_fact_bank(self, setup):
+        md = "# Pat Example\n\nGender: Female\n\nNotary public\n\n## Experience\n- Acme\n"
+        got = setup("Pat Example", markdown=md)
+        assert "Female" not in got.master and "Female" not in got.block
+        assert "Notary public" in got.block
+
+
+@needs_npm_packages
+class TestWarnings:
+    def test_no_work_heading_is_said(self, setup):
+        got = setup([*TOP, "Education", "Dallas College", "Expérience", "Acme, 2020"])
+        (warning,) = got.warnings
+        assert warning.startswith(NO_JOBS) and '"Work Experience"' in warning
+        assert "Acme, 2020" in got.block                # said, and kept all the same
+        # A heading with nothing under it holds no jobs either.
+        assert setup([*TOP, "Education", "Dallas College", "Work Experience"]).warnings == [warning]
+
+    @pytest.mark.parametrize("heading", [
+        "Work Experience", "PROFESSIONAL EXPERIENCE", "Employment History", "Employment:", "Work History",
+        "Career History", "Relevant Experience", "Experience & Projects", "## Experience", "EXPERIENCE _____",
+        "Military Service", "Internships"])
+    def test_a_work_heading_is_found_however_it_is_written(self, setup, heading):
+        assert setup([*TOP, heading, "Acme, 2020 to 2025"]).warnings == []
+
+    def test_a_markdown_resume_is_copied_and_warns_of_nothing(self, setup):
+        md = "# Pat Example\n\n## Where I have worked\n- Acme\n"
+        got = setup("Pat Example\nWhere I have worked\nAcme", markdown=md)
+        assert got.cv == md and got.warnings == []
+
+    def test_a_line_the_cv_lost_is_named(self, setup, tmp_path, monkeypatch):
+        """The check is on generateCV, not a step of it: a copy of the script
+        that drops a section, as the old one did, says what is missing."""
+        script = (ROOT / "setup-profile.mjs").read_text(encoding="utf-8")
+        loop = "for (const { kind, plain, title, body } of sections) {\n"
+        assert script.count(loop) == 1
+        broken = tmp_path / "broken"
+        broken.mkdir()
+        (broken / "setup-profile.mjs").write_text(
+            script.replace(loop, loop + "    if (kind === 'other') continue;\n"), encoding="utf-8")
+        try:
+            os.symlink(ROOT / "node_modules", broken / "node_modules", target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks need a privilege this machine lacks")
+        monkeypatch.setattr(onboard, "_SCRIPT", broken / "setup-profile.mjs")
+        (warning,) = setup([*TOP, "Work Experience", "Acme", "Certifications", "CHAA, 2022", "BLS"]).warnings
+        assert warning.startswith('2 lines of your résumé did not reach your CV, starting with "CHAA, 2022".')
+
+    @pytest.mark.parametrize("heading, said", [("Things I did", True), ("Work Experience", False)])
+    def test_the_command_line_says_it_last(self, setup, tmp_path, heading, said):
+        work = setup(TOP).work
+        shutil.copy(work / "config" / "search.example.yml", work / "config" / "search.yml")
+        (work / "resume.txt").write_text("\n".join([*TOP, heading, "Acme, 2020"]), encoding="utf-8")
+        r = subprocess.run(
+            ["node", str(ROOT / "setup-profile.mjs"), "--auto", "--force", "--resume", "resume.txt"],
+            cwd=work, capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert "Acme, 2020" in (work / "career-ops" / "cv.md").read_text(encoding="utf-8")
+        assert (NO_JOBS in r.stdout) is said
+        if said:
+            assert NO_JOBS in r.stdout.strip().splitlines()[-1]

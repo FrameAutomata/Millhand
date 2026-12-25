@@ -1825,21 +1825,57 @@ _EXPERIENCE_MARKERS = re.compile(
 )
 
 
+def _cv_section_span(lines: list[str], name: str) -> tuple[int, int]:
+    """Where a `## <name>` section sits, else one headed by a line that is only
+    `<NAME>`: its heading's index and the index of the next markdown heading or
+    experience marker. (0, 0) without one. The markdown heading is looked for first,
+    and "Skills:" or "Skills: Epic" is no heading: it can label a line of a job."""
+    heads = (rf"^\s*#{{1,6}}\s*{re.escape(name)}\b", rf"^\s*{re.escape(name)}\s*$")
+    stop = re.compile(r"^\s*#{1,6}\s+\S")
+    start = next((i for head in heads for i, ln in enumerate(lines)
+                  if re.match(head, ln, re.IGNORECASE)), None)
+    if start is None:
+        return 0, 0
+    end = next((i for i in range(start + 1, len(lines))
+                if stop.match(lines[i]) or _EXPERIENCE_MARKERS.match(lines[i])), len(lines))
+    return start, end
+
+
 def _cv_section_body(cv_md: str, name: str) -> str:
     """The lines under a `## <name>` (or bare `<NAME>`) heading, up to the next
     markdown heading or experience marker. Best-effort — an unrecognized layout
     returns "" (the content is still carried whole by _cv_experience_body)."""
-    head = re.compile(rf"^\s*#{{0,6}}\s*{re.escape(name)}\b", re.IGNORECASE)
-    stop = re.compile(r"^\s*#{1,6}\s+\S")
-    out, capturing = [], False
-    for ln in cv_md.splitlines():
-        if not capturing:
-            capturing = bool(head.match(ln))
-            continue
-        if stop.match(ln) or _EXPERIENCE_MARKERS.match(ln):
-            break
-        out.append(ln)
-    return "\n".join(out).strip()
+    lines = cv_md.splitlines()
+    start, end = _cv_section_span(lines, name)
+    return "\n".join(lines[start + 1:end]).strip()
+
+
+# A self-identification answer above a Markdown résumé's first job. The fact bank
+# is read by the model that scores the candidate (#165), and redact_profile_master
+# keeps everything there but a bold-labelled bullet.
+_SELF_ID_LINE_RE = re.compile(
+    r"^\W*(gender( identity)?|sex|race(\W+(and\W+)?ethnicity)?|ethnicity|(protected )?veteran status|"
+    r"disability status|(preferred )?pronouns)\W*:", re.IGNORECASE)
+
+
+def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str]) -> str:
+    """What the cv.md holds above its first experience/projects marker that no other
+    section of the seed carries: education or certifications listed first, an
+    objective, a heading nobody expected. Left out are the title, the line of
+    `contact` details, and the `carried` sections (Summary, Skills)."""
+    m = _EXPERIENCE_MARKERS.search(cv_md)
+    if not m:
+        return ""                   # _cv_experience_body has the whole body
+    lines = cv_md.splitlines()
+    skip = {i for i, ln in enumerate(lines) if _SELF_ID_LINE_RE.match(ln)}
+    for name in carried:
+        skip |= set(range(*_cv_section_span(lines, name)))
+    out = []
+    for i, ln in enumerate(cv_md[:m.start()].splitlines()):
+        parts = re.split(r"\s*[|·•]\s*", re.sub(r"\[[^\]]*\]\((?:https?://)?([^)]*)\)", r"\1", ln.strip()))
+        if i not in skip and not (ln.strip() and contact.issuperset(parts)):
+            out.append(ln)
+    return _strip_h1("\n".join(out))
 
 
 def _cv_experience_body(cv_md: str) -> str:
@@ -2018,9 +2054,12 @@ def render_profile_md(*, cv_md: str = "", profile: dict | None = None,
         cand.get("email"), cand.get("phone"), cand.get("location"),
         cand.get("linkedin"), cand.get("github")) if v)
     superpowers = _slist(narr.get("superpowers"))
-    summary = _cv_section_body(cv_md, "Professional Summary") or _cv_section_body(cv_md, "Summary")
+    summary_name = "Professional Summary" if _cv_section_body(cv_md, "Professional Summary") else "Summary"
+    summary = _cv_section_body(cv_md, summary_name)
     skills = _cv_section_body(cv_md, "Skills")
-    experience = _cv_experience_body(cv_md)
+    experience = "\n\n".join(filter(None, (
+        _cv_before_experience(cv_md, (summary_name, "Skills"), {str(v).strip() for v in cand.values()}),
+        _cv_experience_body(cv_md))))
     # Fold the two extra sources verbatim, but nest their headings (demote) and
     # drop _profile.md's sections that just duplicate profile.yml (section-select).
     positioning_ctx = _demote_headings(_select_profile_md(profile_md))

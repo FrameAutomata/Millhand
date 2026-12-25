@@ -193,14 +193,13 @@ def _from_pdf(path: Path) -> str:
 
 def _from_docx(path: Path) -> str:
     # Paragraphs plus table cells — skills/tech are frequently laid out in a
-    # borderless table, which doc.paragraphs alone would miss.
+    # borderless table, which doc.paragraphs alone would miss — in document
+    # order, so jobs laid out in a table stay under their heading.
     from docx import Document
-    doc = Document(str(path))
-    parts = [p.text for p in doc.paragraphs]
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                parts.append(cell.text)
+    parts = []
+    for block in Document(str(path)).iter_inner_content():
+        rows = getattr(block, "rows", None)
+        parts += [block.text] if rows is None else [c.text for row in rows for c in row.cells]
     return "\n".join(parts)
 
 
