@@ -20,6 +20,7 @@ disabled (or `screen:` is absent) the stage is a no-op.
 
 import html
 import importlib.util
+import itertools
 import re
 import sys
 import threading
@@ -91,23 +92,30 @@ _HARD_EXPIRED = [
     re.compile(rf"applications?(?: for (?:this|the) {_POSTING})?(?: (?:have|are|is))?(?: now)? closed", re.I),
     re.compile(r"job (?:listing )?not found", re.I),
     re.compile(r"the page you are looking for doesn.t exist", re.I),
-    # A date alone says nothing about what closed ("our clinics are closed on
-    # December 25"): the line has to start with it, or name the posting or the
-    # day it was posted just before.
-    re.compile(rf"(?:^|\bposted [\w ,/-]{{0,20}}\d |\b(?:{_NOUN}|applications?)\b"
-               rf"(?:(?! (?:will|to|may|might|should|would|{_NOUN}|applications?)\b)[^.!?\n]){{0,40}}? )"
-               rf"closed on (?:\d{{1,2}} {_MONTH}|{_MONTH} \d{{1,2}}|\d{{4}}-\d\d-\d\d)", re.I | re.M),
     re.compile(r"diese stelle (?:ist )?(?:nicht mehr|bereits) besetzt", re.I),
     re.compile(r"offre (?:expir[eé]e|n.est plus disponible)", re.I),
 ]
 
+# A date alone says nothing about what closed ("our clinics are closed on
+# December 25"): the line has to start with it, or name the posting or the day
+# it was posted just before. What stands before is looked at only where the
+# wording is found (`_closed_on`): one pattern for both was tried from every
+# character of the page, and cost more than any other here.
+_CLOSED_ON_RE = re.compile(
+    rf"closed on (?:\d{{1,2}} {_MONTH}|{_MONTH} \d{{1,2}}|\d{{4}}-\d\d-\d\d)", re.I)
+_NAMES_POSTING_RE = re.compile(
+    rf"(?:\bposted [\w ,/-]{{0,20}}\d |\b(?:{_NOUN}|applications?)\b"
+    rf"(?:(?! (?:will|to|may|might|should|would|{_NOUN}|applications?)\b)[^.!?\n]){{0,40}}? )\Z", re.I)
+_NAMES_POSTING_MAX = 60     # more than its longest match, "advertisement" and 41 characters
+
 # A clause that says when or on what condition, up to ten words of it: what it
 # holds has not happened. A clause stops at the next one, so each word is read
-# once.
+# once. The lookahead is the first letter of each word in _CONDITION: it says
+# nothing new, and spares trying them all at every other word of the page.
 _CONDITION = (r"(?:until|till|once|when|whenever|after|before|unless|if|whether|as soon as"
               r"|in case|in the event)")
 _CONDITION_RE = re.compile(
-    rf"\b{_CONDITION}(?: (?!{_CONDITION}\b)[^\s.,;:!?…|•·]+){{1,10}}", re.I)
+    rf"\b(?=[abiotuw][a-z]){_CONDITION}(?: (?!{_CONDITION}\b)[^\s.,;:!?…|•·]+){{1,10}}", re.I)
 
 # What may follow closure wording that closes the posting to nobody, or only to
 # some: a question, a longer word ("closed-loop"), or a place, channel or group
@@ -280,7 +288,7 @@ _WHITESPACE_RE = re.compile(r"\s+")
 # Tags that do not end a line of text; a comment counts, since React leaves one
 # between the pieces of a sentence.
 _INLINE_TAG_RE = re.compile(
-    r"<(?:/?(?:a|abbr|b|em|font|i|mark|small|span|strong|sub|sup|u)\b|!--)[^<>]*>", re.I)
+    r"<(?:/?(?:a|abbr|b|em|font|i|mark|small|span|strong|sub|sup|u)\b|!--)", re.I)
 
 # A LinkedIn page's own signals. The banner is LinkedIn's markup, which a
 # description cannot carry. The top card, banner and apply control included,
@@ -542,8 +550,18 @@ def _page_lines(page: str) -> str:
     """The text a person sees on `page`, a line per block element: no scripts,
     styles or attributes, each run of spaces one space."""
     s = _WHITESPACE_RE.sub(" ", _strip_script_style(page))
-    s = _HTML_TAG_RE.sub("\n", _INLINE_TAG_RE.sub("", s))
+    s = _HTML_TAG_RE.sub(lambda m: "" if _INLINE_TAG_RE.match(m[0]) else "\n", s)
     return "\n".join(" ".join(line.split()) for line in html.unescape(s).split("\n"))
+
+
+def _closed_on(said: str):
+    """(the words, where they end) for each "closed on <date>" in `said` that
+    says what closed."""
+    for m in _CLOSED_ON_RE.finditer(said):
+        before = said[max(0, m.start() - _NAMES_POSTING_MAX):m.start()].rpartition("\n")[2]
+        named = _NAMES_POSTING_RE.search(before)
+        if named or not before:
+            yield (named[0] if named else "") + m[0], m.end()
 
 
 def _stated_closure(page: str) -> str | None:
@@ -556,10 +574,10 @@ def _stated_closure(page: str) -> str | None:
     # "until" some day is still one, so that ends the sentence instead.
     said = _CONDITION_RE.sub(
         lambda m: "." if m[0].lower().startswith(("until", "till")) else "?", _page_lines(page))
-    for pat in _HARD_EXPIRED:
-        for m in pat.finditer(said):
-            if not _LIMITED_RE.match(said, m.end()):
-                return m[0][-80:]
+    stated = ((m[0], m.end()) for pat in _HARD_EXPIRED for m in pat.finditer(said))
+    for words, end in itertools.chain(stated, _closed_on(said)):
+        if not _LIMITED_RE.match(said, end):
+            return words[-80:]
     return None
 
 

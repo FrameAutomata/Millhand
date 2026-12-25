@@ -314,6 +314,8 @@ CLOSED_SENTENCES = [
     "This vacancy has been filled.",
     "Applications for this job are now closed.",
     "Posted 27 Oct 2026 Closed on 26 Nov 2026",
+    "Closed on 26 Nov 2026",
+    "Status: open. Applications for this advertised post closed on December 3.",
     "Job not found",
     "Diese Stelle ist bereits besetzt.",
     "Cette offre n'est plus disponible.",
@@ -664,6 +666,7 @@ _LINEAR_PAGES = {
     "limited": "this job is closed to agencies ",     # a match that is not a closure
     "looking-for": "the job you are ",
     "closed-on": "job " + "a " * 25,                  # job ... closed on 26 nov
+    "closed-on-dates": "clinics closed on 26 nov ",   # each one looked at, none names the posting
     "description-unclosed": '<div class="description__text',
 }
 
