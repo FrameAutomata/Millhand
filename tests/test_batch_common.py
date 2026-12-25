@@ -720,18 +720,35 @@ class TestWriteJobResult:
         assert "APPLY" in cells[8]
         assert cells[9] == ""          # the `url` column: the URL lives in Notes
 
-    def test_url_injection_skipped_when_notes_already_have_a_url(self, tmp_path):
-        # Don't double up if the LLM already included a URL.
-        reports = tmp_path / "reports"; reports.mkdir()
-        tracker = tmp_path / "tracker"; tracker.mkdir()
-        existing = "https://other.example/posting"
-        tracker_row = f"1\t2026-01-01\tAcme\tEng\tEvaluada\t4.0/5\tnull\t[001](reports/001-acme-2026-01-01.md)\t{existing}"
-        meta = {"id": "42", "report_num": "001", "company": "Acme",
-                "url": "https://canonical.example/job"}
-        write_job_result(self._make_response(tracker=tracker_row), meta, reports, tracker, "2026-01-01")
-        notes = _data_cells(tracker / "42.tsv")[8]
-        # Existing URL is preserved; we don't append the canonical one.
-        assert notes == existing
+    def _notes_written(self, tmp_path, url, notes):
+        reports, tracker = tmp_path / "reports", tmp_path / "tracker"
+        reports.mkdir()
+        tracker.mkdir()
+        write_job_result(self._make_response(tracker=_tracker_row(notes=notes)),
+                         {"id": "42", "report_num": "001", "company": "Acme", "url": url},
+                         reports, tracker, "2026-01-01")
+        return _data_cells(tracker / "42.tsv")[8]
+
+    def test_a_site_the_note_cites_is_not_taken_for_the_posting(self, tmp_path):
+        """#305: any URL already in the cell counted as the posting's, so a note
+        citing a pay page left the row with no link to the job, and the board,
+        the re-check and the hand-off all took the pay page for it."""
+        from pipeline.app.data import extract_url
+        url = "https://www.linkedin.com/jobs/view/222"
+        cited = "APPLY - strong fit, pay in range per https://www.levels.fyi/companies/acme"
+        notes = self._notes_written(tmp_path, url, cited)
+        assert notes == f"{url} — {cited}"
+        assert extract_url(notes) == url
+
+    @pytest.mark.parametrize("url, written", [
+        ("https://www.linkedin.com/jobs/view/222",
+         "https://www.linkedin.com/jobs/view/sre-at-acme-222/?trackingId=x"),
+        ("https://www.indeed.com/viewjob?jk=abc", "https://www.indeed.com/viewjob?from=serp&jk=abc"),
+        ("https://careers.example.com/jobs/7", "https://careers.example.com/jobs/7/."),
+    ])
+    def test_the_postings_own_link_is_not_written_twice(self, tmp_path, url, written):
+        # Compared as postings, not as strings (`screen.posting_key`).
+        assert self._notes_written(tmp_path, url, f"APPLY: {written}") == f"APPLY: {written}"
 
     def test_url_injection_no_op_when_meta_lacks_url(self, tmp_path):
         # Older callers / legacy state may pass meta without a url field.
@@ -2691,6 +2708,27 @@ class TestSanitizePendingAdditions:
         assert cells[5] == "4.2/5"
         assert "req " not in cells[8]                  # no JD to read one from
 
+    def test_the_queued_url_goes_in_front_of_a_site_the_note_cites(self, tmp_path):
+        """The writer's rule (#305) on a row an agent CLI wrote."""
+        cited = "pay per https://www.levels.fyi/companies/acme"
+        co, additions = self._tree(tmp_path, rows={"7.tsv": _tracker_row(notes=cited)})
+        _sanitize_pending_additions(co, additions)
+        assert self._cells(additions)[8] == f"req 88214 — https://x/j/7 — {cited}"
+        once = (additions / "7.tsv").read_bytes()
+        _sanitize_pending_additions(co, additions)
+        assert (additions / "7.tsv").read_bytes() == once
+
+    @pytest.mark.parametrize("label", ["", ADDITION_LABEL_LINE + "\n"])
+    def test_the_rows_own_url_does_not_displace_the_writers(self, tmp_path, label):
+        """Add-Job's rows are in no queue, so all this pass has for one is the
+        `url` cell, which the model typed; the link in Notes is the one the
+        person pasted."""
+        notes = "https://www.linkedin.com/jobs/view/222 — APPLY"
+        text = label + _tracker_row(notes=notes) + "\thttps://www.linkedin.com/jobs/view/22"
+        co, additions = self._tree(tmp_path, rows={"manual-3.tsv": text}, queued=False)
+        _sanitize_pending_additions(co, additions)
+        assert self._cells(additions, "manual-3.tsv")[8] == notes
+
     def test_the_queued_url_wins_over_the_rows_own(self, tmp_path):
         co, additions = self._tree(tmp_path, rows={"7.tsv": self.CLI_ROW + "\thttps://own/j/9"})
         _sanitize_pending_additions(co, additions)
@@ -3319,6 +3357,17 @@ class TestSanitizeAddition:
         shapes the chain actually meets."""
         once = sanitize_addition(raw, "https://x/j", "Job ID: 88214")
         assert sanitize_addition(once, "https://x/j", "Job ID: 88214") == once
+
+    @pytest.mark.parametrize("url", [
+        "https://www.linkedin.com/jobs/view/222",
+        "https://careers.example.com/jobs/Engineer-(Remote)",   # read back without its bracket
+        "HTTPS://careers.example.com/jobs/7",                   # not read back at all
+    ])
+    def test_the_posting_url_goes_in_front_of_a_cited_site_once(self, url):
+        raw = _tracker_row(notes="APPLY, pay per https://www.levels.fyi/companies/acme")
+        once = sanitize_addition(raw, url, "Job ID: 88214")
+        assert once.split("\t")[8].startswith(f"req 88214 — {url} — APPLY")
+        assert sanitize_addition(once, url, "Job ID: 88214") == once
 
     def test_declines_a_row_whose_columns_are_not_in_place(self):
         assert sanitize_addition(_SHIFTED_ROW, "https://x/j", "Job ID: 5") == _SHIFTED_ROW
