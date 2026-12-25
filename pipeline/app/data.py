@@ -6,6 +6,7 @@ import — so they're unit-testable without standing up a server.
 """
 
 import contextlib
+import functools
 import json
 import re
 import shutil
@@ -19,10 +20,13 @@ from pipeline._batch_common import (
     _REPORT_LINK_RE,
     _addition_lines,
     _first_url,
+    _newest_wins,
     _report_int,
     _report_link,
     ADDITION_COLUMNS,
     BY_HAND_RE,
+    LIVENESS_CLOSED_RE,
+    REOPENED_RE,
     acquire_process_lock,
     atomic_write_text,
     by_hand_mark,
@@ -35,6 +39,7 @@ from pipeline._batch_common import (
     identity_key,
     notes_urls,
     read_url_set,
+    recheck_discarded,
     release_process_lock,
     score_value,
     skip_decided,
@@ -226,16 +231,117 @@ def apply_override_note(row: dict, note: str) -> None:
 
 
 def pushed_overlay_value(value):
-    """What the pushed overlay keeps for a dispatched override: its status,
-    plus its note only when that note is a by-hand mark. A by-hand lift of an
-    evaluator Skip (#183) sets the status the row already has, so status alone
-    would count it caught up at once; every other entry keeps the status-only
-    shape and catch-up it always had, so a note that never lands in the cloud
-    (#254) cannot pin a status on the row."""
-    note = override_note(value)
-    if note and BY_HAND_RE.search(note):
-        return {"status": override_status(value), "note": note}
-    return override_status(value)
+    """What a Push sends for a change, and what the pushed overlay keeps of it:
+    its status, with the Notes mark it carries, which is how the board later
+    knows the change arrived (`pushed_change_landed`), and for a re-check's
+    Discard the posting it is about (`closed_another_posting`). A person's
+    Discard goes out with the by-hand mark whether or not the drag gave it one
+    (`by_hand_note_for`): the cloud's re-check writes that status too, and may
+    close the row before the Push lands, when an unmarked one read as its own
+    and the job posted again came back to Evaluated."""
+    status, note = override_status(value), override_note(value)
+    if not note and canonical_status(status) == "Discarded":
+        note = by_hand_mark(date.today().isoformat(), status)
+    if not note:
+        return status
+    return {"status": status, "note": note,
+            **({"url": override_url(value)} if _is_closure(value) and override_url(value) else {})}
+
+
+def pushed_change_landed(value, row: dict) -> bool:
+    """Whether the tracker row at a pushed entry's number has taken the change,
+    so the overlay is done with it: its Notes hold the mark that was sent,
+    whatever its status is by now — something newer has replaced it, a merge
+    that reopened the role or a re-check that closed it again, and asking for
+    the status as well held the board on the older one for good (#316). An
+    entry with no by-hand mark is done once the status matches too, so a mark
+    that never lands in the cloud (#254) cannot hold a status on the row; one
+    with it is not, since a by-hand lift of an evaluator Skip (#183) sets the
+    status the row already has, and a Discard may find the re-check's there.
+
+    A Discard kept as the bare status has no mark to finish on: an older
+    version kept every one so. It is done once the role has been reopened, or
+    a board that had hidden an open role that way would hide it for good."""
+    note, notes = override_note(value), row.get("notes") or ""
+    if note_landed(notes, note) or (value == "Discarded" and _newest_wins(
+            notes, REOPENED_RE, (LIVENESS_CLOSED_RE, BY_HAND_RE))):
+        return True
+    return not BY_HAND_RE.search(note) and row.get("status_canonical") == override_status(value)
+
+
+def _is_closure(value) -> bool:
+    """Whether a change is the liveness re-check's own Discard: the note it
+    carries is a Closed mark (#163)."""
+    return recheck_discarded(override_status(value), override_note(value))
+
+
+def closed_another_posting(value, row: dict) -> bool:
+    """Whether `value` is the re-check's Discard of a posting `row` has moved
+    on from. That Discard says ONE posting is gone, so it is never shown on,
+    or sent for, a row whose newest evaluation read another: it hid a role
+    the cloud had reopened, and the next Push Discarded it there too. A
+    person's Discard is about the role, and a link missing on either side
+    tells nothing."""
+    about, now = _posting(override_url(value)), _posting(_row_url(row))
+    return bool(about and now) and about != now and _is_closure(value)
+
+
+def set_on_the_board(value) -> bool:
+    """Whether a change waiting on the board puts its row at a status the
+    person chose, or an agent's outcome: anything but Evaluated and the
+    re-check's own Discard."""
+    return canonical_status(override_status(value)) != "Evaluated" and not _is_closure(value)
+
+
+def pushed_to_show(rows: list[dict], pushed: dict) -> tuple[list[tuple[dict, object]],
+                                                            dict[str, object]]:
+    """The pushed entries over `rows`, by row number: the (row, value) pairs
+    still to be shown, and {num: value} of those the row has caught up with
+    (`pushed_change_landed`). A re-check's Discard of a posting its row has
+    left is neither."""
+    show: list[tuple[dict, object]] = []
+    caught_up: dict[str, object] = {}
+    for row in rows if pushed else ():
+        num = str(row.get("num"))
+        if num not in pushed:
+            continue
+        if pushed_change_landed(pushed[num], row):
+            caught_up[num] = pushed[num]
+        elif not closed_another_posting(pushed[num], row):
+            show.append((row, pushed[num]))
+    return show, caught_up
+
+
+def changes_on(rows: list[dict], pushed: dict, waiting: dict, *,
+               its_posting: bool = False) -> list[tuple[dict, object]]:
+    """[(row, value)]: the change not in the tracker yet that each of `rows`
+    has, the waiting one before the pushed one. `its_posting` takes a waiting
+    change only for a row that holds the posting it was made on — asked of the
+    cloud's rows, among which a card only this board has is missing, and a
+    change made on it would be placed on the cloud's card for the same title."""
+    on = {id(row): (row, value) for row, value in pushed_to_show(rows, pushed)[0]}
+    locate = row_locator(rows) if waiting else None
+    for key, value in waiting.items():
+        row = locate(key, value)
+        if row is not None and (not its_posting
+                                or _posting(override_url(value)) in _postings(row)):
+            on[id(row)] = (row, value)
+    return list(on.values())
+
+
+def rows_as_shown(text: str, pushed: dict | None = None,
+                  waiting: dict | None = None) -> list[dict]:
+    """A tracker's rows for matching this board's cards with the cloud's, each
+    told closed or not (`_closed`) the way the BOARD shows it. The files say
+    neither in time: a posting the re-check here has just closed is still open
+    in the cloud's results, so the card added for the job posted again was
+    taken off for it, and a card the person has set to Applied, or Discarded
+    for good, still reads as the re-check's Discard."""
+    rows = parse_applications_text(text)
+    for row, value in changes_on(rows, pushed or {}, waiting or {}, its_posting=True):
+        if not closed_another_posting(value, row):
+            row["closed"] = _is_closure(value)
+    return rows
 
 
 def note_landed(row_notes: str, note: str) -> bool:
@@ -310,25 +416,71 @@ def _two_openings(url_a: str, req_a: str, url_b: str, req_b: str) -> bool:
     merge-tracker keeps them. Only agreement counts: two postings that differ
     do not make two openings, since the other board's copy of a role is a
     posting of its own and the merge folds it on purpose (any per-posting key
-    splits them). A re-post on the same board is one role here too, though
-    merge-tracker gives it a row of its own."""
+    splits them). A job posted again after the re-check closed it is the
+    exception, and `_posted_again` is what makes it."""
     if not (req_a and req_b) or req_a == req_b:
         return False
     board = board_posting_key(url_a)
     return not (board and board == board_posting_key(url_b))
 
 
+@functools.lru_cache(maxsize=8192)
 def _posting(url: str) -> str:
-    """The posting a URL names (`screen.posting_key`), "" for no URL."""
+    """The posting a URL names (`screen.posting_key`), "" for no URL. Cached:
+    every change is looked up against every row while a file lock is held."""
     return (posting_key(url) or url) if url else ""
 
 
-def _same_row(a: dict, b: dict) -> bool:
-    """Whether two tracker rows — one per tracker — are one role: the same
-    company::role, and not two openings by their req ids (`_two_openings`)."""
-    if _row_identity(a) != _row_identity(b):
+def _postings(row: dict) -> set[str]:
+    """Every posting a row's Notes name, its older evaluations' included."""
+    return {_posting(u) for u in notes_urls(row.get("notes") or "")}
+
+
+def _closed(row: dict) -> bool:
+    """Whether a row's status is the re-check's Discard, not a person's: as the
+    board shows it where the row was read that way (`rows_as_shown`), else as
+    its tracker has it."""
+    return row.get("closed", _closed_in_its_tracker(row))
+
+
+def _closed_in_its_tracker(row: dict) -> bool:
+    return (row.get("status_canonical") == "Discarded"
+            and closed_by_recheck(row.get("notes") or ""))
+
+
+def _posted_again(mine: dict, theirs: dict) -> bool:
+    """Whether this board's row and the cloud's, one company::role, are two
+    roles because the job was posted again: the re-check closed one of them,
+    and the other is an evaluation of a posting that one never held (#328).
+
+        mine              theirs closed                   theirs not closed
+        closed            one                             two, unless either holds
+                                                          the other's posting
+        not closed        two, unless theirs holds mine   one
+        no link in one    one                             one
+
+    LOCAL row first, cloud row second, and the order matters: a cloud row that
+    holds my posting is my card further on, whatever became of it since, while
+    a row of mine that holds the cloud's closed posting can be that card after
+    a merge here evaluated the re-post onto it, which the cloud has not seen.
+    "Closed" is the re-check's Discard. A person's Discard, like any status a
+    person set, is about the role, so nothing there says the job is a new one:
+    the cloud's card is kept alone, and a pull says so (`cards_taken_off`)."""
+    here, there = _posting(_row_url(mine)), _posting(_row_url(theirs))
+    if not (here and there) or _closed(mine) == _closed(theirs):
         return False
-    return not _two_openings(_row_url(a), _row_req(a), _row_url(b), _row_req(b))
+    return here not in _postings(theirs) and not (_closed(mine) and there in _postings(mine))
+
+
+def _same_row(mine: dict, theirs: dict) -> bool:
+    """Whether a row of this board's tracker and one of the cloud's, in that
+    order, are one role: the same company::role, not two openings by their req
+    ids (`_two_openings`), and not a job closed and posted again
+    (`_posted_again`, which the order is for)."""
+    if _row_identity(mine) != _row_identity(theirs):
+        return False
+    return not (_two_openings(_row_url(mine), _row_req(mine), _row_url(theirs), _row_req(theirs))
+                or _posted_again(mine, theirs))
 
 
 def _by_identity(rows: list[dict]) -> dict[str, list[dict]]:
@@ -339,8 +491,9 @@ def _by_identity(rows: list[dict]) -> dict[str, list[dict]]:
 
 
 def _in_tracker(row: dict, by_identity: dict[str, list[dict]]) -> bool:
-    """Whether the tracker `by_identity` indexes (`_by_identity`) has `row`'s
-    role — some row of its company::role that `_same_row` calls the same one.
+    """Whether the cloud tracker `by_identity` indexes (`_by_identity`) has the
+    role of `row`, this board's — some row of its company::role that
+    `_same_row` calls the same one.
     The one test of "the cloud has this role" for the merge (which keeps a
     local row only where the answer is no) and for Push (which saves such a
     row's change on this board), so a row Push saves locally is one the next
@@ -385,7 +538,13 @@ def row_locator(rows: list[dict]):
         good as the last renumber;
       - else on the one row whose req id is the value's, and failing that on
         the ONE row with the identity (the cloud's copy of the role under
-        another board's URL), and on none when two have it.
+        another board's URL), and on none when two have it. Among several, a
+        row the re-check closed is not one a change made on another posting
+        can mean, as the merge reads the two rows (`_posted_again`).
+
+    A re-check's own Discard is placed like any other change, so that a newer
+    one replaces it; whoever would show, send or save it asks first whether
+    the row has left the posting it is about (`closed_another_posting`).
 
     A guess between two same-titled reqs puts the status on the other
     application, so none is made where a URL or a req id can tell them apart.
@@ -405,7 +564,7 @@ def row_locator(rows: list[dict]):
         by_company.setdefault(company, []).append(row)
         url_of[id(row)] = _row_url(row)
         posting_of[id(row)] = _posting(url_of[id(row)])
-        postings_in[id(row)] = {_posting(u) for u in notes_urls(row.get("notes") or "")}
+        postings_in[id(row)] = _postings(row)
         req_of[id(row)] = _row_req(row)
 
     def one_of(candidates, at_key):
@@ -429,20 +588,22 @@ def row_locator(rows: list[dict]):
         req, url = override_req(value), override_url(value)
         matches = [r for r in matches
                    if not _two_openings(url, req, url_of[id(r)], req_of[id(r)])]
+        posting = _posting(url)
         if url:
-            posting = _posting(url)
             seen = [r for r in matches if posting_of[id(r)] == posting]
             if seen:
                 return one_of(seen, at_key)
-            held = [r for r in matches if posting in postings_in[id(r)]]
-            if len(held) == 1:
-                return held[0]
+            held = one_of([r for r in matches if posting in postings_in[id(r)]], at_key)
+            if held is not None:
+                return held
         elif at_key is not None and any(r is at_key for r in matches):
             return at_key
         if req:
             same = [r for r in matches if req_of[id(r)] == req]
             if len(same) == 1:
                 return same[0]
+        if url and len(matches) > 1:
+            matches = [r for r in matches if not _closed(r)]
         return matches[0] if len(matches) == 1 else None
 
     return locate
@@ -470,7 +631,7 @@ def apply_pending_overlay(rows: list[dict], overrides: dict) -> None:
     locate = row_locator(rows)
     for key, value in overrides.items():
         row = locate(key, value)
-        if row is None:
+        if row is None or closed_another_posting(value, row):
             continue
         status = override_status(value)
         row["status"] = status
@@ -518,7 +679,8 @@ def _put_override(overrides: dict, key: str, value, locate=None, *,
     another slot may hold an older change to the SAME row, which would then
     apply in whatever order the map is walked; given a locator over the
     tracker the caller read, that entry is superseded by this newer one and
-    dropped.
+    dropped. Of two changes a pull leaves for one row the later in the map
+    wins, so this one is written last.
 
     `replace_stranded` is for a person's own write (`record_row_status`): it
     also drops every change with this one's identity that the tracker can
@@ -544,6 +706,7 @@ def _put_override(overrides: dict, key: str, value, locate=None, *,
         while f"{key}~{n}" in overrides:
             n += 1
         overrides[f"{key}~{n}"] = existing
+    overrides.pop(key, None)
     overrides[key] = value
 
 
@@ -659,7 +822,12 @@ def record_status_changes(applications_md: Path, changes, *, notes: dict | None 
     change that names neither takes the identity of the row at its num in the
     tracker read here, for the same reason, and one whose identity is that
     row's takes its posting URL and req id too, which keep two same-titled
-    reqs apart through a renumber (`row_locator`)."""
+    reqs apart through a renumber (`row_locator`).
+
+    A change with a note is the tool's own word, a re-check's Discard or a
+    merge's reopening, and never replaces a waiting change that sets the row
+    to a status of the person's (`set_on_the_board`). Asked under the lock, so
+    a card dragged while the merge or the re-check ran counts."""
     items = [(str(n).strip(), s, c, r) for (n, s, c, r) in changes if str(n).strip()]
     notes = notes or {}
     if not items:
@@ -686,6 +854,9 @@ def record_status_changes(applications_md: Path, changes, *, notes: dict | None 
                 if row is not None and override_matches_row(value, row):
                     value = _override_value(status, company, role, notes.get(num),
                                             url=_row_url(row), req=_row_req(row))
+                if row is not None and notes.get(num) and any(
+                        set_on_the_board(v) and locate(k, v) is row for k, v in overrides.items()):
+                    continue
                 _put_override(overrides, num, value, locate if rows else None)
     except OSError:
         pass
@@ -699,13 +870,24 @@ def record_status_change(applications_md: Path, num: str, status: str, *,
     record_status_changes(applications_md, [(num, status, company, role)])
 
 
+# What one Push may send, in characters as they are sent (the JSON is a string
+# inside JSON, its quotes escaped). GitHub refuses a workflow's inputs past
+# 65,535, and refused whole, a few hundred closures from one long re-check left
+# every later Push with the same map and the same refusal.
+PUSH_ROOM = 60_000
+
+
 def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
     """Decide what Push does with each pending override, given the local tracker
     and the last-pulled CLOUD tracker. Returns:
-      - payload: {cloud num: status | {status, note}} to dispatch —
-        edit-tracker.yml's input, always num-keyed (`apply_cloud_overrides`
-        reads both shapes; the note is a #163 mark) — and `dispatched`, the
-        keys it carries;
+      - payload: {cloud num: status | {status, note, url}} to dispatch —
+        edit-tracker.yml's input, always num-keyed (`pushed_overlay_value`
+        says what is in each) — with `dispatched`, the keys it carries, and
+        `pushed`, what the pushed overlay keeps of each: the same, or the
+        status alone where the cloud row held that by-hand mark already (the
+        same mark twice in a day), since finding it there then proves nothing;
+      - later: keys left for the next Push, the payload being full
+        (`PUSH_ROOM`);
       - local: [(key, local num, value)] for rows the cloud tracker does not
         have — written into the local tracker instead (`write_local_statuses`);
       - unresolved: keys kept for a later Push;
@@ -715,21 +897,27 @@ def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
     LOCAL tracker, the lookup the board's overlay runs, so Push cannot send a
     change anywhere but the row the person sees it on. That row is a cloud row
     when the cloud tracker has the same role at its number (`_same_row`: its
-    company::role, and not two openings by req id, `_two_openings`) — a pull
-    keeps every cloud row verbatim under the cloud's own number — and it is
-    dispatched under that number, which is all edit-tracker.yml applies a
-    payload by (#254). A row no cloud row is the same role as (`_in_tracker`) is
-    local-only: its number is whatever the last Refresh renumbered it to, which
-    in the cloud is someone else's role or no row at all, so it is never
-    dispatched, by construction, and its status is written where it can live,
-    the local tracker, whose local-only rows every Refresh keeps with their
-    cells — the same test of "local-only" the merge applies
+    company::role, not two openings by req id, and not a job closed and posted
+    again) — a pull keeps every cloud row verbatim under the cloud's own
+    number — and it is dispatched under that number, which is all
+    edit-tracker.yml applies a payload by (#254). A row no cloud row is the
+    same role as (`_in_tracker`) is local-only: its number is whatever the last
+    Refresh renumbered it to, which in the cloud is someone else's role or no
+    row at all, so it is never dispatched, by construction, and its status is
+    written where it can live, the local tracker, whose local-only rows every
+    Refresh keeps with their cells — the same test of "local-only" the merge applies
     (`reconcile_trackers`). That includes a second req for a title the cloud
     has, told apart by req ids that disagree — the row's and every cloud row's
     of that title, so beside a cloud row with no req id, which is most of
     them, it is the same role — while the rows do not name one job-board
     posting, as merge-tracker tells them apart: the merge keeps such a row
-    beside the cloud's.
+    beside the cloud's. And it includes a job posted again, beside the cloud's
+    row for the posting the re-check closed (`_posted_again`).
+
+    The re-check's own Discard is not sent for a cloud row on another posting
+    than the one it closed (`closed_another_posting`), and is dropped once this
+    board's row has moved on too — here, or by the next pull
+    (`changes_left_behind`).
 
     A row the cloud has the same role as under another number (a role added
     here that the cloud has since picked up, or a same-titled req nothing
@@ -746,18 +934,29 @@ def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
     not reappear, and the cloud's own daily re-check catches its own closed
     roles; any other with an identity is kept for a later Push, since its
     role may yet arrive."""
-    at_local = row_locator(parse_applications_text(local_md))
-    cloud_rows = parse_applications_text(cloud_md)
+    at_local = row_locator(rows_as_shown(local_md, waiting=overrides))
+    cloud_rows = rows_as_shown(cloud_md, waiting=overrides)
     cloud_at = {str(r.get("num", "")).strip(): r for r in cloud_rows}
     cloud_by = _by_identity(cloud_rows)
-    plan: dict = {"payload": {}, "dispatched": [], "local": [], "unresolved": [], "dropped": []}
+    plan: dict = {"payload": {}, "dispatched": [], "pushed": {}, "later": [], "local": [],
+                  "unresolved": [], "dropped": []}
+    room = PUSH_ROOM
     for key, value in overrides.items():
         row = at_local(key, value)
+        if row is not None and closed_another_posting(value, row):
+            row = None
         num = "" if row is None else str(row.get("num", "")).strip()
         shared = cloud_at.get(num) if row is not None else None
-        if shared is not None and _same_row(shared, row):
-            status, note = override_status(value), override_note(value)
-            plan["payload"][num] = {"status": status, "note": note} if note else status
+        if (shared is not None and _same_row(row, shared)
+                and not closed_another_posting(value, shared)):
+            sent = pushed_overlay_value(value)
+            room -= len(json.dumps(json.dumps({num: sent})))
+            if room < 0:
+                plan["later"].append(key)
+                continue
+            plan["payload"][num], note = sent, override_note(sent)
+            plan["pushed"][num] = (override_status(value) if BY_HAND_RE.search(note)
+                                   and note_landed(shared.get("notes"), note) else sent)
             plan["dispatched"].append(key)
         elif row is not None and not _in_tracker(row, cloud_by):
             plan["local"].append((key, num, value))
@@ -834,14 +1033,16 @@ def settle_local_saves(saved: dict, rows: list[dict]) -> list[tuple[str, dict, o
     row already had — so a lift erased by such a writer passed on status alone
     and the Skip came back with nothing pending. Every receipt is settled by
     the call — one whose row carries it is confirmed, and one whose row is
-    gone has nothing to go back on."""
+    gone, or a re-check's Discard whose row is on another posting by now, has
+    nothing to go back on."""
     locate = row_locator(rows)
     back = []
     for key, value in saved.items():
         row = locate(key, value)
         status, note = override_status(value), override_note(value)
-        if row is not None and (row.get("status_canonical") != canonical_status(status)
-                                or (note and not note_landed(row.get("notes"), note))):
+        if row is not None and not closed_another_posting(value, row) and (
+                row.get("status_canonical") != canonical_status(status)
+                or (note and not note_landed(row.get("notes"), note))):
             back.append((key, row, _row_value(status, row, note or None)))
     return back
 
@@ -882,18 +1083,86 @@ def pushed_off_their_row(pushed: dict, local_rows: list[dict],
     stranger row for good. `local_rows` is the tracker before the merge: it is
     the board the entry was painted on, so its row at the key is the one the
     person has been seeing the status on, and the pending value is anchored to
-    it, for Push to send wherever that row now lives."""
+    it, for Push to send wherever that row now lives. A re-check's Discard is
+    let go when the row, here or in the cloud, has moved to another posting
+    (`closed_another_posting`)."""
     local = {str(r.get("num", "")).strip(): r for r in local_rows}
     cloud = {str(r.get("num", "")).strip(): r for r in cloud_rows}
     off = []
     for key, value in pushed.items():
         was, now = local.get(str(key).strip()), cloud.get(str(key).strip())
-        if was is not None and now is not None and _same_row(was, now):
+        same = was is not None and now is not None and _same_row(was, now)
+        if same and not closed_another_posting(value, now):
             continue
-        requeue = None if was is None else _row_value(override_status(value), was,
-                                                      override_note(value) or None)
+        requeue = None if was is None or same or closed_another_posting(value, was) else _row_value(
+            override_status(value), was, override_note(value) or None)
         off.append((str(key), was, requeue))
     return off
+
+
+def lands_on(local_rows: list[dict], cloud_rows: list[dict]):
+    """`row_locator`'s lookup for the CLOUD's rows as the merge about to happen
+    leaves them: None for a change whose own card stays on this board beside
+    the cloud's. Asked of the cloud's rows alone, a change waiting on the card
+    for the job posted again was placed on the closed one by the title, and an
+    Applied this board had saved for that one was not carried."""
+    on_local, on_cloud = row_locator(local_rows), row_locator(cloud_rows)
+    cloud_by = _by_identity(cloud_rows)
+
+    def locate(key, value) -> dict | None:
+        mine = on_local(key, value)
+        if mine is not None and not _in_tracker(mine, cloud_by):
+            return None
+        return on_cloud(key, value)
+
+    return locate
+
+
+def changes_left_behind(overrides: dict, local_rows: list[dict],
+                        cloud_rows: list[dict], carries) -> list[str]:
+    """The keys of the waiting changes a pull must drop: those that say only
+    that ONE posting is closed (the re-check's Discard) or open (a merge's
+    reopening, a card set back to Evaluated), when the merge about to happen
+    leaves the role only the cloud's card, and that card is on another posting
+    or has a status of the person's. Left to wait, one was placed on it by the
+    title, and hid an open role or took an Applied back. A status the person
+    set is about the job (`set_on_the_board`): it is never dropped, and lands
+    on the card that is left, the newest of two.
+
+    `carries` are the statuses this pull carries onto the cloud's cards, as
+    (key, cloud row, value). One from another card of the role counts too: the
+    old card set back to Evaluated is no word against the Applied on the one
+    added for the job posted again, while that card itself set back is."""
+    on_local, on_cloud = row_locator(local_rows), lands_on(local_rows, cloud_rows)
+    cloud_by = _by_identity(cloud_rows)
+    placed = {key: on_cloud(key, value) for key, value in overrides.items()}
+    answered = {id(row) for key, row in placed.items() if row is not None
+                and set_on_the_board(overrides[key])}
+    carried = {id(row): override_status(value) for _, row, value in carries}
+
+    def is_left(key, value) -> bool:
+        if set_on_the_board(value):
+            return False
+        mine, theirs = on_local(key, value), placed[key]
+        reopening = bool(REOPENED_RE.search(override_note(value)))
+        if theirs is None:      # two of the cloud's cards have the title, and none the posting
+            return reopening and mine is not None and _in_tracker(mine, cloud_by)
+        if id(theirs) in answered or closed_another_posting(value, theirs):
+            return True
+        if mine is not None and carried.get(id(theirs), mine["status_canonical"]) != mine["status_canonical"]:
+            return True
+        about, now = _posting(override_url(value)), _posting(_row_url(theirs))
+        return bool(about and now and mine is not None and not _is_closure(value)
+                    and about not in _postings(theirs) and now not in _postings(mine)
+                    and (reopening or _answered(theirs)))
+
+    return [key for key, value in overrides.items() if is_left(key, value)]
+
+
+def _answered(row: dict) -> bool:
+    """Whether a row read by `rows_as_shown` is at a status the person set."""
+    return not _closed(row) and (
+        "closed" in row or set_by_person(row.get("status_canonical", ""), row.get("notes") or ""))
 
 
 def queue_carried(overrides: dict, items, locate) -> list:
@@ -979,7 +1248,9 @@ def person_status_carryovers(local_rows: list[dict], cloud_rows: list[dict],
     never moves a row off a person's status by itself (the re-check reads only
     Evaluated rows, merge-tracker keeps an existing status), so this costs
     nothing it should carry, beyond a tracker restored or rebuilt in the
-    cloud, where the cloud wins as it did before. None — no pull on record,
+    cloud, where the cloud wins as it did before. The status of a posting
+    another card here holds is no such sign: the one set on the card added for
+    the job posted again is no copy of it. None — no pull on record,
     the first after an upgrade — tells nothing apart, and every such row is
     carried."""
     previous = _by_identity(previous_rows) if previous_rows is not None else None
@@ -997,6 +1268,7 @@ def person_status_carryovers(local_rows: list[dict], cloud_rows: list[dict],
                     or not set_by_person(status, local.get("notes", ""))
                     or (previous is not None and any(
                         _same_row(p, shared) and p.get("status_canonical") == status
+                        and any(r is local for r in _on_its_posting(p, locals_))
                         for p in previous.get(identity, ())))):
                 continue
             note = by_hand_note_for(shared.get("notes", ""), status, today)
@@ -1005,26 +1277,63 @@ def person_status_carryovers(local_rows: list[dict], cloud_rows: list[dict],
 
 
 def _one_counterpart(row: dict, others, siblings) -> dict | None:
-    """The one row of `others` (the other tracker's rows with `row`'s
-    company::role) that `_same_row` calls the same role as `row`, provided no
-    other of `siblings` (`row`'s own tracker's rows with it, `row` included)
-    is the same role as that one too; else None."""
-    match = [other for other in others if _same_row(row, other)]
-    if len(match) != 1 or sum(_same_row(s, match[0]) for s in siblings) != 1:
-        return None
-    return match[0]
+    """The one row of `others` (the cloud's rows with `row`'s company::role)
+    that `_same_row` calls the same role as `row`, provided no other of
+    `siblings` (this board's rows with it, `row` included) is the same role as
+    that one too. On either side a row of the very posting comes before the
+    rest, and one that held it before a merge here moved it on comes next: a
+    cloud card reopened with the re-post is the same role as this board's copy
+    of it and as the card added here for the re-post, and it is the second
+    one's status that belongs on it. A sibling the re-check closed is no rival
+    either, whichever posting the cloud's card is on: `row` was only kept
+    beside it as the same job posted again. Nor is one set back to Evaluated
+    since: that says nothing against the Applied on `row`, which would go with it.
+
+    With none, for a `row` the merge takes off all the same, it is the closed
+    card of a posting `row` was evaluated from before: one card until the two
+    were kept apart, and the only one its status can go to without a guess.
+    Else None."""
+    same = [other for other in others if _same_row(row, other)]
+    match = _on_its_posting(row, same)
+    if len(match) == 1:
+        rivals = _on_its_posting(match[0], [s for s in siblings
+                                            if _same_row(s, match[0]) and not _closed(s)
+                                            and not _closed_in_its_tracker(s)])
+        if len(rivals) == 1 and rivals[0] is row:
+            return match[0]
+    before = [other for other in others if same and _closed(other)
+              and _posting(_row_url(other)) in _postings(row)]
+    return before[0] if len(before) == 1 else None
+
+
+def _on_its_posting(row: dict, rows: list[dict]) -> list[dict]:
+    """Those of `rows` whose posting is `row`'s, else those that held it
+    before, else those that ever shared one with it, or all of them when none
+    did."""
+    posting = _posting(_row_url(row))
+    return ([r for r in rows if posting and _posting(_row_url(r)) == posting]
+            or [r for r in rows if posting and posting in _postings(r)]
+            or [r for r in rows if _postings(row) & _postings(r)] or rows)
 
 
 def apply_cloud_overrides(applications_md_text: str, overrides: dict) -> tuple[str, int]:
-    """Apply a Push payload — {num: status} or {num: {status, note}} — to the
-    tracker text through the same row editor every local write uses. This is
-    what edit-tracker.yml runs against the cloud's cached tracker. It replaced
+    """Apply a Push payload — {num: status}, {num: {status, note}} or
+    {num: {status, note, url}} (`pushed_overlay_value`) — to the tracker text
+    through the same row editor every local write uses. This is what
+    edit-tracker.yml runs against the cloud's cached tracker. It replaced
     an inline copy that read fixed slots (`parts[6]` for Status: one cell off on
     a Via-layout tracker) and could only carry a status, so a Discard the local
-    re-check minted arrived at the cloud as a person's (#163). Returns
+    re-check minted arrived at the cloud as a person's (#163). A dispatch can
+    wait behind a daily, so the re-check's own Discard is left out where that
+    daily evaluated the job posted again (`closed_another_posting`): it closed
+    an open role for good. Returns
     (new_text, rows changed); a dispatch applied twice changes nothing twice."""
     applied = 0
+    rows = {str(row.get("num", "")).strip(): row
+            for row in parse_applications_text(applications_md_text)}
     for num, value in overrides.items():
+        if closed_another_posting(value, rows.get(str(num).strip(), {})):
+            continue
         edited = _edit_row_cells(applications_md_text, num, status=override_status(value),
                                  note=override_note(value) or None)
         if edited != applications_md_text:
@@ -1379,6 +1688,7 @@ def _row_report_nums(rows: list[dict]) -> set[int]:
 def reconcile_trackers(
     cloud_md: str, local_md: str, cloud_report_nums: set[str],
     local_report_nums: set[str] = frozenset(),
+    pushed: dict | None = None, waiting: dict | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Merge the pulled cloud tracker with the durable local tracker.
 
@@ -1386,9 +1696,10 @@ def reconcile_trackers(
     so cloud rows — and their numbers and report links — are kept verbatim. Rows
     only in local (offline `Run local` results, an Add-Job, a second req for a
     title the cloud has, told apart from every cloud row of that title by req
-    ids both carry and that differ, and not that row's job-board posting) are
-    preserved, renumbered to sit after the cloud max so row numbers stay
-    unique. A local-only row whose report number collides with a cloud report
+    ids both carry and that differ, and not that row's job-board posting, or a
+    job posted again after the re-check closed the cloud's) are preserved,
+    renumbered to sit after the cloud max so row numbers stay unique. A
+    local-only row whose report number collides with a cloud report
     is given a fresh number (max(used)+1) and its Report link rewritten; the
     (old filename, new filename) pair is returned so the caller can move that
     one file. Triage edits live in the overrides overlay, not here.
@@ -1399,9 +1710,10 @@ def reconcile_trackers(
     cloud has minted. `local_report_nums` is the set of report numbers that
     exist as files in the local reports dir — passed so a renumber can't target
     an existing local file (including one orphaned by a cloud-shared row).
-    Returns (merged_md, renames)."""
-    cloud_rows = parse_applications_text(cloud_md)
-    local_rows = parse_applications_text(local_md)
+    `pushed` and `waiting` are the changes the trackers do not hold yet
+    (`rows_as_shown`). Returns (merged_md, renames)."""
+    cloud_rows = rows_as_shown(cloud_md, pushed, waiting)
+    local_rows = rows_as_shown(local_md, pushed, waiting)
 
     # A local row is the cloud's when a cloud row is the same role (`_in_tracker`):
     # its company::role, and not two openings by req id (`_two_openings`). One
@@ -1411,7 +1723,9 @@ def reconcile_trackers(
     # status on it included, while every override reader already told the two
     # apart. One naming the same job-board posting as a cloud row is that row,
     # whatever req ids the two Notes cells happen to yield, or the board kept a
-    # second card for one posting.
+    # second card for one posting. And one evaluated from a job posted again is
+    # not the cloud's closed card for the old posting (`_posted_again`): folded
+    # onto it, the open role and its report left the board (#328).
     cloud_by = _by_identity(cloud_rows)
     local_only = [r for r in local_rows if not _in_tracker(r, cloud_by)]
     if not local_only:
@@ -1469,6 +1783,20 @@ def reconcile_trackers(
     return _append_rows(cloud_md, new_lines), renames
 
 
+def cards_taken_off(cloud_md: str, local_md: str, pushed: dict | None = None,
+                    waiting: dict | None = None) -> list[dict]:
+    """The local rows `reconcile_trackers` drops that the person would miss:
+    evaluations of a posting no cloud row for the role holds, which the
+    re-check had not closed. The cloud's card is open there, or a person's, so
+    nothing says the job was posted again and one card is kept — but a pull
+    must say which it took (#328)."""
+    cloud_by = _by_identity(rows_as_shown(cloud_md, pushed, waiting))
+    return [row for row in rows_as_shown(local_md, pushed, waiting)
+            if (posting := _posting(_row_url(row))) and not _closed(row)
+            and _in_tracker(row, cloud_by)
+            and not any(posting in _postings(r) for r in cloud_by[_row_identity(row)])]
+
+
 def _renumber_report_cell(cell: str, old: str, new: str) -> str:
     """Rewrite a `[old](reports/old-slug.md)` Report cell to use `new`, in both
     the link text and the filename prefix."""
@@ -1516,7 +1844,8 @@ def _report_numbers(reports_dir: Path) -> set[str]:
     return nums
 
 
-def sync_pulled_tracker(artifact_dir: Path, local_dir: Path) -> dict:
+def sync_pulled_tracker(artifact_dir: Path, local_dir: Path, pushed: dict | None = None,
+                        waiting: dict | None = None) -> dict:
     """Merge a downloaded pipeline artifact into the durable local career-ops.
 
     The offline-first core: makes local always hold the latest cloud tracker
@@ -1530,7 +1859,10 @@ def sync_pulled_tracker(artifact_dir: Path, local_dir: Path) -> dict:
       5. write the merged applications.md
 
     Only writes to local on success; the caller skips this entirely on a failed
-    download, so local is never wiped when offline."""
+    download, so local is never wiped when offline. `pushed` and `waiting` are
+    the changes neither tracker holds yet (`rows_as_shown`), and `taken_off` in
+    the answer is the cards step 1 dropped that the caller must name
+    (`cards_taken_off`)."""
     cloud_apps = artifact_dir / "data" / "applications.md"
     local_apps = local_dir / "data" / "applications.md"
     cloud_md = cloud_apps.read_text(encoding="utf-8") if cloud_apps.exists() else ""
@@ -1547,7 +1879,7 @@ def sync_pulled_tracker(artifact_dir: Path, local_dir: Path) -> dict:
     local_reports = local_dir / "reports"
     merged, renames = reconcile_trackers(
         cloud_md, local_md,
-        _report_numbers(cloud_reports), _report_numbers(local_reports))
+        _report_numbers(cloud_reports), _report_numbers(local_reports), pushed, waiting)
 
     for old, new in renames:
         _rename_report_file(local_reports, old, new)
@@ -1562,7 +1894,8 @@ def sync_pulled_tracker(artifact_dir: Path, local_dir: Path) -> dict:
         shutil.copy2(cloud_pipeline, local_dir / "data" / "pipeline.md")
 
     atomic_write_text(local_apps, merged)
-    return {"renames": renames, "rows": len(parse_applications_text(merged))}
+    return {"renames": renames, "rows": len(parse_applications_text(merged)),
+            "taken_off": cards_taken_off(cloud_md, local_md, pushed, waiting)}
 
 
 def _rename_report_file(reports_dir: Path, old: str, new: str) -> None:
@@ -1657,6 +1990,11 @@ def append_note_in_text(applications_md_text: str, num: str, note: str, *,
     return _edit_row_cells(applications_md_text, num, note=note, dedupe=dedupe)
 
 
+def _is_mark(text: str) -> bool:
+    """Whether `text` holds a mark `closed_by_recheck` reads."""
+    return any(m.search(text) for m in (LIVENESS_CLOSED_RE, REOPENED_RE, BY_HAND_RE))
+
+
 def _edit_row_cells(applications_md_text: str, num: str, *, status: str | None = None,
                     note: str | None = None, dedupe: bool = True) -> str:
     """Rewrite the Status cell and/or append to the Notes cell of row `num`.
@@ -1674,7 +2012,9 @@ def _edit_row_cells(applications_md_text: str, num: str, *, status: str | None =
     back byte for byte except the row edited.
 
     A note already in the cell as one of its own ` — ` clauses is not appended
-    again (a Push applied twice must not stack its mark); `dedupe=False` is for
+    again (a Push applied twice must not stack its mark), unless it is a mark
+    and a newer one follows it: closed, set back by hand and closed again in
+    one day, the row read as Discarded by the person. `dedupe=False` is for
     a caller whose own test of "already there" is narrower than the whole cell:
     the #190 backfill wants a posting URL after the LAST Re-eval marker, and the
     same URL earlier in the cell is an older evaluation's, which is exactly the
@@ -1722,12 +2062,13 @@ def _edit_row_cells(applications_md_text: str, num: str, *, status: str | None =
                     idx = notes_idx_default + shift
                     # The last part is what follows the trailing pipe ("", or a
                     # "\r"). And a mark already in the cell (as its own ` — `
-                    # clause) is not appended again unless `dedupe` is off: a
-                    # Push applied twice (a cancelled, re-run dispatch) must not
-                    # stack it.
+                    # clause) is not appended again unless `dedupe` is off or a
+                    # newer mark follows it: a Push applied twice (a cancelled,
+                    # re-run dispatch) must not stack it.
                     existing = parts[idx].strip() if idx < len(parts) - 1 else None
                     if existing is not None and (
-                            not dedupe or note not in [c.strip() for c in existing.split(" — ")]):
+                            not dedupe or note not in [c.strip() for c in existing.split(" — ")]
+                            or (_is_mark(note) and _is_mark(existing.rpartition(note)[2]))):
                         parts[idx] = f" {existing} — {note} " if existing else f" {note} "
                 line = "|".join(parts)
                 changed = True
