@@ -49,6 +49,14 @@ SCAN_HISTORY_STATUSES = ("added", "screened-dead", "screened-offsite")
 # `added` and `screened-dead` stay permanent: one is a role already in the
 # queue or tracker, the other a posting that is gone.
 SCAN_HISTORY_EXPIRY = {"screened-offsite": 60}
+# One exception to that, for lines already written. Until the end of December
+# 2026 screen read a closure out of a live LinkedIn posting's description, and
+# a line does not say why it was written. So a LinkedIn `screened-dead` line
+# from before this day does not count as seen: a posting the search still
+# returns is fetched again, and is queued, or recorded again under a later
+# date. The day is two weeks after the fix, for copies updated late; until it,
+# a closed posting the search keeps returning is fetched every run.
+LINKEDIN_DEAD_TRUSTED_FROM = date(2027, 1, 8)
 # Deduped, append-only list of URLs that came from an easy_apply search pass.
 # JobSpy returns no per-job "easy apply" flag, so this URL-keyed side channel is
 # how the pass-level flag reaches the UI (which gates the Indeed SmartApply
@@ -106,21 +114,24 @@ def _parse_applications_md(text: str) -> tuple[set[str], set[str]]:
 
 
 def _expired(fields: list[str], expire_days: dict[str, int], today: date) -> bool:
-    """Whether a scan-history line's status has aged out of the seen set.
+    """Whether a scan-history line's status has aged out of the seen set, or
+    is a LinkedIn closure from before LINKEDIN_DEAD_TRUSTED_FROM.
 
     Columns are url, first_seen, portal, title, company, status. A line too
     short to carry a status, or whose date does not parse, is treated as
     permanent — the older, stricter reading — rather than as expired."""
-    if len(fields) < 6:
-        return False
-    days = expire_days.get(fields[5].strip())
-    if days is None:
+    if len(fields) < 6 or not expire_days:
         return False
     try:
         first_seen = date.fromisoformat(fields[1].strip())
     except ValueError:
         return False
-    return today - first_seen >= timedelta(days=days)
+    status = fields[5].strip()
+    if (status == "screened-dead" and first_seen < LINKEDIN_DEAD_TRUSTED_FROM
+            and "linkedin.com/" in fields[0].lower()):
+        return True
+    days = expire_days.get(status)
+    return days is not None and today - first_seen >= timedelta(days=days)
 
 
 def load_seen(
@@ -133,7 +144,8 @@ def load_seen(
 
     `expire_days` maps a scan-history status to the number of days after which
     its lines stop counting as seen — default SCAN_HISTORY_EXPIRY, so an
-    off-site drop is re-fetched once after sixty days while `added` and
+    off-site drop is re-fetched once after sixty days while `added` and,
+    LINKEDIN_DEAD_TRUSTED_FROM's exception aside,
     `screened-dead` stay permanent. Pass {} for the older read-everything
     behaviour. `today` is for tests."""
     urls: set[str] = set()

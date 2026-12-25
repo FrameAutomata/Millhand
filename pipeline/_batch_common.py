@@ -2968,8 +2968,8 @@ _NOTE_UNSAFE_RE = re.compile(_NOTES_URL_RE.pattern + r"|\|")
 
 def _note_safe(text: str) -> str:
     """`text` fit to sit inside a Notes cell: no `|`, no URL, one-line, capped.
-    The re-check's reasons include a regex pattern (`body: (?:closed|filled)`)
-    and a redirect URL, either of which would corrupt the row or hijack it."""
+    The re-check's reasons include a page's own words, a regex pattern and a
+    redirect URL, any of which could corrupt the row or hijack it."""
     text = " ".join(_NOTE_UNSAFE_RE.sub(" ", text or "").split())
     return text[:80].rstrip()
 
