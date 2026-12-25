@@ -384,10 +384,11 @@ def test_load_eval_system_prompt_uses_profile_master(tmp_path, monkeypatch):
 
 def test_template_status_reports_available(client, mocker):
     from pipeline.app import server
-    mocker.patch.object(server.self_update, "update_available",
-                        return_value={"available": True, "template_sha": "abc123"})
+    asked = mocker.patch.object(server.self_update, "update_available",
+                                return_value={"available": True, "template_sha": "abc123"})
     r = client.get("/api/template/status")
     assert r.status_code == 200
+    asked.assert_called_once_with(server.ROOT)      # the clone this UI runs from
     assert r.json() == {"available": True, "template_sha": "abc123"}
 
 
