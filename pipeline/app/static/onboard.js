@@ -1402,6 +1402,11 @@ document.getElementById("save-local-btn")?.addEventListener("click", async () =>
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(body.detail || "save failed");
     Object.assign(localSaved, sent);
+    // The keys are in .env now. One left in its box would be written again by
+    // the next press, under whichever provider is chosen by then.
+    for (const id of ["local-api-key", "local-tailor-key"]) {
+      document.getElementById(id).value = localSaved[id] = "";
+    }
     msgEl.textContent = `Saved to .env (${body.updated.join(", ")}). Changes take effect immediately.`
       + (body.warning ? ` Note: ${body.warning}` : "");
     msgEl.className = "action-msg " + (body.warning ? "warn" : "ok");

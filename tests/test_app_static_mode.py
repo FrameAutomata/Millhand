@@ -1358,6 +1358,30 @@ class TestReviewSaysWhatTheLocalStepDidNotSave:
         assert "agent CLI, Submit choice and handoff folder" in note
         assert "Save to .env" in note and "Back" in note
 
+    def test_each_control_is_noticed_on_its_own_and_kept(self):
+        alone = [("local-provider-select", "openai", "evaluation settings"),
+                 ("local-model-input", "model-x", "evaluation settings"),
+                 ("local-api-key", "sk-test", "evaluation settings"),
+                 ("local-tailor-provider", "openai", "tailoring settings"),
+                 ("local-tailor-model", "model-x", "tailoring settings"),
+                 ("local-tailor-key", "sk-test", "tailoring settings"),
+                 ("local-cli-select", "claude", "agent CLI"),
+                 ("local-submit-policy", "submit-all", "Submit choice"),
+                 ("local-handoff-dir", "/work/orders", "handoff folder")]
+        seen = _local_step("for (const [id, value] of " + json.dumps(alone) + """) {
+          await __open("local");
+          const was = __byId[id].value;
+          await __set(id, value);
+          await __press("next-btn");
+          const review = __review();
+          await __press("back-btn");
+          __out.push([review, __byId[id].value]);
+          await __set(id, was);
+        }""")
+        for (control, value, setting), (review, after) in zip(alone, seen, strict=True):
+            assert f"Not saved: {setting}. " in review, control
+            assert after == value, control
+
     def test_a_typed_key_is_unsaved_until_the_button(self):
         typed, saved = _local_step("""
           await __open("local");
@@ -1373,16 +1397,45 @@ class TestReviewSaysWhatTheLocalStepDidNotSave:
         assert "Not saved: evaluation settings." in typed and "sk-test" not in typed
         assert "not saved" not in saved.lower()
 
+    def test_a_saved_key_leaves_its_box(self):
+        """Left there, the next press wrote it under the provider chosen since,
+        over that provider's own key; and emptying the box by hand read as a
+        setting not saved."""
+        (seen,) = _local_step("""
+          await __open("local");
+          await __set("local-provider-select", "openai");
+          __byId["local-api-key"].value = "sk-test";
+          __byId["local-tailor-key"].value = "sk-tailor";
+          await __press("save-local-btn");
+          const boxes = [__byId["local-api-key"].value, __byId["local-tailor-key"].value];
+          await __press("next-btn");
+          const review = __review();
+          await __press("back-btn");
+          await __set("local-provider-select", "gemini");
+          await __press("save-local-btn");
+          __out.push({boxes, review, posts: __posts});
+        """)
+        first, second = seen["posts"]
+        assert (first["api_key"], first["tailor_api_key"]) == ("sk-test", "sk-tailor")
+        assert seen["boxes"] == ["", ""]
+        assert "not saved" not in seen["review"].lower()
+        assert second["batch_provider"] == "gemini"
+        assert (second["api_key"], second["tailor_api_key"]) == ("", "")
+
     def test_what_is_saved_is_not_marked(self):
+        """Nor what the person never chose: a provider spelled by hand in .env
+        in a way the list doesn't have, or a stray space, which the button
+        trims."""
         walked, saved = _local_step("""
           await __open("local");
+          __byId["local-handoff-dir"].value = " ";
           await __press("next-btn");
           __out.push(__review());
         """ + self.CHOOSE + """
           await __press("save-local-btn");
           await __press("next-btn");
           __out.push(__review());
-        """)
+        """, before='__env.batch_provider = "Gemini";')
         assert self._line(walked, "Agent CLI:").endswith("OpenCode — free ✓ installed")
         assert "Claude Code" in self._line(saved, "Agent CLI:")
         for review in (walked, saved):
