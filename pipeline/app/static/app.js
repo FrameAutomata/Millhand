@@ -333,11 +333,18 @@ async function openReport(job) {
   render();
   // The posting the row's newest evaluation read, as the server picks it out of
   // Notes (data.extract_url): a re-evaluated row still lists its old one first.
-  els.reportLink.href = job.posting_url || "#";
+  showPostingLink(job.posting_url);
   els.reportStatus.value = STATES.includes(job.status_canonical) ? job.status_canonical : STATES[0];
   els.reportPane.hidden = false;
   loadPrepFor(job);
   await showReportBody(job);
+}
+
+// "Open posting", shown only when the posting is known: with no address the
+// link would open a second copy of the board.
+function showPostingLink(url) {
+  els.reportLink.hidden = !url;
+  els.reportLink.href = url || "#";
 }
 
 // What the report area shows: bumped by each thing put there, so a report that
@@ -358,11 +365,9 @@ async function showReportBody(job) {
     linksOpenAside(els.reportBody);
     // Fallback: rows evaluated before the URL-into-notes splice landed (or
     // produced by a provider that ignored the splice) have no URL in the
-    // tracker's notes cell, so posting_url is "" and the link is "#". The
+    // tracker's notes cell, so posting_url is "" and the link is hidden. The
     // server sends the posting the report's own header names with the report.
-    if (resp.ok && els.reportLink.getAttribute("href") === "#") {
-      els.reportLink.href = resp.headers.get("X-Posting-Url") || "#";
-    }
+    if (resp.ok && els.reportLink.hidden) showPostingLink(resp.headers.get("X-Posting-Url"));
   } catch (e) {
     if (shown !== reportBodyShown) return;
     els.reportBody.innerHTML = `<p class='empty'>Error loading report: ${escapeHtml(String(e))}</p>`;

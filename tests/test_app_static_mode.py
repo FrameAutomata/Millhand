@@ -2746,7 +2746,7 @@ def _prep(scenario: str, *, real_report: bool = False) -> list:
     if real_report:
         names += ("showReportBody", "reportMissing", "escapeHtml")
         report = ("let __reportShown = 0;\n"
-                  "els.reportLink = { href: \"\", getAttribute: () => \"https://x\" };\n")
+                  "els.reportLink = { hidden: false };\n")
     else:
         report = "let __reportShown = 0;\nasync function showReportBody() { __reportShown += 1; }\n"
     funcs = "\n".join(_js_function(n, js) for n in names)
@@ -3235,8 +3235,7 @@ def test_a_prep_another_tab_made_is_read_again_after_the_refusal():
 # What openReport touches besides the link, as no-ops.
 _POSTING_DOM = """
 const els = {
-  reportLink: { href: "", getAttribute() { return this.href; } },
-  reportStatus: {}, reportPane: {}, reportBody: { querySelectorAll: () => [] },
+  reportLink: {}, reportStatus: {}, reportPane: {}, reportBody: { querySelectorAll: () => [] },
 };
 const STATES = ["Evaluated"];
 let selectedNum = null, selectedJob = null, reportBodyShown = 0;
@@ -3246,17 +3245,18 @@ const render = () => {}, loadPrepFor = () => {};
 """
 
 
-def _posting_link(job: dict, report_names: str | None = None) -> str:
-    """The "Open posting" href once `job` is open, its report coming with the
-    posting its header names (None: it names none)."""
+def _posting_link(job: dict, report_names: str | None = None) -> str | None:
+    """What "Open posting" opens once `job` is open, or None when it is hidden.
+    Its report comes with the posting its header names (None: it names none)."""
     js = _js()
-    funcs = "\n".join(_js_function(n, js) for n in ("openReport", "showReportBody", "linksOpenAside"))
+    funcs = "\n".join(_js_function(n, js) for n in (
+        "openReport", "showPostingLink", "showReportBody", "linksOpenAside"))
     headers = {server.POSTING_URL_HEADER: report_names} if report_names else {}
     (href,) = _run_node(_POSTING_DOM + funcs, f"""
       globalThis.fetch = async () => new Response("<p>See https://pay.example/x</p>",
                                                   {{ headers: {json.dumps(headers)} }});
       await openReport({json.dumps({"report_num": "001"} | job)});
-      __out.push(els.reportLink.href);
+      __out.push(els.reportLink.hidden ? null : els.reportLink.href);
     """)
     return href
 
@@ -3269,9 +3269,10 @@ class TestOpenPosting:
     def test_a_row_with_none_takes_the_one_its_report_names(self):
         assert _posting_link({"posting_url": "", "notes": "APPLY"}, "https://a/report") == "https://a/report"
 
-    def test_else_it_opens_nothing(self):
-        """Not a URL the page finds in Notes, nor one in the report's text."""
-        assert _posting_link({"posting_url": "", "notes": "https://a/old — APPLY"}) == "#"
+    def test_else_it_is_not_offered(self):
+        """Not with a URL the page finds in Notes, nor one in the report's text,
+        nor as a link to "#", which opened the board again in a new tab."""
+        assert _posting_link({"posting_url": "", "notes": "https://a/old — APPLY"}) is None
 
     def test_the_page_matches_no_url_out_of_text(self):
         """The rules for that are the server's: data.extract_url for Notes and
