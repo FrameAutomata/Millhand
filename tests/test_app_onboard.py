@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -451,6 +452,52 @@ class TestGroupedRoles:
     def test_negative_roles_split_the_same_way(self, tmp_path):
         cfg = self._generate(tmp_path, "Nurse", negative_roles="Intern, Manager / Director")
         assert cfg["filter"]["negative_titles"] == ["Intern", "Manager", "Director"]
+
+    @pytest.mark.parametrize("before", ["the example", "their own"])
+    def test_blank_roles_to_avoid_means_none(self, tmp_path, before):
+        """setup.sh copies the example to search.yml first, and its "senior" and
+        "manager" stayed on for someone who left the box blank, dropping the very
+        jobs they asked for. Emptying the box later changed nothing either."""
+        work = _node_workdir(tmp_path)
+        search = work / "config" / "search.yml"
+        if before == "the example":
+            shutil.copy(work / "config" / "search.example.yml", search)
+        else:
+            search.write_text("filter: {negative_titles: [intern], min_score: 7}\n", encoding="utf-8")
+        assert yaml.safe_load(search.read_text(encoding="utf-8"))["filter"]["negative_titles"]
+
+        form = {**self.FORM, "target_roles": "Practice Manager, Senior Nurse", "negative_roles": ""}
+        onboard.run_generation(work, onboard.build_onboarding_json(form, "Jane\nSKILLS\nx"))
+
+        cfg = yaml.safe_load(search.read_text(encoding="utf-8"))
+        assert cfg["filter"]["negative_titles"] == []
+        assert cfg["filter"]["min_score"], "the rest of the filter is left alone"
+        assert onboard.derive_from_search(cfg)["negative_roles"] == ""
+
+    @pytest.mark.parametrize("flags, kept", [((), []), (("--auto",), ["senior", "manager"])])
+    def test_the_terminal_route_too(self, tmp_path, flags, kept):
+        """Enter at every question of the real interview. It called this one optional
+        and wrote Junior, Intern and Manager. --auto never asks, so it leaves the
+        list as it was."""
+        work = _node_workdir(tmp_path)
+        search = work / "config" / "search.yml"
+        shutil.copy(work / "config" / "search.example.yml", search)
+        resume = work / "resume.md"
+        resume.write_text("# Jane Doe\njane@example.com\n\n## Skills\nScheduling\n", encoding="utf-8")
+        with subprocess.Popen(["node", str(onboard._SCRIPT), "--resume", str(resume), *flags], cwd=work,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as node:
+            stop = threading.Timer(60, node.kill)
+            stop.start()
+            said = b""
+            while chunk := node.stdout.read1(4096):
+                said += chunk
+                if said.endswith(("→ ".encode(), b": ")):
+                    node.stdin.write(b"\n")
+                    node.stdin.flush()
+            stop.cancel()
+        assert node.returncode == 0, said.decode("utf-8", "replace")
+        assert (b"Roles to avoid" in said) == (not flags)
+        assert yaml.safe_load(search.read_text(encoding="utf-8"))["filter"]["negative_titles"] == kept
 
     def test_the_form_reads_back_what_was_typed(self, tmp_path):
         # profile.yml keeps the user's own text (archetypes), so the wizard shows
@@ -1097,6 +1144,11 @@ class TestDeriveFromSearch:
     def test_no_passes_yields_no_search_fields(self):
         derived = onboard.derive_from_search({"filter": {"negative_titles": ["intern"]}})
         assert derived == {"negative_roles": "intern"}
+
+    def test_nothing_to_avoid_is_an_answer_and_a_missing_key_is_not(self):
+        # An older answer in the sidecar shows only where the file has none.
+        assert onboard.derive_from_search({"filter": {"negative_titles": []}}) == {"negative_roles": ""}
+        assert onboard.derive_from_search({"filter": {}}) == {}
 
 
 class TestSearchDetailAtRisk:

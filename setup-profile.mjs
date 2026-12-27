@@ -582,15 +582,13 @@ async function promptForRoleCriteria(autoMode) {
 
   // Negative roles (roles to avoid)
   const negativeInput = await prompt(
-    '\nRoles to avoid (comma-separated, optional)?\nExample: "Junior, Intern, Manager"\n→ '
+    '\nRoles to avoid (comma-separated)? [default: none]\nExample: "Junior, Intern, Manager"\n→ '
   );
   if (negativeInput) {
     criteria.negativeRoles = negativeInput
       .split(',')
       .map(r => r.trim())
       .filter(r => r);
-  } else {
-    criteria.negativeRoles = ['Junior', 'Intern', 'Manager'];
   }
 
   // Compensation
@@ -1671,7 +1669,10 @@ function updateSearchConfig(targetRoles, negativeRoles, searchSettings) {
   // Title fragments, not the board queries: see titleFragments (#160).
   if (!config.filter) config.filter = {};
   config.filter.target_titles = titleFragments(searchTerms);
-  if (negativeRoles && negativeRoles.length > 0) {
+  // A blank answer is written too: setup.sh starts search.yml as a copy of the
+  // example, whose "senior" and "manager" would otherwise go on dropping jobs for
+  // someone who said there is nothing to avoid. null is not asked (--auto).
+  if (negativeRoles) {
     config.filter.negative_titles = negativeRoles.flatMap(splitRoleAlternatives);
   }
 
@@ -1963,7 +1964,7 @@ async function main() {
   const profileFile = writeProfile(profile);
   const cvFile = writeCV(cv);
   const profileMdFile = writeProfileMarkdown(profileMarkdown);
-  const searchFile = updateSearchConfig(criteria.targetRoles, criteria.negativeRoles, searchSettings);
+  const searchFile = updateSearchConfig(criteria.targetRoles, args.auto ? null : criteria.negativeRoles, searchSettings);
 
   success(`Profile saved: ${profileFile}`);
   success(`CV saved: ${cvFile}`);

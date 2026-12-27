@@ -395,7 +395,10 @@ def derive_from_search(cfg: dict) -> dict:
     """Wizard fields read back out of config/search.yml."""
     passes = _search_passes(cfg)
     out: dict = {}
-    _put(out, "negative_roles", _dsect(cfg, "filter").get("negative_titles"))
+    avoid = _dsect(cfg, "filter").get("negative_titles")
+    _put(out, "negative_roles", avoid)
+    if avoid == []:                 # what setup writes for "nothing to avoid", so an answer
+        out["negative_roles"] = ""
     if not passes:
         return out
 
