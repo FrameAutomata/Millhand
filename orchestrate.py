@@ -151,6 +151,7 @@ def main() -> int:
             only_passes=only_passes,
             easy_apply_only=args.easy_apply_only,
             no_easy_apply=args.no_easy_apply,
+            career_ops_path=career_ops,
         )
         notify.notify("Pipeline", "Scraping complete")
 

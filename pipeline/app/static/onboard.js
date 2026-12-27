@@ -336,6 +336,7 @@ function collectForm() {
   }
   obj.sites = [...form.querySelectorAll('input[name="sites"]:checked')].map((c) => c.value);
   obj.include_easy_apply = form.querySelector('input[name="include_easy_apply"]').checked;
+  obj.career_ops_map = form.querySelector('input[name="career_ops_map"]').checked;
   for (const name of VARIABLE_TOGGLES) {
     const cb = form.querySelector(`input[name="${name}"]`);
     if (cb) obj[name] = cb.checked ? "yes" : "no";
@@ -429,6 +430,7 @@ function renderReview() {
     `Recency:       ${f.hours_old || 24}h · results ${f.results_wanted || 100} · ${f.distance || 50}mi`,
     `Boards:        ${(f.sites || []).join(", ") || "(default)"}`,
     `Easy Apply:    ${f.include_easy_apply ? "yes" : "no"}`,
+    `career-ops Map: ${f.career_ops_map ? "yes" : "no"}`,
     `Provider:      ${f.provider}${f.batch_model ? " · " + f.batch_model : ""}`,
     `API key:       ${keyLabel}`,
     `Free tier:     ${freeTierLabel}`,
@@ -475,7 +477,7 @@ function validateStep(i) {
 // every board.
 function prefillForm(saved) {
   for (const [k, v] of Object.entries(saved)) {
-    if (k === "sites" || k === "include_easy_apply") continue;
+    if (k === "sites" || k === "include_easy_apply" || k === "career_ops_map") continue;
     if (VARIABLE_TOGGLES.includes(k)) continue;
     // A repository variable already answered this one — see cloudVariableFields.
     if (cloudVariableFields.has(k)) continue;
@@ -490,6 +492,8 @@ function prefillForm(saved) {
   }
   const easyCb = form.querySelector('input[name="include_easy_apply"]');
   if (easyCb && "include_easy_apply" in saved) easyCb.checked = !!saved.include_easy_apply;
+  const mapCb = form.querySelector('input[name="career_ops_map"]');
+  if (mapCb && "career_ops_map" in saved) mapCb.checked = saved.career_ops_map === true;
   // Both default ON in the markup, so an absent answer keeps that default —
   // only an explicit "no" from a previous submit unticks them.
   VARIABLE_TOGGLES.forEach((name) => {

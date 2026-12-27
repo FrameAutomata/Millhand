@@ -11,7 +11,8 @@
 #   git clone --branch "$CAREER_OPS_BRANCH" "$CAREER_OPS_URL" /tmp/co
 #   (cd /tmp/co && npm install --ignore-scripts)
 #   MILLHAND_REQUIRE_CONTRACT=1 CAREER_OPS_PATH=/tmp/co .venv/bin/python -m pytest \
-#       tests/test_merge_tracker_contract.py tests/test_batch_runner_contract.py
+#       tests/test_merge_tracker_contract.py tests/test_batch_runner_contract.py \
+#       tests/test_career_ops_map_contract.py
 #   sha=$(git -C /tmp/co rev-parse HEAD)          # the new CAREER_OPS_COMMIT
 #   git -C /tmp/co fetch --depth 1 --no-tags "$CAREER_OPS_URL" "$sha"
 # That last line is the daily's own mechanism, rehearsed before the value ships:

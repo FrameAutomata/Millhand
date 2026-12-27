@@ -1,9 +1,11 @@
-"""Scrape job boards via JobSpy. Reads search params from config/search.yml,
+"""Scrape job boards via JobSpy, and the career-ops Map when it is turned on
+(pipeline.career_ops_map). Reads search params from config/search.yml,
 narrows each pass to the boards JobSpy would really search it on (retired boards
 and ones whose mutually exclusive options the pass combines are dropped), skips
 the passes left with none and the passes it cannot run at all, and writes
 output/jobs.csv."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -11,7 +13,9 @@ import pandas as pd
 import yaml
 from jobspy import scrape_jobs
 
+from pipeline import career_ops_map
 from pipeline.rowio import write_rows
+from pipeline.search_config import load_search_config
 from pipeline.sites import (
     SUPPORTED_SITES,
     board_conflicts,
@@ -388,6 +392,7 @@ def run(
     *,
     easy_apply_only: bool = False,
     no_easy_apply: bool = False,
+    career_ops_path: Path | None = None,
 ) -> Path:
     # Normalize before anything reads the mutually-exclusive options: pass
     # selection, the conflict check and the per-row easy_apply tag each used to
@@ -400,8 +405,11 @@ def run(
         no_easy_apply=no_easy_apply,
     )
     searches = resolve_pass_sites(selected)
+    cfg_whole = load_search_config(config_path)
+    # The Map is no job board, so a pass that names none can still search it.
+    map_on = bool(selected) and career_ops_map.enabled(cfg_whole)
 
-    if not searches:
+    if not searches and not map_on:
         # No matching passes — truncate jobs.csv so downstream stages no-op
         # cleanly instead of re-processing the previous run's rows. This is the
         # workflow-friendly path: e.g. the easy-apply workflow on a user with
@@ -442,6 +450,14 @@ def run(
             df["remote_pass"] = pass_remote
             all_rows.append(df)
 
+    if map_on:
+        found = [row for df in all_rows if {"company", "title"} <= set(df.columns)
+                 for row in df[["company", "title"]].to_dict("records")]
+        rows = career_ops_map.search(cfg_whole, selected, career_ops_path, found)
+        if rows:
+            # Last, so a posting a board also returned keeps the board's row.
+            all_rows.append(pd.DataFrame(rows))
+
     combined = pd.concat(all_rows, ignore_index=True) if all_rows else None
     if combined is None or combined.empty:
         # Every pass came back empty (rate-limited, network blip, boards down).
@@ -474,4 +490,4 @@ if __name__ == "__main__":
     line_buffer_stdout()
 
     cfg_path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "config" / "search.yml"
-    run(cfg_path)
+    run(cfg_path, career_ops_path=Path(os.environ.get("CAREER_OPS_PATH") or ROOT / "career-ops"))

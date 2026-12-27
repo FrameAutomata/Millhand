@@ -143,6 +143,7 @@ jobs:
         run: >-
           python -m pytest -v --tb=short
           tests/test_merge_tracker_contract.py tests/test_batch_runner_contract.py
+          tests/test_career_ops_map_contract.py
 
       # Only after the tests pass, so a red run never names a candidate.
       - name: Name the candidate pin

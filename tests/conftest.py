@@ -32,7 +32,8 @@ from pipeline import bridge as bridge_mod
 # own would otherwise pass the gate by not running. Unset, nothing changes. The
 # gate sets it by this name, and tests/test_contract_gate.py holds it to that.
 REQUIRE_CONTRACT_ENV = "MILLHAND_REQUIRE_CONTRACT"
-CONTRACT_MODULES = ("test_merge_tracker_contract.py", "test_batch_runner_contract.py")
+CONTRACT_MODULES = ("test_merge_tracker_contract.py", "test_batch_runner_contract.py",
+                    "test_career_ops_map_contract.py")
 
 
 def contract_required() -> bool:
