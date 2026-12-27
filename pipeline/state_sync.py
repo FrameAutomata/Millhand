@@ -116,10 +116,10 @@ REPORT_NOT_HERE_YET = ("The report for this role hasn't reached this board yet. 
                        "It arrives when this copy's Export Reports runs.")
 
 # Overrides dispatched to the cloud but not yet in a pipeline artifact:
-# {num: status}, or {num: {status, note}} for a by-hand mark
-# (data.pushed_overlay_value). Overlaid on every job load (apply_pushed_overlay) so a pushed
+# {num: status}, or {num: {status, note[, url]}} for one sent with a Notes mark
+# (data.plan_push). Overlaid on every job load (apply_pushed_overlay) so a pushed
 # status survives Refresh and restarts, and self-cleaned entry by entry once an
-# artifact shows it.
+# artifact shows it (data.pushed_change_landed).
 PUSHED_OVERRIDES_FILE = ROOT / ".ui-cache" / "pushed-overrides.json"
 
 # The cloud tracker as of the last pull that brought one: the artifact's
@@ -194,27 +194,10 @@ def load_pushed_overrides() -> dict:
 def apply_pushed_overlay(rows: list[dict]) -> None:
     """Show each pushed status on its row until an artifact catches up, and
     drop the entries an artifact has caught up with."""
-    pushed = load_pushed_overrides()
-    if not pushed:
-        return
-    caught_up: dict[str, object] = {}
-    for row in rows:
-        num = str(row.get("num"))
-        if num not in pushed:
-            continue
-        value = pushed[num]
-        status, note = data.override_status(value), data.override_note(value)
-        # An entry carrying a Notes mark is caught up only once the row carries
-        # the mark too: a by-hand Skip lift (#183) sets the status the row
-        # already has, so status alone would drop it at once and the tag would
-        # come back until the next artifact.
-        if row.get("status_canonical") == status and (not note
-                                                      or data.note_landed(row.get("notes"), note)):
-            caught_up[num] = value
-            continue
-        row["status"] = status
-        row["status_canonical"] = status
-        data.apply_override_note(row, note)
+    show, caught_up = data.pushed_to_show(rows, load_pushed_overrides())
+    for row, value in show:
+        row["status"] = row["status_canonical"] = data.override_status(value)
+        data.apply_override_note(row, data.override_note(value))
     if caught_up:
         # Re-read under the lock and drop only what this load saw caught up, so
         # a Push landing in between keeps the entry it just wrote.
@@ -261,6 +244,22 @@ def board_rows(applications_md: Path) -> list[dict]:
     return rows
 
 
+def statuses_set_on_the_board(applications_md: Path) -> dict[str, str]:
+    """{row number: status} for the rows the board shows at a status the
+    person set and `applications_md` may not hold yet: pushed, or still
+    waiting (data.set_on_the_board). What the merge and bridge ask before they
+    treat a row the re-check Discarded as open to a re-post: the file alone
+    says Discarded by the re-check of a role the person has since marked
+    Applied, or Discarded for good. {} when it is not the board's tracker."""
+    if board_overlay(applications_md) is None:
+        return {}
+    rows = data.parse_applications(Path(applications_md), commutable=())
+    return {str(row.get("num", "")).strip(): data.override_status(value)
+            for row, value in data.changes_on(rows, load_pushed_overrides(),
+                                              data.load_status_overrides())
+            if data.set_on_the_board(value)}
+
+
 @contextlib.contextmanager
 def one_sync_at_a_time():
     """Hold SYNC_LOCK_FILE for one Push or Refresh, or raise SyncError(409) —
@@ -298,7 +297,7 @@ def _editing_before_the_merge(path: Path | None = None):
                              "tracker was left as it was; try again.") from e
 
 
-def _carry_overrides(local_md: str, cloud_md: str) -> dict:
+def _carry_overrides(local_md: str, cloud_md: str, pushed: dict, waiting: dict) -> dict:
     """Settle the override files against the merge about to happen, BEFORE it
     is written: this pull is the only one that sees the local tracker as it
     was, and the merge overwrites it. Returns {"carried", "requeued"}: the
@@ -321,6 +320,10 @@ def _carry_overrides(local_md: str, cloud_md: str) -> dict:
          carrying the status (and the Notes mark saved with it) confirms it,
          and a row that lost it since gets it back as pending
          (data.settle_local_saves).
+      5. A waiting change is dropped when the merge leaves no card it is about
+         (data.changes_left_behind). Usually it is a Discard the re-check
+         made, and the cloud has evaluated the job posted again since: it
+         would hide that role here and, pushed, close it there.
 
     "Already has a pending change" (2, 3 and 4 alike) means one the board
     places on that row (data.queue_carried), never one on a same-titled req,
@@ -332,15 +335,14 @@ def _carry_overrides(local_md: str, cloud_md: str) -> dict:
     merge has written — the merge renumbers the rows a pending change or a
     receipt is judged by, and makes the local row at a pushed entry's number
     the cloud's, so nothing could tell that entry is off its row again."""
-    local_rows = data.parse_applications_text(local_md)
-    cloud_rows = data.parse_applications_text(cloud_md)
+    local_rows = data.rows_as_shown(local_md, pushed, waiting)
+    cloud_rows = data.rows_as_shown(cloud_md, pushed, waiting)
     # The PREVIOUS pull's cloud tracker: this one's is written after the merge.
     try:
         previous_md = CLOUD_TRACKER_FILE.read_text(encoding="utf-8")
     except OSError:
         previous_md = ""
     previous = data.parse_applications_text(previous_md) if previous_md.strip() else None
-    pushed = load_pushed_overrides()
     off = data.pushed_off_their_row(pushed, local_rows, cloud_rows)
     off_keys = {key for key, _, _ in off}
     taken_back = [(key, row, value) for key, row, value in off if value is not None]
@@ -353,8 +355,9 @@ def _carry_overrides(local_md: str, cloud_md: str) -> dict:
         if num not in pushed or num in off_keys:
             carries.append((num, row, value))
     queued: dict[str, list] = {"taken back": [], "restored": [], "carried": []}
-    if taken_back or restored or carries or any(
-            data.override_identity(v) is None for v in data.load_status_overrides().values()):
+    if (taken_back or restored or carries
+            or any(data.override_identity(v) is None for v in waiting.values())
+            or data.changes_left_behind(waiting, local_rows, cloud_rows, carries)):
         with _editing_before_the_merge() as overrides:
             for key in data.stamp_bare_overrides(overrides, local_rows):
                 print(f"[sync] dropped a pending status for #{key}: no row has that number")
@@ -366,8 +369,13 @@ def _carry_overrides(local_md: str, cloud_md: str) -> dict:
             on_local = data.row_locator(local_rows)
             queued["taken back"] = data.queue_carried(overrides, taken_back, on_local)
             queued["restored"] = data.queue_carried(overrides, restored, on_local)
-            queued["carried"] = data.queue_carried(overrides, carries,
-                                                   data.row_locator(cloud_rows))
+            on_cloud = data.lands_on(local_rows, cloud_rows)
+            for key in data.changes_left_behind(overrides, local_rows, cloud_rows, carries):
+                left = overrides.pop(key)
+                company, role = data.override_identity(left) or ("?", "?")
+                print(f"[sync] dropped a waiting {data.override_status(left)} on {company} — "
+                      f"{role}: it was about a card the cloud's card now replaces.")
+            queued["carried"] = data.queue_carried(overrides, carries, on_cloud)
     why = {"taken back": "a Push sent it under a number the cloud has given another role",
            "restored": "it was overwritten in the tracker after Push saved it on this board",
            "carried": "the cloud's copy of the role shows only the pipeline's status"}
@@ -389,6 +397,28 @@ def _carry_overrides(local_md: str, cloud_md: str) -> dict:
             "requeued": len(queued["taken back"]) + len(queued["restored"])}
 
 
+def _role_name(row: dict) -> str:
+    """A card's role, with the status a person had set on it: where the kept
+    card was here too, that status goes with the card, and this says so."""
+    status = row.get("status_canonical", "")
+    said = f" (yours said {status})" if data.set_by_person(status, row.get("notes") or "") else ""
+    return f"{row.get('company') or '?'} — {row.get('role') or '?'}{said}"
+
+
+def _taken_off(summary: dict) -> str:
+    """The sentence naming the cards a pull took off the board that the person
+    would miss (data.cards_taken_off), or "". At most three by name."""
+    names = [_role_name(row) for row in summary.get("taken_off", ())]
+    if not names:
+        return ""
+    listed = "; ".join(names[:3]) + (f"; and {len(names) - 3} more" if len(names) > 3 else "")
+    # Only an Evaluated card is ever moved to Discarded by a daily run.
+    return (f"Only one card is kept for a job, so the cloud's card{'s' if len(names) > 1 else ''} "
+            f"for {listed} replaced yours from another posting. If a card that is left says "
+            "Evaluated but has closed, add the job again once a daily run has moved it to "
+            "Discarded.")
+
+
 def _pull(run: dict, career_ops: Path) -> dict:
     """Download `run`'s artifact into a fresh UI_CACHE and merge it into the
     local career-ops. Raises gh.GhError; local is only written once the
@@ -405,13 +435,22 @@ def _pull(run: dict, career_ops: Path) -> dict:
     cloud_apps = artifact / "data" / "applications.md"
     cloud_md = cloud_apps.read_text(encoding="utf-8") if cloud_apps.exists() else ""
     settled = {"carried": 0, "requeued": 0}
+    # Read once, for the carry and the merge alike: a card is one role with the
+    # cloud's, or not, in both. Read again after the carry, a change it had
+    # just dropped with its card left the merge a card the re-check closed.
+    pushed, waiting = load_pushed_overrides(), data.load_status_overrides()
     # An artifact with no usable tracker is skipped by the merge too
     # (sync_pulled_tracker), so it carries nothing and replaces no snapshot.
     if cloud_md.strip():
         local_apps = career_ops / "data" / "applications.md"
         local_md = local_apps.read_text(encoding="utf-8") if local_apps.exists() else ""
-        settled = _carry_overrides(local_md, cloud_md)
-    summary = {**data.sync_pulled_tracker(artifact, career_ops), **settled, "cloud_md": cloud_md}
+        settled = _carry_overrides(local_md, cloud_md, pushed, waiting)
+    summary = {**data.sync_pulled_tracker(artifact, career_ops, pushed, waiting),
+               **settled, "cloud_md": cloud_md}
+    for row in summary.get("taken_off", ()):
+        print(f"[sync] took {_role_name(row)} off the board: the cloud has a card for that job, "
+              f"from another posting, and only that one is kept. This one was from "
+              f"{row['posting_url']}; its report is {row['report_path'] or 'not linked'}.")
     # After the merge, never before; and never left behind (CLOUD_TRACKER_FILE).
     if cloud_md.strip():
         try:
@@ -950,6 +989,7 @@ def refresh(career_ops: Path) -> dict:
         "renamed_reports": len(summary["renames"]),
         "kept_statuses": summary["carried"],
         "requeued": summary["requeued"],
+        **({"taken_off": taken} if (taken := _taken_off(summary)) else {}),
         # Reports copied in from Export Reports; how many the cloud's rows link
         # that are still not here; why the export could not be applied. The
         # page says only the first: a person on a board cannot dispatch an
@@ -968,11 +1008,12 @@ def push_pending(career_ops: Path) -> dict:
     Clobber guard: first pull the latest pipeline artifact and MERGE it into
     the local tracker (so rows the pipeline added since the last Refresh are
     present), then plan each pending override against the CLOUD tracker that
-    pull brought (data.plan_push): a row the cloud has is dispatched as
-    {num: status} — {num: {status, note}} for a re-check Discard or a merge
-    reopen, whose Notes mark must reach the cloud too (#163) — and a row it
-    does not have is written into the local tracker instead, never
-    dispatched, with a receipt until the next pull (SAVED_OVERRIDES_FILE).
+    pull brought (data.plan_push): a row the cloud has is dispatched under its
+    number, with the Notes mark the cloud needs beside the status (#163,
+    data.pushed_overlay_value), and a row it does not have is written into the
+    local tracker instead, never dispatched, with a receipt until the next
+    pull (SAVED_OVERRIDES_FILE). What does not fit one dispatch stays pending
+    (`left`).
     Offline (no runs / gh error) → the last pulled cloud tracker
     (CLOUD_TRACKER_FILE); none at all → nothing is sent and everything is
     kept, since nothing can be told to be a cloud row. While a run of the
@@ -1009,6 +1050,7 @@ def _push(career_ops: Path) -> dict:
             base_source = "refreshed"
     except gh.GhError:
         pass  # offline — CLOUD_TRACKER_FILE is whatever the last pull left
+    taken = _taken_off(pulled)
 
     if not local_apps.exists():
         raise SyncError(409, "No applications.md to update (run the pipeline so the tracker exists).")
@@ -1052,15 +1094,19 @@ def _push(career_ops: Path) -> dict:
                   "they stay pending, and the next Push saves them again")
             saved = []
     for key in plan["dropped"]:
-        if data.override_identity(overrides[key]) is None:
-            print(f"[sync] dropped a pending {data.override_status(overrides[key])} for #{key}: "
-                  "no row has that number")
+        status = data.override_status(overrides[key])
+        identity = data.override_identity(overrides[key])
+        if identity is None:
+            print(f"[sync] dropped a pending {status} for #{key}: no row has that number")
+        else:
+            print(f"[sync] dropped a pending {status} for {' — '.join(identity)}: its row is gone, "
+                  "or on another posting now")
     finished = saved + plan["dropped"]
     if finished:
         data.clear_status_overrides({k: overrides[k] for k in finished})
 
-    # Dispatch edit-tracker with only the resolved overrides — avoids GitHub's
-    # workflow_dispatch input size limit that the full base64 tracker can exceed.
+    # Dispatch edit-tracker with only the resolved overrides, and no more than
+    # GitHub's workflow_dispatch input size limit takes (data.PUSH_ROOM).
     # Nothing resolved → nothing to push (don't fire an empty workflow run).
     cloud_payload = plan["payload"]
     ahead: list[dict] = []
@@ -1074,13 +1120,15 @@ def _push(career_ops: Path) -> dict:
         if waiting is not None:
             raise SyncError(409, PUSH_WOULD_CANCEL.format(
                 what=_WAITING.get(waiting.get("workflow"), "Something"))
-                + (f" ({_saved_here(saved)}.)" if saved else ""))
+                + (f" ({_saved_here(saved)}.)" if saved else "") + (f" {taken}" if taken else ""))
         try:
             gh.trigger_workflow(EDIT_WORKFLOW, {"status_overrides_json": json.dumps(cloud_payload)})
         except gh.GhError as e:
             detail = str(e)
             if saved:
                 detail += f" — {_saved_here(saved)}."
+            if taken:
+                detail += f" {taken}"
             raise SyncError(502, detail) from e
         _note_dispatch(EDIT_WORKFLOW, runs)
         # Clear the keys we pushed (re-reading under the lock, and only while
@@ -1091,9 +1139,9 @@ def _push(career_ops: Path) -> dict:
         # Persist dispatched overrides so they survive Refresh and restarts until
         # the pipeline produces a new artifact that already has the correct statuses.
         with data.editing_overrides(PUSHED_OVERRIDES_FILE) as pushed:
-            # A status, or {status, note} for a by-hand mark the overlay must
-            # keep showing until the row carries it (data.pushed_overlay_value).
-            pushed.update({num: data.pushed_overlay_value(v) for num, v in cloud_payload.items()})
+            # As sent, the Notes mark included: how the overlay knows it
+            # arrived (data.pushed_change_landed).
+            pushed.update(plan["pushed"])
     # `unresolved` matched no row the board can tell is theirs; `save_failed`
     # did, and could not be written (a file another program holds open) —
     # told apart because the person's remedy differs. `queued_behind` says
@@ -1101,7 +1149,9 @@ def _push(career_ops: Path) -> dict:
     return {"pushed": len(cloud_payload), "saved_locally": len(saved),
             "unresolved": len(plan["unresolved"]),
             "save_failed": len(plan["local"]) - len(saved), "base": base_source,
+            **({"left": len(plan["later"])} if plan["later"] else {}),
             **({"queued_behind": QUEUED_BEHIND.format(what=_AHEAD.get(
                 min(ahead, key=_named_first).get("workflow"), "the run going there now"))}
                if ahead else {}),
+            **({"taken_off": taken} if taken else {}),
             **({"warning": pulled["warning"]} if pulled.get("warning") else {})}

@@ -1400,6 +1400,136 @@ class TestOnePostingIsOneRole:
         assert data.plan_push(local_md, cloud_md, {"2": value})["payload"] == {"2": "Applied"}
 
 
+class TestARechecksDiscardIsAboutOnePosting:
+    """The re-check's Discard says one posting is gone, so it is placed, kept
+    and put back only on a row still on that posting (#316, #328); any other
+    change is about the role."""
+
+    A, B = "https://www.linkedin.com/jobs/view/111", "https://www.indeed.com/viewjob?jk=b222"
+    MARK = "Closed 2026-12-01 (liveness re-check: HTTP 404)"
+    CLOSURE = _ident("Discarded", "Mercy", "Rep", url=A, note=MARK)
+    MOVED_ON = f"{A} — APPLY. Re-eval 2026-12-02 (4→4.5): {B} — APPLY"
+
+    def _rows(self, *rows):
+        return data.parse_applications_text(_apps(*[(n, "Mercy", "Rep", *rest) for n, *rest in rows]))
+
+    @pytest.mark.parametrize("value, shown", [
+        (CLOSURE, "Evaluated"),
+        # A person's change is, whatever it was made on; so is one with no link.
+        ({**CLOSURE, "note": "Set Discarded 2026-12-01 (by hand)"}, "Discarded"),
+        (_ident("Applied", "Mercy", "Rep", url=A), "Applied"),
+        (_ident("Discarded", "Mercy", "Rep", note=MARK), "Discarded"),
+    ], ids=["the-rechecks", "by-hand", "applied", "no-link"])
+    def test_it_is_not_shown_on_a_row_that_has_moved_on(self, value, shown):
+        rows = self._rows((1, "Evaluated", self.MOVED_ON))
+        data.apply_pending_overlay(rows, {"1": value})
+        assert rows[0]["status_canonical"] == shown
+
+    def test_it_is_not_sent_for_a_cloud_row_that_has_moved_on(self):
+        local, cloud = (_apps((1, "Mercy", "Rep", "Evaluated", notes))
+                        for notes in (f"{self.A} — APPLY", self.MOVED_ON))
+        plan = data.plan_push(local, cloud, {"1": self.CLOSURE})
+        assert (plan["payload"], plan["unresolved"]) == ({}, ["1"])
+        applied = _ident("Applied", "Mercy", "Rep", url=self.A)
+        assert data.plan_push(local, cloud, {"1": applied})["payload"] == {"1": "Applied"}
+
+    def test_guard_a_newer_change_to_that_row_still_replaces_it(self):
+        """Guard, as on main: the merge's reopen. No longer placed on the row,
+        the old Discard would wait beside it for good."""
+        rows = self._rows((1, "Evaluated", self.MOVED_ON))
+        overrides = {"1": self.CLOSURE}
+        reopened = _ident("Evaluated", "Mercy", "Rep", url=self.B)
+        data._put_override(overrides, "1", reopened, data.row_locator(rows))
+        assert overrides == {"1": reopened}
+
+    def test_a_persons_change_goes_to_the_open_card_of_the_title(self):
+        """Applied set on a card the cloud's own evaluation has replaced: the
+        closed card for an older posting is not where it belongs."""
+        rows = self._rows((1, "Discarded", f"{self.A} — APPLY — {self.MARK}"),
+                          (2, "Evaluated", "https://www.linkedin.com/jobs/view/333"))
+        assert data.row_locator(rows)("9", _ident("Applied", "Mercy", "Rep", url=self.B)) is rows[1]
+
+    def test_the_cloud_does_not_write_it_on_a_row_that_has_moved_on(self):
+        """The Push waited behind a daily that evaluated the job posted again,
+        and landed after it: the open role was Discarded in the cloud."""
+        sent = {"1": {"status": "Discarded", "note": self.MARK, "url": self.A}}
+        text = _apps((1, "Mercy", "Rep", "Evaluated", self.MOVED_ON))
+        assert data.apply_cloud_overrides(text, sent) == (text, 0)
+        on_it = _apps((1, "Mercy", "Rep", "Evaluated", self.A))
+        (row,) = data.parse_applications_text(data.apply_cloud_overrides(on_it, sent)[0])
+        assert row["status"] == "Discarded" and data.closed_by_recheck(row["notes"])
+
+    def test_a_persons_discard_on_a_row_it_closed_reads_as_theirs(self):
+        """Set on a card open here, it lands on a row the cloud has closed
+        since: with no mark it was read as the re-check's, and the job posted
+        again put it back to Evaluated."""
+        text = _apps((1, "Mercy", "Rep", "Discarded", f"{self.A} — {self.MARK}"))
+        sent = data.pushed_overlay_value(_ident("Discarded", "Mercy", "Rep", url=self.A,
+                                                note=data.by_hand_note_for(self.A, "Discarded")))
+        (row,) = data.parse_applications_text(data.apply_cloud_overrides(text, {"1": sent})[0])
+        assert row["status"] == "Discarded" and not data.closed_by_recheck(row["notes"])
+
+    def test_of_two_rows_that_held_its_posting_the_one_at_its_number(self):
+        """A merge here moved the card on, and another row held the posting too:
+        Applied was found on neither, and the merge reopened the role."""
+        rows = self._rows((1, "Evaluated", self.MOVED_ON),
+                          (2, "Evaluated", self.MOVED_ON.replace("b222", "c333")))
+        applied = _ident("Applied", "Mercy", "Rep", url=self.A)
+        locate = data.row_locator(rows)
+        assert [locate(num, applied) for num in "129"] == [rows[0], rows[1], None]
+
+    def test_closed_twice_in_a_day_it_is_still_the_rechecks(self):
+        """Closed, lifted by hand and closed again: the second mark is the same
+        words, and left out as a repeat, the lift read as the newest, and the
+        Discard as a person's."""
+        lifted = "Set Evaluated 2026-12-01 (by hand)"
+        text = _apps((1, "Mercy", "Rep", "Evaluated", f"{self.A} — {self.MARK} — {lifted}"))
+        assert data._edit_row_cells(text, "1", note=self.A) == text     # no mark, no repeat
+        for _ in range(2):              # and no third time
+            text = data._edit_row_cells(text, "1", status="Discarded", note=self.MARK)
+        (row,) = data.parse_applications_text(text)
+        assert row["notes"] == f"{self.A} — {self.MARK} — {lifted} — {self.MARK}"
+        assert data.closed_by_recheck(row["notes"])
+
+    def test_a_link_is_read_once_however_many_changes_wait(self, monkeypatch):
+        """Each change waiting is looked up against every row, under the lock a
+        drag waits on. With each link read again each time, a long re-check's
+        closures held it past that wait, and a drag made meanwhile was lost."""
+        read = []
+        monkeypatch.setattr(data, "posting_key", lambda url: read.append(url) or url)
+        data._posting.cache_clear()
+        links = [f"https://www.linkedin.com/jobs/view/{i}" for i in range(1, 31)]
+        rows = data.parse_applications_text(_apps(*[(i, "Mercy", f"Rep {i}", "Evaluated", link)
+                                                    for i, link in enumerate(links, 1)]))
+        waiting = {str(i): _ident("Discarded", "Mercy", f"Rep {i}", url=link, note=self.MARK)
+                   for i, link in enumerate(links, 1)}
+        try:
+            data.apply_pending_overlay(rows, waiting)
+        finally:
+            data._posting.cache_clear()
+        assert {row["status_canonical"] for row in rows} == {"Discarded"}
+        assert sorted(read) == sorted(links)
+
+    def test_its_receipt_is_settled_by_a_newer_evaluation(self):
+        """A Push saved it on this board's own card, and a merge here has since
+        evaluated the job posted again: put back, it closed the open role."""
+        rows = self._rows((4, "Evaluated", self.MOVED_ON))
+        assert data.settle_local_saves({"4": self.CLOSURE}, rows) == []
+        ((_, row, back),) = data.settle_local_saves(
+            {"4": _ident("Applied", "Mercy", "Rep", url=self.A)}, rows)
+        assert row is rows[0] and data.override_status(back) == "Applied"
+
+    def test_taken_back_it_keeps_its_posting(self):
+        """A pushed one whose number the cloud gave away, on a row this board
+        re-evaluated: rebuilt with the row's link, it named the open posting."""
+        gone = data.parse_applications_text(_apps((1, "Gamma", "New", "Evaluated")))
+        pushed = {"1": data.pushed_overlay_value(self.CLOSURE)}
+        still = self._rows((1, "Evaluated", self.A))
+        assert data.pushed_off_their_row(pushed, still, gone) == [("1", still[0], self.CLOSURE)]
+        moved = self._rows((1, "Evaluated", self.MOVED_ON))
+        assert data.pushed_off_their_row(pushed, moved, gone) == [("1", moved[0], None)]
+
+
 class TestReqsBehindOneCareersPage:
     """Only a job board's key names one posting. A careers page names a site,
     and several openings of one employer can share it — a local Add-Job must

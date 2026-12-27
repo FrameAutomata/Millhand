@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -1185,6 +1186,727 @@ class TestLocalOnlyRows:
         rows = {r["company"]: r for r in board.rows()}
         assert rows["Delta"]["status_canonical"] == "Discarded" and mark in rows["Delta"]["notes"]
         assert board.shown()["Eps"] == ("5", "Applied")
+
+
+class TestAJobPostedAgain:
+    """A role the re-check closed, posted again (#328, #316). N is the cloud's
+    card for it, evaluated from posting A; B is the job posted again, on the
+    same board or the other one."""
+
+    JOB = ("Birch Clinic", "Office Manager")
+    A = "https://www.linkedin.com/jobs/view/4100000001"
+    B = "https://www.linkedin.com/jobs/view/4200000002"
+    B_ELSEWHERE = "https://www.indeed.com/viewjob?jk=cccc3333dddd4444"
+    C = "https://www.linkedin.com/jobs/view/4300000003"
+    MARK = "Closed 2026-12-01 (liveness re-check: HTTP 404)"
+
+    BY_HAND = {"status": "Discarded", "note": "Set Discarded 2026-12-02 (by hand)"}
+
+    OPEN = (1, *JOB, "Evaluated", f"{A} — APPLY")
+    CLOSED = (1, *JOB, "Discarded", f"{A} — APPLY — {MARK}")
+
+    @classmethod
+    def reopened(cls, posting=B, before=MARK):
+        """N once a daily has evaluated the re-post onto it."""
+        return (1, *cls.JOB, "Evaluated", f"{cls.A} — APPLY — {before}. Re-eval 2026-12-20 "
+                f"(4.2→4.6): {posting} — APPLY — Reopened 2026-12-20 (re-posted and re-evaluated)")
+
+    @classmethod
+    def card(cls, num, posting=B, status="Evaluated", mark=""):
+        return (num, *cls.JOB, status, posting + " — APPLY" + mark)
+
+    @classmethod
+    def closure(cls, posting=A):
+        """The re-check's Discard as it waits for a Push."""
+        return data._override_value("Discarded", *cls.JOB, cls.MARK, url=posting)
+
+    @pytest.fixture
+    def board(self, tmp_path, monkeypatch):
+        """`board(*rows)`: this board's tracker, and by default the last pulled
+        cloud one. `refresh` and `push` pull the cloud rows they are given."""
+        co = tmp_path / "career-ops"
+        (co / "data").mkdir(parents=True)
+        apps = co / "data" / "applications.md"
+        dispatches, pulls = [], []
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow", lambda *a: dispatches.append(a))
+        # The day in the mark a Push gives a person's Discard (BY_HAND).
+        monkeypatch.setattr(data, "date", type("Day", (date,), {
+            "today": classmethod(lambda cls: date(2026, 12, 2))}))
+
+        def pull(rows):
+            art = tmp_path / f"dl-{len(pulls)}"
+            pulls.append(art)
+            (art / "data").mkdir(parents=True)
+            (art / "data" / "applications.md").write_text(_tracker(*rows), encoding="utf-8")
+            monkeypatch.setattr(state_sync.gh, "latest_successful_run",
+                                daily_only({"databaseId": len(pulls)}) if rows else lambda *a, **k: None)
+            monkeypatch.setattr(state_sync.gh, "download_artifact", lambda run_id, dest: art)
+
+        class Board:
+            tracker = apps
+
+            def __call__(self, *rows, cloud=None):
+                apps.write_text(_tracker(*rows), encoding="utf-8")
+                state_sync.CLOUD_TRACKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+                state_sync.CLOUD_TRACKER_FILE.write_text(_tracker(*(cloud or rows)),
+                                                         encoding="utf-8")
+
+            @staticmethod
+            def add(*row):
+                apps.write_text(apps.read_text(encoding="utf-8")
+                                + _tracker(row)[len(HEADER):], encoding="utf-8")
+
+            @staticmethod
+            def refresh(*cloud):
+                pull(cloud)
+                return state_sync.refresh(co)
+
+            @staticmethod
+            def push(*cloud):
+                """No rows: offline, against the last pulled cloud tracker."""
+                pull(cloud)
+                return state_sync.push_pending(co)
+
+            @staticmethod
+            def drag(num, status):
+                rows = data.parse_applications(apps, commutable=())
+                state_sync.effective_statuses(rows)
+                row = next(r for r in rows if r["num"] == num)
+                data.record_row_status(rows, row, status, note=data.by_hand_note_for(
+                    row["notes"], status, today="2026-12-02") or None)
+
+            @staticmethod
+            def recheck_closes(num):
+                data.record_status_changes(apps, [(num, "Discarded", *self.JOB)],
+                                           notes={num: self.MARK})
+
+            @staticmethod
+            def cards():
+                """[(num, status, posting)] as the board shows them."""
+                rows = data.parse_applications(apps, commutable=())
+                state_sync.effective_statuses(rows)
+                return [(r["num"], r["status_canonical"], r["posting_url"]) for r in rows]
+
+            @staticmethod
+            def sent():
+                return [json.loads(fields["status_overrides_json"]) for _, fields in dispatches]
+
+        return Board()
+
+    # ── D1: two cards, or one ────────────────────────────────────────────────
+
+    @pytest.mark.parametrize("posting", [B, B_ELSEWHERE], ids=["same-board", "other-board"])
+    def test_a_refresh_keeps_its_card_beside_the_closed_one(self, board, posting):
+        """Folded onto the closed card, the open role left the board with its
+        score and report, and nothing said so."""
+        board(self.CLOSED, self.card(5, posting), cloud=[self.CLOSED])
+        result = board.refresh(self.CLOSED)
+        assert board.cards() == [("1", "Discarded", self.A), ("2", "Evaluated", posting)]
+        assert "taken_off" not in result
+
+    @pytest.mark.parametrize("posting", [B, B_ELSEWHERE], ids=["same-board", "other-board"])
+    def test_a_push_keeps_applied_on_it_and_sends_nothing_for_the_old_one(self, board, posting):
+        board(self.CLOSED, self.card(5, posting), cloud=[self.CLOSED])
+        board.drag("5", "Applied")
+        result = board.push(self.CLOSED)
+        assert (result["pushed"], result["saved_locally"], board.sent()) == (0, 1, [])
+        assert board.cards() == [("1", "Discarded", self.A), ("2", "Applied", posting)]
+
+    @pytest.mark.parametrize("found, num", [("new", "2"), ("old", "1")])
+    def test_applied_follows_the_posting_into_the_cloud(self, board, found, num):
+        """The cloud's row wins once it has the posting, as a row of its own or
+        on the reopened one, and the Applied set here goes with it: here this
+        board's copy of the reopened card was the same role too, and between
+        two the status went on neither."""
+        board(self.CLOSED, self.card(5), cloud=[self.CLOSED])
+        board.drag("5", "Applied")
+        board.push(self.CLOSED)
+        cloud = [self.CLOSED, self.card(2)] if found == "new" else [self.reopened()]
+        assert board.refresh(*cloud)["kept_statuses"] == 1
+        assert board.cards()[-1] == (num, "Applied", self.B) and len(board.cards()) == len(cloud)
+        board.push(*cloud)
+        (sent,) = board.sent()
+        assert {k: data.override_status(v) for k, v in sent.items()} == {num: "Applied"}
+
+    def test_and_onto_the_clouds_card_for_a_third_posting(self, board):
+        """The job is up a third time and the cloud reopened its card with
+        that one. One card is kept, the cloud's: the Applied goes to it, or the
+        role is offered again."""
+        third = "https://www.linkedin.com/jobs/view/4300000003"
+        board(self.CLOSED, self.card(5), cloud=[self.CLOSED])
+        board.drag("5", "Applied")
+        board.push(self.CLOSED)
+        result = board.refresh(self.reopened(third))
+        assert board.cards() == [("1", "Applied", third)]
+        assert result["kept_statuses"] == 1 and "Birch Clinic" in result["taken_off"]
+
+    def test_and_past_a_pushed_discard_the_cloud_has_taken(self, board):
+        """The Discard pushed for the old posting is finished, so it says
+        nothing against the status of the card added for the new one."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.closure()})
+        board.push(self.OPEN)
+        board.add(*self.card(5, status="Applied"))
+        assert board.refresh(self.reopened())["kept_statuses"] == 1
+        assert board.cards() == [("1", "Applied", self.B)]
+
+    def test_a_card_the_recheck_here_closed_stays_beside_the_new_posting(self, board):
+        board(self.card(5, self.A, "Discarded", f" — {self.MARK}"), cloud=[ACME])
+        board.refresh(self.card(1))
+        assert board.cards() == [("1", "Evaluated", self.B), ("2", "Discarded", self.A)]
+
+    @pytest.mark.parametrize("mine", [
+        (5, *JOB, "Evaluated", f"{A} — APPLY"),
+        (5, *JOB, "Evaluated", f"{A}?trk=public_jobs — APPLY"),
+        (5, *JOB, "Evaluated", "APPLY"),
+        (5, *JOB, "Applied", "APPLY"),
+        (5, *JOB, "Discarded", f"{B} — APPLY — {MARK}"),
+    ], ids=["same-link", "tracking-parameter", "no-link", "no-link-applied", "both-closed"])
+    def test_guard_one_card_for_a_posting_the_cloud_closed(self, board, mine):
+        """Guard, as on main: this board still shows what the cloud closed, or
+        has nothing to tell the two apart by, so no second card appears."""
+        board(mine, cloud=[ACME])
+        board.refresh(self.CLOSED)
+        assert [(num, posting) for num, _, posting in board.cards()] == [("1", self.A)]
+
+    def test_guard_one_card_where_the_cloud_read_this_posting_before(self, board):
+        """Guard, as on main: the cloud evaluated B, then a third posting, and
+        closed that one. B is in its Notes, so its card is this board's."""
+        third = "https://www.linkedin.com/jobs/view/4300000003"
+        _, *job, _, notes = self.reopened()
+        cloud = (1, *job, "Discarded", f"{notes}. Re-eval 2026-12-22 (4.6→4.5): {third} — APPLY"
+                 f" — {self.MARK.replace('12-01', '12-23')}")
+        board(self.card(5), cloud=[ACME])
+        board.refresh(cloud)
+        assert board.cards() == [("1", "Discarded", third)]
+
+    # ── D2: a pull names the card it takes off ───────────────────────────────
+
+    @pytest.mark.parametrize("how", ["refresh", "push"])
+    def test_a_pull_names_a_card_it_takes_off_the_board(self, board, capsys, how):
+        """The cloud's card is open, so one is kept; the other left the board
+        without a word."""
+        board(self.OPEN, self.card(5), (6, "Acme", "Eng", "Evaluated"), cloud=[self.OPEN])
+        board.drag("6", "Interview")
+        result = getattr(board, how)(self.OPEN)
+        assert self.B not in [posting for *_, posting in board.cards()]
+        assert result["taken_off"].startswith("Only one card is kept for a job, so the cloud's card "
+                                              "for Birch Clinic — Office Manager replaced yours")
+        logged = [line for line in capsys.readouterr().out.splitlines() if " off the board" in line]
+        assert len(logged) == 1 and self.B in logged[0] and "reports/005-x.md" in logged[0]
+
+    def test_it_says_a_status_that_went_with_the_card(self, board):
+        """Applied on B, then the job posted a third time and evaluated here
+        and in the cloud. The cloud's card is this board's own for C, still
+        Evaluated, so nothing says the Applied belongs on it."""
+        board(self.card(5, status="Applied"), self.card(6, self.C), cloud=[ACME])
+        said = board.refresh(self.card(1, self.C))["taken_off"]
+        assert board.cards() == [("1", "Evaluated", self.C)]
+        assert "Birch Clinic — Office Manager (yours said Applied) replaced yours" in said
+
+    def test_it_names_three_and_counts_the_rest(self, board):
+        jobs = [(f"Co{i}", "Nurse") for i in range(5)]
+        cloud = [(i + 1, *job, "Applied", f"https://www.linkedin.com/jobs/view/51{i}")
+                 for i, job in enumerate(jobs)]
+        board(*[(i + 1, *job, "Evaluated", f"https://www.linkedin.com/jobs/view/52{i}")
+                for i, job in enumerate(jobs)], cloud=[ACME])
+        said = board.refresh(*cloud)["taken_off"]
+        assert "cards for Co0 — Nurse; Co1 — Nurse; Co2 — Nurse; and 2 more replaced yours" in said
+
+    @pytest.mark.parametrize("ahead, gone, status", [(["pending"], None, 409),
+                                                     ([], "gh: HTTP 500", 502)],
+                             ids=["refused", "failed"])
+    def test_a_push_that_sends_nothing_still_names_it(self, board, monkeypatch, ahead, gone, status):
+        """The pull before it has taken the card off all the same, and this
+        message is the only word of it."""
+        board(self.OPEN, self.card(5), (6, "Acme", "Eng", "Evaluated"), cloud=[self.OPEN])
+        board.drag("6", "Interview")
+        monkeypatch.setattr(state_sync.gh, "recent_runs", lambda *a, **k: [
+            _gh_run(state_sync.EDIT_WORKFLOW, status) for status in ahead])
+
+        def fail(*_a):
+            raise state_sync.gh.GhError(gone)
+        if gone:
+            monkeypatch.setattr(state_sync.gh, "trigger_workflow", fail)
+        with pytest.raises(state_sync.SyncError) as e:
+            board.push(self.OPEN, (2, "Acme", "Eng", "Evaluated"))
+        assert e.value.status == status and "Birch Clinic — Office Manager" in e.value.detail
+        assert "replaced yours" in e.value.detail
+
+    def test_guard_a_card_nobody_would_miss_is_not_named(self, board):
+        """Guard: the cloud has the posting, or the re-check had closed it."""
+        board(self.card(5, self.B, "Discarded", f" — {self.MARK}"), (6, *MERCY, "Evaluated", R100),
+              cloud=[ACME])
+        result = board.refresh(self.CLOSED, (2, *MERCY, "Evaluated", R100))
+        assert "taken_off" not in result
+
+    # ── D3: a pushed change is finished once its mark arrives ────────────────
+
+    def test_a_pushed_discard_ends_where_the_cloud_reopened_the_role(self, board):
+        """Shown until the status matched, it never did: the board held the
+        role at Discarded for good, and offered it to nobody (#316)."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.closure()})
+        board.push(self.OPEN)
+        assert board.sent() == [{"1": {"status": "Discarded", "note": self.MARK, "url": self.A}}]
+        board.refresh(self.OPEN)                              # results from before the change
+        assert board.cards() == [("1", "Discarded", self.A)]
+        board.refresh(self.reopened())
+        assert board.cards() == [("1", "Evaluated", self.B)]
+        assert state_sync.load_pushed_overrides() == {}
+
+    def test_a_pushed_move_back_ends_where_the_cloud_closed_it_again(self, board):
+        board(self.CLOSED)
+        board.drag("1", "Evaluated")
+        board.push(self.CLOSED)
+        assert board.cards() == [("1", "Evaluated", self.A)]
+        lifted = "Set Evaluated 2026-12-02 (by hand)"
+        board.refresh((1, *self.JOB, "Discarded", f"{self.A} — APPLY — {self.MARK} — {lifted} — "
+                       "Closed 2026-12-03 (liveness re-check: HTTP 410)"))
+        assert board.cards() == [("1", "Discarded", self.A)]
+        assert state_sync.load_pushed_overrides() == {}
+
+    def test_guard_a_mark_that_never_arrives_holds_no_status(self, board):
+        """Guard: the cloud took the status and not the mark. The entry is done
+        when the statuses match, and a later one is shown."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.closure()})
+        board.push(self.OPEN)
+        board.refresh((1, *self.JOB, "Discarded", f"{self.A} — APPLY"))
+        assert board.cards() == [("1", "Discarded", self.A)]
+        assert state_sync.load_pushed_overrides() == {}
+
+    def test_a_mark_the_cloud_already_had_is_no_sign_of_arrival(self, board):
+        """Applied, back to Evaluated and Applied again in one day: the second
+        Applied carries the first one's mark, which the cloud row holds."""
+        mark = "Set Applied 2026-12-02 (by hand)"
+        row = (1, *self.JOB, "Discarded", f"{self.A} — APPLY — {mark} — {self.MARK}")
+        board(row)
+        board.drag("1", "Applied")
+        board.push(row)
+        assert state_sync.load_pushed_overrides() == {"1": "Applied"}
+        assert board.cards() == [("1", "Applied", self.A)]
+        board.refresh((1, *self.JOB, "Applied", row[-1]))
+        assert board.cards() == [("1", "Applied", self.A)]
+        assert state_sync.load_pushed_overrides() == {}
+
+    def test_a_discard_pushed_before_the_update_ends_with_the_reopening(self, board):
+        """The version before kept a pushed Discard as the bare word, mark and
+        all, so nothing told the re-check's from a person's: it hid the role
+        the cloud had reopened until someone dragged the card."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": "Discarded"}, state_sync.PUSHED_OVERRIDES_FILE)
+        assert board.cards() == [("1", "Discarded", self.A)]
+        board.refresh(self.reopened())
+        assert board.cards() == [("1", "Evaluated", self.B)]
+        assert state_sync.load_pushed_overrides() == {}
+
+    @pytest.mark.parametrize("entry, cloud, shown", [
+        ("Applied", OPEN, "Applied"),
+        ("Discarded", CLOSED, "Discarded"),
+        ({"status": "Applied", "note": "Set Applied 2026-12-02 (by hand)"}, CLOSED, "Applied"),
+    ], ids=["bare", "bare-arrived", "by-hand"])
+    def test_guard_a_pushed_file_from_before_still_reads(self, board, entry, cloud, shown):
+        """Guard: the shapes an older board left in pushed-overrides.json."""
+        board(cloud)
+        data.save_status_overrides({"1": entry}, state_sync.PUSHED_OVERRIDES_FILE)
+        board.refresh(cloud)
+        assert board.cards() == [("1", shown, self.A)]
+
+    # ── D4: the re-check's Discard is about one posting ──────────────────────
+
+    def test_a_waiting_discard_does_not_hide_the_role_posted_again(self, board, capsys):
+        """The re-check here closed A, nobody pushed, and the daily evaluated
+        B: the open role read Discarded, and the next Push closed it in the
+        cloud as well."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.closure()})
+        board.refresh(self.reopened(before="weak on Excel"))
+        assert board.cards() == [("1", "Evaluated", self.B)]
+        assert data.load_status_overrides() == {}
+        assert "dropped a waiting Discarded on Birch Clinic — Office Manager" in capsys.readouterr().out
+
+    def test_nor_does_a_pushed_one_the_daily_ran_before(self, board):
+        """Sent while a daily that had already read the tracker was evaluating
+        B: its results hold neither the mark nor the posting it is about."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.closure()})
+        board.push(self.OPEN)
+        board.refresh(self.reopened(before="weak on Excel"))
+        assert board.cards() == [("1", "Evaluated", self.B)]
+        assert state_sync.load_pushed_overrides() == {} == data.load_status_overrides()
+
+    def test_a_push_carries_no_more_than_github_takes(self, board):
+        """GitHub refuses a dispatch over 65,535 characters, and a Discard goes
+        with its mark and its link: a few hundred made every Push fail, with
+        nothing on the board to make it smaller."""
+        rows = [(i, f"Birch Clinic {i}", "Office Manager", "Evaluated",
+                 f"https://www.linkedin.com/jobs/view/{4100000000 + i}") for i in range(1, 501)]
+        jobs = {str(num): (company, role) for num, company, role, *_ in rows}
+        board(*rows)
+        data.record_status_changes(board.tracker, [(n, "Discarded", *j) for n, j in jobs.items()],
+                                   notes=dict.fromkeys(jobs, self.MARK))
+        first = board.push(*rows)
+        assert first["left"] == len(data.load_status_overrides()) == 500 - first["pushed"] > 0
+        assert {status for _, status, _ in board.cards()} == {"Discarded"}
+        assert "left" not in board.push(*rows)
+        assert data.load_status_overrides() == {}
+        assert all(len(json.dumps({"inputs": {"status_overrides_json": json.dumps(sent)}})) < 65_535
+                   for sent in board.sent())
+        assert sorted(num for sent in board.sent() for num in sent) == sorted(jobs)
+
+    @pytest.mark.parametrize("online", [True, False], ids=["online", "offline"])
+    def test_nor_is_it_sent(self, board, online, capsys):
+        now = self.reopened(before="weak on Excel")
+        board(now)
+        data.save_status_overrides({"1": self.closure()})
+        assert board.cards() == [("1", "Evaluated", self.B)]
+        board.push(*([now] if online else []))
+        assert board.sent() == [] and data.load_status_overrides() == {}
+        assert board.cards() == [("1", "Evaluated", self.B)]
+        assert "[sync] dropped a" in capsys.readouterr().out
+
+    def test_guard_it_waits_while_the_cloud_is_on_that_posting(self, board):
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.closure()})
+        board.refresh(self.OPEN)
+        assert board.cards() == [("1", "Discarded", self.A)]
+        assert data.load_status_overrides() == {"1": self.closure()}
+
+    def test_guard_a_persons_discard_is_about_the_role(self, board):
+        """Guard: with a by-hand mark, or none, it stays on the card whatever
+        posting the cloud has evaluated since, and Push sends it."""
+        for start, now in ((self.OPEN, self.reopened(before="weak on Excel")),
+                           (self.CLOSED, self.reopened())):
+            board(start)
+            data.save_status_overrides({})
+            board.drag("1", "Interview")                 # so that Discarded is a change
+            board.drag("1", "Discarded")
+            board.refresh(now)
+            assert board.cards() == [("1", "Discarded", self.B)]
+            assert board.push(now)["pushed"] == 1
+            data.save_status_overrides({}, state_sync.PUSHED_OVERRIDES_FILE)
+
+    # ── Two cards of one job, each with a change of its own ──────────────────
+
+    REOPENING = "Reopened 2026-12-02 (re-posted and re-evaluated)"
+
+    @classmethod
+    def change(cls, status, posting, note=None):
+        """A change waiting for a Push, set on the card of `posting`."""
+        return data._override_value(status, *cls.JOB, note, url=posting)
+
+    @classmethod
+    def moved(cls, num, status, *postings, mark=""):
+        """A card evaluated from each of `postings` in turn, the last one now."""
+        first, *rest = postings
+        return (num, *cls.JOB, status, f"{first} — APPLY" + "".join(
+            f". Re-eval 2026-12-0{n + 2} (4→4.2): {posting} — APPLY"
+            for n, posting in enumerate(rest)) + mark)
+
+    @pytest.mark.parametrize("pushed", [False, True], ids=["waiting", "pushed"])
+    def test_a_card_closed_here_and_not_in_the_cloud_yet_is_closed(self, board, pushed):
+        """The re-check here closed A and the cloud's results do not say so
+        yet. Read as the files have it, that card was open, so the one for the
+        job posted again was taken off for it."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.closure()})
+        if pushed:
+            board.push(self.OPEN)
+        board.add(*self.card(5))
+        assert "taken_off" not in board.refresh(self.OPEN)
+        assert board.cards() == [("1", "Discarded", self.A), ("2", "Evaluated", self.B)]
+
+    def test_a_status_taken_back_since_a_push_does_not_return(self, board, monkeypatch):
+        """Applied pushed, taken back, and the card closed by the re-check
+        here. That Discard is about A alone, so once a merge moved the card on
+        to B it was passed over, and the Applied before it counted again. This
+        is what a merge here asks before it reopens a card: it left the open
+        role unopened, at a status nobody meant."""
+        monkeypatch.setenv("CAREER_OPS_PATH", str(board.tracker.parent.parent))
+        board(self.OPEN)
+        board.drag("1", "Applied")
+        board.push(self.OPEN)
+        assert state_sync.statuses_set_on_the_board(board.tracker) == {"1": "Applied"}
+        board.drag("1", "Evaluated")
+        board.recheck_closes("1")
+        board(self.moved(1, "Evaluated", self.A, self.B), cloud=[self.OPEN])
+        assert state_sync.statuses_set_on_the_board(board.tracker) == {}
+
+    def test_a_discard_by_hand_of_a_card_the_cloud_closed_says_so(self, board):
+        """The card was open here, so the Discard has no mark; on the cloud's
+        row, closed since, it read as the re-check's, and the next evaluation
+        put a job the person had turned down back to Evaluated."""
+        board(self.OPEN)
+        board.drag("1", "Discarded")
+        board.push(self.CLOSED)
+        ((num, sent),) = board.sent()[0].items()
+        assert num == "1" and sent["status"] == "Discarded" and "(by hand)" in sent["note"]
+
+    def test_a_discard_by_hand_has_not_arrived_with_the_rechecks_own(self, board, monkeypatch):
+        """The Push waited behind a daily whose re-check closed the card. That
+        Discard was taken for the person's, so a job they had turned down was
+        open to the next posting."""
+        monkeypatch.setenv("CAREER_OPS_PATH", str(board.tracker.parent.parent))
+        board(self.OPEN)
+        board.drag("1", "Discarded")
+        board.push(self.OPEN)
+        assert board.sent() == [{"1": self.BY_HAND}]
+        board.refresh(self.CLOSED)
+        assert board.cards() == [("1", "Discarded", self.A)]
+        assert state_sync.statuses_set_on_the_board(board.tracker) == {"1": "Discarded"}
+
+    def test_and_has_once_the_clouds_card_says_so(self, board):
+        board(self.OPEN)
+        board.drag("1", "Discarded")
+        board.push(self.OPEN)
+        landed, count = data.apply_cloud_overrides(_tracker(self.CLOSED), board.sent()[0])
+        (row,) = data.parse_applications_text(landed)
+        assert count == 1 and not data.closed_by_recheck(row["notes"])
+        board.refresh((1, *self.JOB, "Discarded", row["notes"]))
+        assert board.cards() == [("1", "Discarded", self.A)]
+        assert state_sync.load_pushed_overrides() == {}
+
+    def test_a_merges_reopening_does_not_undo_a_discard_beside_it(self, board):
+        """The merge here moved the card on to B and reopened it, and the cloud
+        closed A's: two cards. Discarded for good, A's is the one kept."""
+        board(self.CLOSED, self.moved(2, "Evaluated", self.A, self.B), cloud=[self.CLOSED])
+        data.save_status_overrides({"1": self.change("Evaluated", self.B, self.REOPENING)})
+        board.drag("1", "Discarded")
+        assert set(data.load_status_overrides()) == {"1", "1~1"}
+        board.push(self.CLOSED)
+        assert board.cards() == [("1", "Discarded", self.A)]
+        assert [data.override_status(v) for v in board.sent()[0].values()] == ["Discarded"]
+
+    def test_nor_once_the_daily_has_reopened_it(self, board):
+        """The same, with the cloud's card on B by the time of the Push: both
+        changes were for it, and the reopening went out last."""
+        board(self.CLOSED, self.moved(2, "Evaluated", self.A, self.B), cloud=[self.CLOSED])
+        data.save_status_overrides({"1": self.change("Evaluated", self.B, self.REOPENING)})
+        board.drag("1", "Discarded")
+        board.push(self.reopened())
+        assert board.cards() == [("1", "Discarded", self.B)]
+        assert [data.override_status(v) for v in board.sent()[0].values()] == ["Discarded"]
+
+    def test_of_two_answers_the_later_one_on_the_card_that_grew_from_it(self, board):
+        """Guard, as on main. Rejected on A's card, then Discarded on the one
+        that went from C to B; the cloud's went from A to C."""
+        board(self.OPEN, self.moved(2, "Evaluated", self.C, self.B), cloud=[self.OPEN])
+        board.drag("1", "Rejected")
+        board.drag("2", "Discarded")
+        board.push(self.moved(1, "Evaluated", self.A, self.C))
+        assert board.cards() == [("1", "Discarded", self.C)]
+        assert board.sent() == [{"1": self.BY_HAND}]
+
+    def test_a_merges_reopening_does_not_undo_applied_on_the_clouds_card(self, board):
+        """This board's card moved on to B and was reopened; the person had set
+        the cloud's card, still on A, to Applied. By the title alone the
+        reopening went onto it, and Push took the Applied back in the cloud."""
+        applied = (1, *self.JOB, "Applied", f"{self.A} — APPLY")
+        board(applied, self.card(5), cloud=[applied])
+        data.save_status_overrides({"5": self.change("Evaluated", self.B, self.REOPENING)})
+        board.push(applied)
+        assert board.cards() == [("1", "Applied", self.A)]
+        assert board.sent() == [] and data.load_status_overrides() == {}
+
+    @pytest.mark.parametrize("cloud", [
+        [(1, *JOB, "Evaluated", A), (2, *JOB, "Evaluated", C)],
+        [CLOSED, (2, *JOB, "Evaluated", C)],
+    ], ids=["two-open", "one-open"])
+    def test_a_merges_reopening_ends_with_its_card(self, board, cloud):
+        """It says no more than that its own card is open. It waited for good
+        where the title names two cards, and where it named one it stood in
+        the way of the Discard set here on the card for that posting."""
+        board(self.moved(1, "Evaluated", self.A, self.B), self.card(6, self.C, "Discarded"),
+              cloud=[self.CLOSED])
+        data.save_status_overrides({"1": self.change("Evaluated", self.B, self.REOPENING)})
+        board.refresh(*cloud)
+        assert board.cards()[1] == ("2", "Discarded", self.C)
+        assert "Reopened" not in json.dumps(data.load_status_overrides())
+
+    @pytest.mark.parametrize("applied", ["waiting", "in-the-cloud"])
+    def test_nor_does_a_change_on_a_card_taken_off_for_it(self, board, applied):
+        """Applied is on A's card and Evaluated waits on B's, which is taken
+        off: placed by its title it was the newer word on A."""
+        cloud = self.OPEN if applied == "waiting" else (1, *self.JOB, "Applied", self.A)
+        board(cloud, self.card(5), cloud=[cloud])
+        if applied == "waiting":
+            board.drag("1", "Applied")
+        data.save_status_overrides({**data.load_status_overrides(),
+                                    "5": self.change("Evaluated", self.B)})
+        board.push(cloud)
+        assert board.cards() == [("1", "Applied", self.A)]
+        assert board.sent() == ([{"1": "Applied"}] if applied == "waiting" else [])
+
+    @pytest.mark.parametrize("press", ["refresh", "push"])
+    @pytest.mark.parametrize("old, new", [("Discarded", "Applied"), ("Rejected", "Applied"),
+                                          ("Applied", "Discarded")])
+    def test_guard_of_two_answers_the_newer_counts(self, board, old, new, press):
+        """Guard, as on main. The person tidies the old card away, then marks the
+        one they added for the job posted again: one card is kept, the cloud's,
+        and what they said last is on it. An Applied dropped here was gone."""
+        board(self.OPEN, self.card(5), cloud=[self.OPEN])
+        board.drag("1", old)
+        board.drag("5", new)
+        getattr(board, press)(self.OPEN)
+        assert board.cards() == [("1", new, self.A)]
+
+    @pytest.mark.parametrize("cloud", [None, B, C], ids=["still-closed", "reopened", "third-posting"])
+    def test_the_old_card_set_back_leaves_applied_on_the_new_one(self, board, cloud):
+        """Applied is on the card added for the job posted again, and the person
+        moves the old, closed card back to Evaluated. That makes the two one
+        job, so one card is kept, and the Applied was on the one taken off: the
+        kept card said Evaluated, and they might apply twice."""
+        board(self.CLOSED, self.card(5), cloud=[self.CLOSED])
+        board.drag("5", "Applied")
+        board.push(self.CLOSED)
+        board.drag("1", "Evaluated")
+        board.refresh(self.reopened(cloud) if cloud else self.CLOSED)
+        assert board.cards() == [("1", "Applied", cloud or self.A)]
+
+    @pytest.mark.parametrize("own", [False, True], ids=["another-card", "its-own"])
+    def test_guard_applied_taken_back_stays_so(self, board, own):
+        """Guard: set back on the Applied card itself, before or after the cloud
+        has another card for the job, it is the newer word."""
+        board((1, *self.JOB, "Applied", self.A) if own else self.CLOSED,
+              *([] if own else [self.card(5, status="Applied")]), cloud=[self.CLOSED])
+        board.drag("1" if own else "5", "Evaluated")
+        board.refresh(self.OPEN if own else self.reopened())
+        assert board.cards() == [("1", "Evaluated", self.A if own else self.B)]
+
+    def test_nor_does_the_rechecks_discard_of_it(self, board):
+        """The cloud's card holds both postings: Applied was set on A, and the
+        re-check here closed B's own card, which the merge folds into it."""
+        both = self.moved(1, "Evaluated", self.A, self.B)
+        board(self.CLOSED, self.card(5), cloud=[self.CLOSED])
+        board.drag("1", "Applied")
+        data.save_status_overrides({**data.load_status_overrides(), "5": self.closure(self.B)})
+        board.refresh(both)
+        assert board.cards() == [("1", "Applied", self.B)]
+
+    def test_guard_applied_on_a_card_taken_off_goes_to_the_one_kept(self, board):
+        """Guard, as on main: with nothing else waiting for the cloud's card."""
+        board(self.OPEN, self.card(5), cloud=[self.OPEN])
+        board.drag("5", "Applied")
+        board.push(self.OPEN)
+        assert board.sent() == [{"1": "Applied"}]
+
+    def test_guard_a_card_dropped_and_answered_in_one_pull_leaves_no_copy(self, board):
+        """Guard, as on main. The re-check's Discard of A is dropped by the pull that keeps the
+        person's Applied on it. Asked again after that, the merge read A's card
+        another way and left a second one, Discarded, on the board."""
+        board((1, *self.JOB, "Discarded", self.CLOSED[-1]), self.card(5), cloud=[ACME])
+        board.drag("1", "Applied")
+        board.drag("5", "Applied")
+        board.refresh(self.card(1))
+        assert board.cards() == [("1", "Applied", self.B)]
+
+    def test_the_rechecks_discard_makes_way_for_a_newer_one_by_hand(self, board):
+        """Guard, as on main. Set back to Evaluated on A's card, which the
+        re-check then closed, and Discarded on B's: the cloud's card is on B."""
+        board(self.OPEN, self.card(5), cloud=[self.OPEN])
+        data.save_status_overrides({"1": self.change("Evaluated", self.A)})
+        board.recheck_closes("1")
+        board.drag("5", "Discarded")
+        board.push(self.reopened())
+        assert board.sent() == [{"1": self.BY_HAND}]
+        assert board.cards() == [("1", "Discarded", self.B)]
+
+    def test_and_for_one_saved_on_the_card_kept(self, board):
+        """The same, with Applied saved on the card for C, which only this
+        board had until the cloud's own card moved on to C."""
+        board(self.OPEN)
+        data.save_status_overrides({"1": self.change("Evaluated", self.A)})
+        board.recheck_closes("1")
+        board(self.moved(1, "Evaluated", self.A, self.B),
+              self.card(3, self.C, status="Applied"), cloud=[self.OPEN])
+        board.push(self.moved(1, "Evaluated", self.A, self.C))
+        assert board.cards() == [("1", "Applied", self.C)]
+        assert board.sent() == [{"1": "Applied"}]
+
+    def test_and_is_saved_with_its_own_card_beside_the_clouds_closed_one(self, board):
+        """By the title it landed on the card for the job posted again, over
+        Applied."""
+        board(self.moved(1, "Evaluated", self.A, self.B), self.card(3, self.C), cloud=[self.CLOSED])
+        data.save_status_overrides({"1": self.change("Evaluated", self.B)})
+        board.recheck_closes("1")
+        board.drag("3", "Applied")
+        board.push(self.CLOSED)
+        assert board.sent() == []
+        assert [(status, url) for _, status, url in board.cards()] == [
+            ("Discarded", self.A), ("Applied", self.C)]
+
+    def test_the_recheck_never_replaces_a_status_the_person_set(self, board):
+        """Applied set while a re-check that had read the card as Evaluated ran."""
+        board(self.OPEN)
+        board.drag("1", "Applied")
+        board.recheck_closes("1")
+        assert board.cards() == [("1", "Applied", self.A)]
+        board.drag("1", "Evaluated")            # taken back: open or closed is the re-check's to say
+        board.recheck_closes("1")
+        assert board.cards() == [("1", "Discarded", self.A)]
+
+    # ── A status goes where its card went ────────────────────────────────────
+
+    def test_a_discard_by_hand_is_carried_over_the_rechecks(self, board):
+        """The last pulled results had the old posting Discarded by the
+        re-check: that is no copy of the Discard set here on the new one."""
+        board(self.CLOSED, self.card(5), cloud=[self.CLOSED])
+        board.drag("5", "Discarded")
+        board.push(self.CLOSED)
+        assert board.refresh(self.reopened())["kept_statuses"] == 1
+        assert board.cards() == [("1", "Discarded", self.B)]
+
+    def test_and_over_one_the_cloud_had_on_another_card(self, board):
+        """A was Discarded by hand and pushed, set back, and closed by the
+        re-check: the Discard last pulled was A's, and says nothing about the
+        one set on B."""
+        board(self.CLOSED, self.card(5, status="Discarded"),
+              cloud=[(1, *self.JOB, "Discarded", f"{self.A} — APPLY")])
+        assert board.refresh(self.CLOSED, self.card(2))["kept_statuses"] == 1
+        assert board.cards() == [("1", "Discarded", self.A), ("2", "Discarded", self.B)]
+
+    def test_a_status_is_carried_past_another_card_of_the_title(self, board):
+        """Two cards here, and only one of them ever had the cloud's posting."""
+        board(self.CLOSED, self.moved(5, "Rejected", self.A, self.B), self.card(6, self.C),
+              cloud=[self.CLOSED])
+        assert board.refresh((1, *self.JOB, "Evaluated", f"{self.A} — APPLY"))["kept_statuses"] == 1
+        assert board.cards() == [("1", "Rejected", self.A)]
+
+    def test_of_two_cards_the_one_that_grew_from_the_clouds(self, board):
+        """Neither card here has the cloud's new posting, and one of them was
+        the cloud's card before it moved on."""
+        board(self.moved(1, "Applied", self.A, self.C), self.card(5), cloud=[self.CLOSED])
+        assert board.refresh(self.moved(1, "Evaluated", self.A, self.B_ELSEWHERE))["kept_statuses"] == 1
+        assert board.cards() == [("1", "Applied", self.B_ELSEWHERE)]
+
+    def test_applied_goes_back_to_the_closed_card_it_grew_from(self, board):
+        """The card moved on to B here and was set to Applied, and C has one of
+        its own. The cloud has A's card closed and one for C, so B's is taken
+        off; its Applied belongs on A's, not nowhere."""
+        board(self.moved(1, "Applied", self.A, self.B), self.card(6, self.C), cloud=[self.OPEN])
+        board.refresh(self.CLOSED, self.card(2, self.C))
+        assert board.cards() == [("1", "Applied", self.A), ("2", "Evaluated", self.C)]
+
+    def test_guard_a_saved_status_is_carried_beside_a_change_on_the_new_card(self, board):
+        """Guard, as on main. Applied is saved on A's card and waits on B's. By its title the
+        waiting one counted as A's too, so the saved one was not carried."""
+        board((1, *self.JOB, "Applied", f"{self.A} — APPLY"), self.card(5), cloud=[ACME])
+        data.save_status_overrides({"5": self.change("Applied", self.B)})
+        board.refresh(self.CLOSED)
+        assert ("1", "Applied", self.A) in board.cards()
+
+    def test_the_same_mark_twice_in_a_day_ends_with_the_second(self, board):
+        """Closed, lifted by hand and closed again, all in one day: the second
+        Discard is finished once the cloud has evaluated the job posted again,
+        and hides nothing."""
+        lifted = f"{self.CLOSED[-1]} — Set Evaluated 2026-12-01 (by hand)"
+        board((1, *self.JOB, "Evaluated", lifted))
+        board.recheck_closes("1")
+        board.push((1, *self.JOB, "Evaluated", lifted))
+        board.refresh(self.reopened(before=f"{lifted[len(self.A) + 11:]} — {self.MARK}"))
+        assert board.cards() == [("1", "Evaluated", self.B)]
+        assert state_sync.load_pushed_overrides() == {}
 
 
 class TestOneSyncAtATime:

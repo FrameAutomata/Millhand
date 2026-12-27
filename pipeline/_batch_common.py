@@ -3197,6 +3197,11 @@ def _reopen_reposted(closed_before: dict[str, dict], career_ops: Path) -> None:
     reads the newest evaluation's URL) and leave a Reopened mark so a later
     Discard by a person is read as a person's.
 
+    Not a role the board shows at a status the person set, waiting or pushed
+    and not back from the cloud yet (`state_sync.statuses_set_on_the_board`):
+    the file cannot say so, and reopened over it, a role marked Applied was
+    offered again and a Discard confirmed by hand came back (#316).
+
     What this cannot reach: the OLDER merge-tracker skips a re-eval that scored
     lower than the dead posting's evaluation, so under it that re-post is lost
     and the row stays Discarded. Upstream's merge-tracker has written a re-eval
@@ -3216,6 +3221,14 @@ def _reopen_reposted(closed_before: dict[str, dict], career_ops: Path) -> None:
     changes = [(num, "Evaluated", was["company"], was["role"])
                for num, was in closed_before.items()
                if after.get(num) and after[num] != was["report"]]
+    if changes:
+        from pipeline import state_sync   # lazy: it imports this module
+        by_person = state_sync.statuses_set_on_the_board(apps)
+        for num, _, company, role in changes:
+            if num in by_person:
+                print(f"[batch] #{num} {company} — {role} was posted again and evaluated; "
+                      f"it stays at {by_person[num]}, the status the board shows.")
+        changes = [c for c in changes if c[0] not in by_person]
     if not changes:
         return
     record_status_changes(apps, changes, notes={num: reopened_mark(today) for num, *_ in changes})
