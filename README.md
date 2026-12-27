@@ -702,6 +702,13 @@ Re-opening it later prefills from the files a run actually uses, so it doubles a
 an editor: change one answer and Save. A blank secret field means "keep the one I
 already saved", never "unset it".
 
+**Left "Roles to avoid" blank in an older version? Check it.** Setup kept the
+example's exclusions, so jobs with "senior" or "manager" in the title were dropped
+without a word. The terminal questions used "junior", "intern" and "manager" instead.
+Open **⚙ Setup**, clear the box on the Roles step and Save, which updates your GitHub
+copy too. Without the page, empty `negative_titles` in `config/search.yml` and replace
+the `SEARCH_CONFIG_B64` secret if you added it.
+
 **Set up with a Word, PDF or ODT résumé in an older version? Check your CV.** It
 could leave out your jobs, certifications or volunteer work, and every evaluation,
 letter and résumé is written from it. Open `career-ops/cv.md`. If something is
