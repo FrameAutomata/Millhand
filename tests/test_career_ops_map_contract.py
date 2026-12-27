@@ -142,8 +142,10 @@ def test_a_description_is_read_from_the_employers_page(server):
     site = "https://93.184.216.34"
     server(html={f"{site}/1": _page(),
                  f"{site}/2": _page(validThrough="2020-01-01"),
-                 f"{site}/3": "<html><body><div id=app></div></body></html>"})
-    read = {n: cmap._read(f"{site}/{n}", CAREER_OPS) for n in (1, 2, 3)}
+                 f"{site}/3": "<html><body><div id=app></div></body></html>",
+                 f"{site}/jobs/4.html": _page(url=f"{site}/jobs/4.html")})
+    read = {n: cmap._read(f"{site}/{n}", CAREER_OPS) for n in (1, 2, 3, "jobs/4.html")}
     assert read[1][0] == "active" and "verifies insurance" in read[1][2]
     assert read[2][0] == "expired" and "validThrough" in read[2][1]
     assert read[3][0] == "throttled" and read[3][2] == ""
+    assert read["jobs/4.html"][0] == "active", "what _page_url turns an isolved link into"

@@ -467,12 +467,23 @@ def _choose(cfg, passes, career_ops, state, where, found, today) -> tuple[list[d
 
 # ── Reading the descriptions ─────────────────────────────────────────────────
 
+# isolved's job pages name themselves with a ".html" that the Map's links lack, and
+# career-ops' reader takes that for another job's page and reads nothing.
+_ISOLVED = re.compile(r"(https://[\w-]+\.(?:isolvedhire|applicantpro)\.com/jobs/\d+)/?", re.I)
+
+
+def _page_url(url: str) -> str:
+    """The address to read a job at. The job keeps the Map's own link."""
+    isolved = _ISOLVED.fullmatch(url)
+    return f"{isolved[1]}.html" if isolved else url
+
+
 def _read(url: str, career_ops: Path) -> tuple[str, str, str]:
     """(result, reason, description), in the words screen's own checks use."""
     from pipeline.screen import _MAX_DESCRIPTION_CHARS, _MIN_CONTENT_CHARS
     try:
         done = subprocess.run(
-            ["node", "fetch-jd.mjs", url, "--visible"], cwd=str(career_ops), env=_env(),
+            ["node", "fetch-jd.mjs", _page_url(url), "--visible"], cwd=str(career_ops), env=_env(),
             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
             timeout=READ_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:

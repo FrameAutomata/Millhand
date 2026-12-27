@@ -301,6 +301,26 @@ def test_screen_reads_the_description_and_records_only_a_closed_job(tmp_path, ca
     assert card(3)["url"] not in history, "one it could not read comes back next run"
 
 
+@pytest.mark.parametrize("link, read_at", [
+    ("https://acme.isolvedhire.com/jobs/1854972", "https://acme.isolvedhire.com/jobs/1854972.html"),
+    ("https://acme.applicantpro.com/jobs/4315677/", "https://acme.applicantpro.com/jobs/4315677.html"),
+    ("https://acme.isolvedhire.com/jobs/1854972.html", "https://acme.isolvedhire.com/jobs/1854972.html"),
+    ("https://acme.isolvedhire.com/jobs/", "https://acme.isolvedhire.com/jobs/"),
+    ("https://jobs.lever.co/acme/123", "https://jobs.lever.co/acme/123"),
+    ("https://acme.isolvedhire.com.example.com/jobs/1", "https://acme.isolvedhire.com.example.com/jobs/1"),
+])
+def test_an_isolved_job_is_read_at_the_address_its_page_gives(link, read_at, tmp_path, monkeypatch):
+    asked = []
+
+    def node(cmd, **kwargs):
+        asked.append(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0, "Greets patients and verifies insurance. " * 20, "")
+    monkeypatch.setattr(cmap.subprocess, "run", node)
+    job = {"job_url": link}
+    [(_, result, _, _)] = cmap.classify_each([job], tmp_path)
+    assert (asked, result, job["job_url"]) == ([read_at], "active", link)
+
+
 def test_bridge_never_queues_a_map_job_with_no_description(tmp_path, career_ops, monkeypatch, capsys):
     """A --skip-screen run, or liveness off: a blind score reads like a real one."""
     filtered = tmp_path / "filtered.csv"
