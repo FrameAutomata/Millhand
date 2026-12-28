@@ -1,7 +1,7 @@
 """Tests for pipeline/bridge.py"""
 
 import csv
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -789,7 +789,7 @@ class TestRecheckDiscardsAreProvisional:
 class TestSameTitleOpenings:
     """One employer, one title: another opening when each posting states a
     requisition id of its own, the same job otherwise. What is left out as a
-    repeat is named, since nothing else records it."""
+    repeat is named and remembered, so screen does not fetch it every day."""
 
     TITLE, COMPANY = "Patient Access Representative", "Birch Health"
     TRACKER = ("| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
@@ -879,14 +879,56 @@ class TestSameTitleOpenings:
         assert lines[26] == "[bridge]   … and 2 more"
         assert not any("Seen before" in l for l in lines)
 
+    CLOSED = "https://x/1 — APPLY — Closed 2026-12-20 (liveness re-check: HTTP 404)"
+
+    def _seen(self, career_ops, day=None):
+        return self._li(2) in bridge_mod.load_seen_urls(career_ops, today=day)
+
+    def test_a_repeat_is_seen_while_the_role_it_repeats_is_on_the_board(
+            self, career_ops_dir, monkeypatch, tmp_path):
+        posting = [(self._li(2), "Plano, TX", "")]
+        assert self._run(career_ops_dir, monkeypatch, tmp_path, posting,
+                         notes="https://x/1 — APPLY") == []
+        assert self._seen(career_ops_dir)
+        # The posting it repeated closes: this one may be the one still open.
+        tracker = career_ops_dir / "data" / "applications.md"
+        tracker.write_text(self.TRACKER.format(self.CLOSED).replace("Evaluated", "Discarded"),
+                           encoding="utf-8")
+        assert not self._seen(career_ops_dir)
+        assert self._run(career_ops_dir, monkeypatch, tmp_path, posting) == [self._li(2)]
+        assert self._seen(career_ops_dir)               # queued now, so seen for good
+
+    def test_a_repeat_is_looked_at_again_after_two_weeks(
+            self, career_ops_dir, monkeypatch, tmp_path):
+        self._run(career_ops_dir, monkeypatch, tmp_path, [(self._li(2), "Plano, TX", "")],
+                  notes="https://x/1 — APPLY")
+        today = date.today()
+        assert self._seen(career_ops_dir, today + timedelta(days=13))
+        assert not self._seen(career_ops_dir, today + timedelta(days=14))
+
+    def test_a_repeat_of_a_role_not_on_the_board_yet_is_not_hidden(
+            self, career_ops_dir, monkeypatch, tmp_path):
+        """Its evaluation can still fail, which leaves this the only copy."""
+        self._run(career_ops_dir, monkeypatch, tmp_path,
+                  [(self._li(1), "Dallas, TX", ""), (self._li(2), "Plano, TX", "")])
+        assert not self._seen(career_ops_dir)
+
+    def test_a_tab_in_a_title_keeps_the_status_in_its_column(self, career_ops_dir):
+        bridge_mod.append_to_scan_history(
+            career_ops_dir, [{"url": "https://x", "title": "Night\tnurse\n", "company": "A\r\nB"}],
+            "2026-05-12", status="repeat")
+        hist = (career_ops_dir / "data" / "scan-history.tsv").read_text(encoding="utf-8")
+        assert hist.splitlines()[1:] == ["https://x\t2026-05-12\tjobspy\tNight nurse \tA B\trepeat"]
+
 
 class TestScanHistoryStatuses:
     """The status column's vocabulary is one constant, and the writer refuses
-    anything outside it — a misspelling would otherwise mint a fourth status
+    anything outside it — a misspelling would otherwise mint a new status
     that load_seen then treats as permanent."""
 
-    def test_the_three_statuses(self):
-        assert bridge_mod.SCAN_HISTORY_STATUSES == ("added", "screened-dead", "screened-offsite")
+    def test_the_four_statuses(self):
+        assert bridge_mod.SCAN_HISTORY_STATUSES == (
+            "added", "screened-dead", "screened-offsite", "repeat")
 
     @pytest.mark.parametrize("status", bridge_mod.SCAN_HISTORY_STATUSES)
     def test_every_known_status_is_written(self, career_ops_dir, status):
@@ -906,8 +948,8 @@ class TestScanHistoryStatuses:
 
 class TestScanHistoryExpiry:
     """An off-site drop is re-fetched once after sixty days rather than hidden
-    forever when the user broadens their locations; `added` and
-    `screened-dead` stay permanent."""
+    forever when the user broadens their locations, and a repeat after two
+    weeks; `added` and `screened-dead` stay permanent."""
 
     HEADER = "url\tfirst_seen\tportal\ttitle\tcompany\tstatus\n"
 
@@ -916,8 +958,8 @@ class TestScanHistoryExpiry:
         hist.parent.mkdir(parents=True, exist_ok=True)
         hist.write_text(self.HEADER + "".join(f"{l}\n" for l in lines), encoding="utf-8")
 
-    def test_default_expiry_is_sixty_days_for_offsite_only(self):
-        assert bridge_mod.SCAN_HISTORY_EXPIRY == {"screened-offsite": 60}
+    def test_the_default_expiry(self):
+        assert bridge_mod.SCAN_HISTORY_EXPIRY == {"screened-offsite": 60, "repeat": 14}
 
     def test_an_old_offsite_line_is_no_longer_seen(self, career_ops_dir):
         self._hist(career_ops_dir,

@@ -43,15 +43,21 @@ APPLICATIONS_MD = "data/applications.md"
 #                     remote row whose JD is on-site somewhere the user's passes
 #                     and location lists do not reach (pipeline.remote_signal);
 #                     expires, see SCAN_HISTORY_EXPIRY
-SCAN_HISTORY_STATUSES = ("added", "screened-dead", "screened-offsite")
+#   repeat            bridge left the posting out as a repeat of a role with the
+#                     same company and title. It counts as seen only while the
+#                     tracker still holds that role (load_seen), and expires
+SCAN_HISTORY_STATUSES = ("added", "screened-dead", "screened-offsite", "repeat")
 
 # How long load_seen treats a status as seen, in days; a status absent here is
 # seen forever. An off-site drop is a judgement about the user's search passes
 # as much as about the posting, so it is re-fetched once after sixty days
 # rather than hidden forever when they broaden their locations later.
 # `added` and `screened-dead` stay permanent: one is a role already in the
-# queue or tracker, the other a posting that is gone.
-SCAN_HISTORY_EXPIRY = {"screened-offsite": 60}
+# queue or tracker, the other a posting that is gone. A repeat is looked at
+# again after two weeks because the line does not say which opening it repeated:
+# when that one closes and another of the same title is on the board, the title
+# alone would go on hiding it.
+SCAN_HISTORY_EXPIRY = {"screened-offsite": 60, "repeat": 14}
 # One exception to that, for lines already written. Until the end of December
 # 2026 screen read a closure out of a live LinkedIn posting's description, and
 # a line does not say why it was written. So a LinkedIn `screened-dead` line
@@ -127,6 +133,10 @@ def _parse_applications_md(
     return urls, roles
 
 
+def _role_key(company: str, title: str) -> str:
+    return f"{company.strip().lower()}::{title.strip().lower()}"
+
+
 def _expired(fields: list[str], expire_days: dict[str, int], today: date) -> bool:
     """Whether a scan-history line's status has aged out of the seen set, or
     is a LinkedIn closure from before LINKEDIN_DEAD_TRUSTED_FROM.
@@ -162,9 +172,14 @@ def load_seen(
     off-site drop is re-fetched once after sixty days while `added` and,
     LINKEDIN_DEAD_TRUSTED_FROM's exception aside,
     `screened-dead` stay permanent. Pass {} for the older read-everything
-    behaviour. `today` is for tests. `req_ids` is `_parse_applications_md`'s."""
+    behaviour. `today` is for tests. `req_ids` is `_parse_applications_md`'s.
+
+    A `repeat` line counts only while its company and title are among the
+    roles returned here. Once the re-check closes the role it repeated, that
+    posting may be the one still open, and must be read again."""
     urls: set[str] = set()
     roles: set[str] = set()
+    repeats: list[tuple[str, str]] = []     # (url, company::title)
     expire = SCAN_HISTORY_EXPIRY if expire_days is None else expire_days
     today = today or date.today()
 
@@ -175,7 +190,11 @@ def load_seen(
             for line in f:
                 fields = line.rstrip("\n").split("\t")
                 url = fields[0].strip()
-                if url and not _expired(fields, expire, today):
+                if not url or _expired(fields, expire, today):
+                    continue
+                if len(fields) > 5 and fields[5].strip() == "repeat":
+                    repeats.append((url, _role_key(fields[4], fields[3])))
+                else:
                     urls.add(url)
 
     pipe = career_ops / PIPELINE_MD
@@ -192,6 +211,7 @@ def load_seen(
         urls.update(app_urls)
         roles.update(app_roles)
 
+    urls.update(url for url, key in repeats if key in roles)
     return urls, roles
 
 
@@ -267,9 +287,10 @@ def append_to_scan_history(
     normal flow, "screened-dead" for a posting screen's liveness check found
     gone, "screened-offsite" for a board-flagged remote row screen's remote-
     consistency guard judged on-site elsewhere — far from every non-remote
-    pass, or in a location filter's lists refuse. Anything else raises ValueError before a
-    line is written, so a misspelling cannot mint a fourth status that
-    load_seen would then treat as permanent.
+    pass, or in a location filter's lists refuse — and "repeat" for a posting
+    bridge left out as one. Anything else raises ValueError before a line is
+    written, so a misspelling cannot mint a new status that load_seen would
+    then treat as permanent.
 
     Each entry must have `url`, `title`, `company`."""
     if status not in SCAN_HISTORY_STATUSES:
@@ -283,7 +304,10 @@ def append_to_scan_history(
         hist.write_text("url\tfirst_seen\tportal\ttitle\tcompany\tstatus\n", encoding="utf-8")
     with open(hist, "a", encoding="utf-8") as f:
         for e in entries:
-            f.write(f"{e['url']}\t{today}\tjobspy\t{e['title']}\t{e['company']}\t{status}\n")
+            # A tab or line break in a scraped title would move the status out
+            # of its column, and a line without one is permanent.
+            title, company = (re.sub(r"[\t\r\n]+", " ", e[k]) for k in ("title", "company"))
+            f.write(f"{e['url']}\t{today}\tjobspy\t{title}\t{company}\t{status}\n")
 
 
 def is_easy_apply_row(row) -> bool:
@@ -322,7 +346,8 @@ def _is_repeat(req: str, known: set[str]) -> bool:
 
 
 def _report_repeats(rows: list[dict]) -> None:
-    """Name the postings left out as repeats: nothing else records them."""
+    """Name the postings left out as repeats: scan-history records only that
+    they were, and no other log line says so."""
     if not rows:
         return
     print(f"[bridge] left out {len(rows)} posting(s) as repeats of a role with the same company "
@@ -375,7 +400,7 @@ def run(career_ops_path: Path) -> list[dict]:
             unread += 1
             continue
         seen_urls.add(url)
-        key = f"{company.lower()}::{title.lower()}"
+        key = _role_key(company, title)
         description = (row.get("description") or "").strip()
         req = req_identity(extract_req_id(description))
         if req:
@@ -407,6 +432,15 @@ def run(career_ops_path: Path) -> list[dict]:
 
     append_easy_apply_urls(career_ops_path, easy_apply_urls)
     _report_repeats(repeats)
+    if repeats:
+        # So screen skips them before its fetch: unrecorded, every one the
+        # search went on returning was fetched again on every run, out of the
+        # same LinkedIn allowance new postings are read with.
+        append_to_scan_history(
+            career_ops_path,
+            [{"url": row["job_url"].strip(), "title": row["title"], "company": row["company"]}
+             for row in repeats],
+            date.today().isoformat(), status="repeat")
     if unread:
         print(f"[bridge] left out {unread} career-ops Map job(s) with no description yet; "
               "the screen stage reads those, and it did not run")

@@ -785,6 +785,36 @@ class TestLinearPatternsMatchWhatTheyDid:
             assert bool(old.search(page)) == bool(new.search(page)), repr(page)
 
 
+class TestARepeatIsFetchedOnce:
+    """A posting bridge leaves out as a repeat was recorded nowhere, so screen
+    fetched it again on every run, spending the LinkedIn allowance new postings
+    are read with."""
+
+    def test_the_next_run_does_not_fetch_it(self, tmp_path, monkeypatch, mocker):
+        from pipeline import bridge
+        cfg, filtered = tmp_path / "search.yml", tmp_path / "filtered_jobs.csv"
+        write_screen_config(cfg, liveness=True)
+        monkeypatch.setattr(screen_mod, "FILTERED_PATH", filtered)
+        monkeypatch.setattr(bridge, "FILTERED_PATH", filtered)
+        career_ops = tmp_path / "career-ops"
+        (career_ops / "data").mkdir(parents=True)
+        (career_ops / "data" / "applications.md").write_text(
+            "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            "| 1 | 2026-08-25 | Acme | Eng | 4/5 | Evaluated | null | [1](reports/1.md) "
+            "| https://www.linkedin.com/jobs/view/4100000001/ — APPLY |\n", encoding="utf-8")
+        page = '<div class="show-more-less-html__markup">' + "Build things. " * 40 + "</div>"
+        fetch = mocker.patch.object(screen_mod, "fetch_and_classify",
+                                    return_value=("active", "apply control visible", page))
+        for _ in range(2):
+            write_filtered_csv(filtered, DESC_COLS, [
+                {"title": "Eng", "company": "Acme", "description": "", "relevance_score": 8,
+                 "job_url": "https://www.linkedin.com/jobs/view/4100000002/"}])
+            run(cfg, career_ops_path=career_ops)
+            assert bridge.run(career_ops) == []
+        assert fetch.call_count == 1
+
+
 class TestBackfillDescription:
     """Test that screen.run populates missing description fields from the
     fetched page body — the whole point of skipping linkedin_fetch_description."""
