@@ -2,6 +2,7 @@
 draft is true to the profile, and what counts as approved."""
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -83,7 +84,19 @@ class TestWhose:
         "Have you ever provided any contract work for Globex?", "Have you worked at Globex or its affiliates?",
         "Are you a U.S. citizen?", "Do you hold a security clearance?", "Have you been convicted of a felony?",
         "Please list three references", "Your current manager's name", "Do you need an accommodation?",
-        "Did you use AI to write any of your answers?"])
+        "Did you use AI to write any of your answers?",
+        "Type your full name to sign", "Agreement to Arbitrate", "Candidate Privacy Statement",
+        "By submitting this application you authorize us to verify your information",
+        "Please confirm the statements above are accurate", "Are you willing to sign our standard contract?",
+        "City of birth", "Upload a copy of your ID", "Your full legal name as it appears on your government ID",
+        "Phone number of a reference", "Who referred you to this job?", "Name of a colleague who can vouch for you",
+        "Please state the employee's name", "Can we contact your current employer?",
+        "Are you a current or former Globex employee?", "Have you ever interviewed at Globex before?",
+        "Have you been employed, or otherwise engaged, by a Globex entity?", "Are you a government official?",
+        "Would you require an export license?", "Do you have any restrictions on post-government employment?",
+        "U.S. Equal Opportunity Employment Information", "What is your current compensation?", "Salary history",
+        "Can we keep your data on file for 12 months?", "Would you like to receive marketing emails?",
+        "Please email me about future job openings", "Do you opt-in to receive WhatsApp messages?"])
     def test_the_person_alone(self, label):
         assert fa.whose(label)
 
@@ -92,13 +105,26 @@ class TestWhose:
         "What are your salary expectations?", "Have you worked with Kubernetes?", "Describe a race condition you fixed",
         "Have you worked with Kafka for at least 2 years?", "Which AWS certifications do you hold?", "What is your current company?",
         "Do you have experience building AI agents?", "How soon could you start?", "Link to your GitHub",
-        "Tell us about accessing data at scale"])
+        "Tell us about accessing data at scale", "Preferred full name (what you would like to be referred to as)",
+        "Have you worked with export pipelines?", "Which design system have you used?", "Job reference number",
+        "Are you currently employed?", "What is your current job title?", "What pay are you looking for?"])
     def test_may_be_drafted(self, label):
         assert fa.whose(label) == ""
 
     def test_help_text_that_asks_for_consent_counts(self):
         assert fa.whose("Interview notes", "Do you consent to being recorded?")
         assert fa.whose("Your current company", "If employed by several, name one you worked at by choice") == ""
+
+    @pytest.mark.parametrize("label, options", [
+        ("Terms of the agreement below", ["I understand and agree to the terms"]),
+        ("One last thing", ["I have reviewed and confirmed that all of it is right"]),
+        ("Work authorization", ["U.S. citizen", "Permanent resident", "Other"]),
+        ("Globex employment history", ["I have never worked for Globex", "I left in the last year"])])
+    def test_a_choice_can_say_what_the_question_is(self, label, options):
+        assert fa.whose(label, "", options)
+
+    def test_an_ordinary_choice_does_not(self):
+        assert fa.whose("How did you hear about us?", "", ["A current employee", "Veterans' job board"]) == ""
 
 
 class TestBarsAI:
@@ -139,6 +165,44 @@ class TestTheFormsQuestions:
         # And the model is asked only about the rest.
         (_, user), = made.sent
         assert "Why Globex?" in user and "gender" not in user and "pat@example.com" not in user
+
+    @pytest.mark.parametrize("label, answer", [
+        ("Email address", "pat@example.com"), ("Phone", "555-0100"), ("Mobile phone number (with country code)", "555-0100"),
+        ("Location (City)", "Dallas, TX"), ("Where are you currently based?", "Dallas, TX"),
+        ("LinkedIn Profile URL:", "linkedin.com/in/pat"), ("Link to your GitHub", "github.com/pat"),
+        ("Professional Profile (LinkedIn, GitHub, Website, etc)", "linkedin.com/in/pat"),
+        ("What's the name you'd prefer us to use throughout the interview process?", "Pat"),
+        ("Location preference", ""), ("City where you'd like to work", ""), ("Phone screen availability", ""),
+        ("Email preferences", ""), ("First name of your team lead", ""), ("Portfolio password, if applicable", ""),
+        ("Do you have experience with GitHub Actions?", ""), ("Which of our portfolio companies do you know?", ""),
+        ("Share a GitHub repo or website you built with AI", ""), ("Do you follow us on LinkedIn?", "")])
+    def test_a_contact_detail_only_where_nothing_else_is_asked(self, kit, monkeypatch, label, answer):
+        (kit.co / "config" / "profile.yml").write_text(
+            "candidate:\n  full_name: Pat Doe\n  email: pat@example.com\n  phone: 555-0100\n  location: Dallas, TX\n"
+            "  linkedin: linkedin.com/in/pat\n  github: github.com/pat\n", encoding="utf-8")
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [_q("question_1", label)]})
+        [item] = kit.make().items.values()
+        assert (item["status"], item["answer"]) == (("profile", answer) if answer else ("blank", ""))
+
+    def test_a_kit_built_before_a_rule_was_added_follows_it(self, kit, monkeypatch):
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [_q("question_1", "City of birth")]})
+        with monkeypatch.context() as before:
+            before.setattr(fa, "whose", lambda *a: "")
+            before.setattr(fa, "_known", lambda *a: [(re.compile("city", re.I), "Dallas, TX", False)])
+            assert kit.make().items["City of birth"]["answer"] == "Dallas, TX"
+        [item] = kit.view()["items"]
+        assert (item["status"], item["answer"]) == ("yours", "")
+
+    def test_a_follow_up_is_the_persons_when_the_question_before_it_is(self, kit, monkeypatch):
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
+            _q("q1", "Have you ever been convicted of a felony?", "multi_value_single_select", ["Yes", "No"]),
+            _q("q2", "If yes, please describe:", "textarea"), _q("q3", "If you answered Yes above, when?"),
+            _q("q4", "Have you used Python?", "multi_value_single_select", ["Yes", "No"]),
+            _q("q5", "If so, what for?", "textarea")]})
+        made = kit.make()
+        assert [i["status"] for i in made.items.values()] == ["yours"] * 3 + ["blank"] * 2
+        (_, user), = made.sent
+        assert "convicted" not in user and "please describe" not in user and "If so, what for?" in user
 
     @pytest.mark.parametrize("url, asked", [
         (FORM, ["https://boards-api.greenhouse.io/v1/boards/globex/jobs/77?questions=true"]),

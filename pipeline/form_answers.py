@@ -9,8 +9,9 @@ Who answers is decided by code, before anything reaches a model:
 
 - contact details, and where the job was found, are filled in from what is known;
 - self-identification, identity numbers, anything to certify, sign or consent to,
-  what a current employer's agreements allow, and other people's details are the
-  person's alone (`yours`): never drafted, never stored, never sent;
+  what a current employer's agreements allow, what they are paid now, whether they may
+  be contacted, and other people's details are the person's alone (`yours`): never
+  drafted, never stored, never sent. So is "if yes, describe" after one of those;
 - the rest is drafted, and a draft is kept only if code finds the line of the
   profile it quotes, and finds every name and number it uses there too. One that
   fails is thrown away and the reason is shown instead.
@@ -47,40 +48,62 @@ MAX_OPTIONS = 300
 SELF_ID = "Self-identification is yours to answer, or decline, on the form."
 _YOURS = [(re.compile(p, re.I), why) for p, why in (
     (r"\b(?:gender|sex|race(?! condition)|racial|ethnic\w*|hispanic|latin[oax]|veteran|military|disab\w+|sexual orientation|"
-     r"transgender|lgbt\w*|pronouns?|religio\w*|marital|pregnan\w*|national origin|self[- ]?identif\w*)\b", SELF_ID),
-    (r"\b(?:social security|ssn|date of birth|birth ?da(?:te|y)|dob|age|years? old|(?:18|21) or (?:older|over)|passport|"
-     r"driver'?s? licen[cs]e|(?:government|state)[- ]issued|id number|tax(?:payer)? id\w*)\b",
-     "Identity details are yours to give, on the form only."),
-    (r"\b(?:non-?compete\w*|non-?solicit\w*|restrictive|post-?employment|employment agreements?|"
+     r"transgender|lgbt\w*|pronouns?|religio\w*|marital|pregnan\w*|national origin|self[- ]?identif\w*|"
+     r"equal (?:employment )?opportunity)\b", SELF_ID),
+    (r"\b(?:social security|ssn|birth\w*|born|dob|age|years? old|(?:18|21) or (?:older|over)|passport|"
+     r"driver'?s? licen[cs]e|(?:government|state)[- ]issued|(?:your|photo|valid|government|national) id|id number|"
+     r"tax(?:payer)? id\w*)\b", "Identity details are yours to give, on the form only."),
+    (r"\b(?:non-?compete\w*|non-?solicit\w*|restrictive|post-?employment|post-?government|employment agreements?|"
      r"contractual\w*|confidentiality|conflicts? of interest|outside (?:business|employment)|relatives?|"
      r"family members?|related to (?:an?|any\w*|some\w*)\b.*\b(?:employ\w*|works?))\b",
      "Only you know what you have agreed to."),
     (r"\b(?:(?:ever|previously|currently|before)\b.*\b(?:work|employ|consult|contract)|have you\b.*\b(?:work|employ))\w*\b"
-     r".*\b(?:for|at|by)\b(?! (?:\d|a |an |at |least|more|over|scale))", "Only you know this for certain."),
+     r".*\b(?:for|at|by)\b(?! (?:\d|a |an |at |least|more|over|scale))|"
+     r"\bemployed\b[^?]{0,30}\bby\b|\bhave you\b.*\b(?:applied|interviewed)\b|"
+     r"\b(?:current|former|past|previous) (?:or (?:current|former|past|previous) )?(?:[\w&.]+ ){0,3}employee\b",
+     "Only you know this for certain."),
     (r"\b(?:criminal\w*|convict\w*|felon\w*|misdemeanou?rs?|background check|drug (?:test|screen)\w*|clearance|"
-     r"u\.?s\.? person|itar|export control\w*|citizen\w*|nationality)\b", "This one has legal weight, so it is yours."),
-    (r"\b(?:references|referees?|supervisors?|managers?'?s? (?:name|email|phone|contact)|"
-     r"(?:current|former|previous|last) managers?|may we contact|report(?:ed)? to)\b",
-     "Other people's details are yours to share."),
+     r"u\.?s\.? person|itar|export (?:control\w*|licen[cs]e)|citizen\w*|nationality|(?:government|public) officials?|"
+     r"iran|north korea|sanction\w*|embargo\w*)\b", "This one has legal weight, so it is yours."),
+    (r"\b(?:references?(?! (?:number|id|code))|referees?|referred(?! to as)|supervisors?|colleagues?|co-?workers?|emergency contact|"
+     r"next of kin|managers?'?s? (?:name|email|phone|contact)|(?:current|former|previous|last) managers?|may we contact|"
+     r"contact your (?:current|present|previous|former)|(?:person|employee)'?s? name|name of (?:the |a |any )?person|"
+     r"report(?:ed)? to)\b", "Other people's details are yours to share."),
     (r"\b(?:accommodat\w*|accessib\w*)\b", "Yours to answer if you want to."),
+    (r"\b(?:current|present|previous|prior|last|most recent) (?:\w+ ){0,3}(?:compensation|salary|pay|ctc|wages?)\b|"
+     r"\b(?:salary|pay|compensation) history\b", "What you are paid now is yours to share, or not."),
+    (r"\b(?:opt[- ]?in|(?:email|text|contact) me|stay up to date|(?:receive|get|send)\b.*\b(?:messages?|e?mails|texts|news\w*|"
+     r"alerts?|updates)|talent (?:community|pool|network)|on file)\b", "Whether they may contact you is yours to choose."),
 )]
-# Said as often in a question's help text as in the question itself.
+# Said as often in a question's help text, or in its choices, as in the question itself.
 _YOURS_IN_FULL = [(re.compile(p, re.I), why) for p, why in (
-    (r"\b(?:certify|attest|acknowledg\w*|consent\w*|signature|e-?sign\w*|privacy (?:policy|notice)|terms (?:of|and|& \w+)|"
-     r"(?:i|you) (?:hereby )?(?:agree|understand|confirm|accept|have read)|by (?:clicking|selecting|checking|agreeing)|"
-     r"true(?: and|,) (?:complete|correct|accurate)|your permission)\b",
+    (r"\b(?:certify|attest|acknowledg\w*|consent\w*|signature|e-?sign\w*|to sign(?! (?:up|in|on)\b)|"
+     r"sign (?:our|the|this|an?|below|here|electronically)|initials|authori[sz]e(?! you to work)|arbitrat\w*|"
+     r"privacy (?:policy|notice|statement)|terms (?:of|and|& \w+)|"
+     r"(?:i|you)(?: have)? (?:hereby )?(?:agree|understand|confirm|accept|(?:have )?read|reviewed)|"
+     r"by (?:clicking|selecting|checking|agreeing|submitting|applying|typing|signing)|"
+     r"true(?: and|,) (?:complete|correct|accurate)|(?:is|are) (?:true|accurate|correct)|your permission)\b",
      "Read this one in full on the form and answer it yourself."),
     (r"\bAI\b(?=.*\b(?:application|answers?|responses?|cover letter|r[eé]sum[eé]|interview)\b)|"
      r"\b(?:application|answers?|responses?|cover letter|r[eé]sum[eé]|interview)\b.*\bAI\b",
      "Answer this one yourself, truthfully."),
 )]
+# What a choice says about its question: "Work authorization" may be asking for a citizenship.
+_YOURS_BY_CHOICE = [(re.compile(p, re.I), why) for p, why in (
+    (r"\bcitizen\w*\b", "This one has legal weight, so it is yours."),
+    (r"\bnever worked (?:for|at)\b", "Only you know this for certain."),
+)]
+# "If yes, please describe": it is about the question before it.
+_FOLLOWS = re.compile(r"^\W*(?:if (?:yes|so|not|no\b|applicable|you (?:have )?(?:answered|selected|chose|do\b|did\b))|please specify|"
+                      r"if \(\w\))", re.I)
 
 
-def whose(label: str, hint: str = "") -> str:
+def whose(label: str, hint: str = "", options=()) -> str:
     """Why the person must answer this one themselves, or "" when it may be drafted."""
-    whole = f"{label} {hint}"
-    return next((why for texts, rules in ((label, _YOURS), (whole, _YOURS_IN_FULL))
-                 for pattern, why in rules if pattern.search(texts)), "")
+    whole, choices = f"{label} {hint}", "\n".join(options)
+    return next((why for text, rules in ((label, _YOURS), (whole, _YOURS_IN_FULL),
+                                         (choices, [*_YOURS_IN_FULL[:1], *_YOURS_BY_CHOICE]))
+                 for pattern, why in rules if pattern.search(text)), "")
 
 
 # A posting that asks for answers written without AI.
@@ -179,10 +202,25 @@ def published(urls, company: str) -> tuple[list[dict], str]:
 # ── what is known without asking anybody ─────────────────────────────────────
 
 _HEARD = r"\b(?:how|where) did you (?:first |initially )?(?:hear|learn|find)\b"
+# A label that asks for a contact detail and for nothing else says it in these words.
+# One more word makes it another question: "City of birth", "Phone number of a
+# reference", "Location preference", "Portfolio password".
+_CONTACT_WORDS = frozenset("""
+    a address and any are area at available based best blog cell city code contact current currently d do e email etc family
+    first from full github given have home if in include including is it last legal like link linkedin live located location
+    mail mobile my name number of online optional or other page personal phone please portfolio prefer preferred primary
+    profil profile professional provide public region required reside residence s share site state surname telephone the to
+    u url us username website what where which with would you your""".split())
 
 
-def _known(co: Path, job) -> list[tuple[re.Pattern, str]]:
-    """(which question, its answer) for contact details and where the job was found."""
+def _contact_only(label: str) -> bool:
+    bare = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", label).casefold()
+    return all(w in _CONTACT_WORDS for w in re.findall(r"[^\W_]+", bare))
+
+
+def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
+    """(which question, its answer, whether it must ask for nothing else) for contact
+    details and where the job was found."""
     cand = handoff._dsect(handoff._load_yaml_or_empty(co / "config" / "profile.yml"), "candidate")
 
     def get(*keys):
@@ -193,15 +231,19 @@ def _known(co: Path, job) -> list[tuple[re.Pattern, str]]:
         (r"^(?:legal )?first name", name[0] if name else ""),
         (r"^(?:legal )?(?:last|family) name|^surname", name[-1] if len(name) > 1 else ""),
         (r"^(?:your )?(?:full |legal )?name$", " ".join(name)),
-        (r"preferred (?:first )?name|name you(?:'d| would) prefer", name[0] if name else ""),
+        (r"preferred (?:first )?name", name[0] if name else ""),
         (r"^e-?mail", get("email")), (r"^(?:mobile |cell )?phone", get("phone")),
         (r"\blinked ?in\b(?!.*\bhear)", get("linkedin")), (r"\bgit ?hub\b", get("github")),
         (r"\b(?:website|portfolio)\b", get("portfolio_url", "website", "github")),
         (r"^(?:current )?(?:location|city)\b|\bcity and state\b|where (?:are you|do you) (?:currently )?(?:based|live|located)",
          get("location")),
+    ]
+    said_otherwise = [
+        (r"name you(?:'d| would) prefer", name[0] if name else ""),
         (_HEARD, handoff._BOARD_LABELS.get(board, "") if board != handoff.OTHER_BOARD else ""),
     ]
-    return [(re.compile(p, re.I), value) for p, value in known if value]
+    return [(re.compile(p, re.I), value, only) for rules, only in ((known, True), (said_otherwise, False))
+            for p, value in rules if value]
 
 
 def _option(answer: str, options: list[str]) -> str:
@@ -362,13 +404,13 @@ def _blank(item: dict) -> dict:
 def _sort_out(item: dict, known) -> dict:
     """`item` as far as code alone can take it."""
     item = _blank(item)
-    if why := whose(item["label"], item["hint"]):
+    if why := whose(item["label"], item["hint"], item["options"]):
         item.update(by=YOURS, note=why)
     elif item["kind"] == "file":
         item.update(by=YOURS, note="Attach this one on the form.")
     else:
-        for pattern, value in known:
-            if pattern.search(item["label"]):
+        for pattern, value, only in known:
+            if pattern.search(item["label"]) and (not only or _contact_only(item["label"])):
                 if item["options"]:
                     named = [o for o in item["options"] if _norm(value) in _norm(o)]
                     value = _option(value, item["options"]) or (named[0] if len(named) == 1 else "")
@@ -392,7 +434,12 @@ def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
     co = Path(career_ops)
     known = _known(co, job)
     asked, source = published(urls, job.company)
-    items = [_sort_out(i, known) for i in asked]
+    items = []
+    for question in asked:
+        item = _sort_out(question, known)
+        if not item["by"] and items and items[-1]["by"] == YOURS and _FOLLOWS.search(item["label"]):
+            item.update(by=YOURS, note=items[-1]["note"])
+        items.append(item)
     barred = bars_ai(jd) or bars_ai("\n".join(f"{i['label']}\n{i['hint']}" for i in asked))
     record = {"role": job.role, "from": FORM if asked else LIKELY, "source": source, "barred": barred,
               "tried": [u for u in urls if u],
@@ -519,6 +566,9 @@ def view(career_ops, job, *, profile: str, urls=()) -> dict:
     for item in record["questions"]:
         shown = {k: item.get(k) for k in ("id", "label", "hint", "kind", "options", "required", "answer", "basis", "note")}
         shown.update(status=item.get("by") or "blank", basis=_quoted(item.get("basis")))
+        # Asked again, for a kit built before a rule was added.
+        if shown["status"] != YOURS and (why := whose(item["label"], item.get("hint") or "", item.get("options") or ())):
+            shown.update(status=YOURS, answer="", basis="", note=why)
         if shown["status"] in ("blank", DRAFT) and (a := _approval(item, approved, kit)):
             shown.update(status="approved", answer=a["answer"], basis="",
                          note=f"Approved {a['on']}" + (" for this role." if a["only"] else ". Used whenever a form asks this."))
@@ -539,7 +589,8 @@ def approve(career_ops, job, *, id: str, label: str, answer: str) -> None:
     item = next((i for i in (record or {}).get("questions", []) if i.get("id") == id and i.get("label") == label), None)
     if item is None:
         raise NotSaved("That question isn't in this kit any more. Open the kit again.")
-    if item.get("by") in (YOURS, PROFILE) or whose(item["label"], item.get("hint") or ""):
+    if item.get("by") in (YOURS, PROFILE) or whose(item["label"], item.get("hint") or "",
+                                                  item.get("options") or ()):
         raise NotSaved("That one isn't saved here: answer it on the form.")
     answer = answer.strip()
     if len(answer) > ANSWER_CHARS:
