@@ -541,3 +541,11 @@ class TestWarnings:
         assert (NO_JOBS in out) is said
         if said:
             assert NO_JOBS in out.strip().splitlines()[-1]
+
+
+def test_both_sides_know_the_same_names_for_a_skills_section():
+    """setup-profile.mjs renames the section in the cv.md it writes;
+    pipeline/handoff.py finds it in a Markdown résumé's, which is a copy."""
+    script = (ROOT / "setup-profile.mjs").read_text(encoding="utf-8")
+    (titles,) = re.findall(r"^  \['skills', true, '(.*)'\],$", script, re.MULTILINE)
+    assert handoff._SKILLS_TITLES == titles

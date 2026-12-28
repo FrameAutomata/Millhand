@@ -2162,6 +2162,31 @@ class TestNothingAboveTheFirstJobIsLost:
         _, bank, skills = self._parts("## Experience\nMercy\nSkills:\nTriage\n\n## Skills\nEpic\n")
         assert "Triage" in bank and "Triage" not in skills and "Epic" in skills
 
+    @pytest.mark.parametrize("heading", [
+        "## TECHNICAL SKILLS", "## Core Competencies", "## Areas of Expertise:", "# Technologies"])
+    def test_a_skills_section_by_another_name_fills_the_inventory(self, heading):
+        """A Markdown résumé's cv.md keeps the person's own heading."""
+        md, bank, skills = self._parts(self.CV.replace("## Skills", heading))
+        assert "Epic" in skills and "Epic" not in bank and md.count("Epic") == 1
+        assert "seed this from your résumé's Skills section" not in skills
+
+    def test_a_skills_label_in_a_job_does_not_hide_that_section(self):
+        _, bank, skills = self._parts("## Key Skills\nEpic\n\n## Experience\nMercy\nSkills\nTriage\n")
+        assert "Epic" in skills and "Triage" in bank and "Triage" not in skills
+
+    @pytest.mark.parametrize("line", ["### Technologies", "## Skills Trainer, Mercy College",
+                                      "## Technical Skills Instructor", "Technical Skills"])
+    def test_a_heading_that_is_not_a_skills_section(self, line):
+        """A project's own, or a job title that starts with the word, which the
+        fact bank carries whatever the inventory reads."""
+        _, bank, _ = self._parts(f"## Experience\nMercy\n\n{line}\nTriage\n")
+        assert "Triage" in bank
+
+    def test_a_second_skills_section_stays_in_the_fact_bank(self):
+        _, bank, skills = self._parts(
+            "## Technical Skills\nEpic\n\n## Soft Skills\nCalm\n\n## Experience\nMercy\n")
+        assert "Epic" in skills and "Calm" in bank
+
     def test_a_skills_line_with_its_skills_on_it_is_kept(self):
         md, bank, _ = self._parts("# Jane\n\nSkills: Epic, Excel\nCHAA\n\n## Experience\nMercy\n")
         assert "Skills: Epic, Excel" in bank and "CHAA" in bank
