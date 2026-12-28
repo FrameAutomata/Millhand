@@ -1009,12 +1009,16 @@ end to end.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE) for the full text.
+AGPL-3.0-or-later. See [LICENSE](LICENSE) for the full text.
+
+You can use, change and share Millhand. If you change it and let other people use your version, including as a website, you must offer them its source code under the same license. Both pages of the web UI have a **Source code** link beside the title for this. It points here, so if you host a changed version for others, point it to your own source.
+
+Earlier versions were released under GPL-3.0-or-later and stay available under it. So does code that other people contributed before the change.
 
 Town names and coordinates in `pipeline/places.tsv.gz` come from [GeoNames](https://www.geonames.org), under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 Copyright (C) 2026 FrameAutomata
 
-This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 Note: this repository contains only the orchestrator. [JobSpy](https://github.com/speedyapply/JobSpy) (MIT) and [career-ops](https://github.com/career-ops-hq/career-ops) (MIT) are fetched at setup time as separate works under their own licenses.

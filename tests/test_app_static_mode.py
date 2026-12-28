@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("fastapi")
-from pipeline.app import server  # noqa: E402
+from pipeline.app import self_update, server  # noqa: E402
 
 STATIC = Path(__file__).resolve().parent.parent / "pipeline" / "app" / "static"
 
@@ -127,6 +127,15 @@ class TestThePageHasWhatTheServerNames:
         made_here = set(re.findall(r'\bid="([^"$]+)"', js)) | set(re.findall(r'\.id\s*=\s*"([^"]+)"', js))
         missing = looked_up - _page_ids() - made_here
         assert not missing, f"app.js looks up ids nothing provides: {sorted(missing)}"
+
+
+@pytest.mark.parametrize("page", ["index.html", "onboard.html"])
+def test_both_pages_offer_the_source(page):
+    """The AGPL's section 13: a hosted copy's users are offered its source."""
+    text = (STATIC / page).read_text(encoding="utf-8")
+    link = re.search(r'<h1>[^<]*<a class="source-link" href="([^"]+)"', text)
+    assert link and link.group(1) == f"https://github.com/{self_update.TEMPLATE_REPO}"
+    assert "GNU AFFERO GENERAL PUBLIC LICENSE" in (STATIC.parents[2] / "LICENSE").read_text(encoding="utf-8")
 
 
 def test_the_add_job_form_sends_only_fields_the_server_reads():
