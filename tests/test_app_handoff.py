@@ -383,6 +383,13 @@ class TestRolePrompt:
         prompt = r.json()["prompt"]
         assert "Posting: https://careers.acme.example/7" in prompt
         assert "linkedin.com" not in prompt and '"found_as": "linkedin:101"' in prompt
+        # Not once that posting has a card of its own, whatever happened to it.
+        tracker = career_ops / "data" / "applications.md"
+        tracker.write_text(tracker.read_text(encoding="utf-8") + (
+            f"| 3 | 2026-07-02 | Acme Widgets | AI Engineer | 4.5/5 | Applied | X | [003](reports/003-acme.md) | {own} |\n"),
+            encoding="utf-8")
+        r = client.get("/api/handoff/role-prompt/1")
+        assert r.status_code == 409 and "Acme Widgets, AI Engineer (row 3, Applied)" in r.json()["detail"]
 
     @pytest.mark.by_hand
     def test_a_role_on_a_form_that_checks_for_bots_is_the_persons(self, client, tmp_path):

@@ -101,13 +101,19 @@ SYSTEMS = (
 )
 
 # A recruiter hiring for somebody it doesn't name. "Our clients" alone is any vendor's.
-_CLIENTS_OWN = (r"(?!['’]?s\b|[- ](?:facing|side|server|base|success|services?|portal|teams?|engagements?|onboarding|apps?|"
-                r"applications?|librar\w+|partners?|lists?|rosters?|agreements?|relationships?|focus\w*|support|delivery)\b)")
+# The company itself, not "our client portal" or "a client manager".
+_ITSELF = (r"(?=\W*$|\s*[,.;:()!?\n]| [-–—] | (?:in|that|who|which|has|based|located|to|on|near|with|at|of|wants?|seeks?|offers?|"
+           r"requires?|is(?! (?:written|built)\b)|needs (?:an?|to|your|someone|help|\w+ed)|looking|seeking|hiring|find|hire|fill)\b)")
+_FIRM = r"(?:company|startup|start-up|firm|bank|manufacturer|provider|employer|organi[sz]ation|agency|retailer|insurer)"
 _IS_HIRING = r"(?:is|are) (?:currently |actively |now )?(?:looking|seeking|searching|hiring)\b"
 _FOR_A_CLIENT = re.compile(
-    rf"\b(?:our|my) (?:direct |end )?client\b{_CLIENTS_OWN}"
+    rf"\b(?:our|my) (?:direct |end )?client{_ITSELF}|\bjoin our client['’]s\b"
     r"|\bon behalf of (?:our|a|the|its) (?:\w+ )?(?:client\b(?!s)|partner company\b)"
-    r"|\bpartner(?:ing|ed) with (?:an?|our|the) [^.]{0,100} to (?:hire|recruit|fill|find)\b"
+    rf"|\bpartner(?:ing|ed) with an? (?![^.]{{0,30}}\b(?:team|manager)\b)[^.]{{0,100}} to (?:hire|recruit|fill|find)\b"
+    rf"|\b(?:working|partnered|partnering) with an? (?:[\w&/-]{{1,20}},? ){{0,5}}{_FIRM}(?:,? (?:that|who|which)(?: is|['’]s)?| is)? "
+    r"(?:(?:currently|actively|now) )?(?:looking|seeking|searching|hiring|to (?:hire|recruit|fill))\b"
+    rf"|\b(?:hiring|recruit\w*|search\w*|posted) [^.\n]{{0,40}}\bon behalf of an? (?:[\w&/-]{{1,20}} ){{0,5}}{_FIRM}\b"
+    r"|\bour partner company\b"
     r"|\bclient of ours\b|\b(?:confidential|undisclosed) (?:client|employer|company)\b(?! (?:information|data|records?|documents?))"
     r"|\b(?:to|for|with|at) (?:the|an?) end[- ]client\b"
     r"|\bhas an? (?:[\w-]{1,20} ){0,3}client (?:that|who|which|looking|seeking|hiring|needing|in)\b"
@@ -116,25 +122,26 @@ _FOR_A_CLIENT = re.compile(
     r"|\bthe client is an? (?:[\w-]{1,20} ){0,4}(?:company|bank|firm|organi[sz]ation|corporation|provider|insurer|retailer|"
     r"leader|agency|startup)\b"
     rf"|(?:^|[\n.!?:])\W{{0,6}}(?:(?:the|a|one of our (?:[\w-]{{1,20}} ){{0,3}}) ?)?clients?\b(?:,[^,.\n]{{1,60}},)? {_IS_HIRING}"
-    rf"|\b(?:our|my) customer\b[^.\n]{{0,60}} {_IS_HIRING}"
-    r"|\b(?:hiring|recruiting|looking|seeking|searching|candidates?|opening|opportunity|(?:position|role)(?! you))\b[^.\n]{0,80}"
+    rf"|\b(?:our|my) customer(?:,[^.\n]{{1,60}},| in [^,.\n]{{1,30}})? {_IS_HIRING}"
+    r"|\b(?:hiring|recruiting|looking|seeking|searching|candidates?|opening|(?:immediate|urgent) need|opportunity|"
+    r"(?:position|role)(?! you))\b[^.\n]{0,80}"
     r"\b(?:for|with|at) (?:one of our (?:[\w-]{1,20} ){0,3}clients\b|(?:an?|its|their|our) (?!web|mobile|desktop|api|email)"
-    # The company itself, not "a client manager" or "a client library".
-    r"(?:[\w-]{1,20} ){0,3}client(?=\W*$|\s*[,.;:()\n]| (?:in|that|who|which|is|has|based|located|to|on|near|with|at|of)\b))", re.I)
-_RECRUITER = re.compile(r"\b(?:staffing|recruit(?:ing|ers?|ment)|talent (?:partners|solutions|group)"
+    rf"(?:[\w-]{{1,20}} ){{0,3}}client{_ITSELF})", re.I)
+_RECRUITER = re.compile(r"\b(?:staffing|recruit(?:ing|ers?|ment)|talent (?:partners|solutions|group|acquisition)|executive search"
                         r"|search (?:group|partners)|placements?|manpower(?:group)?"
                         # Large ones whose names don't say it.
                         r"|teksystems|insight global|robert half|apex systems|kforce|randstad|adecco|akkodis|collabera"
                         r"|cybercoders|jobot|jobgether|actalent|aerotek|experis|mastech|judge group|beacon hill|kelly services"
                         r"|michael page|harnham|diverse lynx|matlen silver|tandym|pyramid consulting)\b"
-                        r"|^\W*confidential\W*$", re.I)
+                        r"|\btalent\W*$|^\W*confidential(?: (?:company|client|employer))?\W*$", re.I)
 
 # Contract work is often for somebody other than the company that posts it. "Contract
 # negotiation experience", "a government contractor" and "no C2C" are not contract work.
 _LENGTH = (r"(?:\d{1,2}|one|two|three|six|nine|twelve|eighteen)\+?(?: ?(?:-|–|to) ?\d{1,2}\+?)?[ -]{0,3}"
            r"(?:months?|weeks?|years?)")
 _CONTRACT = re.compile(
-    r"\bcontract[- ]to[- ](?:hire|perm\w*|full)|\bc2[ch]\b|\bcorp[- ]to[- ]corp\b"
+    r"\bcontract[- ]to[- ](?:hire|perm\w*|full)|\b(?:c2[ch]|corp[- ]to[- ]corp)\b"
+    r"(?![^.\n]{0,60}\b(?:not|cannot|can['’]t|won['’]t|unable|declined|ignored|rejected)\b)"
     r"|\bw-?2 contract\w*"
     rf"|\b{_LENGTH}[ -]{{1,3}}(?:(?!of\b|federal\b|government\b)\w{{1,20}} )?contract\b"
     r"(?! (?:management|negotiat|administ|law|review|draft|compliance|lifecycle|experience|work|writing))"
@@ -143,26 +150,51 @@ _CONTRACT = re.compile(
     r"|\bcontract with (?:the |a )?(?:possib|potential|option|extension)"
     r"|\b(?:role|position|job|opening|opportunity) is an? contract\b"
     # Not a privacy notice's "employment or an independent contractor role".
-    r"|(?<!or an )\bindependent contractor (?:\(1099\) )?(?:role|position|job|basis)\b|\b1099 (?:contract\w*|role|position|basis|only)\b"
+    r"|(?<!or an )\bindependent contractor (?:\(1099\) )?(?:role|position|job|basis|opportunity|engagement)\b"
+    r"|\b1099 (?:contract\w*|role|position|basis|only)\b"
+    r"|(?<!or )\bas (?:an? )?(?:independent|hourly|1099) contractors?\b"
+    r"|\bfreelance,? (?:[\w-]{1,20} ){0,2}(?:role|position|opportunity|basis|contract|project)\b"
+    r"|\ba contract (?!testing|management|administration|lifecycle|negotiation|compliance|review)"
+    r"(?:(?!(?:between|signed|by|for|with|the|to|and|of|from|that)\b)[\w.+#/-]{1,20} ){0,3}"
+    r"(?:developer|engineer|designer|scientist|architect|programmer)\b"
+    r"|\bwe(?:['’]re| are) (?:looking for|seeking|hiring) an? (?:[\w-]{1,20} ){0,2}contractor\b"
+    r"|\btemp(?:orary)?[- ]to[- ](?:hire|perm\w*)"
     # A label's value, each word starting on a letter so that a row of dashes is read once.
-    r"|(?:\b(?:employment|job|position|engagement|assignment) ?(?:type|status|term)s?|(?:^|\n)\W{0,12}type)\W{1,8}(?:\w[\w-]{0,30}\W{1,3}){0,2}contract(?:or)?\b"
-    rf"|(?:^|\n)\W{{0,12}}(?:contract|duration|(?:assignment|engagement) (?:length|duration))\W{{1,8}}{_LENGTH}\b", re.I)
+    r"|(?:\b(?:employment|contract|job|position|engagement|assignment) ?(?:type|status|term)s?"
+    r"|(?:^|[\n|])\W{0,12}(?:role |work )?type)\W{1,8}"
+    r"(?:\w[\w-]{0,30}[^\w.\n]{1,3}){0,2}(?:contract(?:or)?|freelance|temporary|1099)\b"
+    r"|(?:^|[\n|])\W{0,12}position\W{1,8}contract\b(?=\s*(?:$|[\n|(,;/]))"
+    rf"|(?:^|\n)\W{{0,12}}(?:contract|duration|(?:assignment|engagement) (?:length|duration))\W{{1,8}}(?:{_LENGTH}|long[- ]term)\b", re.I)
 # W2 is how any employee is paid, so it says contract work only beside an hourly rate,
 # or in a sentence that doesn't call the job permanent or full-time.
-_W2 = re.compile(r"\bw-?2 (?:only|basis|candidates?|role|position|rate)\b|\bon (?:our |a )?w-?2\b|/ ?h(?:ou)?r\b[^.\n]{0,20}\bw-?2\b", re.I)
+_W2 = re.compile(r"\bw-?2 (?:only|basis|candidates?|role|position|rate)\b|\bon (?:our |a )?w-?2\b"
+                 r"|(?:/ ?|\bper )h(?:ou)?r\b[^.\n]{0,20}\bw-?2\b", re.I)
 _PERMANENT = re.compile(r"\b(?:full[- ]time|permanent|direct[- ]hire)\b", re.I)
-_HOURLY = re.compile(r"\b(?:contract\w*|temporary|hourly)\b|/ ?h(?:ou)?r\b", re.I)
+_HOURLY = re.compile(r"\b(?:contract\w*|temporary|hourly)\b|(?:/ ?|\bper )h(?:ou)?r\b", re.I)
 _REFUSED = re.compile(r"\b(?:no|not|never|cannot|can['’]t|don['’]t|doesn['’]t|won['’]t|without|unable|signed|won|awarded)\b"
-                      r"[^.\n]{0,40}$", re.I)
+                      r"[^.\n]{0,40}$|\b(?:holds?|support(?:s|ing)) (?:an?|the|our) (?:new )?$", re.I)
+# These are refused in a list; anything else only by the word beside it: "No C2C, W2 only".
+_LISTED = re.compile(r"c2|corp|1099|contract[- ]to", re.I)
 _CONTRACT_TITLE = re.compile(
-    r"(?:^|[(\[\-–—|,/:])\s*(?:(?!smart|data|government|federal)[\w+-]{1,20} ){0,2}contract(?:or)?(?: (?:position|role|job|only))?"
-    rf"(?: {_LENGTH})?\s*(?:$|[)\]\-–—|,/])"
-    r"|^(?:remote )?contract (?=(?:\w+ ){0,3}(?:developer|engineer|analyst|designer|scientist|consultant|architect|programmer|writer)\b)"
+    r"(?:^|[(\[\-–—|,/:;])\s*(?:(?!smart|data|government|federal)[\w+-]{1,20} ){0,2}(?:contract(?:or)?|freelance)"
+    r"(?: (?:position|role|job|only))?"
+    rf"(?: {_LENGTH})?\s*(?:$|[()\[\]\-–—|,/:;])|\b{_LENGTH}[ -]{{1,3}}contract\b"
+    r"|\b(?:developer|engineer) contract\s*$"
+    r"|^(?:remote )?(?:contract|freelance) (?=(?:[\w.+#/-]+ ){0,3}"
+    r"(?:developer|engineer|analyst|designer|scientist|consultant|architect|programmer|writer)\b)"
     r"(?!testing|management|administration|lifecycle|negotiation|compliance|engineer\b|analyst\b)"
     r"|\bcontractor\s*(?:$|[(\[\-–—|,/])|\bw-?2\b|\bc2[ch]\b|\b1099\b|\bcontract[- ]to[- ]", re.I)
 
 
+def _refused(text: str, m: re.Match) -> bool:
+    before = text[max(0, m.start() - 60):m.start()]
+    if not _LISTED.match(m[0]):
+        before = re.split(r"[,;/|]| [-–—] ", before)[-1]
+    return bool(_REFUSED.search(before))
+
+
 def _sentence(text: str, at: int) -> str:
+    text, at = text[max(0, at - 300):at + 300], min(at, 300)       # a stranger's text may have no full stop
     start = max(text.rfind(c, 0, at) for c in ".!?\n") + 1
     ends = [e for e in (text.find(c, at) for c in ".!?\n") if e >= 0]
     return text[start:min(ends, default=len(text))]
@@ -173,28 +205,38 @@ def _contract_work(title: str, text: str) -> bool:
     if _CONTRACT_TITLE.search(title) and not re.search(r"\bno c2[ch]\b", title, re.I) and not (
             _PERMANENT.search(title) and not _HOURLY.search(title)):
         return True
-    if any(not _REFUSED.search(text[max(0, m.start() - 60):m.start()]) for m in _CONTRACT.finditer(text)):
+    if any(not _refused(text, m) for m in _CONTRACT.finditer(text)):
         return True
-    return any(not _REFUSED.search(text[max(0, m.start() - 60):m.start()])
+    return any(not _refused(text, m)
                and (_HOURLY.search(said := _sentence(text, m.start())) or not _PERMANENT.search(said))
                for m in _W2.finditer(text))
 
 
 # A posting that turns away applications sent by software, or written by it.
 _SENT = r"(?:applications?|submissions?|applicants?|entries)"
-_BY_SOFTWARE = (r"(?:bots?|auto[- ]?(?:apply|appl\w+|submi\w+)(?: (?:tools?|bots?|services?|software))?|AI|AI (?:agents?|tools?|assistants?)|"
-                r"automated (?:tools?|systems?|scripts?|services?|means|software|methods?|processes)|automation(?: tools?| software)?|scripts?)")
+_BY_SOFTWARE = (r"(?:bots?|auto[- ]?(?:apply|appl\w+|submi\w+)(?: (?:tools?|bots?|services?|software))?|"
+                r"AI(?:[- ](?:assisted|powered))? (?:agents?|tools?|assistants?)|AI(?! (?:experience|background|knowledge|skills)\b)|"
+                r"automated (?:\w+ )?(?:agents?|tools?|systems?|scripts?|services?|means|software|methods?|process(?:es)?)|"
+                r"automation(?: tools?| software)?|scripts?)")
 _NO = (r"(?:do not|don['’]t|cannot|can['’]t|can not|will not|won['’]t|refrain from|never|not (?:be )?(?:permit|allow|accept|consider|"
        r"review|welcome)\w*|unable to|prohibit\w*|forbid\w*|ban(?:s|ned)?|disqualif\w*|reject(?:ed|s)?|ignored?|discard(?:ed)?|"
-       r"declined?|removed|deleted)")
-_SOFT = (rf"(?:(?:automated|auto-?submitted|bot-submitted|(?:AI|machine|computer)[- ](?:generated|written|submitted)|mass|bulk) {_SENT}"
-         rf"|(?:mass|bulk)[- ]apply\w*|{_SENT} (?:\w+ ){{0,2}}(?:by|with|using|from|through|via) (?:an? |any )?{_BY_SOFTWARE}"
-         rf"|{_BY_SOFTWARE} (?:\w+ ){{0,2}}(?:to apply(?=\W*$|[.,;:)]| (?:to|for|here|on|is|are|will|or|and|with|at|through)\b)"
+       r"declined?|removed|deleted|discourag\w*|avoid|blocked|flagged|(?:we|be|are) (?:filter|screen|weed)(?:ed)? out)")
+_BY_AI = r"(?:AI|machine|computer|bot)[- ](?:generated|written|submitted)"
+_SOFT = (rf"(?:(?:automated|auto-?(?:submitted|applied)|bots?|mass|bulk) {_SENT}"
+         rf"|{_BY_AI} (?:{_SENT}|r[eé]sum[eé]s?|cover letters?|responses?|answers?)"
+         rf"|(?:{_SENT}|r[eé]sum[eé]s?|cover letters?) (?:\w+ ){{0,5}}{_BY_AI}|automated application tools?"
+         rf"|(?:mass|bulk)[- ]apply\w*|{_SENT} (?:that (?:are|were) (?:\w+ )?)?(?:\w+ ){{0,2}}"
+         rf"(?:by|with|using|from|through|via) (?:an? |any )?{_BY_SOFTWARE}"
+         rf"|{_BY_SOFTWARE} (?:\w+ ){{0,2}}"
+         r"(?:to apply(?=\W*$|[.,;:)]| (?:to|for|here|on|is|are|will|or|and|with|at|through)\b)"
          r"|to (?:submit|complete|fill (?:in|out)|send|write)(?: (?:your|an|the|this|job|their|any|multiple))? applications?"
          r"|(?:when|while|for|in) (?:(?:your|this|the|an?|job) )?(?:applying|submitting|(?<!for )applications?))"
          r"|auto[- ]?apply\w*)")
 _NO_SOFTWARE = re.compile(rf"\b{_NO}\b[^.\n]{{0,60}}\b{_SOFT}\b|\b{_SOFT}\b[^.\n]{{0,60}}\b{_NO}\b"
-                          rf"|\bno (?:{_SOFT}|bots?)\b(?! make| decid)", re.I)
+                          rf"|\bno (?:{_SOFT}|bots?)\b(?! make| decid)"
+                          rf"|\b(?:do not|don['’]t) apply (?:using|with|through|via) (?:an? |any )?{_BY_SOFTWARE}\b"
+                          r"|\bif you(?: are|['’]re) an? (?:(?:AI|automated) (?:agent|bot|assistant|model|tool|system)|AI,|bot|LLM)\b[^.\n]{0,40}"
+                          r"\b(?:do not|don['’]t) apply\b", re.I)
 _THEIR_OWN = re.compile(r"\bwe (?:do not |don['’]t |never |also |may |only )?use\b", re.I)
 
 
