@@ -87,6 +87,7 @@ from pipeline._batch_common import (
 from pipeline import cli_caller, gemini_limits
 from pipeline.agent_cli import HEADLESS_PROVIDERS, cli_available
 from pipeline.stdio import line_buffer_stdout
+from pipeline.tracker_layout import career_ops_dir
 
 # Hoisted to _batch_common (shared with the UI's local-run orphan guard); kept
 # under the old private name for callers/tests that import it from here.
@@ -1475,8 +1476,7 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv(ROOT / ".env")
     args = _parse_argv(sys.argv[1:])
-    career_ops_path = Path(os.environ.get("CAREER_OPS_PATH", ROOT / "career-ops")).resolve()
-    result = run(career_ops_path, args.provider, args.model, args.concurrency, args.dry_run,
+    result = run(career_ops_dir(), args.provider, args.model, args.concurrency, args.dry_run,
                  retry_abandoned=args.retry_abandoned)
     # Exit 1 when every evaluation failed or the tracker merge was not clean;
     # the FAILED lines and run_merge_tracker have already said which and why.

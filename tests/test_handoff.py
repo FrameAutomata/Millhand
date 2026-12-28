@@ -2617,6 +2617,22 @@ class TestProfileReferencedInPrompts:
         assert handoff.HANDOFF_PROFILE in p
 
 
+def test_a_relative_career_ops_path_is_read_from_the_repo_root(tmp_path, monkeypatch):
+    """`.env.example` ships ./career-ops, and a hand-off started from another
+    folder read, or seeded, a career-ops that was not there (#279)."""
+    from pipeline.tracker_layout import career_ops_dir
+    monkeypatch.setenv("CAREER_OPS_PATH", "./career-ops-test")
+    monkeypatch.chdir(tmp_path)
+    assert handoff._career_ops_dir() == career_ops_dir() == handoff.ROOT / "career-ops-test"
+    assert handoff._career_ops_dir(tmp_path) == tmp_path
+
+
+@pytest.mark.parametrize("module", ["handoff", "scrape", "bridge", "batch_evaluate"])
+def test_no_stage_resolves_career_ops_path_for_itself(module):
+    source = (handoff.ROOT / "pipeline" / f"{module}.py").read_text(encoding="utf-8")
+    assert 'environ.get("CAREER_OPS_PATH"' not in source and "career_ops_dir()" in source
+
+
 class TestDefaultResumeInPrompts:
     """Both prompts name the file to upload for a role with no tailored copy —
     "apply with your default resume" left the agent to guess, and on a

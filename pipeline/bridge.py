@@ -8,7 +8,6 @@ Mirrors scan.mjs's output format:
 The user then runs `/career-ops pipeline` in their AI CLI to evaluate the queue."""
 
 import html
-import os
 import re
 import sys
 from datetime import date, datetime, timedelta
@@ -22,7 +21,7 @@ from pipeline.app.data import _load_states
 from pipeline.career_ops_map import is_unread
 from pipeline.remote_signal import _LOG_LIMIT, describe_dropped
 from pipeline.rowio import read_rows
-from pipeline.tracker_layout import data_rows
+from pipeline.tracker_layout import career_ops_dir, data_rows
 from pipeline.stdio import line_buffer_stdout
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -466,7 +465,5 @@ def run(career_ops_path: Path) -> list[dict]:
 if __name__ == "__main__":
     line_buffer_stdout()
 
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(
-        os.environ.get("CAREER_OPS_PATH", ROOT / "career-ops")
-    )
-    run(path.resolve())
+    path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else career_ops_dir()
+    run(path)

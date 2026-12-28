@@ -35,8 +35,10 @@ class ApplyProfile:
         loc = _dsect(data, "location")
 
         return cls(
-            full_name=str(cand.get("full_name", "")).strip(),
-            email=str(cand.get("email", "")).strip(),
+            # `or ""`, not get(key, ""): a key with no value after it reads as
+            # None, and str(None) put the word "None" in letters (#289).
+            full_name=str(cand.get("full_name") or "").strip(),
+            email=str(cand.get("email") or "").strip(),
             city=str(cand.get("city") or loc.get("city") or "").strip(),
-            country=str(loc.get("country", "")).strip(),
+            country=str(loc.get("country") or "").strip(),
         )

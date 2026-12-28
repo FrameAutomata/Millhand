@@ -810,9 +810,50 @@ def resolve_report(base: Path, report_path: str, *, num_text: str = "",
     return files[0] if len(files) == 1 else None
 
 
+# career-ops' Apply assistant saves what the person put on a form at the end of
+# the role's report, the self-identification answers they chose among it. Its
+# own reader (application-answers.mjs) ends the section at the next heading of
+# level 1 or 2 that is not inside a code fence.
+_APPLICATION_ANSWERS_RE = re.compile(r" {0,3}##[ \t]+Application Answers[ \t]*#*[ \t]*$", re.I)
+_ANSWERS_END_RE = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
+_ANSWERS_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def report_for_prompt(text: str) -> str:
+    """A report as a prompt may carry it: without its `## Application Answers`
+    section (#261), which can hold what the person answered about their gender,
+    race, veteran status or disability. The whole section, since the answers
+    around those are for the form and no judgement about a role needs them. The
+    board still shows it: rendering a report sends nothing to a model. The
+    heading counts wherever it is, inside a fence something left open too; only
+    the section's end respects a fence, so a `# comment` in a pasted answer
+    does not bring the rest of it back."""
+    if "application answers" not in (text or "").lower():
+        return text or ""
+    kept, inside, fence = [], False, ""
+    for line in _real_lines(text):
+        bare = line.rstrip("\r\n")
+        if _APPLICATION_ANSWERS_RE.match(bare):
+            inside, fence = True, ""
+            continue
+        if inside:
+            mark = _ANSWERS_FENCE_RE.match(bare)
+            if fence:
+                if mark and mark[1].startswith(fence) and not mark[2].strip():
+                    fence = ""
+            elif mark and not (mark[1][0] == "`" and "`" in mark[2]):
+                fence = mark[1]
+            elif _ANSWERS_END_RE.match(bare):
+                inside = False
+        if not inside:
+            kept.append(line)
+    return "".join(kept)
+
+
 def read_report(base: Path, report_path: str, *, label: str = "report",
                 company: str = "", num_text: str = "") -> str:
-    """The text of the report a tracker row links to, or "" — resolving a dead
+    """The text of the report a tracker row links to, for a prompt
+    (`report_for_prompt`), or "" — resolving a dead
     link by its number (`resolve_report`, with the row's `company` to tell two
     same-numbered reports apart, and its `[N]` text as `num_text` for a dead
     path that lost its own number, as the UI and the merge-time repair already
@@ -827,7 +868,7 @@ def read_report(base: Path, report_path: str, *, label: str = "report",
         return ""
     if found != _linked_report(base, report_path):
         print(f"[{label}] report link {report_path} is dead — using {found.name} (same number)")
-    return read_text(found)
+    return report_for_prompt(read_text(found))
 
 
 # The `## Machine Summary` block a report carries, read here beside the other

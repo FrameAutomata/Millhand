@@ -52,3 +52,12 @@ def test_valid_profile_prefers_candidate_city(tmp_path, profile_path):
 
 def test_missing_profile_uses_empty_defaults(tmp_path):
     assert ApplyProfile.load(tmp_path) == ApplyProfile()
+
+
+@pytest.mark.parametrize("blank", ["", "null", "~", "''"])
+def test_a_field_with_no_value_is_blank_not_the_word_none(tmp_path, profile_path, blank):
+    """A cover letter's contact line read "Jane Doe, None, Dallas" (#289)."""
+    profile_path.write_text(
+        f"candidate:\n  full_name: {blank}\n  email: {blank}\n  city: {blank}\n"
+        f"location:\n  country: {blank}\n", encoding="utf-8")
+    assert ApplyProfile.load(tmp_path) == ApplyProfile()

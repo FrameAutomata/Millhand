@@ -59,7 +59,7 @@ from pipeline.app import data as _data
 from pipeline.remote_signal import _LOG_LIMIT
 from pipeline.resume_text import upload_resume_path
 from pipeline.work_location import OUT_OF_AREA_TAG, commutable_area
-from pipeline.tracker_layout import SEPARATOR_RE, split_row
+from pipeline.tracker_layout import SEPARATOR_RE, career_ops_dir, split_row
 from pipeline.stdio import line_buffer_stdout
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2342,12 +2342,12 @@ def render_profile_md(*, cv_md: str = "", profile: dict | None = None,
 
 
 def _career_ops_dir(career_ops=None) -> Path:
-    """The career-ops tree: an explicit path, else CAREER_OPS_PATH, else the
-    bundled ./career-ops. One resolver shared by run(), main(), and the profile
-    seed so they can never read from different trees."""
-    if career_ops:
-        return Path(career_ops)
-    return Path(os.environ.get("CAREER_OPS_PATH") or ROOT / "career-ops")
+    """The career-ops tree: an explicit path, else CAREER_OPS_PATH as every
+    other reader resolves it (a relative one from the repo root, never from
+    where the command was started, #279), else the bundled ./career-ops. One
+    resolver shared by run(), main(), and the profile seed so they can never
+    read from different trees."""
+    return Path(career_ops) if career_ops else career_ops_dir()
 
 
 def _read_or_empty(path) -> str:

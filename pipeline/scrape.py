@@ -5,7 +5,6 @@ and ones whose mutually exclusive options the pass combines are dropped), skips
 the passes left with none and the passes it cannot run at all, and writes
 output/jobs.csv."""
 
-import os
 import sys
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from pipeline.sites import (
     unreadable_options,
 )
 from pipeline.stdio import line_buffer_stdout
+from pipeline.tracker_layout import career_ops_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_PATH = ROOT / "output" / "jobs.csv"
@@ -490,4 +490,4 @@ if __name__ == "__main__":
     line_buffer_stdout()
 
     cfg_path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "config" / "search.yml"
-    run(cfg_path, career_ops_path=Path(os.environ.get("CAREER_OPS_PATH") or ROOT / "career-ops"))
+    run(cfg_path, career_ops_path=career_ops_dir())
