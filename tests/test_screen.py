@@ -1388,11 +1388,71 @@ class _FakeResp:
         return self._payload
 
 
+class TestFetchIndeedDescription:
+    """fetch_indeed_description(url) reads one live posting's description from
+    the API the re-check asks, since Indeed's page cannot be fetched."""
+
+    URL = "https://www.indeed.com/viewjob?jk=aaa&from=serp"
+
+    @staticmethod
+    def _job(**fields):
+        job = {"key": "aaa", "expired": False,
+               "description": {"html": "<p>Night <b>nurse</b></p><ul><li>RN license</li></ul>"}}
+        return _FakeResp(payload={"data": {"jobData": {"results": [{"job": {**job, **fields}}]}}})
+
+    def test_a_live_posting_is_read_as_the_evaluator_reads_one(self, fake_post):
+        from jobspy.util import markdown_converter
+        fake_post["resp"] = self._job()
+        text = screen_mod.fetch_indeed_description(self.URL)
+        assert "Night **nurse**" in text and "RN license" in text and "<" not in text
+        assert text == markdown_converter(
+            "<p>Night <b>nurse</b></p><ul><li>RN license</li></ul>")
+        (call,) = fake_post["calls"]
+        assert call["url"] == "https://apis.indeed.com/graphql" and '"aaa"' in call["json"]["query"]
+
+    @pytest.mark.parametrize("answer", [
+        {"expired": True}, {"key": "bbb"}, {"description": None}, {"description": {"html": None}}])
+    def test_nothing_else_is_a_description(self, fake_post, answer):
+        fake_post["resp"] = self._job(**answer)
+        assert screen_mod.fetch_indeed_description(self.URL) == ""
+
+    def test_a_posting_indeed_no_longer_has(self, fake_post):
+        fake_post["resp"] = _FakeResp(payload=_jobdata_payload())
+        assert screen_mod.fetch_indeed_description(self.URL) == ""
+
+    @pytest.mark.parametrize("url", ["", "https://www.linkedin.com/jobs/view/1",
+                                     "https://indeed.com.evil.example/viewjob?jk=aaa"])
+    def test_another_link_asks_nothing(self, fake_post, url):
+        assert screen_mod.fetch_indeed_description(url) == "" and fake_post["calls"] == []
+
+    def test_a_failed_request_raises(self, fake_post):
+        fake_post["resp"] = _FakeResp(status_code=500, payload={})
+        with pytest.raises(RuntimeError):
+            screen_mod.fetch_indeed_description(self.URL)
+
+
 def _jobdata_payload(*jobs):
     """A jobData GraphQL response body: jobs are (key, expired) pairs."""
     return {"data": {"jobData": {"results": [
         {"job": {"key": k, "expired": e}} for k, e in jobs
     ]}}}
+
+
+@pytest.fixture
+def fake_post(monkeypatch):
+    import requests
+    state = {"resp": _FakeResp(payload=_jobdata_payload()), "calls": []}
+
+    def _post(url, headers=None, json=None, timeout=None, **kw):
+        state["calls"].append(
+            {"url": url, "headers": headers or {}, "json": json or {}, "timeout": timeout})
+        resp = state["resp"]
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+    monkeypatch.setattr(requests, "post", _post)
+    return state
 
 
 class TestFetchIndeedExpiry:
@@ -1402,22 +1462,6 @@ class TestFetchIndeedExpiry:
     {jk: expired} for every job the API returned. Any transport- or query-level
     failure RAISES — the caller maps that to `throttled` (couldn't read), so a
     broken request can never look like a verdict."""
-
-    @pytest.fixture
-    def fake_post(self, monkeypatch):
-        import requests
-        state = {"resp": _FakeResp(payload=_jobdata_payload()), "calls": []}
-
-        def _post(url, headers=None, json=None, timeout=None, **kw):
-            state["calls"].append(
-                {"url": url, "headers": headers or {}, "json": json or {}, "timeout": timeout})
-            resp = state["resp"]
-            if isinstance(resp, Exception):
-                raise resp
-            return resp
-
-        monkeypatch.setattr(requests, "post", _post)
-        return state
 
     def test_returns_expired_flag_per_key(self, fake_post):
         fake_post["resp"] = _FakeResp(payload=_jobdata_payload(("aaa", False), ("bbb", True)))

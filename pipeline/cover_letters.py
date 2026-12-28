@@ -102,7 +102,7 @@ _JD_MAX = 5000
 # Where a description came from (jd_for_job), as an apply kit records it.
 JD_SAVED = "saved"        # kept in the posting's kit (kit_files.JD_TXT)
 JD_QUEUED = "queue"       # cached by batch prep for the evaluation
-JD_FETCHED = "fetched"    # read just now from LinkedIn's guest endpoint
+JD_FETCHED = "fetched"    # read just now from LinkedIn's guest endpoint or Indeed's API
 
 
 def _queue_order(job_id: str):
@@ -134,21 +134,22 @@ def _queued_jd(base: Path, url: str) -> str:
 
 
 def _fetched_jd(url: str, *, public_only: bool) -> str:
-    """A LinkedIn posting's description, read through the guest endpoint —
-    taken only when the page reads as a live posting. A 404, a rate-limit wall
-    and a bot challenge all have text, and none of it is a job description.
-    `public_only` is a hosted owner's fetch, through net_guard as Add-Job's is.
-    Any other board's link is not fetched: its page is the description only
-    when the posting is LinkedIn's guest one."""
+    """A LinkedIn posting's description, read through the guest endpoint, or an
+    Indeed one's, through the API the re-check asks — taken only from a live
+    posting. A 404, a rate-limit wall and a bot challenge all have text, and
+    none of it is a job description. `public_only` is a hosted owner's fetch,
+    through net_guard as Add-Job's is; Indeed's goes to one fixed host. Any
+    other board's link is not fetched: its page is not the description alone."""
     try:
         from pipeline.screen import (
-            extract_description, fetch_and_classify, linkedin_guest_jd_url,
+            extract_description, fetch_and_classify, fetch_indeed_description,
+            linkedin_guest_jd_url,
         )
         guest = linkedin_guest_jd_url(url)
         if not guest:
-            return ""
+            return fetch_indeed_description(url)
         result, _, body = fetch_and_classify(guest, timeout=8, public_only=public_only)
-    except Exception:          # no requests, a refused link, a socket error
+    except Exception:          # no requests or jobspy, a refused link, a socket error
         return ""
     return extract_description(body) if result == "active" else ""
 
@@ -160,7 +161,7 @@ def jd_for_job(career_ops: Path, report_base: Path | None, job, *,
     signal: the report discusses fit but doesn't carry the JD's keyword surface.
     Sources, in order: the description kept in the opening's kit (JD_SAVED),
     the one batch prep cached for its queue row (JD_QUEUED; local career-ops,
-    then the refreshed artifact), a LinkedIn guest fetch (JD_FETCHED). ("", "")
+    then the refreshed artifact), a fetch from LinkedIn or Indeed (JD_FETCHED). ("", "")
     when there is none; the report alone still works. Cut at `limit` characters
     (None for all of it). Shared by cover letters and both résumé tailors."""
     url = getattr(job, "url", "") or ""

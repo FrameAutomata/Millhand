@@ -1080,16 +1080,16 @@ _INDEED_GRAPHQL_URL = "https://apis.indeed.com/graphql"
 _INDEED_BATCH_SIZE = 25
 
 
-def _jobdata_query(keys) -> str:
-    """The jobData GraphQL query for a batch of job keys. Only `key` + `expired`
-    are requested — liveness needs none of the JD payload."""
+def _jobdata_query(keys, fields: str) -> str:
+    """The jobData GraphQL query for a batch of job keys, asking each job for
+    `fields` alone."""
     joined = ", ".join(f'"{k}"' for k in keys)
     return ("query GetJobData { jobData(input: {jobKeys: [" + joined + "]}) "
-            "{ results { job { key expired } } } }")
+            "{ results { job { " + fields + " } } } }")
 
 
-def fetch_indeed_expiry(keys, *, timeout: int = 8) -> dict[str, bool]:
-    """One batched jobData lookup on Indeed's GraphQL API → {jk: expired}.
+def _fetch_jobdata(keys, fields: str, *, timeout: int) -> list[dict]:
+    """One batched jobData lookup on Indeed's GraphQL API: the jobs it returned.
 
     Same endpoint + embedded mobile-app credentials the JobSpy scraper uses.
     The headers come from jobspy so the credentials can't drift; the endpoint
@@ -1115,7 +1115,7 @@ def fetch_indeed_expiry(keys, *, timeout: int = 8) -> dict[str, bool]:
     # keys (de.indeed.com, …) the verifiability gate admits.
     headers["indeed-co"] = "US"
     resp = requests.post(
-        _INDEED_GRAPHQL_URL, headers=headers, json={"query": _jobdata_query(keys)},
+        _INDEED_GRAPHQL_URL, headers=headers, json={"query": _jobdata_query(keys, fields)},
         timeout=timeout,
     )
     if resp.status_code != 200:
@@ -1132,13 +1132,34 @@ def fetch_indeed_expiry(keys, *, timeout: int = 8) -> dict[str, bool]:
     results = ((payload.get("data") or {}).get("jobData") or {}).get("results")
     if results is None:
         raise RuntimeError("jobData response missing data.jobData.results")
-    expiry: dict[str, bool] = {}
-    for res in results:
-        job = (res or {}).get("job") or {}
-        key = job.get("key")
-        if key is not None:
-            expiry[key] = bool(job.get("expired"))
-    return expiry
+    return [(res or {}).get("job") or {} for res in results]
+
+
+def fetch_indeed_expiry(keys, *, timeout: int = 8) -> dict[str, bool]:
+    """{jk: expired} for each job the jobData API returned (_fetch_jobdata, whose
+    failures it raises). Liveness needs none of the description, so it is not
+    asked for."""
+    return {job["key"]: bool(job.get("expired"))
+            for job in _fetch_jobdata(keys, "key expired", timeout=timeout)
+            if job.get("key") is not None}
+
+
+def fetch_indeed_description(url: str, *, timeout: int = 8) -> str:
+    """A live Indeed posting's description, from the jobData API, in the
+    Markdown JobSpy gives the evaluator. "" for a link that names no Indeed job
+    and for a posting that has expired or is gone. Raises like _fetch_jobdata,
+    ImportError included where jobspy is not installed (a hosted board).
+
+    The request goes to Indeed's API and never to the link's own host, so it
+    needs no net_guard."""
+    key = _indeed_key(url)
+    if not key:
+        return ""
+    from jobspy.util import markdown_converter
+    for job in _fetch_jobdata([key], "key expired description { html }", timeout=timeout):
+        if job.get("key") == key and not job.get("expired"):
+            return markdown_converter((job.get("description") or {}).get("html") or "")
+    return ""
 
 
 def classify_indeed_each(items, key_of, *, timeout: int = 8,

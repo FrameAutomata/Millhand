@@ -795,7 +795,26 @@ class TestJdText:
         monkeypatch.setattr("pipeline.screen.fetch_and_classify",
                             lambda *a, **k: pytest.fail("fetched a page that is not a JD endpoint"))
         assert jd_text_for_job(tmp_path, None,
-                               self._job(url="https://www.indeed.com/viewjob?jk=abc")) == ""
+                               self._job(url="https://www.glassdoor.com/job-listing/x?jl=1")) == ""
+
+    def test_an_indeed_postings_is_read_from_its_api(self, tmp_path, monkeypatch):
+        from pipeline.cover_letters import JD_FETCHED, jd_for_job
+        monkeypatch.setattr("pipeline.screen.fetch_and_classify",
+                            lambda *a, **k: pytest.fail("fetched Indeed's page"))
+        monkeypatch.setattr("pipeline.screen.fetch_indeed_description", lambda url: f"JD of {url}")
+        job = self._job(url="https://www.indeed.com/viewjob?jk=abc")
+        assert jd_for_job(tmp_path, None, job) == (f"JD of {job.url}", JD_FETCHED)
+
+    @pytest.mark.parametrize("why", [RuntimeError("jobData HTTP 500"), ImportError("jobspy")])
+    def test_indeed_not_answering_is_no_description(self, tmp_path, monkeypatch, why):
+        """ImportError is a hosted board, which has no jobspy."""
+        from pipeline.cover_letters import jd_for_job
+
+        def fail(url):
+            raise why
+        monkeypatch.setattr("pipeline.screen.fetch_indeed_description", fail)
+        assert jd_for_job(tmp_path, None,
+                          self._job(url="https://www.indeed.com/viewjob?jk=abc")) == ("", "")
 
     def test_empty_when_nothing_available(self, tmp_path):
         from pipeline.cover_letters import jd_text_for_job

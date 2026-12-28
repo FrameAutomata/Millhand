@@ -250,6 +250,14 @@ class TestNotJudged:
         text = out.summary.read_text(encoding="utf-8")
         assert "## Not judged" in text and "Bellwether — Coordinator: no job description" in text
 
+    @pytest.mark.parametrize("url, said", [
+        ("https://www.linkedin.com/jobs/view/123", "LinkedIn's page could not be read"),
+        ("https://www.indeed.com/viewjob?jk=abc", "Indeed did not give one"),
+        ("https://careers.example/1", "only LinkedIn's and Indeed's can be fetched"),
+    ])
+    def test_the_reason_names_the_job_board(self, url, said):
+        assert said in second_look._not_judged_reason(url)
+
     def test_force_keeps_the_judgement_of_a_role_it_cannot_judge_again(self, co, use, monkeypatch):
         use(Model())
         _run(co)
