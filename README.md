@@ -330,6 +330,23 @@ The files land in `output/handoff/` (`HANDOFF_OUT_DIR`): `next-roles-linkedin.js
 `next-roles-indeed.jsonl`, one session per board, plus a `HANDOFF-README.md` the
 agent follows and a `PROFILE.md` it keeps growing as it learns your answers.
 
+### Employers you never apply to
+
+List them under `filter:` in `config/search.yml` (and update the `SEARCH_CONFIG_B64`
+secret, so the daily run follows it too):
+
+```yaml
+filter:
+  never_apply:
+    - "Example Bank"      # also covers "Example Bank, N.A."
+```
+
+Their jobs are dropped before they are scored. A role of theirs that is already on
+your board stays there, tagged **Never apply**, and is left out of the work-orders,
+the daily digest, and the cover-letter and résumé runs. The board won't build a kit
+or a hand-off prompt for it. Only the company name is checked, so a recruiter who
+doesn't name the employer still gets through.
+
 ### What happens at the Submit button — your call
 
 By default **the agent does not submit anything.** It opens the posting, fills the

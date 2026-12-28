@@ -222,6 +222,13 @@ filter:
   #   "epic emr": 3
   #   "BLS": 2
 
+  # Employers you never want to apply to. Their jobs are dropped before they are
+  # scored, and a role of theirs already on your board is never prepared or handed
+  # to an agent. A name matches as whole words, so "Example Bank" also covers
+  # "Example Bank, N.A.".
+  # never_apply:
+  #   - "Example Bank"
+
   # Location / work-eligibility pre-filter (all optional). A non-remote job is
   # dropped BEFORE evaluation when its location matches negative_locations, or
   # fails the eligible_locations allowlist. This is YOUR eligibility — set it the

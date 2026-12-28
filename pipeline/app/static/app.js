@@ -143,7 +143,7 @@ function renderTable() {
     tr.innerHTML = `
       <td class="num"><span class="score-pill ${scoreClass(j.score_value)}">${scoreText}</span></td>
       <td title="${escapeAttr(j.company)}">${escapeHtml(j.company)}</td>
-      <td title="${escapeAttr(j.role)}">${escapeHtml(j.role)}${areaTag(j)}${skipTag(j)}</td>
+      <td title="${escapeAttr(j.role)}">${escapeHtml(j.role)}${areaTag(j)}${skipTag(j)}${neverTag(j)}</td>
       <td><span class="status-badge">${escapeHtml(j.status)}</span></td>
       <td>${escapeHtml(j.date)}</td>`;
     tr.addEventListener("click", () => openReport(j));
@@ -228,6 +228,16 @@ function skipTag(j) {
   )}">Evaluator: Skip</span>`;
 }
 
+// An employer on the person's never-apply list. The row stays on the board, so an
+// application already sent is still tracked; nothing new is prepared for it.
+function neverTag(j) {
+  if (!j.never_apply) return "";
+  return ` <span class="skip-tag" title="${escapeAttr(
+    "This employer is on your never-apply list (never_apply in your search " +
+    "settings), so no kit, letter, r\u00e9sum\u00e9 or work-order is made for it."
+  )}">Never apply</span>`;
+}
+
 function makeCard(j) {
   const card = document.createElement("div");
   card.className = "kanban-card" + (j.pending ? " pending" : "");
@@ -239,7 +249,7 @@ function makeCard(j) {
       <span class="card-company">${escapeHtml(j.company)}</span>
       <span class="score-pill ${scoreClass(j.score_value)}">${scoreText}</span>
     </div>
-    <div class="card-role">${escapeHtml(j.role)}</div>${areaTag(j)}${skipTag(j)}`;
+    <div class="card-role">${escapeHtml(j.role)}</div>${areaTag(j)}${skipTag(j)}${neverTag(j)}`;
   card.addEventListener("click", () => openReport(j));
   card.addEventListener("dragstart", (e) => {
     card.classList.add("dragging");

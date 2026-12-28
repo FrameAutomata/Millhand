@@ -91,6 +91,8 @@ def select(
     for row in rows:
         if row.get("status_canonical") not in _PENDING_STATUSES or row.get("skip_decided"):
             continue
+        if row.get("never_apply"):
+            continue
         score = row.get("score_value")
         if score is None or score < min_score:
             continue
