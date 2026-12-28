@@ -1968,6 +1968,23 @@ class TestPushSays:
             + handler[:handler.index("\n});\n") + 5], "await refresh();")
         assert said[-1] == ["Loaded results from run #7. Only <b>Acme</b> is kept.", "ok"]
 
+    @pytest.mark.parametrize("answer, said", [
+        ("push: {pushed: 1, saved_locally: 0, unresolved: 0, save_failed: 0}, kept_statuses: 1",
+         ["Loaded results from run #7. Kept 1 status you set on roles the cloud just picked up. Pushed 1 change to "
+          "the cloud tracker. They stay shown here and will appear in the tracker after the next pipeline run.", "ok"]),
+        ('push_waits: "They go next time.", requeued: 1',
+         ["Loaded results from run #7. 1 change you pushed or saved earlier didn't stick and is pending again — press "
+          "Push to send it. They go next time.", "ok"])])
+    def test_a_refresh_that_sends_says_what_went(self, answer, said):
+        js = _js()
+        handler = js[js.index('refreshBtn.addEventListener("click"'):]
+        out = _run_node(
+            "let refresh; const refreshBtn = { addEventListener: (_, f) => { refresh = f; } };\n"
+            f"const postAction = async () => ({{ run_id: 7, {answer} }});\n"
+            "const loadJobs = async () => {}, showAction = (...said) => __out.push(said);\n"
+            + _js_function("pushDoneText", js) + "\n" + handler[:handler.index("\n});\n") + 5], "await refresh();")
+        assert out[-1] == said
+
     def test_it_says_how_many_did_not_fit(self):
         (said,) = _push_text('{pushed: 366, saved_locally: 0, unresolved: 0, save_failed: 0, left: 84}')
         assert "84 more are left for the next Push" in said["text"]

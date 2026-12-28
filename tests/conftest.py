@@ -872,3 +872,14 @@ def claude_stub(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_caller, "_refused", {})
     assert Path(shutil.which("claude")).parent == bindir, "the real claude would be run"
     return ClaudeStub(bindir, scratch)
+
+
+def nameless(payload: dict) -> dict:
+    """A Push's payload without the company and role each entry is sent with
+    (data._named): what is left is the bare status, or what the pushed overlay
+    keeps. tests/test_app_data.py::TestTheCloudChecksWhoseRowItIs has the names."""
+    out = {}
+    for num, value in payload.items():
+        rest = {k: v for k, v in value.items() if k not in ("company", "role")}
+        out[num] = rest["status"] if set(rest) == {"status"} else rest
+    return out

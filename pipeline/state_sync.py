@@ -754,6 +754,9 @@ _WAITING = {DAILY_WORKFLOW: "A search", EDIT_WORKFLOW: "Your last Push",
 PUSH_WOULD_CANCEL = ("{what} is waiting on GitHub for the run ahead of it to finish, and "
                      "pushing now would cancel it. Your changes are kept — press Push again "
                      "once it has started, which can take as long as that run does.")
+# What a Refresh that sends too says instead of waiting behind a run.
+PUSH_NEXT_TIME = ("Your changes haven't gone to GitHub yet, because something is running there or "
+                  "it couldn't be checked. They are kept, and the next Refresh tries again.")
 # What a Push sent while a run of the group is going is told: its Edit Tracker
 # waits behind that run as the group's one pending run, and any dispatch from
 # outside this board's checks before it starts — the schedule, the Actions
@@ -954,12 +957,20 @@ def _saved_here(saved: list) -> str:
             f"{'was' if one else 'were'} saved on this board")
 
 
-def refresh(career_ops: Path) -> dict:
+# Whether a Refresh also sends the changes waiting here ("true"), so that a board
+# refreshed on a timer needs nobody to press Push (#194). The deployment's
+# setting on a hosted board, like every name hosted.py does not list.
+PUSH_ON_REFRESH_ENV = "PUSH_ON_REFRESH"
+
+
+def refresh(career_ops: Path, *, send: bool = False) -> dict:
     """Merge the newest successful pipeline artifact into `career_ops`
     (offline-first: the merged tracker lives durably in local, so it survives
     restarts and offline periods). A gh/credits error leaves local intact.
     Then fill in the reports the cloud's rows link and this install lacks from
-    the newest Export Reports run (backfill_reports), which never fails it."""
+    the newest Export Reports run (backfill_reports), which never fails it.
+    With `send`, the changes waiting here then go out as a Push sends them
+    (`_send_with_refresh`), which never fails it either."""
     with one_sync_at_a_time():
         try:
             run = gh.latest_successful_run(PIPELINE_WORKFLOWS)
@@ -981,6 +992,7 @@ def refresh(career_ops: Path) -> dict:
             except (OSError, ValueError):
                 cloud_md = ""
         backfill = backfill_reports(career_ops, cloud_md)
+        sent = _send_with_refresh(career_ops, summary) if send else {}
     return {
         "run_id": run["databaseId"],
         "created_at": run.get("createdAt"),
@@ -999,7 +1011,22 @@ def refresh(career_ops: Path) -> dict:
         **({"missing_reports": backfill["missing"]} if backfill.get("missing") else {}),
         **({"backfill_warning": backfill["warning"]} if backfill.get("warning") else {}),
         **({"warning": summary["warning"]} if summary.get("warning") else {}),
+        **sent,
     }
+
+
+def _send_with_refresh(career_ops: Path, pulled: dict) -> dict:
+    """What a Refresh adds when it also sends what is waiting: `push`, a Push's
+    own answer, or `push_waits`, the sentence saying why nothing went. The
+    changes are then still waiting, and the next Refresh tries again."""
+    if not data.load_status_overrides():
+        return {}
+    try:
+        return {"push": _push(career_ops, pulled)}
+    except (SyncError, OSError) as e:
+        detail = e.detail if isinstance(e, SyncError) else f"Your changes are still waiting ({e})."
+        print(f"[sync] didn't send what is waiting: {detail}")
+        return {"push_waits": detail}
 
 
 def push_pending(career_ops: Path) -> dict:
@@ -1034,23 +1061,29 @@ def push_pending(career_ops: Path) -> dict:
         return _push(career_ops)
 
 
-def _push(career_ops: Path) -> dict:
+def _push(career_ops: Path, pulled: dict | None = None) -> dict:
+    """`push_pending`'s body. `pulled` is the pull a Refresh has just made, and
+    says nobody pressed Push: then nothing goes while any run of the group is
+    going or cannot be listed, since nobody would read `queued_behind`, and
+    what the pull took off the board is the Refresh's to say."""
     local_apps = career_ops / "data" / "applications.md"
+    unasked = pulled is not None
 
     # Offline (no runs / gh error) → plan against the last pulled cloud
     # tracker (CLOUD_TRACKER_FILE); the local tracker stays as the last merge
     # wrote it. Online → against the one this pull merged, whether or not its
     # copy could be saved.
-    base_source = "local"
-    pulled: dict = {}
-    try:
-        run = gh.latest_successful_run(PIPELINE_WORKFLOWS)
-        if run is not None:
-            pulled = _pull(run, career_ops)
-            base_source = "refreshed"
-    except gh.GhError:
-        pass  # offline — CLOUD_TRACKER_FILE is whatever the last pull left
-    taken = _taken_off(pulled)
+    base_source = "refreshed" if unasked else "local"
+    if not unasked:
+        pulled = {}
+        try:
+            run = gh.latest_successful_run(PIPELINE_WORKFLOWS)
+            if run is not None:
+                pulled = _pull(run, career_ops)
+                base_source = "refreshed"
+        except gh.GhError:
+            pass  # offline — CLOUD_TRACKER_FILE is whatever the last pull left
+    taken = "" if unasked else _taken_off(pulled)
 
     if not local_apps.exists():
         raise SyncError(409, "No applications.md to update (run the pipeline so the tracker exists).")
@@ -1117,6 +1150,8 @@ def _push(career_ops: Path) -> dict:
         # Refused instead, with this Push's changes still pending; the local
         # saves above are done, and say so.
         waiting, ahead, runs = _ahead_of_a_push()
+        if unasked and (ahead or runs is None):
+            raise SyncError(409, PUSH_NEXT_TIME + (f" ({_saved_here(saved)}.)" if saved else ""))
         if waiting is not None:
             raise SyncError(409, PUSH_WOULD_CANCEL.format(
                 what=_WAITING.get(waiting.get("workflow"), "Something"))
