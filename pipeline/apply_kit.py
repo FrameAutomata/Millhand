@@ -152,8 +152,10 @@ def _answers_in(profile_text: str) -> list[dict]:
 
 STALE_RESUME = ("Tailored before your profile or tailoring preferences last changed — "
                 "build the kit again for a current one.")
-STALE_COVER = ("Written before this role was last evaluated — build the kit again for a "
-               "current one.")
+STALE_COVER = ("Written before your profile or this role's evaluation last changed — build the "
+               "kit again for a current one.")
+STALE_BLIND = ("Written before this role's job description reached this board — build the kit "
+               "again to use it.")
 NOT_BUILT_RESUME = "Build the kit to tailor a résumé for this role."
 NOT_BUILT_COVER = "Build the kit to write a cover letter for this role."
 SKIP_NOTE = ("The evaluation decided this role is a skip, so no résumé is tailored and no "
@@ -394,7 +396,20 @@ def _profile_text() -> str:
 
 def questions(career_ops, job) -> dict:
     """The form's questions and answers for the page (form_answers.view)."""
-    return form_answers.view(career_ops, job, profile=_profile_text())
+    return form_answers.view(career_ops, job, profile=_profile_text(),
+                             urls=_form_links(Path(career_ops), job))
+
+
+def _blind(co: Path, job, record: dict) -> tuple[bool, bool]:
+    """(the résumé, the letter): written from the evaluation alone, though the kit
+    has the job description now. The cloud daily's artifact brings one (artifact_jds)."""
+    if not kit_files.read_jd(co, job.url, job.role):
+        return False, False
+    return record.get("resume_from") == JD_REPORT, record.get("cover_from") == JD_REPORT
+
+
+def _questions_status(co: Path, job) -> str:
+    return form_answers.status(co, job, profile=_profile_text(), urls=_form_links(co, job))
 
 
 def _form_links(co: Path, job) -> list[str]:
@@ -443,9 +458,11 @@ def kit_state(career_ops, root, row, *, hosted: bool) -> dict:
     # A note says what the last build could not do; what the line holds back is
     # said once, in line_note, beside the Tailor anyway offer.
     state, _ = resume_content.resume_status(co, job, profile_dir=profile_path().parent)
+    resume_blind, cover_blind = _blind(co, job, record)
     if state:
-        resume = {"state": state, "label": "Tailored résumé",
-                  "note": STALE_RESUME if state == "stale" else "", "url": url("resume")}
+        resume = {"state": "stale" if resume_blind else state, "label": "Tailored résumé",
+                  "note": STALE_RESUME if state == "stale" else STALE_BLIND if resume_blind else "",
+                  "url": url("resume")}
     else:
         base, base_note = _base_status(root, hosted=hosted,
                                        failed=bool(record.get("base_failed")))
@@ -461,8 +478,9 @@ def kit_state(career_ops, root, row, *, hosted: bool) -> dict:
 
     cover_state, text = cover_letters.letter_status(co, job)
     if cover_state:
-        cover = {"state": cover_state, "text": text,
-                 "note": STALE_COVER if cover_state == "stale" else "", "url": url("cover")}
+        cover = {"state": "stale" if cover_blind else cover_state, "text": text,
+                 "note": STALE_COVER if cover_state == "stale" else STALE_BLIND if cover_blind else "",
+                 "url": url("cover")}
     else:
         cover = {"state": "none", "text": "",
                  "note": (_cover_failed(record.get("cover_why") or "", hosted=hosted)
@@ -499,8 +517,9 @@ def kit_state(career_ops, root, row, *, hosted: bool) -> dict:
         "answers_note": "" if answers else NO_ANSWERS,
         "self_id_note": SELF_ID_LINE,
         "jd_source": record.get("jd_source") or "",
-        "jd_note": report_only_note(bool(state) and record.get("resume_from") == JD_REPORT,
-                                    bool(cover_state) and record.get("cover_from") == JD_REPORT),
+        "jd_note": report_only_note(
+            bool(state) and record.get("resume_from") == JD_REPORT and not resume_blind,
+            bool(cover_state) and record.get("cover_from") == JD_REPORT and not cover_blind),
         "report_num": job.report_num,
     }
 
@@ -546,10 +565,13 @@ def _plan(co: Path, job, row: dict, *, profile_dir, force_resume: bool, force_co
     would_spend."""
     if (row.get("skip_decided") or _below(row, tailor_line())) and not tailor_below_line:
         return False, False, False
-    resume = force_resume or resume_content.resume_status(
+    resume_blind, cover_blind = _blind(
+        co, job, kit_files.read_kit_json(kit_files.kit_dir(co, job.url, job.role)))
+    resume = force_resume or resume_blind or resume_content.resume_status(
         co, job, profile_dir=profile_dir)[0] != "tailored"
-    return (resume, force_cover or cover_letters.letter_status(co, job)[0] != "ready",
-            force_cover or form_answers.status(co, job, profile=_profile_text()) != "ready")
+    # The answers too: the description may say the employer wants none from an AI.
+    return (resume, force_cover or cover_blind or cover_letters.letter_status(co, job)[0] != "ready",
+            force_cover or resume_blind or cover_blind or _questions_status(co, job) != "ready")
 
 
 def would_spend(career_ops, row, *, force_resume: bool = False, force_cover: bool = False,
@@ -677,12 +699,15 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
         if not cover_letters.letter_status(co, job)[0]:
             cover_from = ""
 
-        # Read again for a role held back from anything that costs: a form's
-        # published questions are free, and its contact details too.
-        if draft or form_answers.status(co, job, profile=_profile_text()) != "ready":
+        # Asked again now that the employer's form may have been found. Read again too
+        # for a role held back from anything that costs: a form's published questions
+        # are free, and its contact details too.
+        if draft or _questions_status(co, job) != "ready":
             step(STEP_QUESTIONS)
-            form_answers.make(co, job, urls=_form_links(co, job), profile=_profile_text(), jd=jd,
-                              caller=cover_caller if draft else None)
+            held = (row.get("skip_decided") or _below(row, tailor_line())) and not tailor_below_line
+            form_answers.make(co, job, urls=_form_links(co, job), profile=_profile_text(),
+                              jd=jd or kit_files.read_jd(co, job.url, job.role)[:cover_letters._JD_MAX],
+                              caller=None if held else cover_caller)
     finally:
         if spend is not None:
             for spent in (resume_spent, cover_spent):

@@ -180,6 +180,42 @@ class TestFind:
         assert ep.saved(world.co, indeed) is None and says in capsys.readouterr().out
 
 
+class TestKeepingWhatTheDailyFound:
+    KEY = "0123456789abcdef"
+    NEW = {"status": ep.CONFIRMED, "url": LINK, "reason": "Same.", "maybe": "",
+           "checked": "2026-12-02T10:00:00+00:00"}
+
+    def _keep(self, tmp_path, **changed):
+        given = tmp_path / "given.json"
+        given.write_text(json.dumps({**self.NEW, **changed}), encoding="utf-8")
+        return ep.keep(tmp_path / "co", self.KEY, given)
+
+    def _kept(self, tmp_path):
+        return json.loads((tmp_path / "co" / kit_files.KITS_DIR / self.KEY / "employer.json").read_text())
+
+    def test_the_newer_answer_wins(self, tmp_path):
+        assert self._keep(tmp_path) and self._kept(tmp_path) == self.NEW
+        assert not self._keep(tmp_path, reason="The same day's again.")
+        assert not self._keep(tmp_path, checked="2026-12-01T10:00:00+00:00")
+        assert self._keep(tmp_path, status=ep.CLOSED, url="", checked="2026-12-03T10:00:00+00:00")
+        assert self._kept(tmp_path)["status"] == ep.CLOSED
+
+    @pytest.mark.parametrize("bad", [
+        {"url": "javascript:alert(1)"}, {"url": "javascript://a.example/%0aalert(1)"},
+        {"url": "file:///etc/passwd"}, {"url": "https:///x"},
+        {"url": "https://a.example/" + "x" * ep.MAX_LINK}, {"url": ""},
+        {"status": ep.UNSURE}, {"status": ep.UNSURE, "url": "", "maybe": "javascript:x"},
+        {"status": "great"}, {"status": ep.NOT_CHECKED, "url": ""}, {"reason": "x" * (ep.MAX_REASON + 1)},
+        {"checked": "2999-01-01T00:00:00+00:00"}, {"checked": "2026-12-02T10:00:00"}, {"checked": ""}])
+    def test_what_this_module_would_not_have_saved_is_refused(self, tmp_path, bad):
+        assert not self._keep(tmp_path, **bad) and not (tmp_path / "co").exists()
+
+    @pytest.mark.parametrize("key", ["", "../../x", "0123456789abcdef\n"])
+    def test_only_a_kit_key(self, tmp_path, key):
+        with pytest.raises(ValueError):
+            ep.keep(tmp_path, key, tmp_path / "x")
+
+
 class TestIndeedsEmployerLinks:
     def test_only_links_that_leave_indeed(self, monkeypatch):
         urls = [f"https://www.indeed.com/viewjob?jk={k * 16}" for k in "abc"]

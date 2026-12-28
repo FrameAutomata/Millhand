@@ -491,11 +491,13 @@ jobs:
             --whole data/applications.md \
             --whole batch/tracker-additions
 
-      # The descriptions of THIS RUN's roles at 4.0 and up (#299; why, and what
+      # The descriptions of THIS RUN's roles at 4.0 and up and of the best open
+      # ones, and where the employer lists the Indeed ones (#299; why, and what
       # they hold, is in pipeline/artifact_jds.py). Picked out of batch/jds,
-      # which accumulates and is never uploaded as a directory. --root and
-      # --manifest must match the snapshot step's, and --into the stage step's.
-      # It exits 0 whatever happens.
+      # which accumulates and is never uploaded as a directory, up to a limit.
+      # The lookups use no AI and take about half a minute. --root and --manifest
+      # must match the snapshot step's, and --into the stage step's. It exits 0
+      # whatever happens.
       - name: Stage this run's job descriptions
         if: always()
         run: |

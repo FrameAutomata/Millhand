@@ -244,6 +244,17 @@ class TestDrafts:
         kit.make()
         assert kit.view()["state"] == "ready" and kit.view(profile=PROFILE + "- New.")["state"] == "stale"
 
+    def test_guessed_questions_are_stale_once_the_form_is_found(self, kit):
+        def state(*urls):
+            return fa.status(kit.co, JOB, profile=PROFILE, urls=urls)
+        kit.make(urls=(JOB.url,))
+        assert state(JOB.url) == state("", JOB.url) == "ready"
+        assert state("https://jobs.example.com/acme/1") == "ready"      # publishes nothing
+        assert state(FORM) == "stale"
+        assert fa.view(kit.co, JOB, profile=PROFILE, urls=[FORM])["state"] == "stale"
+        kit.make(urls=(FORM,))
+        assert state(FORM) == "ready"
+
     def test_another_role_on_the_same_posting_has_none(self, kit):
         kit.make()
         other = SimpleNamespace(**{**vars(JOB), "role": "Account Manager"})

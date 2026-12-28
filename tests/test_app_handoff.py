@@ -343,7 +343,7 @@ class TestRolePrompt:
         kit_files.write_marker(marker, resume_content._built_for("AI Engineer", ""))
         cover, cover_marker = cover_letters.letter_paths(co, job)
         cover.write_text("Dear Acme,", encoding="utf-8")
-        kit_files.write_marker(cover_marker, cover_letters._written_for(job))
+        kit_files.write_marker(cover_marker, cover_letters._letter_mark(co, job))
         prompt = client.get("/api/handoff/role-prompt/1").json()["prompt"]
         assert f"Tailored resume: {pdf}" in prompt
         assert f"Cover letter (use it where the form asks for one): {cover}" in prompt

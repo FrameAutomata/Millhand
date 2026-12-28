@@ -46,7 +46,7 @@ def _write_letter(co, job, text="MY LETTER", marker=None):
     cover, mark = cover_letters.letter_paths(co, job)
     cover.parent.mkdir(parents=True, exist_ok=True)
     cover.write_text(text, encoding="utf-8")
-    kit_files.write_marker(mark, cover_letters._written_for(job) if marker is None else marker)
+    kit_files.write_marker(mark, cover_letters._letter_mark(co, job) if marker is None else marker)
 
 
 class TestLetterStatus:
@@ -63,6 +63,21 @@ class TestLetterStatus:
         later = _job(report_path="reports/007-apexon-2026-12-01.md")
         assert cover_letters.letter_status(tmp_path, later) == ("stale", "MY LETTER")
         assert cover_letters.current_letter(tmp_path, later) == ""
+
+    def test_a_changed_cv_makes_it_stale_and_a_rewritten_one_does_not(self, tmp_path):
+        cv = tmp_path / "cv.md"
+        cv.write_text("49 merged PRs", encoding="utf-8")
+        _write_letter(tmp_path, _job())
+        cv.write_text("49 merged PRs", encoding="utf-8")        # setup saved again, same words
+        assert cover_letters.letter_status(tmp_path, _job()) == ("ready", "MY LETTER")
+        cv.write_text("53 merged PRs", encoding="utf-8")
+        assert cover_letters.letter_status(tmp_path, _job()) == ("stale", "MY LETTER")
+        assert cover_letters.current_letter(tmp_path, _job()) == ""
+
+    def test_one_from_before_the_cv_was_recorded_is_stale(self, tmp_path):
+        """Which CV it was written from is not known, so it is written again."""
+        _write_letter(tmp_path, _job(), marker=cover_letters._written_for(_job()))
+        assert cover_letters.letter_status(tmp_path, _job()) == ("stale", "MY LETTER")
 
     def test_another_roles_letter_in_the_kit_is_not_this_ones(self, tmp_path):
         """A job board's posting under two titles is one kit; the marker says
@@ -109,6 +124,7 @@ class TestBuildPrompt:
         assert "MY CV TEXT" in user and "REPORT NOTES" in user
         assert "Jordan Avery" in user
         assert "never invent" in system.lower()
+        assert "take every number and date from the CV" in user
 
 
 class TestGenerateForJob:
