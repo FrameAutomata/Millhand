@@ -8,7 +8,7 @@ let JOBS = [];
 let sortKey = "score_value";
 let sortDir = -1; // -1 = descending (highest score first by default)
 let selectedNum = null;
-let view = "table"; // "table" | "board"
+let view = location.hash === "#ready" ? "ready" : "table"; // "table" | "board" | "ready"
 let pending = 0;
 
 // Kanban columns. A first-paint SEED, replaced at boot by the server's list
@@ -38,6 +38,7 @@ const els = {
   reportStatus: document.getElementById("report-status"),
   viewTable: document.getElementById("view-table"),
   viewBoard: document.getElementById("view-board"),
+  viewReady: document.getElementById("view-ready"),
   pushBtn: document.getElementById("push-btn"),
 };
 
@@ -94,6 +95,7 @@ function visibleRows() {
   const q = els.filter.value.trim().toLowerCase();
   const status = els.statusFilter.value;
   let rows = JOBS.filter((j) => {
+    if (view === "ready" && !packetOf(j)) return false;
     if (view === "table" && hideActioned && ACTIONED_STATUSES.has(j.status_canonical)) return false;
     if (status && j.status !== status) return false;
     if (!q) return true;
@@ -111,6 +113,8 @@ function visibleRows() {
     // three surfaces disagreeing about the top of the list is the bug (#180).
     const aa = gated(a) ? 1 : 0, ba = gated(b) ? 1 : 0;
     if (aa !== ba) return aa - ba;
+    // Among today's applications, the ones to decide on come after the ready.
+    if (view === "ready" && packetOf(a) !== packetOf(b)) return packetOf(a) === "ready" ? -1 : 1;
     let av = a[sortKey], bv = b[sortKey];
     // Nulls always sort to the bottom regardless of direction.
     if (av == null && bv == null) return 0;
@@ -124,8 +128,19 @@ function visibleRows() {
   return rows;
 }
 
+// Whether the day's run (pipeline/packets.py) got this role ready to apply to:
+// "ready", "ask" (find out who the employer is first) or "". Marked Applied or
+// skipped, it is off the list at once.
+function packetOf(j) {
+  return j.status_canonical === "Evaluated" ? j.packet || "" : "";
+}
+
 function render() {
-  els.tablePane.hidden = view !== "table";
+  const packets = JOBS.filter(packetOf).length;
+  els.viewReady.hidden = !packets && view !== "ready";
+  els.viewReady.textContent = `📋 Ready (${packets})`;
+  els.viewReady.classList.toggle("active", view === "ready");
+  els.tablePane.hidden = view === "board";
   els.boardPane.hidden = view !== "board";
   els.viewTable.classList.toggle("active", view === "table");
   els.viewBoard.classList.toggle("active", view === "board");
@@ -143,14 +158,18 @@ function renderTable() {
     tr.innerHTML = `
       <td class="num"><span class="score-pill ${scoreClass(j.score_value)}">${scoreText}</span></td>
       <td title="${escapeAttr(j.company)}">${escapeHtml(j.company)}</td>
-      <td title="${escapeAttr(j.role)}">${escapeHtml(j.role)}${areaTag(j)}${skipTag(j)}${neverTag(j)}</td>
+      <td title="${escapeAttr(j.role)}">${escapeHtml(j.role)}${areaTag(j)}${skipTag(j)}${neverTag(j)}${askTag(j)}</td>
       <td><span class="status-badge">${escapeHtml(j.status)}</span></td>
       <td>${escapeHtml(j.date)}</td>`;
     tr.addEventListener("click", () => openReport(j));
     els.body.appendChild(tr);
   }
   els.count.textContent = `${rows.length} of ${JOBS.length} role${JOBS.length === 1 ? "" : "s"}`;
-  els.empty.hidden = JOBS.length !== 0;
+  const none = view === "ready" && !rows.length;
+  els.empty.hidden = JOBS.length !== 0 && !none;
+  els.empty.textContent = JOBS.length && none
+    ? "Nothing is waiting to be sent. The next ones are prepared once a day."
+    : "No evaluated roles yet. Run the pipeline, then refresh.";
 }
 
 function renderBoard() {
@@ -236,6 +255,14 @@ function neverTag(j) {
     "This employer is on your never-apply list (never_apply in your search " +
     "settings), so no kit, letter, r\u00e9sum\u00e9 or work-order is made for it."
   )}">Never apply</span>`;
+}
+
+// A recruiter's posting that doesn't name the employer: nothing is prepared
+// until the person has found out who it is.
+function askTag(j) {
+  if (packetOf(j) !== "ask") return "";
+  return ` <span class="skip-tag" title="${escapeAttr(
+    "The posting doesn't say who the employer is. Ask before you apply.")}">Who is the employer?</span>`;
 }
 
 function makeCard(j) {
@@ -347,6 +374,8 @@ async function openReport(job) {
   els.reportStatus.value = STATES.includes(job.status_canonical) ? job.status_canonical : STATES[0];
   els.reportPane.hidden = false;
   loadPrepFor(job);
+  // From the day's list a role opens on what it is applied to with.
+  if (view === "ready" && !kitUi.btn.hidden && !kitUi.btn.classList.contains(MODE_OFF)) openKit(job);
   await showReportBody(job);
 }
 
@@ -448,6 +477,7 @@ els.reportClose.addEventListener("click", closeReportPane);
 
 els.viewTable.addEventListener("click", () => { view = "table"; render(); });
 els.viewBoard.addEventListener("click", () => { view = "board"; render(); });
+els.viewReady.addEventListener("click", () => { view = "ready"; render(); });
 
 // Populate the report-pane status select, then wire its change event to the
 // same persistence path the kanban uses (optimistic update + pending push).

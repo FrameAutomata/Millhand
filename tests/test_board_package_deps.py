@@ -87,6 +87,7 @@ def test_both_programs_share_the_one_wrapper():
     joined = binding("board")
     assert re.search(r'boardProgram\s+"millhand-board"\s+"uvicorn pipeline\.app\.server:app"', joined)
     assert re.search(r'boardProgram\s+"millhand-hosted"\s+"pipeline\.hosted"', joined)
+    assert re.search(r'boardProgram\s+"millhand-packets"\s+"pipeline\.packets"', joined)
     assert re.search(r'mainProgram\s*=\s*"millhand-board"', joined)
 
 

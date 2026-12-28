@@ -536,6 +536,24 @@ role). Nothing is sent anywhere: you copy each answer into the form yourself.
 
 Approved answers are kept in `approved-answers.json`, beside your `PROFILE.md`.
 
+**A few ready each day.** `python -m pipeline.packets` builds the kits of the best
+few roles (5 unless you set `PACKETS_LIMIT`) and sends one Discord message saying
+how many are ready, with a link to your board's **📋 Ready** list. Opening a role
+from that list opens its kit. The message holds a count and a link: no company,
+role or score. Run it from a timer on the machine your board runs on, after the
+board's own daily refresh.
+
+- It takes roles still marked Evaluated, above the tailoring line and within
+  reach, best first: no more than two at one employer, and a job posted twice
+  only once. Closed postings and employers on your never-apply list are left out.
+- A kit that is still current costs nothing, so a day on which you applied to
+  none builds none. New ones use your AI key, as **Build kit** does.
+- A recruiter's posting that doesn't name the employer is listed for you to decide
+  on, and nothing is built for it once that is known.
+- Set `PACKETS_DISCORD_WEBHOOK` and `PACKETS_BOARD_URL` where it runs (`--no-send`
+  sends nothing). What each build did, names included, is in
+  `career-ops/output/packets.log` on that machine only.
+
 Tailored résumés and cover letters now live in one folder per posting,
 `career-ops/output/kits/<id>/`, so two roles at the same company no longer
 share, and overwrite, one file (two openings listed on one careers page get a
@@ -906,7 +924,9 @@ Either channel alone is enough, and an unset one is skipped. Tuning lives in
 repository **variables** (same page, Variables tab) and each has a working
 default: `DIGEST_MIN_SCORE` (4.0), `DIGEST_LIMIT` (10 roles), `DIGEST_ALWAYS`
 (send the heartbeat), `DIGEST_ATTACH_REPORTS`, `DIGEST_NEXT_STEP` (replace the
-closing "open the UI, Refresh, Hand off" line). The digest can never fail a run —
+closing "open the UI, Refresh, Hand off" line). `DIGEST_FAILURES_ONLY` (`true`)
+keeps only the notice that a run failed, with no role named in it: for when the
+daily applications message above is the one you want. The digest can never fail a run —
 it exits 0 whatever happens.
 
 To see what it would send, without sending anything: the digest reports what is

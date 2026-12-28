@@ -2129,6 +2129,45 @@ class TestTheKitSendsTheRowAsAStatusWriteDoes:
         assert "new URLSearchParams(rowIdentity(selectedJob))" in _js_function("handoffRolePrompt")
 
 
+# ── the day's applications ───────────────────────────────────────────────────
+
+class TestTheReadyList:
+    """What pipeline/packets.py got ready, as a list of its own, which the daily
+    message links to as /#ready."""
+
+    def _rows(self, scenario, hash_=""):
+        js = _js()
+        program = "\n".join([
+            f"const location = {{ hash: {json.dumps(hash_)} }};",
+            _declarations(js, ["view", "ACTIONED_STATUSES"]),
+            "let sortKey = 'score_value', sortDir = -1, hideActioned = true;",
+            "const els = { filter: { value: '' }, statusFilter: { value: '' } };",
+            *(_js_function(n, js) for n in ("gated", "packetOf", "visibleRows")),
+            """let JOBS = [
+              { num: 1, company: "A", score_value: 4.1, status_canonical: "Evaluated", packet: "ready" },
+              { num: 2, company: "B", score_value: 4.9, status_canonical: "Evaluated", packet: "ask" },
+              { num: 3, company: "C", score_value: 4.8, status_canonical: "Evaluated", packet: "" },
+              { num: 4, company: "D", score_value: 4.5, status_canonical: "Evaluated", packet: "ready" },
+              { num: 5, company: "E", score_value: 4.7, status_canonical: "Applied", packet: "ready" }];
+            const nums = () => visibleRows().map((j) => j.num);"""])
+        return _run_node(program, scenario)
+
+    def test_the_link_opens_it_best_first_with_decisions_last(self):
+        assert self._rows("__out.push(view, nums());", "#ready") == ["ready", [4, 1, 2]]
+
+    def test_the_whole_table_is_what_opens_otherwise(self):
+        assert self._rows("__out.push(view, nums());") == ["table", [2, 3, 4, 1]]
+
+    def test_a_role_marked_applied_leaves_at_once(self):
+        assert self._rows("""JOBS[3].status_canonical = "Applied"; __out.push(nums());""", "#ready") == [[1, 2]]
+
+    def test_the_page_has_the_button_and_opens_the_kit_from_the_list(self):
+        assert re.search(r'<button id="view-ready"[^>]* hidden>',
+                         (STATIC / "index.html").read_text(encoding="utf-8"))
+        opened = _js_function("openReport")
+        assert 'view === "ready"' in opened and "openKit(job)" in opened and "MODE_OFF" in opened
+
+
 # ── the apply kit, run under node ────────────────────────────────────────────
 
 _KIT_FUNCTIONS = (
@@ -3764,6 +3803,7 @@ def _posting_link(job: dict, report_names: str | None = None) -> str | None:
         "openReport", "showPostingLink", "showReportBody", "linksOpenAside"))
     headers = {server.POSTING_URL_HEADER: report_names} if report_names else {}
     (href,) = _run_node(_POSTING_DOM + funcs, f"""
+      globalThis.view = "table";
       globalThis.fetch = async () => new Response("<p>See https://pay.example/x</p>",
                                                   {{ headers: {json.dumps(headers)} }});
       await openReport({json.dumps({"report_num": "001"} | job)});

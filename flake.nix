@@ -204,6 +204,7 @@
             paths = [
               (boardProgram "millhand-board" "uvicorn pipeline.app.server:app")
               (boardProgram "millhand-hosted" "pipeline.hosted")
+              (boardProgram "millhand-packets" "pipeline.packets")
             ];
             meta.mainProgram = "millhand-board";
           };
