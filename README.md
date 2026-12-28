@@ -867,6 +867,10 @@ Re-opening it later prefills from the files a run actually uses, so it doubles a
 an editor: change one answer and Save. A blank secret field means "keep the one I
 already saved", never "unset it".
 
+If your `PROFILE.md` grows past about 33 KB, it no longer fits in a GitHub secret. Save
+then removes the older copy from GitHub and tells you, and your daily run scores jobs
+from your CV and profile settings until you shorten the file and Save again.
+
 **Left "Roles to avoid" blank in an older version? Check it.** Setup kept the
 example's exclusions, so jobs with "senior" or "manager" in the title were dropped
 without a word. The terminal questions used "junior", "intern" and "manager" instead.

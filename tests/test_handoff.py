@@ -2179,10 +2179,50 @@ class TestNothingAboveTheFirstJobIsLost:
     @pytest.mark.parametrize("line", ["### Technologies", "## Skills Trainer, Mercy College",
                                       "## Technical Skills Instructor", "Technical Skills"])
     def test_a_heading_that_is_not_a_skills_section(self, line):
-        """A project's own, or a job title that starts with the word, which the
-        fact bank carries whatever the inventory reads."""
-        _, bank, _ = self._parts(f"## Experience\nMercy\n\n{line}\nTriage\n")
-        assert "Triage" in bank
+        """A project's own, or a job title that starts with the word. The fact
+        bank carries it, and the inventory doesn't."""
+        _, bank, skills = self._parts(f"## Experience\nMercy\n\n{line}\nTriage\n")
+        assert "Triage" in bank and "Triage" not in skills
+
+    @pytest.mark.parametrize("job", ["### Skills Lab Consultant, Acme", "## Skills Trainer",
+                                     "### Skills-Based Hiring Lead", "### Skills and Training Officer"])
+    @pytest.mark.parametrize("heading", ["## Skills", "## SKILLS", "### Skills:", "## Technical Skills"])
+    def test_a_job_title_does_not_replace_the_skills_section(self, job, heading):
+        """The inventory was the first heading that began with "Skills", so such a
+        job above the section took its place, and one anywhere hid a section
+        by another name."""
+        _, bank, skills = self._parts(
+            f"## Experience\n{job}\nRan the lab\n\n{heading}\nEpic\n\n## Education\nTWU\n")
+        assert "Epic" in skills and "Ran the lab" not in skills
+        assert "Ran the lab" in bank and job.lstrip("# ") in bank
+
+    def test_a_job_title_does_not_hide_a_plain_skills_line(self):
+        _, bank, skills = self._parts(
+            "# Jane\n\nSKILLS\nEpic\n\n## Experience\n### Skills Lab Consultant\nRan the lab\n")
+        assert "Epic" in skills and "Ran the lab" in bank and "Ran the lab" not in skills
+
+    @pytest.mark.parametrize("heading", [
+        "## Skills & Tools", "## Skills, Tools and Platforms", "### Skills/Technologies", "## Skills and Abilities",
+        "## Skills (technical)", "## Skills – clinical", "## Skills Overview", "### Skills Summary:",
+        "## Skills · Tools", "## Skills at a Glance", "## Skills ##"])
+    def test_a_longer_skills_heading_still_fills_the_inventory(self, heading):
+        md, bank, skills = self._parts(self.CV.replace("## Skills", heading))
+        assert "Epic" in skills and "Epic" not in bank and md.count("Epic") == 1
+
+    @pytest.mark.parametrize("other", ["## Soft Skills", "## Key Strengths", "#### Skills", "### Skills & Tools"])
+    @pytest.mark.parametrize("first", [True, False])
+    def test_the_section_a_job_or_a_second_list_does_not_outrank(self, other, first):
+        """"Skills & Tools" is the section, whichever other list says "Skills"
+        more plainly or sits inside a job."""
+        parts = ["## Skills & Tools\nEpic\n", f"{other}\nCalm\n"]
+        _, bank, skills = self._parts("\n".join(parts if first else parts[::-1]) + "\n## Experience\nMercy\n")
+        assert "Epic" in skills and "Calm" not in skills and "Calm" in bank
+
+    @pytest.mark.parametrize("section", ["## Skills: Epic, Excel\nCHAA", "## Skills: Epic, Excel",
+                                         "## Skills (Epic, Excel)", "## Skills – Epic, Excel"])
+    def test_skills_written_on_the_heading_are_kept(self, section):
+        _, bank, _ = self._parts(f"{section}\n\n## Experience\nMercy\n")
+        assert all(line.lstrip("# ") in bank for line in section.splitlines())
 
     def test_a_second_skills_section_stays_in_the_fact_bank(self):
         _, bank, skills = self._parts(

@@ -440,6 +440,11 @@ class TestSecrets:
         # ...it must be piped via stdin.
         assert run.call_args.kwargs.get("input") == "super-secret-value"
 
+    def test_delete_secret_names_the_secret(self, mocker):
+        run = mocker.patch("pipeline.app.gh.subprocess.run", return_value=_completed(""))
+        gh.delete_secret("PROFILE_MASTER_B64")
+        assert run.call_args.args[0][1:4] == ["secret", "delete", "PROFILE_MASTER_B64"]
+
     def test_set_variable_uses_body(self, mocker):
         run = mocker.patch("pipeline.app.gh.subprocess.run", return_value=_completed(""))
         gh.set_variable("BATCH_PROVIDER", "gemini")

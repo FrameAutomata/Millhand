@@ -4259,12 +4259,19 @@ def saving(client, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "ROOT", root)
     monkeypatch.delenv("RESUME_PATH", raising=False)
     h = SimpleNamespace(server=server, root=root, secrets=[], written=[], generated=[],
-                        pdfs=[], digests=[], gate=None, fail_on=None, generate_error=None)
+                        pdfs=[], digests=[], gate=None, fail_on=None, generate_error=None,
+                        deleted=[], after=None)
 
     def write(name, value):
         if h.fail_on == name:
             raise server.gh.GhError(DENIED)
         h.written.append(name)
+
+    def delete(name):
+        if h.fail_on == name:
+            raise server.gh.GhError(DENIED)
+        h.deleted.append(name)
+        h.after = list(h.written)     # what GitHub had taken by then
 
     def generate(root_, payload, timeout=120):
         h.generated.append(payload)
@@ -4279,6 +4286,8 @@ def saving(client, tmp_path, monkeypatch):
     monkeypatch.setattr(server.gh, "list_secret_names", lambda: list(h.secrets))
     monkeypatch.setattr(server.gh, "set_secret", write)
     monkeypatch.setattr(server.gh, "set_variable", write)
+    monkeypatch.setattr(server.gh, "delete_secret", delete)
+    monkeypatch.setattr(server.onboard, "profile_master_too_big", lambda: False)
     monkeypatch.setattr(server.onboard, "extract_resume_text", lambda data, name: "resume text")
     monkeypatch.setattr(server.onboard, "run_generation", generate)
     monkeypatch.setattr(server.onboard, "collect_secret_blobs", lambda r: dict(_BLOBS))
@@ -4298,6 +4307,56 @@ def saving(client, tmp_path, monkeypatch):
 
     h.post, h.nothing_written = post, nothing_written
     return h
+
+
+class TestAProfileTooBigForTheCloud:
+    """A PROFILE.md past what a secret holds was skipped with a log line, so the
+    cloud went on scoring against the copy sent before it, which outranks the CV
+    and profile the same Save had just updated."""
+
+    FORM = {"name": "Pat", "provider": "gemini", "api_key": "k", "batch_model": "m"}
+
+    @pytest.fixture
+    def big(self, saving, monkeypatch):
+        monkeypatch.setattr(saving.server.onboard, "profile_master_too_big", lambda: True)
+        saving.secrets = ["PROFILE_MASTER_B64", "CV_MD_B64"]
+        (saving.root / "career-ops").mkdir()
+        (saving.root / "career-ops" / "cv.md").write_text("# Pat", encoding="utf-8")
+        return saving
+
+    def test_the_old_copy_goes_once_the_new_setup_is_there(self, big):
+        r = big.post(form=self.FORM)
+        assert r.status_code == 200, r.text
+        assert big.deleted == ["PROFILE_MASTER_B64"]
+        assert big.after == big.written and "PROFILE_YML_B64" in big.written
+        (said,) = r.json()["warnings"]
+        assert "33 KB" in said and "PROFILE.md" in said and "removed" in said
+
+    def test_with_no_old_copy_nothing_is_deleted_and_it_is_still_said(self, big):
+        big.secrets = ["CV_MD_B64"]
+        r = big.post(form=self.FORM)
+        assert r.status_code == 200 and big.deleted == []
+        (said,) = r.json()["warnings"]
+        assert "PROFILE.md" in said and "removed" not in said and "again" not in said
+
+    def test_a_profile_that_fits_deletes_nothing(self, saving):
+        saving.secrets = ["PROFILE_MASTER_B64"]
+        r = saving.post(form=self.FORM)
+        assert r.status_code == 200 and saving.deleted == [] and r.json()["warnings"] == []
+
+    def test_a_refused_removal_is_said(self, big):
+        big.fail_on = "PROFILE_MASTER_B64"
+        r = big.post(form=self.FORM)
+        assert r.status_code == 502 and "refused your profile" in r.json()["detail"]
+        assert "BATCH_MODEL" in big.written          # everything else was sent first
+
+    def test_a_boards_owner_is_told_who_can_shorten_it(self, big, owner, monkeypatch, capsys):
+        monkeypatch.setattr(big.server.features, "setup_gaps", lambda root, hosted: [])
+        r = big.post(owner.client(), form=self.FORM)
+        assert r.status_code == 200, r.text
+        (said,) = r.json()["warnings"]
+        assert "PROFILE.md" not in said and said.endswith("Ask whoever runs this server.")
+        assert "PROFILE.md" in capsys.readouterr().out
 
 
 class TestCloudSetupGuard:

@@ -1499,6 +1499,14 @@ class TestProfileMasterSecretWiring:
         blobs = onboard.collect_secret_blobs(tmp_path)
         assert "PROFILE_MASTER_B64" not in blobs      # skipped, not a crash
         assert "too large" in capsys.readouterr().out  # and it says why
+        assert onboard.profile_master_too_big()        # what the Save asks
+
+    @pytest.mark.parametrize("text", ["LIVING MASTER PROFILE", ""])
+    def test_a_profile_that_fits_or_is_missing_is_not_too_big(self, text, tmp_path, monkeypatch):
+        (tmp_path / "PROFILE.md").write_text(text, encoding="utf-8")
+        monkeypatch.setenv("HANDOFF_OUT_DIR", str(tmp_path))
+        monkeypatch.setenv("CAREER_OPS_PATH", str(tmp_path / "career-ops"))
+        assert not onboard.profile_master_too_big()
 
 
 class TestSelfIdStaysOutOfCareerOps:
