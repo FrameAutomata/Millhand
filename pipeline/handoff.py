@@ -187,15 +187,16 @@ DEFAULT_SUBMIT_POLICY = "stop-before-submit"
 SUBMIT_POLICIES: dict[str, str] = {
     "stop-before-submit": ("fill and review every application, stop before Submit and record "
                            "ready-to-submit; you click Submit and record applied"),
-    "submit-easy-apply": ("submit only rows marked easy_apply (Indeed Apply, LinkedIn Easy "
-                          "Apply); everything else stops before Submit as ready-to-submit"),
     "submit-all": "submit every application the agent prepares, then record applied",
 }
 # Older/shorter spellings accepted on read (env, UI) but never rendered.
 _POLICY_ALIASES: dict[str, str] = {
     "review": "stop-before-submit",
-    "easy-apply": "submit-easy-apply",
     "all": "submit-all",
+    # Submitted Indeed Apply and LinkedIn Easy Apply forms, which no agent is
+    # given now (BY_HAND_BOARDS): what is left of it is the default.
+    "submit-easy-apply": "stop-before-submit",
+    "easy-apply": "stop-before-submit",
 }
 _warned_policies: set[str] = set()
 
@@ -247,7 +248,8 @@ def policy_line(policy: str | None = None) -> str:
     carries (README, work-order header, kickoff prompt, per-role prompt), so an
     agent reading any one of them knows whether to click Submit."""
     policy = _resolve_policy(policy)
-    return f"Submit policy: `{policy}` — {SUBMIT_POLICIES[policy]}."
+    return (f"Submit policy: `{policy}` — {SUBMIT_POLICIES[policy]}. Never open, fill in or submit "
+            f"an application on {BY_HAND_NAMES}, whatever this says.")
 
 
 # A row is actionable ONLY while still "Evaluated" — an allowlist, matching
@@ -520,6 +522,24 @@ def _board_from_text(text: str) -> str:
         if needle in t:
             return tag
     return ""
+
+
+# Sites no agent is ever given a role on: the person applies there themselves,
+# from the apply kit. Both forbid automating it, and neither makes an exception
+# for a form a person then submits (read 2026-12-27). LinkedIn's User Agreement,
+# 8.2: "Use bots or other unauthorized automated methods to access the
+# Services". Indeed's Terms, A.3.5: "Use of any automation, scripting, or bots
+# to automate the Indeed Apply process outside of Indeed's official vendors and
+# tooling is prohibited."
+BY_HAND_BOARDS = ("linkedin", "indeed")
+BY_HAND_NAMES = "LinkedIn or Indeed"
+BY_HAND = ("LinkedIn and Indeed don't allow an application to be filled in by an agent, so this one "
+           "is yours to send: 📋 Apply kit has the résumé, the letter and your answers to copy.")
+
+
+def by_hand(url: str) -> bool:
+    """Whether only the person may apply to this posting (BY_HAND_BOARDS)."""
+    return board_of(url) in BY_HAND_BOARDS
 
 
 def _board_label(board: str) -> str:
@@ -1808,7 +1828,7 @@ def render_handoff_readme(*, policy: str | None = None, profile_seeded: bool = T
         "",
         "## Files",
         "- `next-roles-<site>.jsonl` / `.md` — one ranked work-order per job site",
-        "  (linkedin, indeed, glassdoor, …). The `.jsonl` is what the agent edits;",
+        "  (glassdoor, dice, other, …). The `.jsonl` is what the agent edits;",
         "  the `.md` is a human-readable copy. Work one site at a time, top-down.",
         "- `role-status.jsonl` — the pipeline's dedup tracker. Don't hand-edit it.",
         "",
@@ -1825,8 +1845,8 @@ def render_handoff_readme(*, policy: str | None = None, profile_seeded: bool = T
         "the TOP of its site's work-order on every run, under the heading",
         f"\"{READY_HEADING[3:]}\", until the candidate clicks Submit and records `applied`.",
         READY_AGENT_NOTE,
-        "Rows marked `easy_apply` are board-hosted one-click applications (Indeed",
-        "Apply, LinkedIn Easy Apply) — the ones `submit-easy-apply` submits.",
+        f"No work-order holds a role on {BY_HAND_NAMES}: the candidate applies there",
+        "themselves. If a posting sends you there to apply, record `handoff`.",
         "",
         "## Working a session",
         "For each row in a site's `next-roles-<site>.jsonl`: open its `url`, judge fit",
@@ -2698,6 +2718,8 @@ def session_summaries(out_dir, *, career_ops=None) -> list[dict]:
         if not fresh and not ready:
             continue
         board = _board_from_filename(wo.name)
+        if board in BY_HAND_BOARDS:          # written before these were left out
+            continue
         out.append({
             "board": board,
             "label": _board_label(board),
@@ -2709,10 +2731,7 @@ def session_summaries(out_dir, *, career_ops=None) -> list[dict]:
     return out
 
 
-# The per-role prompt's opening instruction, by policy. Under submit-easy-apply
-# the instruction depends on whether THIS posting is board-hosted: the UI route
-# passes the row's easy_apply flag (parse_applications computes it), and when
-# no caller knows it the prompt states the rule for both cases.
+# The per-role prompt's opening instruction, by policy.
 _LEAD_STOP = ("Prepare this application through the browser and stop before "
               f"Submit; record `{READY_STATUS}`.")
 # An out-of-area role is not a form to fill and hold — it is blocked on a
@@ -2725,36 +2744,12 @@ _LEAD_OUT_OF_AREA = ("Do NOT prepare or submit this application. It needs someon
                      "site somewhere the candidate has not said they can work, so it is "
                      "blocked on them, not on you: record `handoff` and move on.")
 _LEAD_SUBMIT = "Apply to this role through the browser, then record the outcome."
-_LEAD_EASY_APPLY_UNKNOWN = ("Apply to this role through the browser if it is a board-hosted "
-                            "one-click application (Indeed Apply, LinkedIn Easy Apply); "
-                            "otherwise prepare it and stop before Submit, recording "
-                            f"`{READY_STATUS}`.")
-_LEAD_EASY_APPLY_YES = ("This is a board-hosted one-click application (Indeed Apply, LinkedIn "
-                        "Easy Apply): apply to it through the browser, then record the outcome.")
-_LEAD_EASY_APPLY_NO = ("This is not a board-hosted one-click application (Indeed Apply, "
-                       "LinkedIn Easy Apply): prepare it through the browser and stop before "
-                       f"Submit; record `{READY_STATUS}`.")
 
 
-def _role_prompt_lead(policy: str, easy_apply: bool | None) -> tuple[str, str]:
+def _role_prompt_lead(policy: str) -> tuple[str, str]:
     """(first line, fallback-row status) for the per-role prompt. The agent
-    submits — and the fallback row says `applied` — only when the policy says
-    so for THIS role: always under submit-all, under submit-easy-apply only for
-    a row known to be easy_apply. Unknown (None) under submit-easy-apply keeps
-    the two-case instruction and falls back to the safe status, since a prompt
-    that says "stop unless board-hosted" must not append a row that says
-    `applied` for a role it told the agent to stop on."""
-    if policy == "submit-all":
-        return _LEAD_SUBMIT, "applied"
-    if policy == "submit-easy-apply":
-        if easy_apply is None:
-            return _LEAD_EASY_APPLY_UNKNOWN, READY_STATUS
-        return (_LEAD_EASY_APPLY_YES, "applied") if easy_apply else (_LEAD_EASY_APPLY_NO, READY_STATUS)
-    return _LEAD_STOP, READY_STATUS
-
-
-assert {_role_prompt_lead(p, None)[0] for p in SUBMIT_POLICIES} == {
-    _LEAD_STOP, _LEAD_SUBMIT, _LEAD_EASY_APPLY_UNKNOWN}
+    submits — and the fallback row says `applied` — only under submit-all."""
+    return (_LEAD_SUBMIT, "applied") if policy == "submit-all" else (_LEAD_STOP, READY_STATUS)
 
 
 def role_prompt(company: str, role: str, url: str, *,
@@ -2764,16 +2759,15 @@ def role_prompt(company: str, role: str, url: str, *,
                 cover: Path | None = None,
                 default_resume: Path | None = None,
                 policy: str | None = None,
-                easy_apply: bool | None = None,
                 area: str = "",
                 career_ops=None) -> str:
     """The paste-ready prompt for handing ONE role to a browser agent. The
     caller (the UI route) gathers the facts/paths; this module renders them so
     the writeback contract and the appended-row schema — which must mirror the
     keys load_writeback() reads — live beside their parser. The first line and
-    the fallback row's status follow the submit policy AND, under
-    submit-easy-apply, the row's `easy_apply` flag (None = unknown): the
-    fallback says `applied` only for a role the agent is told to submit.
+    the fallback row's status follow the submit policy: the fallback says
+    `applied` only for a role the agent is told to submit. A posting only the
+    person may apply to (`by_hand`) is a ValueError, never a prompt.
 
     `default_resume` is the file to upload when `resume` (a tailored copy) is
     None, this copy's when not given — as in the kickoff prompt. `resume` and
@@ -2784,6 +2778,8 @@ def role_prompt(company: str, role: str, url: str, *,
     candidate has not said they can work. It is stated here because this is the
     one path that dispatches an agent at a SINGLE role — the work-order's ranking
     never runs, so the demotion that protects every other surface cannot."""
+    if by_hand(url):
+        raise ValueError(BY_HAND)
     policy = _resolve_policy(policy)
     # An out-of-area role is never auto-submitted, whatever the policy says:
     # otherwise line 1 reads "apply and record applied" while the paragraph below
@@ -2792,7 +2788,7 @@ def role_prompt(company: str, role: str, url: str, *,
     # Demote-not-drop means the person still decides; it cannot mean the agent
     # submits an application to a city they cannot work in first.
     lead, fallback_status = ((_LEAD_OUT_OF_AREA, "handoff") if area
-                             else _role_prompt_lead(policy, easy_apply))
+                             else _role_prompt_lead(policy))
     # The role's writeback target — and its living profile — live in the same
     # handoff dir as its own site's session file.
     out_dir = default_out_dir()
@@ -2947,6 +2943,12 @@ def run(
         print(f"[handoff] left out {len(queue) - len(offered)} role(s) at employers you never apply to")
         queue = offered
 
+    theirs = [q for q in queue if by_hand(q.url)]
+    if theirs:
+        print(f"[handoff] left out {len(theirs)} role(s) on {BY_HAND_NAMES}, which don't allow an agent to "
+              "apply: send those yourself, with Apply kit on each card")
+        queue = [q for q in queue if not by_hand(q.url)]
+
     # #180: a role whose recorded work location is outside every commutable
     # search-pass metro sorts below every reachable one and is labelled. The
     # verdict rides in on the queue rows (the tracker parser derives it), so
@@ -2994,7 +2996,7 @@ def run(
     # before we overwrite them.
     written_back: list[TrackedRole] = []
     writeback = load_all_writeback(out_dir, now=now, ready_keys=ready_keys, every=written_back)
-    known = {norm_company(q.company) for q in queue if q.company}
+    known = {norm_company(q.company) for q in [*queue, *theirs] if q.company}
 
     tracked = reconcile(job_log_text, existing, writeback=writeback, known_companies=known)
     if shared:
@@ -3011,6 +3013,12 @@ def run(
         print(f"[handoff] re-offered {len(stale)} role(s) whose claim went stale "
               f"(>{ttl:g}h; each returns on its site's next build): {names}")
     write_tracker(tracker_path, tracked)
+    # Filled in there before those sites were left out: no work-order brings it
+    # back, so it is named.
+    filled = {t.key for t in tracked if t.status == READY_STATUS}
+    for q in theirs:
+        if role_key(q.company, q.role) in filled:
+            print(f"[handoff]   already filled in, and yours to check and send: {q.company} - {q.role}: {q.url}")
 
     # One session per site the scraper searches from (ranked + limited within
     # each site). A specific --board narrows the build to that one site.
@@ -3114,12 +3122,14 @@ def run(
     # an agent never re-works a stale list. On a build-all run that's every
     # not-written file; a narrowed build must leave the OTHER sites' sessions
     # intact — but the legacy combined next-roles.jsonl is never a valid per-site
-    # session, so it's always swept (else a pre-upgrade file lingers).
+    # session, so it's always swept (else a pre-upgrade file lingers), and so is
+    # one for a site no agent is given (BY_HAND_BOARDS).
     combined = _is_combined(board)
     for stale in _work_order_jsonls(out_dir):
         if stale in written:
             continue
-        if not combined and stale.name != WORK_ORDER_JSONL:
+        if (not combined and stale.name != WORK_ORDER_JSONL
+                and _board_from_filename(stale.name) not in BY_HAND_BOARDS):
             continue
         atomic_write_text(stale, render_work_order_jsonl([]))
         atomic_write_text(stale.with_suffix(".md"), render_work_order_md(

@@ -618,6 +618,22 @@ def _isolate_provider_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "by_hand: keeps the rule that no agent is given a LinkedIn or "
+                                       "Indeed role, which every other test lifts")
+
+
+@pytest.fixture(autouse=True)
+def _agents_may_apply_on_every_site(monkeypatch, request):
+    """The hand-off's tests use LinkedIn and Indeed links for what is the same on
+    every site. A test of the rule that no agent is given one there
+    (handoff.BY_HAND_BOARDS) is marked `by_hand`."""
+    if request.node.get_closest_marker("by_hand"):
+        return
+    from pipeline import handoff
+    monkeypatch.setattr(handoff, "BY_HAND_BOARDS", ())
+
+
 @pytest.fixture(autouse=True)
 def _isolate_handoff_env(monkeypatch):
     """Keep handoff runs hermetic. The developer's .env (leaked via load_dotenv

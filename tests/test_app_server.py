@@ -1344,10 +1344,10 @@ class TestSubmitPolicySave:
         from pipeline import handoff
         from pipeline.app import server
         mocker.patch.object(server, "ROOT", tmp_path)
-        r = self._save(client, handoff_submit_policy="submit-easy-apply")
+        r = self._save(client, handoff_submit_policy="submit-all")
         assert r.status_code == 200, r.text
         env = (tmp_path / ".env").read_text(encoding="utf-8")
-        assert f"{handoff.SUBMIT_POLICY_ENV}=submit-easy-apply" in env
+        assert f"{handoff.SUBMIT_POLICY_ENV}=submit-all" in env
 
     def test_an_alias_is_written_as_the_canonical_id(self, client, tmp_path, mocker):
         from pipeline import handoff
@@ -1356,7 +1356,7 @@ class TestSubmitPolicySave:
         r = self._save(client, handoff_submit_policy="easy-apply")
         assert r.status_code == 200, r.text
         env = (tmp_path / ".env").read_text(encoding="utf-8")
-        assert f"{handoff.SUBMIT_POLICY_ENV}=submit-easy-apply" in env
+        assert f"{handoff.SUBMIT_POLICY_ENV}=stop-before-submit" in env
 
     def test_an_absent_policy_leaves_the_key_alone(self, client, tmp_path, mocker):
         """The Provider step posts here too, and it does not show this select.
@@ -3726,6 +3726,24 @@ class TestCliSkillsScrubTheProfile:
             r = client.post("/api/skills/launch", json={"skill": "apply", "num": "1"})
         assert r.status_code == 200, r.text
         assert events == [("scrub", tmp_path / "career-ops"), "command"]
+
+    @pytest.mark.by_hand
+    @pytest.mark.parametrize("route", ["run", "launch"])
+    def test_the_apply_assistant_is_not_started_on_linkedin(self, client, monkeypatch, route):
+        """It fills the form in, which LinkedIn and Indeed forbid; the résumé
+        skills open no form, so they still run."""
+        from pipeline import handoff
+        from pipeline.app import server
+        (server._career_ops_local() / "data" / "applications.md").write_text(KIT_TRACKER, encoding="utf-8")
+        monkeypatch.setattr(server.skills, "cli_available", lambda: True)
+        monkeypatch.setattr(server.skills, "terminal_available", lambda: True)
+        monkeypatch.setattr(server.skills, "launch_in_terminal", lambda command, cwd: {})
+        def ask(skill):
+            body = {"skill": skill, "num": "1", **({"path": "cli"} if route == "run" else {})}
+            return client.post(f"/api/skills/{route}", json=body)
+        refused = ask("apply")
+        assert refused.status_code == 409 and refused.json()["detail"] == handoff.BY_HAND
+        assert ask("interview-prep").status_code == 200
 
 
 # ── Markdown résumés and the tailoring-guidance import ────────────────────────
