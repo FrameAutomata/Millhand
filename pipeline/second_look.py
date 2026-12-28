@@ -49,7 +49,7 @@ from pipeline.batch_evaluate import (
     provider_sdk_missing, resolve_provider_model,
 )
 from pipeline.handoff import _parse_yaml_or_empty, resolve_profile_md, target_roles
-from pipeline.screen import linkedin_guest_jd_url, posting_key
+from pipeline.screen import board_posting_key, linkedin_guest_jd_url, posting_key
 from pipeline.stdio import line_buffer_stdout
 from pipeline.tracker_layout import career_ops_dir
 
@@ -291,7 +291,10 @@ def _not_judged_reason(url: str) -> str:
     if linkedin_guest_jd_url(url):
         return ("no job description: none is saved here and LinkedIn's page could not be read "
                 "(closed, or rate limited)")
-    return "no job description: none is saved here, and only LinkedIn's can be fetched"
+    if board_posting_key(url):      # the other board a description is fetched from
+        return ("no job description: none is saved here and Indeed did not give one "
+                "(closed, or could not be reached)")
+    return "no job description: none is saved here, and only LinkedIn's and Indeed's can be fetched"
 
 
 # ── The run ──────────────────────────────────────────────────────────────────
