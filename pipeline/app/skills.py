@@ -45,7 +45,7 @@ from pipeline import agent_cli, kit_files
 from pipeline._batch_common import (
     _LIST_ITEM_RE, _MD_HEADING_RE, _company_slug, _indent, as_data, atomic_write_text,
     candidate_profile_for_prompt, has_non_latin_letter, job_description_block, name_form, one_line,
-    profile_yml_text_for_prompt,
+    profile_yml_text_for_prompt, report_for_prompt,
 )
 from pipeline import batch_evaluate as be
 from pipeline.tailoring_guidance import guidance_section, tailoring_guidance, written_guidance_path
@@ -440,7 +440,7 @@ def build_tailor_messages(local: Path, role_context: str) -> tuple[str, str]:
         "Tailor the resume for the role below. The text is the evaluation report "
         "for that role; use its Requirements Map and role summary as the JD "
         "signal.\n\n"
-        f"{role_context}\n\n"
+        f"{report_for_prompt(role_context)}\n\n"
         "Output ONLY the tailored resume as markdown — no preamble, no code fences."
     )
     return system, user
@@ -1177,7 +1177,7 @@ def interview_prep_markdown(local: Path, *, company: str, role: str, report_num:
     step(PREP_STEP_READ)
     if refusal := prep_refusal(path, force=force, hosted=hosted):
         raise SkillError(refusal)
-    report_text = _read(Path(report_file)).strip()
+    report_text = report_for_prompt(_read(Path(report_file))).strip()
     if not report_text:
         raise SkillError("There's no evaluation report for this role on the board yet.")
     jd = kit_files.read_jd(local, posting_url, role) if posting_url else ""

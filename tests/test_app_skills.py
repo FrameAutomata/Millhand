@@ -1134,6 +1134,19 @@ class TestHonestBody:
         assert dropped == 3
 
 
+def test_no_prompt_carries_the_answers_a_person_put_on_a_form(prep_co):
+    """#261: the Apply assistant saves them into the report, which interview
+    prep and the résumé skill both send."""
+    from pipeline.app import skills
+    answers = "\n## Application Answers\n\n### Selections made\n- Veteran status: SENTINEL\n"
+    [report] = (prep_co / "reports").glob("*.md")
+    report.write_text(report.read_text(encoding="utf-8") + answers, encoding="utf-8")
+    _, sent = _prep(prep_co)
+    assert "SENTINEL" not in "".join(sent[0]) and "billing migration" in "".join(sent[0])
+    system, user = skills.build_tailor_messages(prep_co, PREP_REPORT + answers)
+    assert "SENTINEL" not in system + user and "billing migration" in user
+
+
 class TestPrepOutput:
     """What is saved: code's header, banner and research list around the
     model's notes, which are scrubbed of what they cannot have sourced."""

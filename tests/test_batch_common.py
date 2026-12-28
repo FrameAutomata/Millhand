@@ -29,7 +29,7 @@ from pipeline._batch_common import (
     find_report_file,
     headed_addition_row,
     read_addition,
-    read_report,
+    read_report, report_for_prompt,
     resolve_report,
     sanitize_addition,
     _inject_req_id_into_notes,
@@ -3651,6 +3651,51 @@ class TestDeadLinkRepair:
         co = _reports(tmp_path, "003-initech-2026.md")
         eight_cells = "\t".join(_tracker_row(notes="").split("\t")[:-1])
         assert _dead_link_repair(co, eight_cells, _row_report(co, eight_cells)) == "003-initech-2026.md"
+
+
+class TestReportForPrompt:
+    """career-ops' Apply assistant saves the form's selections, the
+    self-identification answers among them, at the end of the role's report,
+    and three prompts read whole reports (#261)."""
+
+    # As application-answers.mjs writes one.
+    ANSWERS = ("## Application Answers\n\n**Date:** 2026-12-01\n**State:** submitted\n\n"
+               "### Free-text answers\n\n**Why us?**\n> The work.\n\n"
+               "### Selections made\n- Gender: Prefer not to say\n- Veteran status: SENTINEL\n\n"
+               "### Files used\n- resume.pdf\n")
+
+    def test_the_section_goes_and_the_rest_is_as_it_was(self):
+        report = "# Evaluacion: Acme\n\n## A) Resumen\nBuilds APIs.\n\n"
+        assert report_for_prompt(report + self.ANSWERS) == report
+        assert report_for_prompt(report + self.ANSWERS + "\n## Keywords\npython\n") == (
+            report + "## Keywords\npython\n")
+        assert report_for_prompt(report) == report and report_for_prompt("") == ""
+
+    @pytest.mark.parametrize("text", [
+        ANSWERS.replace("\n", "\r\n"),
+        ANSWERS.replace("## Application Answers", " ## application answers ##"),
+        # A pasted answer with a comment line in it is still the answer.
+        ANSWERS.replace("> The work.", "```\n# not a heading\n```"),
+        # A separator only Python reads as a line break.
+        ANSWERS.replace("> The work.", "> The work.\u2028# more"),
+        # Something above left a fence open, so the heading reads as code.
+        "```\n" + ANSWERS,
+        ANSWERS + ANSWERS,
+    ], ids=["crlf", "spelling", "fenced", "separator", "open-fence", "twice"])
+    def test_no_shape_of_it_gets_through(self, text):
+        kept = report_for_prompt("## A) Resumen\nBuilds APIs.\n\n" + text)
+        assert "SENTINEL" not in kept and "Selections" not in kept
+        assert kept.startswith("## A) Resumen\nBuilds APIs.")
+
+    def test_a_draft_answers_block_is_not_it(self):
+        """The evaluation's own drafts (`## H) Draft Application Answers`) hold
+        nothing the person chose."""
+        report = "## H) Draft Application Answers (draft)\nWhy us: the work.\n"
+        assert report_for_prompt(report) == report
+
+    def test_the_prompts_reader_leaves_it_out(self, tmp_path):
+        co = _reports(tmp_path, **{"271-acme-2026.md": "PROOF\n\n" + self.ANSWERS})
+        assert read_report(co, "reports/271-acme-2026.md").strip() == "PROOF"
 
 
 class TestReadReport:
