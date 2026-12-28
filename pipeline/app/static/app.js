@@ -275,7 +275,7 @@ function wireColumnDrop(col) {
   });
 }
 
-// Whether the server took the change (the apply kit's Mark Applied says so).
+// Whether the server took the change (the apply kit's Mark Applied and Skip say so).
 async function changeStatus(job, newStatus) {
   const before = { status: job.status, status_canonical: job.status_canonical,
                    pending: job.pending, skip_decided: job.skip_decided };
@@ -1464,6 +1464,7 @@ const kitUi = {
   watching: null,   // the build this view is watching
   starting: false,  // a build request is out
   buttons: [],      // the panel's build buttons, off while either of those is
+  undo: null,       // the status the row had before Applied or Skip was pressed here
 };
 const KIT_BTN_TITLE = kitUi.btn.title;
 // A build is up to three AI calls — the résumé, a second when the first comes
@@ -1732,6 +1733,7 @@ function resetKit() {
   kitUi.watching = null;
   kitUi.starting = false;
   kitUi.buttons = [];
+  kitUi.undo = null;
   kitUi.panel.hidden = true;
   kitUi.panel.textContent = "";
   showKitProgress(null);
@@ -1884,6 +1886,7 @@ function renderKit(state) {
   panel.textContent = "";
   kitUi.buttons = [];
   panel.appendChild(kitHead(state));
+  for (const part of kitFacts(state)) panel.appendChild(part);
   panel.appendChild(kitActions(state));
   panel.appendChild(kitUi.progress);
   panel.appendChild(kitUi.msg);
@@ -1898,6 +1901,47 @@ function kitHead(state) {
   head.appendChild(kitEl("span", "hint",
     state.built ? (when ? `Built ${when}` : "Built") : "Not built yet"));
   return head;
+}
+
+// What helps decide before anything is built or opened: the role, its score and
+// verdict, the pay, why it fits and the biggest concern, all from its
+// evaluation (report_facts), under a warning when the employer isn't known or
+// the work is outside the person's area. Each line only when there is one.
+function kitFacts(state) {
+  const parts = [];
+  if (state.ask_first) parts.push(kitEl("p", "kit-warn", `⚠ ${state.ask_first}`));
+  if (state.area) {
+    parts.push(kitEl("p", "kit-warn",
+      `⚠ Out of your search area: ${state.area}. Check you can work there before you apply.`));
+  }
+  const f = state.facts && typeof state.facts === "object" ? state.facts : {};
+  const box = kitEl("div", "kit-facts");
+  box.appendChild(kitEl("strong", "kit-role", [state.role, state.company].filter(Boolean).join(" · ")));
+  const top = kitEl("div", "kit-row");
+  if (typeof state.score === "number") {
+    top.appendChild(kitEl("span", `score-pill ${scoreClass(state.score)}`, state.score.toFixed(1)));
+  }
+  if (f.decision) top.appendChild(kitEl("span", "", f.decision));
+  box.appendChild(top);
+  const fact = (label, value) => {
+    const line = kitEl("div", "kit-fact");
+    line.appendChild(kitEl("h4", "", label));
+    line.appendChild(value);
+    box.appendChild(line);
+  };
+  if (f.pay) fact("Pay", kitEl("p", "", f.pay));
+  const fits = (Array.isArray(f.fits) ? f.fits : []).filter(Boolean);
+  if (fits.length) {
+    const list = kitEl("ul", "");
+    for (const why of fits) list.appendChild(kitEl("li", "", why));
+    fact("Why it fits", list);
+  }
+  if (f.concern) {
+    fact(f.blocker ? "What rules it out, or may" : "Biggest concern",
+         kitEl("p", f.blocker ? "kit-blocked" : "", f.concern));
+  }
+  parts.push(box);
+  return parts;
 }
 
 // What can be built from here, and what it costs. The tailoring line holds back
@@ -2031,19 +2075,28 @@ function kitSection(title) {
 
 function kitSections(state) {
   const parts = [];
-  if (state.area) {
-    parts.push(kitEl("p", "kit-warn",
-      `⚠ Out of your search area: ${state.area}. Check you can work there before you apply.`));
-  }
 
-  const posting = kitSection("The posting");
-  const href = httpUrl(state.posting_url);
-  if (href) {
-    const a = kitEl("a", "", "Open the posting ↗");
-    a.href = href;
+  // The employer's own posting first when it is certainly this job
+  // (employer_posting), then the one the role was found under.
+  const posting = kitSection("Where to apply");
+  const employer = state.employer && typeof state.employer === "object" ? state.employer : {};
+  const link = (url, label, className) => {
+    const a = kitEl("a", className, label);
+    a.href = url;
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     posting.appendChild(a);
+  };
+  if (employer.closed) {
+    posting.appendChild(kitEl("p", "kit-warn",
+      `⚠ The employer's own site said this job is closed${employer.checked ? ` on ${employer.checked}` : ""}.`));
+  }
+  const own = httpUrl(employer.url);
+  if (own) link(own, "Apply on the employer's own site ↗", "kit-go");
+  const href = httpUrl(state.posting_url);
+  if (href) {
+    link(href, "Open the posting ↗", own ? "" : "kit-go");
+    if (employer.note) posting.appendChild(kitEl("p", "hint", employer.note));
   } else {
     posting.appendChild(kitEl("span", "hint",
       "This role's posting link isn't a web address, so it can't be opened from here."));
@@ -2096,41 +2149,65 @@ function kitSections(state) {
   if (state.self_id_note) answers.appendChild(kitEl("p", "kit-self-id", state.self_id_note));
   parts.push(answers);
 
-  parts.push(kitMarkApplied());
+  parts.push(kitFinish());
   return parts;
 }
 
-// Applying is the person's, by hand; marking the row Applied afterwards is the
-// board's ordinary status write (changeStatus), pending until Push like a drag.
-function kitMarkApplied() {
-  const section = kitSection("Once you've applied");
+// Applying is the person's, by hand; saying afterwards that they did, or that
+// they won't, is the board's ordinary status write (changeStatus), pending until
+// Push like a drag. Undo is for a wrong tap: it puts the row back as it was.
+const KIT_DONE = {
+  Applied: { label: "✓ Mark Applied", done: "Marked Applied ✓", said: "Marked Applied.",
+             failed: "Not marked Applied" },
+  SKIP: { label: "✕ Skip this role", done: "Skipped ✓", said: "Skipped.", failed: "Not skipped" },
+};
+
+function kitFinish() {
+  const section = kitSection("When you're done");
+  section.className += " kit-finish";
   const job = kitUi.job;
-  if (!job || !STATES.includes("Applied")) return section;
-  const applied = job.status_canonical === "Applied";
-  const b = kitEl("button", "", applied ? "Marked Applied ✓" : "✓ Mark Applied");
-  b.type = "button";
-  b.disabled = applied;
-  b.addEventListener("click", () => markApplied(job));
-  section.appendChild(b);
+  const row = kitEl("div", "kit-row");
+  if (!job) return section;
+  for (const [status, words] of Object.entries(KIT_DONE)) {
+    if (!STATES.includes(status)) continue;
+    const already = job.status_canonical === status;
+    const b = kitEl("button", "", already ? words.done : words.label);
+    b.type = "button";
+    b.disabled = already;
+    b.addEventListener("click", () => finishKit(job, status));
+    row.appendChild(b);
+  }
+  if (kitUi.undo && KIT_DONE[job.status_canonical]) {
+    const undo = kitEl("button", "", "↶ Undo");
+    undo.type = "button";
+    undo.addEventListener("click", () => finishKit(job, kitUi.undo));
+    row.appendChild(undo);
+  }
+  section.appendChild(row);
   return section;
 }
 
-async function markApplied(job) {
-  if (!(await changeStatus(job, "Applied"))) {
+async function finishKit(job, status) {
+  const before = job.status_canonical;
+  const words = KIT_DONE[status] || { said: `Put back to ${status}.`, failed: "Not put back" };
+  if (!(await changeStatus(job, status))) {
     // changeStatus said why at the top of the page; the kit, where this was
     // pressed and where its success is said, says that nothing happened.
     if (kitUi.job === job) {
-      showKitMessage("Not marked Applied — nothing was saved. The message at the top of "
+      showKitMessage(`${words.failed} — nothing was saved. The message at the top of `
                      + "the page says why.", "error");
     }
     return;
   }
-  if (job === selectedJob) els.reportStatus.value = "Applied";
+  if (job === selectedJob) els.reportStatus.value = status;
   if (kitUi.job !== job || !kitUi.state) return;
+  // From Applied to Skip and back: Undo still means what it was before either.
+  if (!KIT_DONE[status]) kitUi.undo = null;
+  else if (!KIT_DONE[before]) kitUi.undo = before;
   renderKit(kitUi.state);
   showKitMessage(pending > 0
-    ? "Marked Applied. Press ⇧ Push at the top of the page to send it to your cloud tracker."
-    : "Marked Applied.", "ok");
+    ? `${words.said} Press ⇧ Push at the top of the page to send it to your cloud tracker.`
+    : words.said, "ok");
 }
 
 // The button opens the kit, and closes it again — but a panel showing no kit

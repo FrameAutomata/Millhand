@@ -2120,11 +2120,12 @@ _KIT_FUNCTIONS = (
     "showKitMessage", "watchTask", "kitElapsed", "showTaskProgress", "showKitProgress",
     "applyKitButtons", "resetKit", "openKit", "loadKit", "startKitBuild", "watchKitBuild",
     "finishKitBuild", "renderKit", "kitHead", "kitActions", "httpUrl", "kitDownload",
-    "kitCopyButton", "kitSection", "kitSections", "kitMarkApplied", "markApplied", "toggleKit",
+    "kitCopyButton", "kitSection", "kitFacts", "kitSections", "kitFinish", "finishKit", "toggleKit",
+    "scoreClass",
     "setupCanFix", "hostedMode", "kitBlocked", "requestFailedText",
 )
 _KIT_DECLS = ("KIT_BTN_TITLE", "TASK_POLL_MS", "KIT_WATCH_MS", "TASK_POLL_MISSES",
-              "KIT_TAILOR_CONFIRM", "SIGNED_OUT", "UNREACHABLE", "MODE_OFF", "KitUnreached")
+              "KIT_TAILOR_CONFIRM", "SCORE_LINES", "SIGNED_OUT", "UNREACHABLE", "MODE_OFF", "KitUnreached")
 
 _KIT_DOM = """
 function __el(tag) {
@@ -2164,7 +2165,7 @@ const __json = (status, body, extra) => Object.assign(
   { ok: status < 400, status, redirected: false, json: async () => body }, extra || {});
 let CAPS = {};
 let JOBS = [];
-let STATES = ["Evaluated", "Applied", "Rejected"];
+let STATES = ["Evaluated", "Applied", "Rejected", "SKIP"];
 let selectedJob = null;
 let selectedNum = null;
 let pending = 0;
@@ -2221,6 +2222,10 @@ def _kit_state(**over) -> str:
         "key": "0123456789abcdef", "built": True, "built_at": "2026-12-08T14:02:11",
         "company": "Acme", "role": "Analyst",
         "posting_url": "https://www.linkedin.com/jobs/view/123", "score": 4.4, "area": "",
+        "facts": {"decision": "Apply", "pay": "$90,000-$110,000, stated in the posting",
+                  "fits": ["Five years of reporting work."], "concern": "No SQL on record.",
+                  "blocker": False},
+        "employer": {}, "ask_first": "",
         "skip_decided": False, "easy_apply": False, "status": "Evaluated", "line": 4.0,
         "below_line": False, "tailor_anyway": False, "line_note": "",
         "resume": {"state": "tailored", "label": "Tailored résumé", "note": "",
@@ -2242,6 +2247,7 @@ def _kit(scenario: str) -> list:
     js = _js()
     funcs = "\n".join(_js_function(n, js) for n in _KIT_FUNCTIONS)
     program = (_KIT_DOM + funcs + "\n" + _js_block("const kitUi = {", js) + "\n"
+               + _js_block("const KIT_DONE = {", js) + "\n"
                + _declarations(js, _KIT_DECLS))
     return _run_node(program, scenario)
 
@@ -2264,6 +2270,7 @@ def _kit_with_the_status_write(scenario: str) -> list:
             "function showSourceBanner() {}\nfunction populateStatusFilter() {}\n")
     funcs = "\n".join(_js_function(n, js) for n in (*_KIT_FUNCTIONS, "changeStatus", "loadJobs"))
     program = (stubs + page + funcs + "\n" + _js_block("const kitUi = {", js) + "\n"
+               + _js_block("const KIT_DONE = {", js) + "\n"
                + _declarations(js, _KIT_DECLS))
     return _run_node(program, scenario)
 
@@ -2318,6 +2325,49 @@ class TestTheKitPanel:
         assert [k["cls"] for k in answers["kids"][1:]] == ["kit-answer", "kit-answer", "kit-self-id"]
         assert answers["kids"][-1]["text"] == apply_kit.SELF_ID_LINE
         assert _buttons(panel)["✓ Mark Applied"]["disabled"] is False
+
+    def test_what_helps_decide_comes_before_the_build(self):
+        (panel,) = _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state()}, {{built: false,
+            ask_first: "It looks like a recruiter's posting."}}));
+          __out.push(__dump(kitUi.panel));
+        """)
+        text = panel["text"]
+        parts = ["a recruiter's posting", "Analyst · Acme", "4.4", "$90,000-$110,000", "Five years",
+                 "Biggest concern", "No SQL", "Build kit", "Where to apply"]
+        assert [p for p in parts if p not in text] == []
+        assert [text.index(p) for p in parts] == sorted(text.index(p) for p in parts)
+
+    def test_a_kit_with_no_facts_shows_no_empty_headings(self):
+        """An older server's kit, or a role whose report is not here."""
+        (none, blank) = _kit(f"""
+          kitUi.job = __job();
+          for (const facts of [undefined, {{decision: "", pay: "", fits: [], concern: ""}}]) {{
+            renderKit(Object.assign({_kit_state()}, {{facts, employer: undefined}}));
+            __out.push(__dump(kitUi.panel));
+          }}
+        """)
+        for panel in (none, blank):
+            assert not any(n["cls"] == "kit-fact" for n in _walk(panel))
+            assert "Open the posting ↗" in panel["text"]
+
+    def test_the_employers_own_site_comes_first(self):
+        found, closed, bad = _kit(f"""
+          kitUi.job = __job();
+          for (const employer of [{{url: "https://careers.acme.example/1"}},
+                                  {{url: "", closed: true, checked: "2026-12-02"}},
+                                  {{url: "javascript:alert(1)"}}]) {{
+            renderKit(Object.assign({_kit_state()}, {{employer}}));
+            __out.push(__dump(kitUi.panel));
+          }}
+        """)
+        def links(panel):
+            return [(n["href"], n["cls"]) for n in _walk(panel) if n["tag"] == "a" and n["cls"] != "kit-download"]
+        posting = "https://www.linkedin.com/jobs/view/123"
+        assert links(found) == [("https://careers.acme.example/1", "kit-go"), (posting, "")]
+        assert links(closed) == links(bad) == [(posting, "kit-go")]
+        assert "said this job is closed on 2026-12-02" in closed["text"]
 
     def test_a_link_that_is_not_a_web_address_is_not_offered(self):
         (panel,) = _kit(f"""
@@ -2552,7 +2602,7 @@ class TestTheKitPanel:
           selectedJob = job;
           kitUi.job = job;
           kitUi.state = {_kit_state()};
-          await markApplied(job);
+          await finishKit(job, "Applied");
           const button = () => __flat(kitUi.panel).find((n) => n.tagName === "button"
                                                          && n.textContent.includes("Applied"));
           __out.push({{writes: __writes.slice(), picker: els.reportStatus.value,
@@ -2563,13 +2613,38 @@ class TestTheKitPanel:
           selectedJob = other;
           kitUi.job = other;
           showKitMessage("", "");
-          await markApplied(other);
+          await finishKit(other, "Applied");
           __out.push({{msg: kitUi.msg.textContent, status: other.status_canonical}});
         """)
         assert marked["writes"] == ["Applied"] and marked["picker"] == "Applied"
         assert marked["button"] == "Marked Applied ✓" and marked["disabled"] is True
         assert "Push" in marked["msg"]
         assert refused == {"msg": _NOT_MARKED, "status": "Evaluated"}
+
+    def test_skip_and_undo_are_status_writes_too(self):
+        """Skip beside Mark Applied; Undo, for a wrong tap, puts back what the
+        row was before either, and only until it has."""
+        seen = _kit(f"""
+          const job = __job();
+          selectedJob = job;
+          kitUi.job = job;
+          kitUi.state = {_kit_state()};
+          renderKit(kitUi.state);
+          const labels = () => __flat(__flat(kitUi.panel).find((n) => n.className.includes("kit-finish")))
+            .filter((n) => n.tagName === "button").map((n) => n.textContent);
+          __out.push(labels());
+          for (const label of ["✕ Skip this role", "✓ Mark Applied", "↶ Undo"]) {{
+            await __buttonNamed(label).click();
+            __out.push([labels(), els.reportStatus.value, kitUi.msg.textContent.split(".")[0]]);
+          }}
+          __out.push(__writes);
+        """)
+        start, skipped, applied, undone, writes = seen
+        assert start == ["✓ Mark Applied", "✕ Skip this role"]
+        assert skipped == [["✓ Mark Applied", "Skipped ✓", "↶ Undo"], "SKIP", "Skipped"]
+        assert applied == [["Marked Applied ✓", "✕ Skip this role", "↶ Undo"], "Applied", "Marked Applied"]
+        assert undone == [start, "Evaluated", "Put back to Evaluated"]
+        assert writes == ["SKIP", "Applied", "Evaluated"]
 
     def test_a_write_that_never_reached_the_board_marks_nothing(self):
         """The real status write, offline: its resync cannot reach the board
@@ -2587,7 +2662,7 @@ class TestTheKitPanel:
             kitUi.state = {_kit_state()};
             renderKit(kitUi.state);
             showKitMessage("", "");
-            await markApplied(job);
+            await finishKit(job, "Applied");
             __out.push({{status: job.status_canonical, shown: job.status,
                          pending: job.pending || false, action: __action,
                          picker: els.reportStatus.value, msg: kitUi.msg.textContent,
@@ -2613,7 +2688,7 @@ class TestTheKitPanel:
           kitUi.state = {_kit_state()};
           __answer = () => __json(200, {{}}, {{redirected: true,
             json: async () => {{ throw new SyntaxError("Unexpected token '<'"); }}}});
-          await markApplied(job);
+          await finishKit(job, "Applied");
           __out.push({{status: job.status_canonical, action: __action,
                        msg: kitUi.msg.textContent}});
         """)
@@ -3088,6 +3163,7 @@ def _prep(scenario: str, *, real_report: bool = False) -> list:
     funcs = "\n".join(_js_function(n, js) for n in names)
     program = (_KIT_DOM + report
                + funcs + "\n" + _js_block("const kitUi = {", js) + "\n"
+               + _js_block("const KIT_DONE = {", js) + "\n"
                + _js_block("const prepUi = {", js) + "\n"
                + _declarations(js, (*_KIT_DECLS, *_PREP_DECLS)) + "\n"
                + "const __prep = () => ({ msg: prepUi.msg.textContent, cls: prepUi.msg.className,"

@@ -1,3 +1,4 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra -q"
+markers = ["employer_lookup: runs an apply kit's own lookup step, which every other test skips"]

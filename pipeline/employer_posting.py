@@ -216,9 +216,10 @@ def _ask(career_ops: Path, jobs, links: dict[str, str]) -> dict[int, dict]:
     return answers
 
 
-def find(career_ops, jobs, areas=(), *, force: bool = False) -> dict[str, Posting]:
+def find(career_ops, jobs, areas=(), *, force: bool = False, fetch: bool = True) -> dict[str, Posting]:
     """{role number: Posting} for each of `jobs` (role_select.ApplyJob), from the kits
-    where a recent answer is kept, and otherwise looked up and kept."""
+    where a recent answer is kept, and otherwise looked up and kept. `fetch` False reads
+    only the descriptions already saved."""
     career_ops = Path(career_ops)
     found = {} if force else {j.num: p for j in jobs if (p := saved(career_ops, j, days=FRESH_DAYS))}
     todo = [j for j in jobs if j.num not in found]
@@ -231,7 +232,7 @@ def find(career_ops, jobs, areas=(), *, force: bool = False) -> dict[str, Postin
     stop = time.monotonic() + READ_SECONDS
     for i, job in enumerate(todo):
         answer = answers.get(i) or {}
-        jd = _description(career_ops, job, fetch=time.monotonic() < stop)
+        jd = _description(career_ops, job, fetch=fetch and time.monotonic() < stop)
         posting = decide(html.unescape(job.role), jd, answer, areas)
         posting.checked = datetime.now(timezone.utc).isoformat(timespec="seconds")
         found[job.num] = posting

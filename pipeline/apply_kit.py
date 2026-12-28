@@ -4,7 +4,11 @@ For one row: the posting's link; a résumé — tailored to the role, or their o
 labelled "not tailored" with the reason; a cover letter, as text; the standing
 answers their profile records, then a fixed line saying self-identification is
 theirs to answer on the form; and the out-of-area warning when the role needs
-them somewhere they have not said they can work. They apply with it themselves;
+them somewhere they have not said they can work. Above those, what helps them
+decide: the pay, why it fits and the biggest concern, out of the role's
+evaluation (report_facts), a warning when a recruiter names no employer
+(apply_mode), and the employer's own posting when it is certainly the same job
+(employer_posting). They apply with it themselves;
 marking the row Applied is the board's ordinary status write. The local page
 and a hosted board's owner reach it through pipeline/app/server.py's kit
 routes, and the per-role hand-off prompt names the same files
@@ -39,11 +43,15 @@ import os
 import re
 from pathlib import Path
 
-from pipeline import cover_letters, handoff, kit_files, resume_content, resume_tailor
+from pipeline import (
+    apply_mode, cover_letters, employer_posting, handoff, kit_files, net_guard, never_apply,
+    report_facts, resume_content, resume_tailor, search_config,
+)
 from pipeline._batch_common import (
     APPLY_MIN_SCORE, STANDING_ANSWERS_HEADING, env_float, profile_master_for_prompt,
-    redact_profile_master,
+    read_text, redact_profile_master, resolve_report,
 )
+from pipeline.career_ops_map import areas
 from pipeline.role_select import job_for_row
 
 
@@ -330,6 +338,55 @@ def _below(row: dict, line: float) -> bool:
     return score is None or score < line
 
 
+def _facts(co: Path, job) -> dict:
+    """report_facts of the row's own report; every field blank with none here."""
+    path = (resolve_report(co, job.report_path, num_text=job.report_num, company=job.company)
+            if job.report_path else None)
+    return report_facts.facts(read_text(path) if path else "")
+
+
+def _employer(co: Path, job) -> dict:
+    """What the kit says of the employer's own posting, from what was last
+    found (employer_posting.saved, however old: `checked` is its date). `url`
+    only for one confirmed to be the same job; `closed` when the employer's
+    site says it is; `note` when a job list was found without this role, which
+    may have been filled. {} when it was never looked up."""
+    found = employer_posting.saved(co, job)
+    if found is None:
+        return {}
+    return {"url": found.url if found.status == employer_posting.CONFIRMED else "",
+            "closed": found.status == employer_posting.CLOSED,
+            "note": found.reason if found.status == employer_posting.NOT_LISTED else "",
+            "checked": found.checked[:10]}
+
+
+def _ask_first(co: Path, job) -> str:
+    """Why the person should find out who the employer is before applying
+    (apply_mode's "ask": a recruiter naming none, or a barred employer named in
+    the posting), or ""."""
+    jd = kit_files.read_jd(co, job.url, job.role)
+    found = employer_posting.saved(co, job) or employer_posting.Posting(employer_posting.NOT_CHECKED)
+    mode = apply_mode.choose(job.company, jd, found, never_apply.listed())
+    return mode.why if mode.mode == apply_mode.ASK else ""
+
+
+def _look_up_employer(co: Path, job, *, public_only: bool) -> None:
+    """Find the employer's own posting and keep the answer in the kit
+    (employer_posting.find; a recent one is reused). No AI. Best effort: a kit
+    without it still has the posting. With `public_only` the posting's link is
+    checked first, as a description fetch is, and nothing more is fetched for
+    the description: the build has read it already if it can be."""
+    try:
+        if public_only:
+            net_guard.check_url(job.url)
+        passes = [p for p in search_config.load_search_config().get("searches") or []
+                  if isinstance(p, dict)]
+        employer_posting.find(co, [job], areas(passes), fetch=False)
+    except Exception as exc:
+        print(f"[kit] {job.company}: the employer's posting was not looked up "
+              f"({type(exc).__name__}: {exc})")
+
+
 def current_files(career_ops, row) -> dict:
     """{"resume": Path | None, "cover": Path | None}: this row's tailored résumé
     and cover letter when its posting's kit holds current ones — the files the
@@ -408,6 +465,9 @@ def kit_state(career_ops, root, row, *, hosted: bool) -> dict:
         "role": job.role,
         "posting_url": job.url,
         "score": score,
+        "facts": _facts(co, job),
+        "employer": _employer(co, job),
+        "ask_first": _ask_first(co, job),
         "area": job.area,
         "skip_decided": skip,
         "easy_apply": bool(row.get("easy_apply")),
@@ -433,6 +493,7 @@ def kit_state(career_ops, root, row, *, hosted: bool) -> dict:
 # The steps a build reports, in order, as the page shows them.
 STEP_PROFILE = "Reading your profile"
 STEP_DESCRIPTION = "Reading the job description"
+STEP_EMPLOYER = "Looking for the employer's own posting"
 STEP_RESUME = "Getting your résumé ready"
 STEP_COVER = "Writing your cover letter"
 STEP_SAVE = "Saving the kit"
@@ -504,8 +565,9 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
     (the handoff folder brought up to date, as a work-order build does; with no
     CV or profile at all the build stops there and nothing is spent — the
     sentence is features.profile_gap's); the description (only when something
-    is to be written; one fetched is kept in the kit); the résumé; the cover
-    letter; then kit.json, written atomically, which records reasons as codes
+    is to be written; one fetched is kept in the kit); the employer's own
+    posting (_look_up_employer); the résumé; the cover letter; then kit.json,
+    written atomically, which records reasons as codes
     for kit_state to word. A current résumé or letter is kept unless
     `force_resume` / `force_cover` (`_plan`). `public_only` sends a fetch
     through net_guard (a hosted owner's). `spend(provider, model, calls)` is
@@ -558,6 +620,9 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
                 kit_files.save_jd(co, job.url, job.role, jd)
             jd = jd[:cover_letters._JD_MAX]
             jd_source = source or JD_REPORT
+
+        step(STEP_EMPLOYER)
+        _look_up_employer(co, job, public_only=public_only)
 
         step(STEP_RESUME)
         if make_resume:
