@@ -45,7 +45,7 @@ from pipeline._batch_common import (
     skip_decided,
     tracker_req_id,
 )
-from pipeline import tracker_layout
+from pipeline import never_apply, tracker_layout
 # Standard library only at import time (its fetches import `requests` inside
 # the call), so this module still imports in the daily digest's UI-free venv.
 from pipeline.screen import board_posting_key, posting_key
@@ -1587,10 +1587,11 @@ def parse_applications(applications_md: Path, *, commutable=None) -> list[dict]:
         applications_md.read_text(encoding="utf-8"),
         easy_apply_urls=load_easy_apply_urls(applications_md.parent),
         commutable=commutable_area() if commutable is None else commutable,
+        never=never_apply.listed(),
     )
 
 
-def _derive_fields(row: dict, *, easy_apply_urls: set[str], commutable,
+def _derive_fields(row: dict, *, easy_apply_urls: set[str], commutable, never=(),
                    vocabulary: tuple | None = None) -> dict:
     """Set the fields every reader ranks or filters on, derived from one row's
     cells. One helper because both parsers below produce the same row shape and
@@ -1617,11 +1618,13 @@ def _derive_fields(row: dict, *, easy_apply_urls: set[str], commutable,
     row["easy_apply"] = row["posting_url"] in easy_apply_urls
     row["area"] = area_verdict(work_location_from_notes(notes), commutable)
     row["skip_decided"] = skip_decided(notes)
+    # An employer the person never applies to (filter.never_apply).
+    row["never_apply"] = never_apply.matches(row.get("company"), never)
     return row
 
 
 def parse_applications_text(text: str, *, easy_apply_urls: set[str] | None = None,
-                            commutable=()) -> list[dict]:
+                            commutable=(), never=()) -> list[dict]:
     """Parse applications.md *text* into row dicts (see parse_applications for the
     shape). Split out so the offline-tracker merge can parse in-memory cloud and
     local trackers without a file. `easy_apply_urls` tags the easy_apply flag;
@@ -1644,7 +1647,9 @@ def parse_applications_text(text: str, *, easy_apply_urls: set[str] | None = Non
 
     `skip_decided` (#183) is derived here on the same terms and needs no config:
     the Notes mark is the fact, the newest-mark rule the verdict, so the
-    work-order, the selector, the digest and the UI cannot disagree about it."""
+    work-order, the selector, the digest and the UI cannot disagree about it.
+    `never_apply` is too, from `never`, the names in filter.never_apply, which
+    defaults to none for `commutable`'s reason."""
     easy_apply_urls = easy_apply_urls or set()
     vocabulary = _load_states()
     rows: list[dict] = []
@@ -1655,7 +1660,7 @@ def parse_applications_text(text: str, *, easy_apply_urls: set[str] | None = Non
             cells = _realign_cells(cells, columns)
 
         rows.append(_derive_fields(dict(zip(columns, cells)), easy_apply_urls=easy_apply_urls,
-                                   commutable=commutable, vocabulary=vocabulary))
+                                   commutable=commutable, never=never, vocabulary=vocabulary))
 
     return rows
 
@@ -1957,13 +1962,13 @@ def parse_tracker_additions(tracker_dir: Path) -> list[dict]:
     # Same easy_apply tagging as parse_applications, so the apply button gating
     # works in this fallback path too (career-ops/data is a sibling of batch/).
     easy_apply_urls = load_easy_apply_urls(tracker_dir.parent.parent / "data")
-    commutable = commutable_area()
+    commutable, never = commutable_area(), never_apply.listed()
     vocabulary = _load_states()
     rows: list[dict] = []
     for f in tracker_dir.glob("*.tsv"):
         for row in _addition_records(read_addition(f)):
             rows.append(_derive_fields(row, easy_apply_urls=easy_apply_urls,
-                                       commutable=commutable, vocabulary=vocabulary))
+                                       commutable=commutable, never=never, vocabulary=vocabulary))
     rows.sort(key=lambda r: _safe_int(r.get("num")))
     return rows
 

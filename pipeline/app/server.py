@@ -83,7 +83,7 @@ from pipeline.batch_evaluate import (
     _detect_provider,
     PROVIDER_DEFAULTS,
 )
-from pipeline import net_guard
+from pipeline import net_guard, never_apply
 from pipeline.role_select import job_for_row
 from pipeline.screen import (
     _MAX_DESCRIPTION_CHARS,
@@ -3727,6 +3727,14 @@ def _run_kit_build(task_id: str, row: dict, *, force_resume: bool, force_cover: 
         _end_task(task_id, outcome)
 
 
+def _refuse_never_apply(row: dict) -> None:
+    """409 for a role at an employer on the person's never-apply list, before
+    anything is prepared or handed over."""
+    if row.get("never_apply"):
+        raise HTTPException(status_code=409, detail=never_apply.REFUSAL.format(
+            company=row.get("company") or "This employer"))
+
+
 @app.post("/api/kit/build")
 def kit_build(req: KitBuildRequest, request: Request) -> JSONResponse:
     """Start building one row's apply kit; answers {"task_id"} at once, and the
@@ -3746,6 +3754,7 @@ def kit_build(req: KitBuildRequest, request: Request) -> JSONResponse:
     job = job_for_row(row)
     if job is None:
         raise HTTPException(status_code=400, detail=_KIT_NO_LINK)
+    _refuse_never_apply(row)
     co = _career_ops_local()
     blocker = features.first_blocker(features.kit_gaps(co, hosted=owner))
     if blocker and apply_kit.would_spend(co, row, force_resume=req.force_resume,
@@ -4190,6 +4199,7 @@ def handoff_role_prompt(num: str, request: Request, company: str | None = None,
             status_code=400,
             detail="This role has no posting URL in its tracker notes — nothing to hand off.",
         )
+    _refuse_never_apply(row)
     company = row.get("company", "")
     career_ops = _career_ops_local()
     # Number-based lookup (not the link target) — tolerant of report renames,

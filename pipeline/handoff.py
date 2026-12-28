@@ -49,7 +49,7 @@ from pathlib import Path
 
 import yaml
 
-from pipeline import state_sync
+from pipeline import never_apply, state_sync
 from pipeline._batch_common import (
     APPLY_MIN_SCORE, EVIDENCE_HEADINGS, STANDING_ANSWERS_HEADING, atomic_write_text, env_float,
     env_int, has_non_latin_letter, identity_key as _name_key, name_form, normalize_company,
@@ -2939,6 +2939,13 @@ def run(
             return 1
         print(f"[handoff] queue source: {co / 'data' / 'applications.md'} "
               f"(no scored-export jsonl at {queue_path})")
+
+    # Out of the queue altogether, a filled form included: never means never.
+    never = never_apply.listed()
+    offered = [q for q in queue if not never_apply.matches(q.company, never)]
+    if len(offered) < len(queue):
+        print(f"[handoff] left out {len(queue) - len(offered)} role(s) at employers you never apply to")
+        queue = offered
 
     # #180: a role whose recorded work location is outside every commutable
     # search-pass metro sorts below every reachable one and is labelled. The

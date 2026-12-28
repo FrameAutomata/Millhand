@@ -16,7 +16,7 @@ import yake
 import yaml
 from dotenv import load_dotenv
 
-from pipeline import remote_signal
+from pipeline import never_apply, remote_signal
 from pipeline import resume_text as _resume_text
 from pipeline.rowio import read_rows, write_rows
 from pipeline.stdio import line_buffer_stdout
@@ -344,6 +344,7 @@ def run(config_path: Path) -> Path:
     negative_loc_pattern = _compile_alternation(negative_locations)
     eligible_loc_pattern = _compile_alternation(eligible_locations)
     negative_desc_pattern = _compile_alternation(negative_description_terms)
+    never = never_apply.listed(cfg)
 
     # The remote-consistency guard (pipeline.remote_signal): a row the board
     # flagged remote whose JD never mentions remote work is treated as on-site,
@@ -387,8 +388,12 @@ def run(config_path: Path) -> Path:
     too_old = 0
     ineligible = 0
     offsite = 0
+    barred = 0
     offsite_rows: list[dict] = []
     for row in rows:
+        if never_apply.matches(row.get("company"), never):
+            barred += 1
+            continue
         if cutoff:
             posted = parse_date_posted(row.get("date_posted") or "")
             if posted is not None and posted < cutoff:
@@ -413,6 +418,8 @@ def run(config_path: Path) -> Path:
     # run's list rather than leaving it to read as today's.
     remote_signal.report_dropped(offsite_rows, "filter")
     remote_signal.write_dropped(offsite_rows, "filter")
+    if barred:      # counted, not named: this log is on GitHub for the daily
+        print(f"[filter] left out {barred} row(s) at employers you never apply to")
     if offsite:
         print(f"[filter] dropped {offsite} remote-pass row(s) whose description is "
               f"on-site elsewhere -> {remote_signal.DROPPED_PATH}")

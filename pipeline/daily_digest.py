@@ -384,7 +384,8 @@ The rows arrive with `area` already derived (`build_digest` parses the
         score = row.get("score_value")
         if score is None or score < min_score:
             continue
-        if row.get("status_canonical") != "Evaluated" or row.get("skip_decided"):
+        if (row.get("status_canonical") != "Evaluated" or row.get("skip_decided")
+                or row.get("never_apply")):
             continue
         rel = new_files[n]
         try:
@@ -640,9 +641,10 @@ def build_digest(root: Path, manifest: Path, *, min_score: float, limit: int,
         _log(f"tracker unreadable ({tracker}: {exc!r}); treating as no rows")
         rows = []
     shown, dropped = select_items(rows, new_files, root, min_score=min_score, limit=limit)
-    # The queue the work-order offers: an evaluator Skip is not in it (#183).
-    open_count = sum(1 for r in rows
-                     if r.get("status_canonical") == "Evaluated" and not r.get("skip_decided"))
+    # The queue the work-order offers: an evaluator Skip is not in it (#183), nor is
+    # an employer the person never applies to.
+    open_count = sum(1 for r in rows if r.get("status_canonical") == "Evaluated"
+                     and not r.get("skip_decided") and not r.get("never_apply"))
 
     duration = _duration(run_started_at, now)
     monthly = round(duration * RUNS_PER_MONTH) if duration is not None else None
