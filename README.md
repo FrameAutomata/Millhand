@@ -337,7 +337,8 @@ The files land in `output/handoff/` (`HANDOFF_OUT_DIR`): one session per site, s
 `PROFILE.md` it keeps growing as it learns your answers.
 
 Each build looks for the employer's own posting of your best 25 roles found on LinkedIn
-or Indeed (more with a larger `--handoff-limit`), from the employers' public job lists
+or Indeed that it hasn't looked up in the last 3 days (more with a larger
+`--handoff-limit`), from the employers' public job lists
 and, for Indeed, the link the posting gives. It takes a minute or so, uses no AI and
 needs Node.js. The agent gets that link only when the title and description show it is
 the same job, its form isn't known to check for bots, neither the site's terms nor the

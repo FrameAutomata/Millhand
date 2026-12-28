@@ -1452,9 +1452,12 @@ def _skill_role(num: str, skill: str) -> tuple[str, str, Path | None]:
     role = _find_role(num)
     if role is None:
         raise HTTPException(status_code=404, detail=f"No triaged role #{num}.")
-    if skill == "apply" and (why := handoff.by_hand(data.extract_url(role.get("notes", "")) or "")):
-        raise HTTPException(status_code=409, detail=why)
     report_file = data.find_report_file(_career_ops() / "reports", role.get("report_num", ""))
+    if skill == "apply":
+        url = data.extract_url(role.get("notes", "")) or (
+            report_header_url(report_file.read_text(encoding="utf-8")) if report_file else "")
+        if why := handoff.by_hand(url):
+            raise HTTPException(status_code=409, detail=why)
     return role.get("company") or "company", role.get("role") or "role", report_file
 
 

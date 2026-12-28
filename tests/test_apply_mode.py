@@ -3,6 +3,7 @@ unknown holds it back."""
 
 import dataclasses
 import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -46,14 +47,20 @@ class TestPacket:
         "Automated applications will be rejected.", "We do not accept applications submitted by bots.",
         "Please don't use auto-apply tools when applying.", "Applications sent with automated tools will not be considered.",
         "**Mass-applying** will get your application declined.",
-        "Please do not use AI assistants when writing your application."])
+        "Please do not use AI assistants when writing your application.", "We cannot accept automated applications.",
+        "We won't consider applications submitted by AI agents.", "AI-generated applications will be rejected.",
+        "Use of automation to submit applications is prohibited.", "Please don't use automated services to apply.",
+        "Applications completed by bots will be removed."])
     def test_a_posting_that_turns_software_away_is_quoted(self, said):
         mode = choose(jd=f"{JD} {said} Thanks.")
         assert mode.mode == am.PACKET and said.replace("**", "") in mode.why
 
     @pytest.mark.parametrize("jd", [
         "Build bots and scrapers for our newsroom.", "You will replace manual steps with automated tools. No on-call.",
-        "We use automated tools to support recruitment, and a person reads every application."])
+        "We use automated tools to support recruitment, and a person reads every application.",
+        "We do not use automated tools to reject applicants.", "You will build AI tools to apply discounts and never double charge.",
+        "You will never write automation scripts for applications you don't own.",
+        "Our platform uses AI to complete tax applications, and errors are not acceptable."])
     def test_ordinary_automation_is_not_a_ban(self, jd):
         assert choose(jd=jd).mode == am.REVIEW
 
@@ -67,7 +74,11 @@ class TestAsk:
         "Our customer, a large bank, is looking for a developer.", "The client is a Fortune 100 bank.",
         "The client is seeking an analyst.", "TempCo has an immediate client need: a client in Dallas.\nClient: Confidential",
         "You will report to the end client.", "TempCo has a banking client that needs an analyst.",
-        "We are hiring for a role with one of our enterprise clients."])
+        "We are hiring for a role with one of our enterprise clients.", "Our **client** needs a developer.",
+        "One of our clients is looking for an analyst.", "The client, a large bank, is looking for an analyst.",
+        "Client is actively seeking an analyst.", "We are recruiting for a client in Dallas.",
+        "On behalf of a partner company, we are hiring.", "Seeking a developer for our banking client",
+        "We are hiring for a large retailer client."])
     def test_a_recruiter_that_names_no_employer(self, jd):
         assert choose(jd=jd).mode == am.ASK
 
@@ -75,7 +86,10 @@ class TestAsk:
         "This is a 12 month contract.", "This will be a two\\-year contract.", "Contract to hire.", "Rate: $60/hr on W2",
         "W2 only, no C2C.", "**Job Type:** Contract", "Job Types: Full-time, Contract", "Employment type - Contract",
         "Duration: 6 months", "A 6-12 months contract position.", "Contract role with possible extension.",
-        "It starts as a contract with the possibility of extension."])
+        "It starts as a contract with the possibility of extension.", "Employment Type: Contractor",
+        "**Contract:** 6 months", "Duration: 6 to 12 months", "This is a long-term contract.", "This is a contractor position.",
+        "$65/hr W2", "A 6 month contract with a large bank.", "This is an independent contractor (1099) role.",
+        "The role is a contract through March."])
     def test_a_contract_role(self, jd):
         mode = choose(jd=jd)
         assert mode.mode == am.ASK and "contract role" in mode.why
@@ -83,12 +97,16 @@ class TestAsk:
     @pytest.mark.parametrize("title, held", [
         ("Developer (Contract)", True), ("Developer - Contract, Remote", True), ("Analyst (1-Year Contract)", True),
         ("Developer - W2 position", True), ("Developer (Contract to Hire)", True), ("Developer Contractor (Remote)", True),
+        ("Contract Software Developer", True), ("Developer (Contract 6 months)", True), ("Developer (12+ month contract)", True),
+        ("Developer (Full-Time, W2)", False), ("Developer - No C2C", False), ("Smart Contract Engineer", False),
+        ("Contract Analyst", False),
         ("Contract Manager", False), ("Contract Testing Engineer", False), ("Engineer, Smart Contracts", False),
         ("Engineer - Contract Lifecycle Management", False), ("Developer", False)])
     def test_a_title_that_says_contract(self, title, held):
         assert (am.choose("Acme", JD, Posting(CONFIRMED, url=PLAIN), title=title).mode == am.ASK) is held
 
-    @pytest.mark.parametrize("company", ["Acme Staffing", "Northern Recruiting", "Example Talent Partners", "Kforce Inc."])
+    @pytest.mark.parametrize("company", ["Acme Staffing", "Northern Recruiting", "Example Talent Partners", "Kforce Inc.",
+                                         "Jobgether", "ManpowerGroup", "Confidential"])
     def test_a_recruiter_by_name(self, company):
         assert choose(company=company).mode == am.ASK
 
@@ -104,9 +122,24 @@ class TestAsk:
         "Our client base is growing.", "We are partnering with a university. You will learn to hire well.",
         "The client is a React app.", "Our customer is always right.", "Debug an issue for one of our customers.",
         "Design clear data contracts.", "Write unit, contract and end\\-to\\-end tests.", "We are a U.S. federal contractor.",
-        "This is not a contract position.", "We just signed a 3 year contract with a hospital."])
+        "This is not a contract position.", "We just signed a 3 year contract with a hospital.",
+        "This is a full-time, W2 position with benefits.", "Direct hire. No C2C and no agencies.",
+        "A full-time role, not contract or contract-to-hire.", "3+ years of contract management experience.",
+        "5 years of federal contract experience.", "Paid parental leave (duration: 16 weeks).", "Each service has a Python client.",
+        "Client: React and TypeScript. Server: Go.", "In this role you will launch it with one of our enterprise clients.",
+        "Work closely with our client success team.", "Handle confidential company information.", "Hiring for a mobile client library.",
+        "To evaluate your application for employment or an independent contractor role, as applicable."])
     def test_an_ordinary_vendor_is_not_a_recruiter(self, jd):
         assert choose(jd=jd).mode == am.REVIEW
+
+    @pytest.mark.parametrize("part", ["-", "- ", "position type: ", "position type -", "contract ", "our client ", "one of our ",
+                                      "the client, ", "1 to ", "hiring ", "automated ", "do not ", "AI to ", "applications by ", "\n"])
+    def test_a_strange_posting_cannot_hold_the_board_up(self, part):
+        """One row of dashes used to take 37 seconds."""
+        text, start = (part * 30_000)[:30_000], time.monotonic()
+        am.ask_first("Acme", text[:3000], text)
+        am.bars_agents(text)
+        assert time.monotonic() - start < 3
 
 
 class TestReview:
@@ -144,7 +177,8 @@ class TestAgentLink:
         assert self.link(tmp_path, url) == url
 
     @pytest.mark.parametrize("url", ["https://job-boards.greenhouse.io/acme/jobs/1", "https://jobs.ashbyhq.com/acme/1",
-                                     "https://jobs.lever.co/acme/1", "https://acme.breezy.hr/p/1"])
+                                     "https://jobs.lever.co/acme/1", "https://acme.breezy.hr/p/1",
+                                     "https://careers.acme.example/open?gh_jid=77", "https://acme.example/jobs?ashby_jid=a-1"])
     def test_not_where_the_form_checks_for_bots(self, tmp_path, url):
         """Usually out of sight, so the agent can't be trusted to stop at it."""
         assert self.link(tmp_path, url) == ""

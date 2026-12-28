@@ -3760,6 +3760,20 @@ class TestCliSkillsScrubTheProfile:
         assert refused.status_code == 409 and refused.json()["detail"] == handoff.BY_HAND
         assert ask("interview-prep").status_code == 200
 
+    @pytest.mark.by_hand
+    @pytest.mark.parametrize("url,code", [("https://jobs.lever.co/globex/1", 409), ("https://careers.globex.example/1", 200)])
+    def test_a_role_whose_notes_have_no_link_is_judged_by_its_report(self, client, monkeypatch, url, code):
+        from pipeline.app import server
+        co = server._career_ops_local()
+        (co / "data" / "applications.md").write_text(
+            "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n|---|---|---|---|---|---|---|---|---|\n"
+            "| 1 | 2026-12-01 | Globex | Analyst | 4.5/5 | Evaluated | - | [077](reports/077-globex.md) | good fit |\n",
+            encoding="utf-8")
+        (co / "reports").mkdir(exist_ok=True)
+        (co / "reports" / "077-globex.md").write_text(f"# Evaluation\n\n**URL:** {url}\n\n---\n", encoding="utf-8")
+        monkeypatch.setattr(server.skills, "cli_available", lambda: True)
+        assert client.post("/api/skills/run", json={"skill": "apply", "num": "1", "path": "cli"}).status_code == code
+
 
 # ── Markdown résumés and the tailoring-guidance import ────────────────────────
 
