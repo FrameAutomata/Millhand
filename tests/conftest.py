@@ -630,15 +630,15 @@ def _isolate_provider_env(monkeypatch):
 
 
 def pytest_configure(config):
-    config.addinivalue_line("markers", "by_hand: keeps the rule that no agent is given a LinkedIn or "
-                                       "Indeed role, which every other test lifts")
+    config.addinivalue_line("markers", "by_hand: keeps the rule that no agent is given a role on LinkedIn, "
+                                       "Indeed or a form that checks for bots, which every other test lifts")
 
 
 @pytest.fixture(autouse=True)
 def _agents_may_apply_on_every_site(monkeypatch, request):
     """The hand-off's tests use LinkedIn and Indeed links for what is the same on
     every site. A test of the rule that no agent is given one there
-    (handoff.BY_HAND_BOARDS) is marked `by_hand`."""
+    (handoff.by_hand) is marked `by_hand`."""
     if request.node.get_closest_marker("by_hand"):
         # A build then looks those roles up at their employers, on the network.
         from pipeline import employer_posting
@@ -646,6 +646,7 @@ def _agents_may_apply_on_every_site(monkeypatch, request):
         return
     from pipeline import handoff
     monkeypatch.setattr(handoff, "BY_HAND_BOARDS", ())
+    monkeypatch.setattr(handoff, "by_hand", lambda url: "")
 
 
 @pytest.fixture(autouse=True)

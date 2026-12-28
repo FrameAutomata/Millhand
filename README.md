@@ -318,9 +318,11 @@ These flags are for ad-hoc local runs; the daily cloud workflow runs **every** p
 
 The pipeline finds and evaluates roles. **It never submits an application.**
 
-**An agent never applies on LinkedIn or Indeed** (see [why](#why-linkedin-and-indeed-are-by-hand)).
-A role found there goes to one only at the employer's own posting, and is otherwise
-yours to send, from the [apply kit](#applying-by-hand-the-apply-kit). For the roles an
+**An agent never applies on LinkedIn or Indeed** (see [why](#why-linkedin-and-indeed-are-by-hand)),
+**or on a form known to check for bots**, which includes Greenhouse, Ashby, Lever,
+Workable, SmartRecruiters, BambooHR and Breezy. The check is usually hidden, so an
+agent can't tell it has met one. Those roles are yours to send, from the
+[apply kit](#applying-by-hand-the-apply-kit). For the roles an
 agent can take, the pipeline builds a *work-order* — one file per site, holding that
 site's best-scoring roles with the posting link, the score and (with
 `--handoff-tailor`) a tailored résumé — for a browser agent that works through them
@@ -338,10 +340,11 @@ Each build looks for the employer's own posting of your best 25 roles found on L
 or Indeed (more with a larger `--handoff-limit`), from the employers' public job lists
 and, for Indeed, the link the posting gives. It takes a minute or so, uses no AI and
 needs Node.js. The agent gets that link only when the title and description show it is
-the same job, the site's terms don't ban automation, and it isn't a recruiter's
-posting that doesn't name the employer. The build says how many it found, and how many
-it left for you. Many of those sites check for bots or want an account: an agent that
-meets either stops, and hands the role back to you.
+the same job, its form isn't known to check for bots, neither the site's terms nor the
+posting turns automation away, and it isn't a contract role or a recruiter's posting
+that doesn't name the employer. The build says how many it found, and how many it left
+for you. On a site nobody has looked at yet, an agent that sees a login or any sign of a
+bot check stops, and hands the role back to you.
 
 ### Why LinkedIn and Indeed are by hand
 
@@ -392,8 +395,8 @@ answer, always the most cautious that fits:
 
 | Answer | When |
 |---|---|
-| **ask** | It looks like a recruiter's posting that doesn't name the employer, or it mentions one on your never-apply list. |
-| **packet** | Apply by hand. The role is only on LinkedIn or Indeed, or it isn't certain that the employer's posting is the same job, or the employer's site bans automation, checks for bots, wants a login, or hasn't been looked at. |
+| **ask** | It looks like a recruiter's posting that doesn't name the employer, or a contract role, or it mentions an employer on your never-apply list. |
+| **packet** | Apply by hand. The role is only on LinkedIn or Indeed, or it isn't certain that the employer's posting is the same job, or the posting or the employer's site turns automation away, or the site checks for bots, wants a login, or hasn't been looked at. |
 | **review** | An agent could fill in the form for you to approve. |
 
 Expect mostly packets: the common hiring systems (Greenhouse, Ashby, Lever, Workable,
@@ -401,9 +404,9 @@ Workday) all check for bots or want an account. The list, with names and links, 
 to `output/apply-modes/`. The terminal shows counts only.
 
 It needs Node.js and career-ops, and asks Indeed and the employers' public job lists.
-The work-orders are less strict: they give an agent the employers' sites that check for
-bots or want a login too, and it stops there. For a role marked **packet**, use its
-apply kit and not 🤝 Hand off.
+The work-orders are less strict: they give an agent the employers' sites that want a
+login, or that nobody has looked at, too. For a role marked **packet**, use its apply
+kit and not 🤝 Hand off.
 
 ### What happens at the Submit button — your call
 
@@ -512,8 +515,8 @@ The kit opens with what helps you decide, taken from the role's evaluation: the
 score and verdict, the pay, why it fits, and the biggest concern. Building it
 also looks for the same opening on the employer's own site, with no AI call, and
 puts that link first when it is certainly the same job. It warns you when the
-employer's site says the job is closed, and when the posting looks like a
-recruiter's that doesn't name the employer. The board, the report and the kit
+employer's site says the job is closed, and when it looks like a contract role or a
+recruiter's posting that doesn't name the employer. The board, the report and the kit
 are laid out for a phone as well.
 
 **The form's questions.** Where the employer uses Greenhouse, which publishes

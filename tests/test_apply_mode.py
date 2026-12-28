@@ -28,7 +28,8 @@ class TestPacket:
         "https://www.linkedin.com/jobs/view/1", "https://uk.indeed.com/viewjob?jk=1",
         "https://job-boards.greenhouse.io/acme/jobs/1", "https://jobs.ashbyhq.com/acme/1",
         "https://jobs.lever.co/acme/1", "https://apply.workable.com/acme/j/1",
-        "https://acme.wd1.myworkdayjobs.com/x/job/1", "https://www.careers-page.com/acme/job/1"])
+        "https://acme.wd1.myworkdayjobs.com/x/job/1", "https://www.careers-page.com/acme/job/1",
+        "https://acme.breezy.hr/p/1"])
     def test_a_site_with_a_ban_a_bot_check_or_a_login(self, url):
         assert choose(url).mode == am.PACKET
 
@@ -41,17 +42,53 @@ class TestPacket:
     def test_a_description_nobody_could_read(self):
         assert choose(jd=" ").mode == am.PACKET
 
+    @pytest.mark.parametrize("said", [
+        "Automated applications will be rejected.", "We do not accept applications submitted by bots.",
+        "Please don't use auto-apply tools when applying.", "Applications sent with automated tools will not be considered.",
+        "**Mass-applying** will get your application declined.",
+        "Please do not use AI assistants when writing your application."])
+    def test_a_posting_that_turns_software_away_is_quoted(self, said):
+        mode = choose(jd=f"{JD} {said} Thanks.")
+        assert mode.mode == am.PACKET and said.replace("**", "") in mode.why
+
+    @pytest.mark.parametrize("jd", [
+        "Build bots and scrapers for our newsroom.", "You will replace manual steps with automated tools. No on-call.",
+        "We use automated tools to support recruitment, and a person reads every application."])
+    def test_ordinary_automation_is_not_a_ban(self, jd):
+        assert choose(jd=jd).mode == am.REVIEW
+
 
 class TestAsk:
     @pytest.mark.parametrize("jd", [
         "Our client, a leading bank, is hiring.", "We are hiring on behalf of our client.",
         "My client needs a developer.", "A confidential employer in Dallas.",
         "You will be placed with a client of ours.",
-        "TempCo is partnering with an established healthcare company that runs a platform to hire an engineer."])
+        "TempCo is partnering with an established healthcare company that runs a platform to hire an engineer.",
+        "Our customer, a large bank, is looking for a developer.", "The client is a Fortune 100 bank.",
+        "The client is seeking an analyst.", "TempCo has an immediate client need: a client in Dallas.\nClient: Confidential",
+        "You will report to the end client.", "TempCo has a banking client that needs an analyst.",
+        "We are hiring for a role with one of our enterprise clients."])
     def test_a_recruiter_that_names_no_employer(self, jd):
         assert choose(jd=jd).mode == am.ASK
 
-    @pytest.mark.parametrize("company", ["Acme Staffing", "Northern Recruiting", "Example Talent Partners"])
+    @pytest.mark.parametrize("jd", [
+        "This is a 12 month contract.", "This will be a two\\-year contract.", "Contract to hire.", "Rate: $60/hr on W2",
+        "W2 only, no C2C.", "**Job Type:** Contract", "Job Types: Full-time, Contract", "Employment type - Contract",
+        "Duration: 6 months", "A 6-12 months contract position.", "Contract role with possible extension.",
+        "It starts as a contract with the possibility of extension."])
+    def test_a_contract_role(self, jd):
+        mode = choose(jd=jd)
+        assert mode.mode == am.ASK and "contract role" in mode.why
+
+    @pytest.mark.parametrize("title, held", [
+        ("Developer (Contract)", True), ("Developer - Contract, Remote", True), ("Analyst (1-Year Contract)", True),
+        ("Developer - W2 position", True), ("Developer (Contract to Hire)", True), ("Developer Contractor (Remote)", True),
+        ("Contract Manager", False), ("Contract Testing Engineer", False), ("Engineer, Smart Contracts", False),
+        ("Engineer - Contract Lifecycle Management", False), ("Developer", False)])
+    def test_a_title_that_says_contract(self, title, held):
+        assert (am.choose("Acme", JD, Posting(CONFIRMED, url=PLAIN), title=title).mode == am.ASK) is held
+
+    @pytest.mark.parametrize("company", ["Acme Staffing", "Northern Recruiting", "Example Talent Partners", "Kforce Inc."])
     def test_a_recruiter_by_name(self, company):
         assert choose(company=company).mode == am.ASK
 
@@ -64,15 +101,17 @@ class TestAsk:
     @pytest.mark.parametrize("jd", [
         "Our clients love us.", "Build our client-facing tools.", "Work on our client's side.",
         "A thick client and a server.", "Help the client understand a finding.",
-        "Our client base is growing.", "We are partnering with a university. You will learn to hire well."])
+        "Our client base is growing.", "We are partnering with a university. You will learn to hire well.",
+        "The client is a React app.", "Our customer is always right.", "Debug an issue for one of our customers.",
+        "Design clear data contracts.", "Write unit, contract and end\\-to\\-end tests.", "We are a U.S. federal contractor.",
+        "This is not a contract position.", "We just signed a 3 year contract with a hospital."])
     def test_an_ordinary_vendor_is_not_a_recruiter(self, jd):
         assert choose(jd=jd).mode == am.REVIEW
 
 
 class TestReview:
-    @pytest.mark.parametrize("url", [PLAIN, "https://acme.breezy.hr/p/1"])
-    def test_a_site_seen_to_have_a_plain_form_and_no_ban(self, url):
-        assert choose(url).mode == am.REVIEW
+    def test_a_site_seen_to_have_a_plain_form_and_no_ban(self):
+        assert choose(PLAIN).mode == am.REVIEW
 
 
 class TestTheTable:
@@ -99,10 +138,19 @@ class TestAgentLink:
         employer_posting._save(tmp_path, job, Posting(status, url=url, checked="2026-12-01T00:00:00+00:00"))
         return am.agent_link(tmp_path, job, ("Example Bank",))
 
-    @pytest.mark.parametrize("url", ["https://careers.acme.example/7", PLAIN, "https://jobs.ashbyhq.com/acme/1"])
+    @pytest.mark.parametrize("url", ["https://careers.acme.example/7", PLAIN, "https://acme.wd1.myworkdayjobs.com/x/job/1"])
     def test_the_employers_own_posting(self, tmp_path, url):
-        """A bot check is no reason not to: the agent stops at one and hands it back."""
+        """A login is no reason not to: the agent sees it, stops and hands the role back."""
         assert self.link(tmp_path, url) == url
+
+    @pytest.mark.parametrize("url", ["https://job-boards.greenhouse.io/acme/jobs/1", "https://jobs.ashbyhq.com/acme/1",
+                                     "https://jobs.lever.co/acme/1", "https://acme.breezy.hr/p/1"])
+    def test_not_where_the_form_checks_for_bots(self, tmp_path, url):
+        """Usually out of sight, so the agent can't be trusted to stop at it."""
+        assert self.link(tmp_path, url) == ""
+
+    def test_not_where_the_posting_turns_software_away(self, tmp_path):
+        assert self.link(tmp_path, jd=f"{JD} We do not accept applications submitted by bots.") == ""
 
     @pytest.mark.parametrize("status", [UNSURE, CLOSED, NOT_LISTED, NOT_FOUND])
     def test_only_when_it_is_certainly_the_same_job(self, tmp_path, status):
@@ -118,7 +166,7 @@ class TestAgentLink:
 
     @pytest.mark.parametrize("jd,company", [
         ("Our client, a leading bank, is hiring.", "Acme"), (JD, "Acme Staffing"),
-        ("You will work on site at Example Bank.", "Acme"), ("", "Acme")])
+        ("You will work on site at Example Bank.", "Acme"), ("This is a 12 month contract.", "Acme"), ("", "Acme")])
     def test_not_where_the_person_should_ask_first(self, tmp_path, jd, company):
         assert self.link(tmp_path, jd=jd, company=company) == ""
 

@@ -267,8 +267,10 @@ in your own browser.
 
 **No agent applies on LinkedIn or Indeed**, since both forbid automating an
 application, even one you submit yourself (README, "Why LinkedIn and Indeed are by
-hand"). For a role found there the agent gets the employer's own posting when the build
-finds it. You send the rest yourself, with the 📋 Apply kit on each card.
+hand"), **or on a form known to check for bots**, such as Greenhouse's, Ashby's or
+Lever's. For a role found on LinkedIn or Indeed the agent gets the employer's own
+posting when the build finds one it may use. You send the rest yourself, with the
+📋 Apply kit on each card.
 
 ### What happens at the Submit button — your call
 

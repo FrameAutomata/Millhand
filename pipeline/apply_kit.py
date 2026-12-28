@@ -364,12 +364,9 @@ def _employer(co: Path, job) -> dict:
 
 def _ask_first(co: Path, job) -> str:
     """Why the person should find out who the employer is before applying
-    (apply_mode's "ask": a recruiter naming none, or a barred employer named in
-    the posting), or ""."""
-    jd = kit_files.read_jd(co, job.url, job.role)
-    found = employer_posting.saved(co, job) or employer_posting.Posting(employer_posting.NOT_CHECKED)
-    mode = apply_mode.choose(job.company, jd, found, never_apply.listed())
-    return mode.why if mode.mode == apply_mode.ASK else ""
+    (apply_mode.ask_first: a recruiter naming none, a contract role, or a barred
+    employer named in the posting), or ""."""
+    return apply_mode.ask_first(job.company, job.role, kit_files.read_jd(co, job.url, job.role), never_apply.listed())
 
 
 def _look_up_employer(co: Path, job, *, public_only: bool) -> None:

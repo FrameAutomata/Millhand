@@ -363,8 +363,11 @@ class TestRolePrompt:
         assert "Apply kit" in handoff.BY_HAND
 
     @pytest.mark.by_hand
-    def test_its_employers_own_posting_goes_to_the_agent_instead(self, client, tmp_path):
-        """Once a kit or a work-order build has found it; the hand-off asks nobody."""
+    @pytest.mark.parametrize("own, sent", [("https://careers.acme.example/7", True),
+                                           ("https://job-boards.greenhouse.io/acme/jobs/7", False)])
+    def test_its_employers_own_posting_goes_to_the_agent_instead(self, client, tmp_path, own, sent):
+        """Once a kit or a work-order build has found it; the hand-off asks nobody. Not
+        where the form checks for bots."""
         from pipeline import employer_posting, kit_files
         from pipeline.role_select import ApplyJob
         career_ops = tmp_path / "career-ops"
@@ -372,10 +375,23 @@ class TestRolePrompt:
                        url="https://www.linkedin.com/jobs/view/101", score=4.8)
         kit_files.save_jd(career_ops, job.url, job.role, "Build the tools our support team uses.")
         employer_posting._save(career_ops, job, employer_posting.Posting(
-            employer_posting.CONFIRMED, url="https://careers.acme.example/7", checked="2026-12-01T00:00:00+00:00"))
-        prompt = client.get("/api/handoff/role-prompt/1").json()["prompt"]
+            employer_posting.CONFIRMED, url=own, checked="2026-12-01T00:00:00+00:00"))
+        r = client.get("/api/handoff/role-prompt/1")
+        assert r.status_code == (200 if sent else 409)
+        if not sent:
+            return
+        prompt = r.json()["prompt"]
         assert "Posting: https://careers.acme.example/7" in prompt
         assert "linkedin.com" not in prompt and '"found_as": "linkedin:101"' in prompt
+
+    @pytest.mark.by_hand
+    def test_a_role_on_a_form_that_checks_for_bots_is_the_persons(self, client, tmp_path):
+        tracker = tmp_path / "career-ops" / "data" / "applications.md"
+        tracker.write_text(tracker.read_text(encoding="utf-8").replace(
+            "https://www.linkedin.com/jobs/view/101", "https://jobs.lever.co/acme/101"), encoding="utf-8")
+        r = client.get("/api/handoff/role-prompt/1")
+        assert r.status_code == 409 and "Lever" in r.json()["detail"] and "Apply kit" in r.json()["detail"]
+        assert "employer's own posting" not in r.json()["detail"]
 
     def test_unknown_num_404(self, client):
         assert client.get("/api/handoff/role-prompt/999").status_code == 404

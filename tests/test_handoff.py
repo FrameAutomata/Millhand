@@ -4282,6 +4282,65 @@ class TestLinkedInAndIndeedAreByHand:
 
 
 @pytest.mark.by_hand
+class TestAFormThatChecksForBotsIsByHand:
+    """An agent can't see a hidden check, so it is sent to none of the sites known to have one."""
+
+    CHECKED = ["https://job-boards.greenhouse.io/acme/jobs/1", "https://jobs.ashbyhq.com/acme/1",
+               "https://jobs.lever.co/acme/1", "https://apply.workable.com/acme/j/1", "https://acme.breezy.hr/p/1"]
+    SEEN = ["https://careers.acme.example/7", "https://acme.wd1.myworkdayjobs.com/x/job/1"]
+    LI = "https://www.linkedin.com/jobs/view/4100000001"
+
+    @pytest.fixture
+    def co(self, tmp_path):
+        (tmp_path / "co" / "data").mkdir(parents=True)
+        return tmp_path / "co"
+
+    rows = staticmethod(lambda co, *rows: TestTheEmployersOwnPosting.rows(co, *rows))
+    build = staticmethod(lambda co, **kw: TestTheEmployersOwnPosting.build(co, **kw))
+
+    @pytest.mark.parametrize("url", CHECKED)
+    @pytest.mark.parametrize("policy", handoff.SUBMIT_POLICIES)
+    def test_no_prompt_is_written_for_one(self, url, policy):
+        with pytest.raises(ValueError, match="bot check.*yours to send"):
+            handoff.role_prompt("Acme", "Analyst", url, policy=policy)
+
+    def test_no_work_order_holds_one(self, co, capsys):
+        self.rows(co, *((n, f"Co {n}", "Analyst", 4.5, url, "good") for n, url in enumerate([*self.CHECKED, *self.SEEN], 1)))
+        assert [r["url"] for r in self.build(co)] == self.SEEN
+        assert f"left out {len(self.CHECKED)} role(s)" in capsys.readouterr().out
+
+    def test_nor_for_a_role_found_on_linkedin(self, co):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.CHECKED[0])
+        assert self.build(co) == []
+
+    @pytest.mark.parametrize("board", ["both", "glassdoor"])
+    def test_a_file_from_before_is_emptied_and_never_offered(self, co, board):
+        out = co.parent / "handoff"
+        out.mkdir()
+        old = handoff.work_order_paths(out, "other")[0]
+        old.write_text(json.dumps({"company": "Acme", "role": "Analyst", "url": self.CHECKED[0], "status": ""}) + "\n",
+                       encoding="utf-8")
+        assert handoff.session_summaries(out) == []
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"))
+        self.build(co, board=board)
+        assert list(handoff._iter_jsonl(old)) == []
+
+    def test_a_form_already_filled_in_is_named_and_kept_for_the_person(self, co, capsys):
+        out = co.parent / "handoff"
+        out.mkdir()
+        handoff.work_order_paths(out, "other")[0].write_text(json.dumps(
+            {"company": "Acme", "role": "Analyst", "url": self.CHECKED[0], "status": READY}) + "\n", encoding="utf-8")
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"))
+        assert self.build(co) == []
+        assert f"already filled in, and yours to check and send: Acme - Analyst: {self.CHECKED[0]}" in capsys.readouterr().out
+
+    def test_every_instruction_says_to_stop_at_a_sign_of_one(self, tmp_path):
+        for policy in handoff.SUBMIT_POLICIES:
+            assert "sign of a bot check" in handoff.policy_line(policy)
+
+
+@pytest.mark.by_hand
 class TestTheEmployersOwnPosting:
     """A role found on LinkedIn or Indeed goes to an agent at the employer's own
     posting, when that is certainly the same job, and otherwise not at all."""

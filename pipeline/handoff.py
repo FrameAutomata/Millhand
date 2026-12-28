@@ -250,7 +250,9 @@ def policy_line(policy: str | None = None) -> str:
     agent reading any one of them knows whether to click Submit."""
     policy = _resolve_policy(policy)
     return (f"Submit policy: `{policy}` — {SUBMIT_POLICIES[policy]}. Never open, fill in or submit "
-            f"an application on {BY_HAND_NAMES}, whatever this says.")
+            f"an application on {BY_HAND_NAMES}, whatever this says. If a form shows any sign of a bot "
+            "check (a CAPTCHA, or a notice such as \"protected by reCAPTCHA\"), fill in nothing and "
+            "record `handoff`.")
 
 
 # A row is actionable ONLY while still "Evaluated" — an allowlist, matching
@@ -539,17 +541,33 @@ def _board_from_text(text: str) -> str:
 # tooling is prohibited."
 BY_HAND_BOARDS = ("linkedin", "indeed")
 BY_HAND_NAMES = "LinkedIn or Indeed"
+_USE_THE_KIT = "yours to send: 📋 Apply kit has the résumé, the letter and your answers to copy."
 BY_HAND = ("LinkedIn and Indeed don't allow an application to be filled in by an agent, so this one "
-           "is yours to send: 📋 Apply kit has the résumé, the letter and your answers to copy.")
-NO_EMPLOYER_LINK = ("An agent can be given the employer's own posting instead, once building this role's "
-                    "kit or a work-order has found it.")
+           f"is {_USE_THE_KIT}")
+NO_EMPLOYER_LINK = ("An agent can be given the employer's own posting instead, if building this role's kit or "
+                    "a work-order finds one whose form is not known to check for bots.")
 EMPLOYER_LOOKUPS = 25                    # how many roles one build looks up, best first
 _FOUND_AS_RE = re.compile(r"(linkedin):([0-9]+)|(indeed):([0-9A-Za-z]+)")
 
 
-def by_hand(url: str) -> bool:
-    """Whether only the person may apply to this posting (BY_HAND_BOARDS)."""
-    return board_of(url) in BY_HAND_BOARDS
+def by_hand(url: str) -> str:
+    """Why only the person may apply to this posting, as a sentence, or "": it is on
+    LinkedIn or Indeed (BY_HAND_BOARDS), or on a hiring system that bans automation or
+    checks for bots (apply_mode's `no_agent`). An agent can't see a hidden check, so it
+    can't be trusted to stop at one."""
+    if board_of(url) in BY_HAND_BOARDS:
+        return BY_HAND
+    from pipeline import apply_mode
+    system = apply_mode.system_of(url)
+    return f"No agent is sent to {system.name}, because {system.why}. This one is {_USE_THE_KIT}" if (
+        system and system.no_agent) else ""
+
+
+def _written_before(path: Path) -> bool:
+    """Whether a work-order still offers a role that only the person may apply to, since
+    it was written before that was the rule."""
+    return _board_from_filename(path.name) in BY_HAND_BOARDS or any(
+        not str(row.get("status") or "").strip() and by_hand(str(row.get("url") or "")) for row in _iter_jsonl(path))
 
 
 def _found_as(url: str) -> str:
@@ -2764,9 +2782,9 @@ def session_summaries(out_dir, *, career_ops=None) -> list[dict]:
         ready = sum(1 for s in statuses if _STATUS_ALIASES.get(s, s) == READY_STATUS)
         if not fresh and not ready:
             continue
-        board = _board_from_filename(wo.name)
-        if board in BY_HAND_BOARDS:          # written before these were left out
+        if _written_before(wo):
             continue
+        board = _board_from_filename(wo.name)
         out.append({
             "board": board,
             "label": _board_label(board),
@@ -2828,8 +2846,8 @@ def role_prompt(company: str, role: str, url: str, *,
     candidate has not said they can work. It is stated here because this is the
     one path that dispatches an agent at a SINGLE role — the work-order's ranking
     never runs, so the demotion that protects every other surface cannot."""
-    if by_hand(url):
-        raise ValueError(BY_HAND)
+    if why := by_hand(url):
+        raise ValueError(why)
     policy = _resolve_policy(policy)
     # An out-of-area role is never auto-submitted, whatever the policy says:
     # otherwise line 1 reads "apply and record applied" while the paragraph below
@@ -3090,8 +3108,8 @@ def run(
             print(f"[handoff] {len(given)} role(s) found on {BY_HAND_NAMES} are offered at the employer's own posting")
             queue, theirs = [*queue, *given], [q for q in theirs if not q.employer_url]
         if theirs:
-            print(f"[handoff] left out {len(theirs)} role(s) on {BY_HAND_NAMES}, which don't allow an agent to "
-                  "apply: send those yourself, with Apply kit on each card")
+            print(f"[handoff] left out {len(theirs)} role(s) on {BY_HAND_NAMES}, or whose form checks for bots, "
+                  "where no agent applies: send those yourself, with Apply kit on each card")
     # Filled in there before those sites were left out: no work-order brings it
     # back, so it is named.
     filled = {t.key for t in tracked if t.status == READY_STATUS and not t.employer_url}
@@ -3228,13 +3246,12 @@ def run(
     # not-written file; a narrowed build must leave the OTHER sites' sessions
     # intact — but the legacy combined next-roles.jsonl is never a valid per-site
     # session, so it's always swept (else a pre-upgrade file lingers), and so is
-    # one for a site no agent is given (BY_HAND_BOARDS).
+    # one that offers a role no agent is given (_written_before).
     combined = _is_combined(board)
     for stale in _work_order_jsonls(out_dir):
         if stale in written:
             continue
-        if (not combined and stale.name != WORK_ORDER_JSONL
-                and _board_from_filename(stale.name) not in BY_HAND_BOARDS):
+        if not combined and stale.name != WORK_ORDER_JSONL and not _written_before(stale):
             continue
         atomic_write_text(stale, render_work_order_jsonl([]))
         atomic_write_text(stale.with_suffix(".md"), render_work_order_md(
