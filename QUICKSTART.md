@@ -265,9 +265,10 @@ best-scoring roles with the posting link, the score and (with `--handoff-tailor`
 a tailored résumé. You hand a file to a browser agent, which works down the list
 in your own browser.
 
-**LinkedIn and Indeed roles are left out: you send those yourself**, with the
-📋 Apply kit on each card. Both sites forbid automating an application, even one you
-submit yourself (README, "Why LinkedIn and Indeed are by hand").
+**No agent applies on LinkedIn or Indeed**, since both forbid automating an
+application, even one you submit yourself (README, "Why LinkedIn and Indeed are by
+hand"). For a role found there the agent gets the employer's own posting when the build
+finds it. You send the rest yourself, with the 📋 Apply kit on each card.
 
 ### What happens at the Submit button — your call
 
@@ -521,7 +522,7 @@ Millhand/
 | `SEARCH_CONFIG` | `config/search.yml` | Path to search config |
 | `BATCH_CLI` | `opencode` | The agent CLI that applies for you and runs `--batch`. `python -m pipeline.agent_cli --list` prints the ids, tiers and what's installed. |
 | `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, in `--batch` and in the commands the UI's career skills give you (not in a session you start yourself). Unset, each CLI uses its own — except `gemini`, which gets one with a workable free-tier quota. With `opencode`, [choose one](README.md#opencodes-free-models-and-your-data): its default can be a free model that keeps or trains on your CV. |
-| `HANDOFF_SUBMIT_POLICY` | `stop-before-submit` | What the browser agent does at the Submit button: `stop-before-submit` or `submit-all`. LinkedIn and Indeed roles never go to an agent. |
+| `HANDOFF_SUBMIT_POLICY` | `stop-before-submit` | What the browser agent does at the Submit button: `stop-before-submit` or `submit-all`. No agent applies on LinkedIn or Indeed. |
 | `HANDOFF_OUT_DIR` | `output/handoff` | Where the per-board work-orders are written. |
 | `BATCH_PROVIDER` | auto-detect | LLM provider for `--evaluate-batch` (overrides detection) |
 | `BATCH_MODEL` | per-provider default | Model name for `--evaluate-batch` |

@@ -49,6 +49,10 @@ class HiringSystem:
     terms: str = ""                          # where they were read
     seen: str = "2026-12-27"
 
+    @property
+    def bans_automation(self) -> bool:
+        return self.mode == PACKET and bool(self.quote)
+
 
 def _barred(name: str, *hosts: str, why: str) -> HiringSystem:
     return HiringSystem(name, hosts, PACKET, why)
@@ -134,6 +138,22 @@ def choose(company: str, jd: str, posting: employer_posting.Posting, never=()) -
     if system is None:
         return Mode(PACKET, "The employer's site hasn't been checked for bot checks or rules on automation.")
     return Mode(system.mode, f"{system.name}: {system.why}.", system.name)
+
+
+def agent_link(career_ops, job, never=()) -> str:
+    """The employer's own posting of `job`, from what its kit last found, when a
+    browser agent may be sent to it instead of the job board; else "". Not where
+    the person should ask first, nor on a site whose terms ban automation. A bot
+    check or a login is no reason here: the agent stops at one and hands the role
+    back (handoff's `handoff`)."""
+    posting = employer_posting.saved(career_ops, job)
+    if posting is None or posting.status != employer_posting.CONFIRMED:
+        return ""
+    system = system_of(posting.url)
+    jd, _ = cover_letters.jd_for_job(career_ops, None, job, limit=None, fetch=False)
+    if (system and system.bans_automation) or not jd.strip() or choose(job.company, jd, posting, never).mode == ASK:
+        return ""
+    return posting.url
 
 
 # ── the list ─────────────────────────────────────────────────────────────────

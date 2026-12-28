@@ -318,11 +318,13 @@ These flags are for ad-hoc local runs; the daily cloud workflow runs **every** p
 
 The pipeline finds and evaluates roles. **It never submits an application.**
 
-**Roles on LinkedIn and Indeed are yours to send, from the [apply kit](#applying-by-hand-the-apply-kit)**
-(see [why](#why-linkedin-and-indeed-are-by-hand)). For roles anywhere else it builds
-a *work-order* — one file per site, holding that site's best-scoring roles with the
-posting link, the score and (with `--handoff-tailor`) a tailored résumé — for a
-browser agent that works through them in *your* logged-in browser:
+**An agent never applies on LinkedIn or Indeed** (see [why](#why-linkedin-and-indeed-are-by-hand)).
+A role found there goes to one only at the employer's own posting, and is otherwise
+yours to send, from the [apply kit](#applying-by-hand-the-apply-kit). For the roles an
+agent can take, the pipeline builds a *work-order* — one file per site, holding that
+site's best-scoring roles with the posting link, the score and (with
+`--handoff-tailor`) a tailored résumé — for a browser agent that works through them
+in *your* logged-in browser:
 
 ```bash
 ./run.sh --skip-scrape --skip-filter --handoff        # or the UI's 🤝 Hand off button
@@ -330,11 +332,16 @@ browser agent that works through them in *your* logged-in browser:
 
 The files land in `output/handoff/` (`HANDOFF_OUT_DIR`): one session per site, such as
 `next-roles-other.jsonl`, plus a `HANDOFF-README.md` the agent follows and a
-`PROFILE.md` it keeps growing as it learns your answers. The build says how many
-LinkedIn and Indeed roles it left for you. Those are the two boards the scraper
-searches, so expect that to be most of them: what an agent gets is roles from
-[the career-ops Map](#the-career-ops-map-a-third-source-off-by-default) and postings
-you add from an employer's own site.
+`PROFILE.md` it keeps growing as it learns your answers.
+
+Each build looks for the employer's own posting of your best 25 roles found on LinkedIn
+or Indeed (more with a larger `--handoff-limit`), from the employers' public job lists
+and, for Indeed, the link the posting gives. It takes a minute or so, uses no AI and
+needs Node.js. The agent gets that link only when the title and description show it is
+the same job, the site's terms don't ban automation, and it isn't a recruiter's
+posting that doesn't name the employer. The build says how many it found, and how many
+it left for you. Many of those sites check for bots or want an account: an agent that
+meets either stops, and hands the role back to you.
 
 ### Why LinkedIn and Indeed are by hand
 
@@ -350,7 +357,7 @@ agent fills in and you then submit (both read on 27 December 2026):
 
 An agent works in your own logged-in browser, so it is your account that would be at
 risk. No setting changes this: 🤝 Hand off, the Apply assistant and the work-orders
-all leave those roles to you, and `HANDOFF_SUBMIT_POLICY=submit-easy-apply`, which
+never send one there, and `HANDOFF_SUBMIT_POLICY=submit-easy-apply`, which
 only ever submitted on those two sites, now means the default.
 
 ### Employers you never apply to
@@ -394,8 +401,9 @@ Workday) all check for bots or want an account. The list, with names and links, 
 to `output/apply-modes/`. The terminal shows counts only.
 
 It needs Node.js and career-ops, and asks Indeed and the employers' public job lists.
-The answers don't change what the work-orders do, which leave out LinkedIn and Indeed
-and nothing else.
+The work-orders are less strict: they give an agent the employers' sites that check for
+bots or want a login too, and it stops there. For a role marked **packet**, use its
+apply kit and not 🤝 Hand off.
 
 ### What happens at the Submit button — your call
 

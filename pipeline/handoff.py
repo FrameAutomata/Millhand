@@ -58,6 +58,7 @@ from pipeline._batch_common import (
 from pipeline.app import data as _data
 from pipeline.remote_signal import _LOG_LIMIT
 from pipeline.resume_text import upload_resume_path
+from pipeline.screen import board_posting_key
 from pipeline.work_location import OUT_OF_AREA_TAG, commutable_area
 from pipeline.tracker_layout import SEPARATOR_RE, career_ops_dir, split_row
 from pipeline.stdio import line_buffer_stdout
@@ -271,6 +272,7 @@ class TrackedRole:
     reason: str = ""
     date: str = ""
     source: str = ""         # applied_table | waas_table | needs_thomas | to_finish | claimed | skipped_prose | writeback | tracker
+    employer_url: str = ""   # where the agent worked on it, for a role found on a site in BY_HAND_BOARDS
 
 
 @dataclass
@@ -292,10 +294,13 @@ class QueueRole:
     # The evaluator decided Skip (#183): never offered as a fresh role, though a
     # form already filled for it still comes back (`build_work_order`).
     skip_decided: bool = False
+    # The employer's own posting, which the agent is given in place of `url`
+    # (_employer_links). `url` stays the role's identity throughout.
+    employer_url: str = ""
 
     @property
     def board(self) -> str:
-        return board_of(self.url)
+        return board_of(self.employer_url or self.url)
 
 
 @dataclass
@@ -315,6 +320,7 @@ class WorkOrderItem:
     easy_apply: bool = False  # board-hosted one-click application — what submit-easy-apply submits
     resume_from: str = ""    # READY_STATUS when this row is a re-emitted form the person must Submit
     area: str = ""           # "On-site Chicago, IL" — sorted below every reachable role (#180)
+    employer_url: str = ""   # the link the agent is given instead of `url` (QueueRole)
 
 
 # ── Normalization / keys ───────────────────────────────────────────────────────
@@ -535,11 +541,31 @@ BY_HAND_BOARDS = ("linkedin", "indeed")
 BY_HAND_NAMES = "LinkedIn or Indeed"
 BY_HAND = ("LinkedIn and Indeed don't allow an application to be filled in by an agent, so this one "
            "is yours to send: 📋 Apply kit has the résumé, the letter and your answers to copy.")
+NO_EMPLOYER_LINK = ("An agent can be given the employer's own posting instead, once building this role's "
+                    "kit or a work-order has found it.")
+EMPLOYER_LOOKUPS = 25                    # how many roles one build looks up, best first
+_FOUND_AS_RE = re.compile(r"(linkedin):([0-9]+)|(indeed):([0-9A-Za-z]+)")
 
 
 def by_hand(url: str) -> bool:
     """Whether only the person may apply to this posting (BY_HAND_BOARDS)."""
     return board_of(url) in BY_HAND_BOARDS
+
+
+def _found_as(url: str) -> str:
+    """The posting a role was found as, for a row whose link is the employer's:
+    its board's id and not a link, since the agent may not open it there."""
+    key = board_posting_key(url) or ""
+    return key if key.startswith("indeed:") else f"linkedin:{key.rsplit('/', 1)[1]}" if key else ""
+
+
+def _found_url(found_as) -> str:
+    """The posting `_found_as` names, as a link; "" for anything else."""
+    m = _FOUND_AS_RE.fullmatch(str(found_as or "").strip())
+    if not m:
+        return ""
+    return (f"https://www.linkedin.com/jobs/view/{m[2]}" if m[1]
+            else f"https://www.indeed.com/viewjob?jk={m[4]}")
 
 
 def _board_label(board: str) -> str:
@@ -887,6 +913,7 @@ def load_tracker(path: Path, *,
             reason=str(o.get("reason") or ""),
             date=str(o.get("date") or ""),
             source=str(o.get("source") or "tracker"),
+            employer_url=str(o.get("employer_url") or ""),
         ))
         if o.get("keyed") != IDENTITY_RULE and before is not None:
             before.setdefault(stored, []).append(out[-1])
@@ -992,10 +1019,12 @@ def load_writeback(work_order_jsonl: Path, *, now: datetime | None = None,
                 and str(o.get("resume_from") or "") == READY_STATUS
                 and key != _old_role_key(company, role)):
             continue
-        url = str(o.get("url") or "")
+        link = str(o.get("url") or "")
+        found = _found_url(o.get("found_as"))      # the row's link is then the employer's
         out.append(TrackedRole(
             key=key, company=company, role=role,
-            status=status, board=board_of(url), url=url,
+            status=status, board=board_of(link), url=found or link,
+            employer_url=link if found else "",
             reason=_clean_reason(reason), source="writeback",
             date=claimed_at if status == "claimed" else "",
         ))
@@ -1118,6 +1147,8 @@ def merge_tracked(*groups: list[TrackedRole]) -> list[TrackedRole]:
             for field in ("board", "url", "reason", "date", "source"):
                 if not getattr(winner, field) and getattr(loser, field):
                     setattr(winner, field, getattr(loser, field))
+            if not winner.employer_url and _opening(winner) == _opening(loser):
+                winner.employer_url = loser.employer_url
             by_key[t.key] = winner
     return list(by_key.values())
 
@@ -1456,7 +1487,8 @@ def build_work_order(
             rank=i + 1, num=q.num, score=q.score, company=q.company, role=q.role,
             board=q.board, url=q.url,
             status=resume_from, report=q.report, report_num=q.report_num,
-            easy_apply=q.easy_apply, resume_from=resume_from, area=q.area,
+            easy_apply=q.easy_apply and not q.employer_url, resume_from=resume_from,
+            area=q.area, employer_url=q.employer_url,
         )
         for i, (q, resume_from) in enumerate(ordered)
     ]
@@ -1642,9 +1674,18 @@ def _make_tailor_fn(career_ops: Path, out_dir=None):
     return tailor
 
 
+def _as_row(item: WorkOrderItem) -> dict:
+    """A row as the agent reads it. One with the employer's link has that as its
+    `url`, and the posting it was found as beside it (load_writeback)."""
+    row = asdict(item)
+    if employer := row.pop("employer_url"):
+        row |= {"url": employer, "found_as": _found_as(item.url)}
+    return row
+
+
 def render_work_order_jsonl(items: list[WorkOrderItem]) -> str:
     """One compact JSON object per line, machine-consumable by any agent."""
-    return "\n".join(json.dumps(asdict(i), ensure_ascii=False) for i in items) + ("\n" if items else "")
+    return "\n".join(json.dumps(_as_row(i), ensure_ascii=False) for i in items) + ("\n" if items else "")
 
 
 # The agent-facing writeback vocabulary, stated ONCE — the work-order .md, the
@@ -1719,7 +1760,7 @@ def _md_row(i: WorkOrderItem) -> str:
     # most rows is wallpaper, and these sort last anyway.
     where = f"{OUT_OF_AREA_TAG} — {i.area}" if i.area else ""
     return (f"| {i.rank} | {i.score:g} | {i.company} | {i.role} | {i.board} | {tag} | "
-            f"{where} | {i.url} |")
+            f"{where} | {i.employer_url or i.url} |")
 
 
 def _out_of_area_note(fresh: list[WorkOrderItem]) -> list[str]:
@@ -1845,8 +1886,10 @@ def render_handoff_readme(*, policy: str | None = None, profile_seeded: bool = T
         "the TOP of its site's work-order on every run, under the heading",
         f"\"{READY_HEADING[3:]}\", until the candidate clicks Submit and records `applied`.",
         READY_AGENT_NOTE,
-        f"No work-order holds a role on {BY_HAND_NAMES}: the candidate applies there",
-        "themselves. If a posting sends you there to apply, record `handoff`.",
+        f"No work-order links to {BY_HAND_NAMES}: the candidate applies there",
+        "themselves. A row with a `found_as` was found on one of them, and its `url` is",
+        "the employer's own posting: apply only there, and leave `found_as` as it is. If a",
+        "posting sends you back there to apply, record `handoff`.",
         "",
         "## Working a session",
         "For each row in a site's `next-roles-<site>.jsonl`: open its `url`, judge fit",
@@ -2760,6 +2803,7 @@ def role_prompt(company: str, role: str, url: str, *,
                 default_resume: Path | None = None,
                 policy: str | None = None,
                 area: str = "",
+                found_at: str = "",
                 career_ops=None) -> str:
     """The paste-ready prompt for handing ONE role to a browser agent. The
     caller (the UI route) gathers the facts/paths; this module renders them so
@@ -2767,7 +2811,9 @@ def role_prompt(company: str, role: str, url: str, *,
     keys load_writeback() reads — live beside their parser. The first line and
     the fallback row's status follow the submit policy: the fallback says
     `applied` only for a role the agent is told to submit. A posting only the
-    person may apply to (`by_hand`) is a ValueError, never a prompt.
+    person may apply to (`by_hand`) is a ValueError, never a prompt: for a role
+    found on such a site `url` is the employer's own posting, and `found_at`
+    the one it was found at.
 
     `default_resume` is the file to upload when `resume` (a tailored copy) is
     None, this copy's when not given — as in the kickoff prompt. `resume` and
@@ -2824,6 +2870,7 @@ def role_prompt(company: str, role: str, url: str, *,
         lines.append(f"Cover letter (use it where the form asks for one): {cover}")
     fallback_row = json.dumps({
         "company": company, "role": role, "url": url, "status": fallback_status,
+        **({"found_as": _found_as(found_at)} if found_at else {}),
     }, ensure_ascii=False)
     lines += [
         "",
@@ -2873,6 +2920,51 @@ def _say_shared(shared: dict[str, list[tuple[str, str]]], tracked: list[TrackedR
               f"another's row: {'; '.join(said)}. A role with nothing recorded is offered "
               "again; if it was already applied to or skipped, or an applications.md status "
               "here belongs to another role, set it on the board.")
+
+
+def _employer_links(co: Path, theirs: list[QueueRole], tracked: list[TrackedRole],
+                    written: list[TrackedRole], *, others: list[QueueRole], never,
+                    limit: int | None) -> dict[tuple[str, str], str]:
+    """{_opening: the employer's own posting} for the roles an agent can be
+    given there (apply_mode.agent_link). The best EMPLOYER_LOOKUPS an agent
+    could still apply to are looked up (or `limit`, when that is more), no AI;
+    an answer a kit already has counts for the rest too. A form already filled
+    comes back at the link it was filled at (`tracked`, `written`). One posting
+    is given once, however many boards it was found on, and never when it is a
+    role of its own on the board, in the ledger or in `others`: a second
+    application is the worse mistake."""
+    from pipeline import apply_mode, employer_posting, search_config
+    from pipeline.career_ops_map import areas
+    from pipeline.role_select import ApplyJob
+
+    filled = {_opening(t): t.employer_url for t in [*tracked, *written]
+              if t.status == READY_STATUS and t.employer_url}
+    items = build_work_order(theirs, tracked, forms=waiting_forms(tracked, written))
+    links = {_opening(i): filled[_opening(i)] for i in items if _opening(i) in filled}
+    fresh = [i for i in items if not i.resume_from and not i.area and _found_as(i.url)]
+    # Numbered by place, since a scored export's rows may have no number.
+    jobs = [ApplyJob(num=str(n), company=i.company, role=i.role, url=i.url, score=i.score,
+                     report_path=i.report, report_num=i.report_num) for n, i in enumerate(fresh)]
+    best = jobs[:max(EMPLOYER_LOOKUPS, limit or 0)]
+    if best:
+        print(f"[handoff] looking for the employer's own posting of the best {len(best)} of "
+              f"{len(jobs)} role(s) on {BY_HAND_NAMES}")
+        try:
+            passes = [p for p in search_config.load_search_config().get("searches") or []
+                      if isinstance(p, dict)]
+            employer_posting.find(co, best, areas(passes))
+        except Exception as e:           # what no kit has stays the person's; the build goes on
+            print(f"[handoff] the employers could not be asked ({type(e).__name__}: {e})")
+    applications = co / "data" / "applications.md"
+    rows = _data.parse_applications(applications) if applications.exists() else []
+    taken = {_data._posting(u) for u in [*(_data._row_url(r) for r in rows), *(q.url for q in others),
+                                         *(t.url for t in tracked), *(t.employer_url for t in tracked)]}
+    for item, job in zip(fresh, jobs):
+        link = apply_mode.agent_link(co, job, never)
+        if link and not by_hand(link) and _data._posting(link) not in taken:
+            taken.add(_data._posting(link))
+            links[_opening(item)] = link
+    return links
 
 
 def run(
@@ -2944,36 +3036,7 @@ def run(
         queue = offered
 
     theirs = [q for q in queue if by_hand(q.url)]
-    if theirs:
-        print(f"[handoff] left out {len(theirs)} role(s) on {BY_HAND_NAMES}, which don't allow an agent to "
-              "apply: send those yourself, with Apply kit on each card")
-        queue = [q for q in queue if not by_hand(q.url)]
-
-    # #180: a role whose recorded work location is outside every commutable
-    # search-pass metro sorts below every reachable one and is labelled. The
-    # verdict rides in on the queue rows (the tracker parser derives it), so
-    # there is nothing to compute here — only to report, because a config the
-    # parser could not read makes the whole gate a silent no-op.
-    # `load_search_config` is deliberately total, so a missing file, a syntax
-    # error or a PyYAML-less venv all end as "no commutable metros" and every
-    # row comes back reachable — indistinguishable, in the output, from a
-    # candidate who really can reach everything. This is a feature whose only
-    # failure mode is invisibility, so the two cases say different things.
-    commutable = commutable_area()
-    # Excluded Skips are not "sorted last": they are not in any work-order.
-    away = sum(1 for q in queue if q.area and not q.skip_decided)
-    if not commutable:
-        print("[handoff] out of area: gate OFF -- no commutable metros in the search "
-              "config (no non-remote pass with a location, or the config is unreadable)")
-    elif from_export and not away:
-        # The tracker path derives the verdict from each row's Notes; the export
-        # has no Notes cell, so a jsonl written without an `area` key demotes
-        # nothing — which must not print as "nothing is out of area".
-        print(f"[handoff] out of area: gate OFF -- the scored export at {queue_path} "
-              "carries no `area` field (the tracker queue derives it from Notes)")
-    else:
-        print(f"[handoff] out of area: {away} of {len(queue)} queued roles need presence "
-              f"outside {', '.join(commutable)} (sorted last)")
+    queue = [q for q in queue if not by_hand(q.url)]
 
     tracker_path = Path(tracker) if tracker else out_dir / DEFAULT_TRACKER_NAME
     job_log_text = job_log.read_text(encoding="utf-8") if job_log and job_log.exists() else ""
@@ -3013,12 +3076,50 @@ def run(
         print(f"[handoff] re-offered {len(stale)} role(s) whose claim went stale "
               f"(>{ttl:g}h; each returns on its site's next build): {names}")
     write_tracker(tracker_path, tracked)
+
+    if theirs:
+        # Only the session employers' own sites are in can gain a role from it.
+        if _is_combined(board) or board == OTHER_BOARD:
+            links = _employer_links(co, theirs, tracked, written_back, others=queue, never=never, limit=limit)
+            theirs = [replace(q, employer_url=links.get(_opening(q), "")) for q in theirs]
+        if given := [q for q in theirs if q.employer_url]:
+            print(f"[handoff] {len(given)} role(s) found on {BY_HAND_NAMES} are offered at the employer's own posting")
+            queue, theirs = [*queue, *given], [q for q in theirs if not q.employer_url]
+        if theirs:
+            print(f"[handoff] left out {len(theirs)} role(s) on {BY_HAND_NAMES}, which don't allow an agent to "
+                  "apply: send those yourself, with Apply kit on each card")
     # Filled in there before those sites were left out: no work-order brings it
     # back, so it is named.
-    filled = {t.key for t in tracked if t.status == READY_STATUS}
+    filled = {t.key for t in tracked if t.status == READY_STATUS and not t.employer_url}
     for q in theirs:
         if role_key(q.company, q.role) in filled:
             print(f"[handoff]   already filled in, and yours to check and send: {q.company} - {q.role}: {q.url}")
+
+    # #180: a role whose recorded work location is outside every commutable
+    # search-pass metro sorts below every reachable one and is labelled. The
+    # verdict rides in on the queue rows (the tracker parser derives it), so
+    # there is nothing to compute here — only to report, because a config the
+    # parser could not read makes the whole gate a silent no-op.
+    # `load_search_config` is deliberately total, so a missing file, a syntax
+    # error or a PyYAML-less venv all end as "no commutable metros" and every
+    # row comes back reachable — indistinguishable, in the output, from a
+    # candidate who really can reach everything. This is a feature whose only
+    # failure mode is invisibility, so the two cases say different things.
+    commutable = commutable_area()
+    # Excluded Skips are not "sorted last": they are not in any work-order.
+    away = sum(1 for q in queue if q.area and not q.skip_decided)
+    if not commutable:
+        print("[handoff] out of area: gate OFF -- no commutable metros in the search "
+              "config (no non-remote pass with a location, or the config is unreadable)")
+    elif from_export and not away:
+        # The tracker path derives the verdict from each row's Notes; the export
+        # has no Notes cell, so a jsonl written without an `area` key demotes
+        # nothing — which must not print as "nothing is out of area".
+        print(f"[handoff] out of area: gate OFF -- the scored export at {queue_path} "
+              "carries no `area` field (the tracker queue derives it from Notes)")
+    else:
+        print(f"[handoff] out of area: {away} of {len(queue)} queued roles need presence "
+              f"outside {', '.join(commutable)} (sorted last)")
 
     # One session per site the scraper searches from (ranked + limited within
     # each site). A specific --board narrows the build to that one site.

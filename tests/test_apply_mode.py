@@ -1,13 +1,14 @@
 """pipeline/apply_mode.py: the one place a role's mode is picked, and that anything
 unknown holds it back."""
 
+import dataclasses
 import re
 from types import SimpleNamespace
 
 import pytest
 
 from pipeline import apply_mode as am
-from pipeline import cover_letters, employer_posting, never_apply, role_select, search_config
+from pipeline import cover_letters, employer_posting, kit_files, never_apply, role_select, search_config
 from pipeline.employer_posting import CLOSED, CONFIRMED, NOT_CHECKED, NOT_FOUND, NOT_LISTED, UNSURE, Posting
 
 JD = "Build and run the tools our support team uses."
@@ -86,6 +87,40 @@ class TestTheTable:
     def test_no_host_is_listed_twice(self):
         hosts = [h for s in am.SYSTEMS for h in s.hosts]
         assert len(hosts) == len(set(hosts))
+
+
+class TestAgentLink:
+    """Where an agent may be sent instead of the job board a role was found on."""
+    JOB = role_select.ApplyJob("1", "Acme", "Analyst", "https://www.linkedin.com/jobs/view/4100000001", 4.5)
+
+    def link(self, tmp_path, url="https://careers.acme.example/7", *, status=CONFIRMED, jd=JD, company="Acme"):
+        job = dataclasses.replace(self.JOB, company=company)
+        kit_files.save_jd(tmp_path, job.url, job.role, jd)
+        employer_posting._save(tmp_path, job, Posting(status, url=url, checked="2026-12-01T00:00:00+00:00"))
+        return am.agent_link(tmp_path, job, ("Example Bank",))
+
+    @pytest.mark.parametrize("url", ["https://careers.acme.example/7", PLAIN, "https://jobs.ashbyhq.com/acme/1"])
+    def test_the_employers_own_posting(self, tmp_path, url):
+        """A bot check is no reason not to: the agent stops at one and hands it back."""
+        assert self.link(tmp_path, url) == url
+
+    @pytest.mark.parametrize("status", [UNSURE, CLOSED, NOT_LISTED, NOT_FOUND])
+    def test_only_when_it_is_certainly_the_same_job(self, tmp_path, status):
+        assert self.link(tmp_path, status=status) == ""
+
+    def test_never_looked_up(self, tmp_path):
+        assert am.agent_link(tmp_path, self.JOB) == ""
+
+    @pytest.mark.parametrize("url", ["https://www.careers-page.com/acme/job/1", "https://www.linkedin.com/jobs/view/1",
+                                     "https://www.indeed.com/viewjob?jk=1"])
+    def test_not_where_the_terms_ban_it(self, tmp_path, url):
+        assert self.link(tmp_path, url) == ""
+
+    @pytest.mark.parametrize("jd,company", [
+        ("Our client, a leading bank, is hiring.", "Acme"), (JD, "Acme Staffing"),
+        ("You will work on site at Example Bank.", "Acme"), ("", "Acme")])
+    def test_not_where_the_person_should_ask_first(self, tmp_path, jd, company):
+        assert self.link(tmp_path, jd=jd, company=company) == ""
 
 
 class TestRun:
