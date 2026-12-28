@@ -73,6 +73,53 @@ def kit(tmp_path, monkeypatch):
                            file=tmp_path / "handoff" / fa.APPROVED)
 
 
+class TestAFollowUpsAnswer:
+    """It is kept with the question it follows, since "If yes, please describe" says nothing alone."""
+    YES_NO = ("multi_value_single_select", ["Yes", "No"])
+
+    def form(self, monkeypatch, *labels):
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
+            _q(f"q{n}", label, *(self.YES_NO if label.endswith("?") else ("textarea",))) for n, label in enumerate(labels, 1)]})
+
+    def shown(self, kit, job=JOB):
+        return [(i["status"], i["answer"]) for i in kit.view(job)["items"]]
+
+    def test_two_on_one_form_stay_apart(self, kit, monkeypatch):
+        self.form(monkeypatch, "Used Python?", "If yes, please describe", "Managed a team?", "If yes, please describe")
+        kit.make()
+        kit.approve("If yes, please describe", "Billing scripts.")
+        assert self.shown(kit)[1::2] == [("approved", "Billing scripts."), ("blank", "")]
+
+    def test_it_is_used_again_only_after_the_same_question(self, kit, monkeypatch):
+        self.form(monkeypatch, "Used Python?", "If yes, please describe")
+        kit.make()
+        kit.approve("If yes, please describe", "Billing scripts.")
+        other = SimpleNamespace(**{**vars(JOB), "company": "Initech", "url": "https://job-boards.greenhouse.io/initech/jobs/77"})
+        for first, shown in (("Used Python?", "approved"), ("Used Epic?", "blank")):
+            self.form(monkeypatch, first, "If yes, please describe")
+            (_, user), = kit.make(job=other).sent
+            assert self.shown(kit, other)[1][0] == shown
+            assert "Used Python? / If yes, please describe: Billing scripts." in user
+
+    def test_one_saved_without_its_question_is_never_used(self, kit, monkeypatch):
+        """It could be about anything: a conviction, a disability."""
+        kit.file.parent.mkdir(parents=True, exist_ok=True)
+        kit.file.write_text(json.dumps({"answers": [
+            {"question": "If yes, please describe", "answer": "A 2009 matter.", "only": "", "on": "2026-12-27"},
+            {"question": "What is your current compensation?", "answer": "$84,250", "only": "", "on": "2026-12-27"},
+            {"question": "Notice period", "answer": "Two weeks", "only": "", "on": "2026-12-27"}]}), encoding="utf-8")
+        self.form(monkeypatch, "Used Epic?", "If yes, please describe", "What is your current compensation?")
+        (_, user), = kit.make().sent
+        assert self.shown(kit) == [("blank", ""), ("blank", ""), ("yours", "")]
+        assert "2009" not in user and "84,250" not in user and "Two weeks" in user
+
+    def test_a_file_to_attach_leaves_the_next_question_alone(self, kit, monkeypatch):
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
+            _q("q1", "Work sample", "input_file"), _q("q2", "Please describe", "textarea")]})
+        kit.make()
+        assert [s for s, _ in self.shown(kit)] == ["yours", "blank"]
+
+
 class TestWhose:
     @pytest.mark.parametrize("label", [
         "Pronouns", "Are you a protected veteran?", "Do you have a disability?", "Hispanic or Latino?",
@@ -96,7 +143,17 @@ class TestWhose:
         "Would you require an export license?", "Do you have any restrictions on post-government employment?",
         "U.S. Equal Opportunity Employment Information", "What is your current compensation?", "Salary history",
         "Can we keep your data on file for 12 months?", "Would you like to receive marketing emails?",
-        "Please email me about future job openings", "Do you opt-in to receive WhatsApp messages?"])
+        "Please email me about future job openings", "Do you opt-in to receive WhatsApp messages?",
+        "What is your current base?", "What is your current total comp?", "How much do you currently make?",
+        "What are you currently earning?", "What was your salary in your last job?", "What is your current hourly rate?",
+        "May we text you?", "Can we contact you about future openings?", "Subscribe to our newsletter",
+        "Would you like to be notified of future opportunities?", "Can Globex text you about this role?",
+        "Are you at least 18?", "Are you over 18?", "How do you identify?", "Driver’s license number", "Employee’s name",
+        "Have you ever been an employee of Globex?", "Have you previously been employed with Globex?",
+        "Have you ever worked here?", "Do you know anyone who works at Globex?", "Have you applied to Globex before?",
+        "Are you currently bound by any agreement with a former employer?", "Place of birth",
+        "Did you use ChatGPT to write any of your answers?", "Is the information above accurate? It is true and correct",
+        "Did you use artificial intelligence to complete this application?", "The information I provided is accurate"])
     def test_the_person_alone(self, label):
         assert fa.whose(label)
 
@@ -107,7 +164,15 @@ class TestWhose:
         "Do you have experience building AI agents?", "How soon could you start?", "Link to your GitHub",
         "Tell us about accessing data at scale", "Preferred full name (what you would like to be referred to as)",
         "Have you worked with export pipelines?", "Which design system have you used?", "Job reference number",
-        "Are you currently employed?", "What is your current job title?", "What pay are you looking for?"])
+        "Are you currently employed?", "What is your current job title?", "What pay are you looking for?",
+        "What are your current salary expectations?", "What are your current compensation expectations?",
+        "Tell us about a disagreement with a colleague and how you resolved it", "How would your colleagues describe you?",
+        "Do you have experience mentoring colleagues?", "How do you ensure your work is accurate?",
+        "How do you check that the information in patient records is correct?", "Have you applied machine learning in production?",
+        "How many candidates have you interviewed and hired?", "Describe how you would send updates to stakeholders",
+        "Do you have labor and birth experience?", "What have you read recently?", "Describe an AI application you built",
+        "How do you identify risks early?", "How large is your current customer base?", "Which reference architectures have you used?",
+        "Do you have at least 18 months of Python experience?"])
     def test_may_be_drafted(self, label):
         assert fa.whose(label) == ""
 
@@ -115,11 +180,27 @@ class TestWhose:
         assert fa.whose("Interview notes", "Do you consent to being recorded?")
         assert fa.whose("Your current company", "If employed by several, name one you worked at by choice") == ""
 
+    @pytest.mark.parametrize("label", [
+        "If yes, please describe:", 'If "yes", please explain.', "If “Yes”, please provide details", "If (f) Other, please explain:",
+        "If the answer is yes, please explain", "If you have, please explain", "Please explain if you answered yes above",
+        "Please provide details if you answered yes", "Please explain:", "If you checked yes, when was it?", "If so, how many?",
+        "Please specify", "If applicable, please specify", "If not, please explain why", "Details"])
+    def test_a_question_about_the_one_before_it(self, label):
+        assert fa._follows(label)
+
+    @pytest.mark.parametrize("label", [
+        "If applicable, please share your portfolio link", "Please specify your salary expectations", "Additional information",
+        "If not local, are you willing to relocate?", "If you do have management experience, how large was your team?",
+        "Do you have a LinkedIn profile? If so, please share the link", "Please describe your experience with Python"])
+    def test_a_question_of_its_own(self, label):
+        assert not fa._follows(label)
+
     @pytest.mark.parametrize("label, options", [
         ("Terms of the agreement below", ["I understand and agree to the terms"]),
         ("One last thing", ["I have reviewed and confirmed that all of it is right"]),
         ("Work authorization", ["U.S. citizen", "Permanent resident", "Other"]),
-        ("Globex employment history", ["I have never worked for Globex", "I left in the last year"])])
+        ("Globex employment history", ["I have never worked for Globex", "I left in the last year"]),
+        ("Which of these describes you?", ["Woman", "Man", "Non-binary"])])
     def test_a_choice_can_say_what_the_question_is(self, label, options):
         assert fa.whose(label, "", options)
 
@@ -172,6 +253,11 @@ class TestTheFormsQuestions:
         ("LinkedIn Profile URL:", "linkedin.com/in/pat"), ("Link to your GitHub", "github.com/pat"),
         ("Professional Profile (LinkedIn, GitHub, Website, etc)", "linkedin.com/in/pat"),
         ("What's the name you'd prefer us to use throughout the interview process?", "Pat"),
+        ("What’s the name you’d prefer us to use?", "Pat"), ("First name and last name", "Pat Doe"),
+        ("Please enter your LinkedIn URL", "linkedin.com/in/pat"), ("Portfolio link, if applicable", "pat.example"),
+        ("City, State, Zip", "Dallas, TX"), ("City/Town", "Dallas, TX"), ("Phone number where you can be reached", "555-0100"),
+        ("First name (referrer)", ""), ("Email (hiring manager)", ""), ("Phone (Emergency)", ""), ("Location Preferred", ""),
+        ("Location (which office are you applying to?)", ""), ("Location (where would you like to work?)", ""),
         ("Location preference", ""), ("City where you'd like to work", ""), ("Phone screen availability", ""),
         ("Email preferences", ""), ("First name of your team lead", ""), ("Portfolio password, if applicable", ""),
         ("Do you have experience with GitHub Actions?", ""), ("Which of our portfolio companies do you know?", ""),
@@ -179,19 +265,33 @@ class TestTheFormsQuestions:
     def test_a_contact_detail_only_where_nothing_else_is_asked(self, kit, monkeypatch, label, answer):
         (kit.co / "config" / "profile.yml").write_text(
             "candidate:\n  full_name: Pat Doe\n  email: pat@example.com\n  phone: 555-0100\n  location: Dallas, TX\n"
-            "  linkedin: linkedin.com/in/pat\n  github: github.com/pat\n", encoding="utf-8")
+            "  linkedin: linkedin.com/in/pat\n  github: github.com/pat\n  portfolio_url: pat.example\n", encoding="utf-8")
         monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [_q("question_1", label)]})
         [item] = kit.make().items.values()
         assert (item["status"], item["answer"]) == (("profile", answer) if answer else ("blank", ""))
 
+    def test_the_help_text_can_say_whose_it_is(self, kit, monkeypatch):
+        asked = _q("question_1", "City")
+        asked["description"] = "City of birth"
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [asked]})
+        assert kit.make().items["City"]["answer"] == ""
+
     def test_a_kit_built_before_a_rule_was_added_follows_it(self, kit, monkeypatch):
-        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [_q("question_1", "City of birth")]})
+        """Contact details filled in too freely, and a follow-up nobody tied to its question."""
+        profile = kit.co / "config" / "profile.yml"
+        profile.write_text(profile.read_text(encoding="utf-8") + "  location: Dallas, TX\n", encoding="utf-8")
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
+            _q("q1", "City of birth"), _q("q2", "Location preference"), _q("q3", "City"),
+            _q("q4", "Have you ever been convicted of a felony?"), _q("q5", "If yes, please describe:")]})
         with monkeypatch.context() as before:
             before.setattr(fa, "whose", lambda *a: "")
-            before.setattr(fa, "_known", lambda *a: [(re.compile("city", re.I), "Dallas, TX", False)])
-            assert kit.make().items["City of birth"]["answer"] == "Dallas, TX"
-        [item] = kit.view()["items"]
-        assert (item["status"], item["answer"]) == ("yours", "")
+            before.setattr(fa, "_follows", lambda label: False)
+            before.setattr(fa, "_known", lambda *a: [(re.compile("city|location", re.I), "Dallas, TX", False)])
+            assert kit.make().items["Location preference"]["answer"] == "Dallas, TX"
+        assert [(i["status"], i["answer"]) for i in kit.view()["items"]] == [
+            ("yours", ""), ("blank", ""), ("profile", "Dallas, TX"), ("yours", ""), ("yours", "")]
+        with pytest.raises(fa.NotSaved):
+            kit.approve("If yes, please describe:", "A matter, dismissed.")
 
     def test_a_follow_up_is_the_persons_when_the_question_before_it_is(self, kit, monkeypatch):
         monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
