@@ -1,0 +1,111 @@
+"""pipeline/apply_mode.py: the one place a role's mode is picked, and that anything
+unknown holds it back."""
+
+import re
+from types import SimpleNamespace
+
+import pytest
+
+from pipeline import apply_mode as am
+from pipeline import cover_letters, employer_posting, never_apply, role_select, search_config
+from pipeline.employer_posting import CLOSED, CONFIRMED, NOT_CHECKED, NOT_FOUND, NOT_LISTED, UNSURE, Posting
+
+JD = "Build and run the tools our support team uses."
+PLAIN = "https://acme.zohorecruit.com/jobs/Careers/1"
+
+
+def choose(url=PLAIN, *, status=CONFIRMED, jd=JD, company="Acme", never=("Example Bank",)):
+    return am.choose(company, jd, Posting(status, url=url, reason="why"), never)
+
+
+class TestPacket:
+    @pytest.mark.parametrize("status", [UNSURE, CLOSED, NOT_LISTED, NOT_FOUND, NOT_CHECKED])
+    def test_a_role_not_confirmed_at_the_employer(self, status):
+        assert choose(status=status) == am.Mode(am.PACKET, "why")
+
+    @pytest.mark.parametrize("url", [
+        "https://www.linkedin.com/jobs/view/1", "https://uk.indeed.com/viewjob?jk=1",
+        "https://job-boards.greenhouse.io/acme/jobs/1", "https://jobs.ashbyhq.com/acme/1",
+        "https://jobs.lever.co/acme/1", "https://apply.workable.com/acme/j/1",
+        "https://acme.wd1.myworkdayjobs.com/x/job/1", "https://www.careers-page.com/acme/job/1"])
+    def test_a_site_with_a_ban_a_bot_check_or_a_login(self, url):
+        assert choose(url).mode == am.PACKET
+
+    @pytest.mark.parametrize("url", [
+        "https://careers.acme.example/1", "https://zohorecruit.com.evil.example/1",
+        "https://notbreezy.hr/1", "", "http://[broken"])
+    def test_a_site_nobody_has_looked_at(self, url):
+        assert choose(url).mode == am.PACKET and "hasn't been checked" in choose(url).why
+
+    def test_a_description_nobody_could_read(self):
+        assert choose(jd=" ").mode == am.PACKET
+
+
+class TestAsk:
+    @pytest.mark.parametrize("jd", [
+        "Our client, a leading bank, is hiring.", "We are hiring on behalf of our client.",
+        "My client needs a developer.", "A confidential employer in Dallas.",
+        "You will be placed with a client of ours.",
+        "TempCo is partnering with an established healthcare company that runs a platform to hire an engineer."])
+    def test_a_recruiter_that_names_no_employer(self, jd):
+        assert choose(jd=jd).mode == am.ASK
+
+    @pytest.mark.parametrize("company", ["Acme Staffing", "Northern Recruiting", "Example Talent Partners"])
+    def test_a_recruiter_by_name(self, company):
+        assert choose(company=company).mode == am.ASK
+
+    def test_a_posting_that_names_a_barred_employer(self):
+        assert choose(jd="You will work on site at Example Bank.").mode == am.ASK
+
+    def test_it_comes_before_packet(self):
+        assert choose(status=NOT_FOUND, jd="Our client is hiring.").mode == am.ASK
+
+    @pytest.mark.parametrize("jd", [
+        "Our clients love us.", "Build our client-facing tools.", "Work on our client's side.",
+        "A thick client and a server.", "Help the client understand a finding.",
+        "Our client base is growing.", "We are partnering with a university. You will learn to hire well."])
+    def test_an_ordinary_vendor_is_not_a_recruiter(self, jd):
+        assert choose(jd=jd).mode == am.REVIEW
+
+
+class TestReview:
+    @pytest.mark.parametrize("url", [PLAIN, "https://acme.breezy.hr/p/1"])
+    def test_a_site_seen_to_have_a_plain_form_and_no_ban(self, url):
+        assert choose(url).mode == am.REVIEW
+
+
+class TestTheTable:
+    def test_a_ban_is_quoted_with_where_it_was_read(self):
+        for system in am.SYSTEMS:
+            assert system.mode in am.MODES and re.fullmatch(r"\d{4}-\d\d-\d\d", system.seen)
+            if "ban" in system.why or system.mode != am.PACKET:
+                assert system.terms.startswith("https://"), system.name
+            if "ban" in system.why:
+                assert system.quote, system.name
+
+    def test_no_host_is_listed_twice(self):
+        hosts = [h for s in am.SYSTEMS for h in s.hosts]
+        assert len(hosts) == len(set(hosts))
+
+
+class TestRun:
+    def test_names_go_to_the_file_and_never_to_the_log(self, tmp_path, monkeypatch, capsys):
+        jobs = [SimpleNamespace(num=str(n), company=c, role="Dev | Lead", score=4.5, url=f"https://x.example/{n}")
+                for n, c in enumerate(["Hooli", "Globex", "Initech"], 1)]
+        monkeypatch.setattr(role_select, "select", lambda *a, **k: jobs)
+        monkeypatch.setattr(search_config, "load_search_config", lambda *a, **k: {})
+        monkeypatch.setattr(never_apply, "listed", lambda *a, **k: ())
+        monkeypatch.setattr(cover_letters, "jd_for_job",
+                            lambda co, base, job, **k: ("Our client is hiring." if job.num == "3" else JD, "jd"))
+        monkeypatch.setattr(employer_posting, "find", lambda co, js, areas, force: {
+            "1": Posting(CONFIRMED, url=PLAIN), "2": Posting(NOT_FOUND, reason="Not found."), "3": Posting(UNSURE)})
+        out = am.run(tmp_path, out_dir=tmp_path / "out")
+        log, page = capsys.readouterr().out, out.read_text(encoding="utf-8")
+        assert re.findall(r"\] (\w+): (\d)", log) == [("ask", "1"), ("packet", "1"), ("review", "1")]
+        for name in ("Hooli", "Globex", "Initech"):
+            assert name in page and name not in log
+        assert "| 4.5 | Hooli | Dev / Lead |" in page and "zoho.com/recruit/terms.html" in page
+
+    def test_no_roles(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(role_select, "select", lambda *a, **k: [])
+        assert am.run(tmp_path) is None and "no open roles" in capsys.readouterr().out

@@ -48,6 +48,7 @@ COVER_MD = "cover.md"
 COVER_MARKER = "cover.md.role"        # which role (and evaluation) it was written for
 JD_TXT = "jd.txt"                     # the opening's description, kept
 KIT_JSON = "kit.json"                 # what the last build did, said for the page
+EMPLOYER_JSON = "employer.json"        # the employer's own posting (pipeline/employer_posting.py)
 SECOND_LOOK_JSON = "second-look.json"  # a second judgement of the role (pipeline/second_look.py)
 SECOND_LOOK_MARKER = "second-look.json.role"  # which role (and evaluation) it was compared with
 

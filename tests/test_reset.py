@@ -56,6 +56,8 @@ def _build(tmp):
     art = repo / "output" / "pipeline-output-123"
     art.mkdir()
     (art / "x").write_text("art", encoding="utf-8")
+    for d in ("second-look", "apply-modes"):
+        (repo / "output" / d).mkdir()
     (repo / "config").mkdir()
     (repo / "config" / "search.yml").write_text("search", encoding="utf-8")   # keep
     (repo / "resumes").mkdir()
@@ -91,6 +93,7 @@ class TestResetJobSearch:
             co / "batch" / "jds" / "1.txt", co / "batch" / "tracker-additions" / "1.tsv",
             repo / "output" / "jobs.csv", repo / "output" / "filtered_jobs.csv",
             repo / "output" / "_keywords.json", repo / "output" / "pipeline-output-123",
+            repo / "output" / "second-look", repo / "output" / "apply-modes",
             uic / "status-overrides.json", uic / "pushed-overrides.json",
             uic / "cloud-applications.md", uic / "saved-overrides.json",
             uic / "report-export.json", uic / "report-export",

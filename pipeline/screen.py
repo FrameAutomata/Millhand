@@ -1184,6 +1184,20 @@ def fetch_indeed_description(url: str, *, timeout: int = 8) -> str:
     return ""
 
 
+def fetch_indeed_employer_links(urls, *, timeout: int = 15) -> dict[str, str]:
+    """{link: employer's own link} for the Indeed links whose posting gives one.
+    Indeed's own form is no employer's link. Raises like _fetch_jobdata."""
+    by_key = {key: url for url in urls if (key := _indeed_key(url))}
+    keys, out = list(by_key), {}
+    for i in range(0, len(keys), _INDEED_BATCH_SIZE):
+        for job in _fetch_jobdata(keys[i:i + _INDEED_BATCH_SIZE],
+                                  "key recruit { viewJobUrl }", timeout=timeout):
+            link = str((job.get("recruit") or {}).get("viewJobUrl") or "")
+            if job.get("key") in by_key and link.startswith("http") and not _indeed_key(link):
+                out[by_key[job["key"]]] = link
+    return out
+
+
 def classify_indeed_each(items, key_of, *, timeout: int = 8,
                          chunk_size: int = _INDEED_BATCH_SIZE):
     """Classify each item's Indeed posting via batched jobData lookups, yielding
