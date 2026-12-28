@@ -347,6 +347,32 @@ the daily digest, and the cover-letter and résumé runs. The board won't build 
 or a hand-off prompt for it. Only the company name is checked, so a recruiter who
 doesn't name the employer still gets through.
 
+### Which roles you should apply to by hand
+
+LinkedIn and Indeed both ban automated applications, so it helps to know where else
+a role can be applied to. This command looks up your best open roles at their
+employers and says how each one should be handled:
+
+```bash
+python -m pipeline.apply_mode              # the best 25; --limit 0 for all of them
+```
+
+It opens no application form, fills nothing in and sends nothing. Each role gets one
+answer, always the most cautious that fits:
+
+| Answer | When |
+|---|---|
+| **ask** | It looks like a recruiter's posting that doesn't name the employer, or it mentions one on your never-apply list. |
+| **packet** | Apply by hand. The role is only on LinkedIn or Indeed, or it isn't certain that the employer's posting is the same job, or the employer's site bans automation, checks for bots, wants a login, or hasn't been looked at. |
+| **review** | An agent could fill in the form for you to approve. |
+
+Expect mostly packets: the common hiring systems (Greenhouse, Ashby, Lever, Workable,
+Workday) all check for bots or want an account. The list, with names and links, goes
+to `output/apply-modes/`. The terminal shows counts only.
+
+It needs Node.js and career-ops, and asks Indeed and the employers' public job lists.
+The answers don't change what the work-orders do.
+
 ### What happens at the Submit button — your call
 
 By default **the agent does not submit anything.** It opens the posting, fills the

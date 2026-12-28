@@ -155,7 +155,7 @@ def _fetched_jd(url: str, *, public_only: bool) -> str:
 
 
 def jd_for_job(career_ops: Path, report_base: Path | None, job, *,
-               public_only: bool = False,
+               public_only: bool = False, fetch: bool = True,
                limit: int | None = _JD_MAX) -> tuple[str, str]:
     """(the job's description, where it came from) — the strongest tailoring
     signal: the report discusses fit but doesn't carry the JD's keyword surface.
@@ -163,7 +163,7 @@ def jd_for_job(career_ops: Path, report_base: Path | None, job, *,
     the one batch prep cached for its queue row (JD_QUEUED; local career-ops,
     then the refreshed artifact), a fetch from LinkedIn or Indeed (JD_FETCHED). ("", "")
     when there is none; the report alone still works. Cut at `limit` characters
-    (None for all of it). Shared by cover letters and both résumé tailors."""
+    (None for all of it). `fetch=False` reads what is on disk alone. Shared by cover letters and both résumé tailors."""
     url = getattr(job, "url", "") or ""
     if not url:
         return "", ""
@@ -172,7 +172,7 @@ def jd_for_job(career_ops: Path, report_base: Path | None, job, *,
     for base in (career_ops, report_base):
         if base is not None and (text := _queued_jd(Path(base), url)):
             return text[:limit], JD_QUEUED
-    if text := _fetched_jd(url, public_only=public_only):
+    if fetch and (text := _fetched_jd(url, public_only=public_only)):
         return text[:limit], JD_FETCHED
     return "", ""
 
