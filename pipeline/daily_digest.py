@@ -118,6 +118,9 @@ SETTING_VARS = {
     "DIGEST_ALWAYS": "true",
     "DIGEST_ATTACH_REPORTS": "true",
     "DIGEST_NEXT_STEP": "",
+    # Only the notice that a run failed, and no role named anywhere in it: for a
+    # person told about their roles another way (pipeline/packets.py).
+    "DIGEST_FAILURES_ONLY": "false",
 }
 # What the workflow tells the digest about the run it follows.
 RUN_VARS = ("RUN_URL", "RUN_OUTCOME", "RUN_STARTED_AT")
@@ -566,7 +569,7 @@ class Digest:
         if self.items:
             lines.append(f"Job digest {self.date}: {len(self.items)} role"
                          f"{'s' if len(self.items) != 1 else ''} worth a look")
-        else:
+        elif not self.qualifying:                # else DIGEST_FAILURES_ONLY left them out
             lines.append(self.heartbeat)
         lines.append(self.health)
         if self.map_line:
@@ -618,7 +621,7 @@ def build_attachment(items: list[DigestItem], root: Path, date: str) -> tuple[st
 def build_digest(root: Path, manifest: Path, *, min_score: float, limit: int,
                  run_url: str = "", run_outcome: str = "", run_started_at: str = "",
                  always: bool = True, attach: bool = True, next_step: str = "",
-                 commutable=None, now: datetime | None = None) -> Digest:
+                 failures_only: bool = False, commutable=None, now: datetime | None = None) -> Digest:
     """Compute the digest — no I/O beyond reading the manifest, the reports
     directory, the tracker and the batch state (`CACHED_READS`). Every
     env-resolved setting is a kwarg so tests pass values instead of setting
@@ -662,6 +665,9 @@ def build_digest(root: Path, manifest: Path, *, min_score: float, limit: int,
         eval_failure=run_failure(root, run_started_at),
         map_line=map_summary(root, run_started_at),
     )
+    if failures_only:
+        shown = dropped = digest.items = digest.dropped = []
+        digest.always = False
     if attach and shown:
         digest.attachment_name, digest.attachment_text = build_attachment(shown, root, date)
 
@@ -904,20 +910,22 @@ def _settings_from_env() -> dict:
 
 def run(root: Path, manifest: Path, *, min_score: float, limit: int, run_url: str,
         run_outcome: str, run_started_at: str, always: bool, attach: bool,
-        next_step: str, dump: Path | None = None, settings: dict | None = None,
+        next_step: str, failures_only: bool = False, dump: Path | None = None, settings: dict | None = None,
         urlopen=None, smtp_cls=None, now: datetime | None = None) -> Digest:
     """Build, optionally dump, and deliver. Returns the digest."""
     digest = build_digest(root, manifest, min_score=min_score, limit=limit,
                           run_url=run_url, run_outcome=run_outcome,
                           run_started_at=run_started_at, always=always,
-                          attach=attach, next_step=next_step, now=now)
+                          attach=attach, next_step=next_step,
+                          failures_only=failures_only, now=now)
     if dump:
         Path(dump).parent.mkdir(parents=True, exist_ok=True)
         Path(dump).write_text(json.dumps(digest.to_json(), indent=2, ensure_ascii=False),
                               encoding="utf-8")
         _log(f"dumped to {dump}")
     if not digest.should_send:
-        _log(f"{digest.heartbeat} — nothing sent (DIGEST_ALWAYS is off)")
+        _log("nothing sent (DIGEST_FAILURES_ONLY is on)" if failures_only
+             else f"{digest.heartbeat} — nothing sent (DIGEST_ALWAYS is off)")
         return digest
     settings = _settings_from_env() if settings is None else settings
     send_discord(digest, settings.get("DIGEST_DISCORD_WEBHOOK", ""), urlopen=urlopen)
@@ -961,7 +969,8 @@ def _main(argv: list[str]) -> int:
         run_outcome=os.environ.get("RUN_OUTCOME", ""),
         run_started_at=os.environ.get("RUN_STARTED_AT", ""),
         always=always, attach=attach,
-        next_step=os.environ.get("DIGEST_NEXT_STEP", ""), dump=args.dump)
+        next_step=os.environ.get("DIGEST_NEXT_STEP", ""),
+        failures_only=_env_bool("DIGEST_FAILURES_ONLY", False), dump=args.dump)
     return 0
 
 

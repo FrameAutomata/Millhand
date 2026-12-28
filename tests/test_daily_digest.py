@@ -908,6 +908,21 @@ class TestMain:
         assert dd.main(["--root", str(root), "--manifest", str(manifest)]) == 0
         assert "nothing sent (DIGEST_ALWAYS is off)" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("outcome, requests", [("success", 0), ("failure", 1)])
+    def test_failures_only_says_a_run_failed_and_names_no_role(self, world, monkeypatch, capsys, outcome, requests):
+        root, manifest = world
+        monkeypatch.setenv("DIGEST_FAILURES_ONLY", "true")
+        monkeypatch.setenv("RUN_OUTCOME", outcome)
+        monkeypatch.setenv("DIGEST_DISCORD_WEBHOOK", "https://discord.test/hook")
+        calls = []
+        monkeypatch.setattr(dd.urllib.request, "urlopen", _fake_urlopen(calls))
+        assert dd.main(["--root", str(root), "--manifest", str(manifest)]) == 0
+        sent = [_payload(c[0]) for c in calls]
+        assert len(sent) == requests and all(p["content"].startswith("Today's run failed") for p, _ in sent)
+        said = str(sent) + capsys.readouterr().out
+        for name in ("Acme", "Globex", "Backend Engineer", "nothing at"):
+            assert name not in said
+
     def test_failed_run_is_sent_even_with_always_off(self, world, monkeypatch, capsys):
         root, manifest = world
         monkeypatch.setenv("DIGEST_ALWAYS", "false")

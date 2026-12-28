@@ -77,6 +77,21 @@ def _pulled_before():
                     state_sync.CLOUD_TRACKER_FILE)
 
 
+def test_the_days_packets_are_marked_on_the_rows(client):
+    """By the status the board shows: one marked Applied a moment ago is off the list."""
+    from pipeline import kit_files, packets
+    from pipeline.app import server
+    co = server._career_ops_local()
+    (co / "data" / "applications.md").write_text(KIT_TRACKER, encoding="utf-8")
+    assert {r["packet"] for r in client.get("/api/jobs").json()["rows"]} == {""}
+    key = kit_files.kit_key(KIT_URL, KIT_ROW["role"])
+    (co / packets.PACKETS_JSON).parent.mkdir(parents=True, exist_ok=True)
+    (co / packets.PACKETS_JSON).write_text(json.dumps({"ready": [key]}), encoding="utf-8")
+    assert [r["num"] for r in client.get("/api/jobs").json()["rows"] if r["packet"] == "ready"] == [KIT_ROW["num"]]
+    assert client.post("/api/status", json={**KIT_ROW, "status": "Applied"}).status_code == 200
+    assert {r["packet"] for r in client.get("/api/jobs").json()["rows"]} == {""}
+
+
 def test_list_jobs(client):
     r = client.get("/api/jobs")
     assert r.status_code == 200

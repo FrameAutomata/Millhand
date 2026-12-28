@@ -423,6 +423,7 @@ jobs:
           DIGEST_ALWAYS:          ${{ vars.DIGEST_ALWAYS || 'true' }}
           DIGEST_ATTACH_REPORTS:  ${{ vars.DIGEST_ATTACH_REPORTS || 'true' }}
           DIGEST_NEXT_STEP:       ${{ vars.DIGEST_NEXT_STEP || '' }}
+          DIGEST_FAILURES_ONLY:   ${{ vars.DIGEST_FAILURES_ONLY || 'false' }}
           RUN_URL:        ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_OUTCOME:    ${{ steps.run.outcome }}
           RUN_STARTED_AT: ${{ steps.started.outputs.started_at }}

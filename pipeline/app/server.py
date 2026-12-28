@@ -107,7 +107,7 @@ from pipeline.tailoring_guidance import read_guidance
 # routes here are wrappers. Read its paths through the module, never bound
 # here: a copy bound here is one a test could redirect while the core wiped
 # the real .ui-cache.
-from pipeline import apply_kit, form_answers, handoff, hosted, kit_files, recheck, state_sync
+from pipeline import apply_kit, form_answers, handoff, hosted, kit_files, packets, recheck, state_sync
 # The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
 # against: the digest's own figure.
 from pipeline.daily_digest import MONTHLY_MINUTES
@@ -788,6 +788,7 @@ def list_jobs() -> JSONResponse:
     reloads. Response: {"rows": [...], "source": ..., "pending": N}."""
     payload = data.load_jobs(_career_ops())
     payload["pending"] = len(state_sync.effective_statuses(payload["rows"]))
+    packets.flag(_career_ops(), payload["rows"])     # by the status just laid over them
     return JSONResponse(payload)
 
 
