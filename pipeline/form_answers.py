@@ -46,12 +46,13 @@ MAX_OPTIONS = 300
 # ── whose question is it? ────────────────────────────────────────────────────
 
 SELF_ID = "Self-identification is yours to answer, or decline, on the form."
+ATTACH = "Attach this one on the form."
 _YOURS = [(re.compile(p, re.I), why) for p, why in (
     (r"\b(?:gender|sex|race(?! condition)|racial|ethnic\w*|hispanic|latin[oax]|veteran|military|disab\w+|sexual orientation|"
-     r"transgender|lgbt\w*|pronouns?|religio\w*|marital|pregnan\w*|national origin|self[- ]?identif\w*|"
+     r"transgender|lgbt\w*|pronouns?|religio\w*|marital|pregnan\w*|national origin|self[- ]?(?:identif|describ)\w*|"
      r"equal (?:employment )?opportunity)\b", SELF_ID),
     (r"\bdo you identify(?=\W*$|\W*\?| as\b)", SELF_ID),
-    (r"\b(?:social security|ssn|birth ?(?:date|day|place)|(?:date|month|year|city|town|state|place|country) of birth|born|dob|"
+    (r"\b(?:social security|ssn|birth ?(?:date|day|place|year|month)|(?:date|month|year|city|town|state|place|country) of birth|born|dob|"
      r"age|years? old|(?:18|21) or (?:older|over)|(?:at least|over) (?:18|21)(?=\W*$|\W*\?| and\b)|passport|"
      r"driver'?s? licen[cs]e|(?:government|state)[- ]issued|(?:your|photo|valid|government|national) id|id number|"
      r"tax(?:payer)? id\w*)\b", "Identity details are yours to give, on the form only."),
@@ -63,7 +64,7 @@ _YOURS = [(re.compile(p, re.I), why) for p, why in (
      r".*\b(?:for|at|by)\b(?! (?:\d|a |an |at |least|more|over|scale))|"
      r"\bemployed\b[^?]{0,30}\b(?:by|with)\b|\bemployee of\b|\b(?:ever|have you)\b.*\bworked (?:here|with us)\b|"
      r"\bknow any(?:one|body)\b|\bbound by\b|"
-     r"\bhave you\b.*\b(?:applied|interviewed)(?=\W*$|\W*\?| (?:to|for|with|at|here|before|previously|in the (?:past|last))\b)|"
+     r"\bhave you\b.*\b(?:applied|interviewed)(?=\W*$|\W*\?| (?:to|for|with|within the (?:last|past)|at|here|before|previously|in the (?:past|last))\b)|"
      r"\b(?:current|former|past|previous) (?:or (?:current|former|past|previous) )?(?:[\w&.]+ ){0,3}employee\b",
      "Only you know this for certain."),
     (r"\b(?:criminal\w*|convict\w*|felon\w*|misdemeanou?rs?|background check|drug (?:test|screen)\w*|clearance|"
@@ -73,7 +74,7 @@ _YOURS = [(re.compile(p, re.I), why) for p, why in (
      r"(?:name|e-?mail|phone|contact)\b[^?]{0,30}\b(?:colleague|co-?worker)s?|"
      r"(?:colleague|co-?worker)s?\b[^?]{0,20}\b(?:name|e-?mail|phone|vouch|refer)|emergency contact|"
      r"next of kin|managers?'?s? (?:name|email|phone|contact)|(?:current|former|previous|last) managers?|"
-     r"(?:may|can|could) we contact (?!you\b)|"
+     r"(?:may|can|could) we contact(?! you\b)|we (?:can|may|could) (?:contact|call|speak (?:to|with))(?! you\b)|"
      r"contact your (?:current|present|previous|former)|(?:person|employee)'?s? name|name of (?:the |a |any )?person|"
      r"report(?:ed)? to)\b", "Other people's details are yours to share."),
     (r"\b(?:accommodat\w*|accessib\w*)\b", "Yours to answer if you want to."),
@@ -85,7 +86,7 @@ _YOURS = [(re.compile(p, re.I), why) for p, why in (
      "What you are paid now is yours to share, or not."),
     (r"\b(?:opt[- ]?in|(?:email|text|contact) me|(?:may|can|could) (?:we|[\w&.]+) (?:text|call|contact|e-?mail) you|"
      r"(?:may|can|could) we (?:keep|retain|store)|stay up to date|"
-     r"(?:receive|like to get|want to get|send (?:me|you))\b.*\b(?:messages?|e?mails|texts|news\w*|alerts?|updates)|"
+     r"(?:receive|like to get|want to get|sign up (?:to|for)|send (?:me|you))\b.*\b(?:messages?|e?mails|texts|news\w*|alerts?|updates)|"
      r"subscribe|our newsletter|(?:notified|informed|contacted) (?:about|of|for|when|if)|talent (?:community|pool|network)|on file)\b",
      "Whether they may contact you is yours to choose."),
 )]
@@ -97,11 +98,11 @@ _YOURS_IN_FULL = [(re.compile(p, re.I), why) for p, why in (
     (r"\b(?:certify|attest|acknowledg\w*|consent\w*|signature|e-?sign\w*|to sign(?! (?:up|in|on)\b)|"
      r"sign (?:our|the|this|an?|below|here|electronically)|initials|authori[sz]e(?! you to work)|arbitrat\w*|"
      r"privacy (?:policy|notice|statement)|terms (?:of|and|& \w+)|"
-     r"(?:i|you)(?: have)? (?:hereby )?(?:agree|understand|confirm|accept|(?:have )?read (?:and|the|our|this|it|all)|reviewed)|"
+     r"i(?: have|'ve) read|(?:i|you)(?: have)? (?:hereby )?(?:agree|understand|confirm|accept|(?:have )?read (?:and|the|our|this|it|all)|reviewed)|"
      r"by (?:clicking|selecting|checking|agreeing|submitting|applying|typing|signing)|"
      r"true(?: and|,) (?:complete|correct|accurate)|your permission)\b",
      "Read this one in full on the form and answer it yourself."),
-    (r"^(?!\W*(?:how|what|why|which|describe|tell|explain)\b).*\b(?:information|statements?|answers?|responses?|application|"
+    (r"^(?!\W*(?:how|what|why|which|describe|tell|explain)\b).*\b(?:information|details|everything|statements?|answers?|responses?|application|"
      r"above|provided|submitted)\b.*\b(?:is|are) (?:true|accurate|correct)\b",
      "Read this one in full on the form and answer it yourself."),
     (rf"(?:{_AI}).*(?:{_WRITTEN})|(?:{_WRITTEN}).*(?:{_AI})", "Answer this one yourself, truthfully."),
@@ -110,16 +111,20 @@ _YOURS_IN_FULL = [(re.compile(p, re.I), why) for p, why in (
 _YOURS_BY_CHOICE = [(re.compile(p, re.I), why) for p, why in (
     (r"\bcitizen\w*\b", "This one has legal weight, so it is yours."),
     (r"\bnever worked (?:for|at)\b", "Only you know this for certain."),
-    (r"\b(?:non-?binary|self-?identify)\b", SELF_ID),
+    (r"\b(?:non-?binary|self-?(?:identify|describe))\b", SELF_ID),
 )]
 # "If yes, please describe" is about the question before it, whatever words it uses.
-_IF_YES = re.compile(r"\bif\W+(?:(?:yes|so|no)\b|\(\w\)|(?:the|your) (?:answer|response)\b|"
+_IF_YES = re.compile(r"(?<!\band )(?<!\band, )\bif\W+(?:(?:yes|so)\b|no(?=\W*$|\W*[,;:]|\W+(?:please|explain|why)\b)|"
+                     r"(?:not|you (?:do|did|are|were|have)(?: not)?),|applicable, (?:when|where|which|what|who|how|why)\b|"
+                     r"\(\w\)|(?:the|your) (?:answer|response)\b|"
                      r"you(?: have)?\W+(?:answered|selected|chose|checked|ticked|responded|replied|said|indicated|marked)\b)", re.I)
 _EXPLAIN = re.compile(r"\b(?:explain|describe|specify|elaborate|clarify|details?|applicable|if)\b", re.I)
 _NOTHING_ELSE = frozenset("""
-    a above add additional an and answer any applicable are as below briefly brief clarify context describe description detail
+    a above add additional an and answer any applicable are as below briefly brief chosen clarify context describe description detail
     details did do elaborate enter explain explanation further give have here i if in information is it list more n no not of
-    or other please provide question relevant share so specify state tell the this to us was were why yes you your""".split())
+    or other please provide question relevant selected share so specify state tell the this to us was were why yes you your""".split())
+# "If you answered yes to any of the above" may be about any question before it.
+_ANY_ABOVE = re.compile(r"\b(?:any|either|all|both|one)\b[^?]{0,20}\b(?:above|previous|preceding|these)\b|\bquestions\b", re.I)
 
 
 def _follows(label: str) -> bool:
@@ -139,7 +144,11 @@ def whose(label: str, hint: str = "", options=()) -> str:
 
 
 # A posting that asks for answers written without AI.
-_NO = (r"\b(?:do not|don['’]t|refrain from|without|avoid|not (?:be )?(?:permit|allow|accept)\w*|prohibit\w*|"
+# "Don't have AI experience? Apply anyway" is not a ban.
+_SKILL = r"(?:experience|background|knowledge|skills)"
+_NO = (rf"\b(?:(?:do not|don['’]t)(?! (?:need|meet|require|expect|discriminate|misrepresent)\b| have (?:\w+ ){{0,3}}{_SKILL})|"
+       rf"refrain from|(?<!reviewed )without(?! (?:any |prior )?(?:AI|LLM) {_SKILL})|avoid|"
+       r"not (?:be )?(?:permit|allow|accept)\w*|prohibit\w*|"
        r"discourag\w*|disqualif\w*|reject\w*)\b")
 _NO_AI = re.compile(rf"(?:{_NO})[^.\n]{{0,90}}(?:{_AI})|(?:{_AI})[^.\n]{{0,90}}(?:{_NO})", re.I)
 _APPLYING = re.compile(r"\b(?:(?:your|my|an?|this) application|application (?:process|materials?|questions?|answers?|"
@@ -147,11 +156,15 @@ _APPLYING = re.compile(r"\b(?:(?:your|my|an?|this) application|application (?:pr
                        r"(?:your|written|these) (?:answers?|responses?|submissions?))\b", re.I)
 
 
+# How the employer itself uses it is no rule for applicants.
+_THEIR_OWN = re.compile(r"\bwe (?:do not |don['’]t |never |also |may |only )?use\b", re.I)
+
+
 def bars_ai(jd: str) -> str:
     """The sentence of a posting or a form asking applicants not to use AI, or ""."""
     text = html.unescape(re.sub(r"\\([^\w\s])", r"\1", jd or ""))
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
-        if _NO_AI.search(sentence) and _APPLYING.search(sentence):
+        if _NO_AI.search(sentence) and _APPLYING.search(sentence) and not _THEIR_OWN.search(sentence):
             return one_line(re.sub(r"\*\*|__|`", "", sentence))[:300]
     return ""
 
@@ -244,8 +257,9 @@ _CONTACT_WORDS = frozenset("""
     professional provide public reach reached region required reside residence s share site state submit surname telephone
     the to town u url us username website what where which with would you your zip""".split())
 # In brackets or in the help text, whose detail it is: "First name (referrer)", "Phone (Emergency)".
-_NOT_THEIRS = re.compile(r"\b(?:refer\w*|managers?|supervisors?|emergency|birth|spouse|parents?|guardian|colleagues?|"
-                         r"(?:which|preferred) (?:office|location)|like to work|applying (?:to|for))\b", re.I)
+_NOT_THEIRS = re.compile(r"\b(?:refer(?!red to as)\w*|(?<!by the hiring )(?<!with the hiring )managers?|supervisors?|emergency|"
+                         r"birth|spouse|parents?|guardian|colleagues?|(?:which|preferred) (?:office|location)|like to work|"
+                         r"(?:city|location|office|site)\b[^.?]*\bapplying)\b", re.I)
 
 
 def _contact_only(label: str, hint: str = "") -> bool:
@@ -272,7 +286,7 @@ def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
         (r"^e-?mail", get("email")), (r"^(?:mobile |cell )?phone", get("phone")),
         (r"\blinked ?in\b(?!.*\bhear)", get("linkedin")), (r"\bgit ?hub\b", get("github")),
         (r"\b(?:website|portfolio)\b", get("portfolio_url", "website", "github")),
-        (r"^(?!.*\b(?:prefer\w*|like)\b)(?:current )?(?:location|city)\b|\bcity and state\b|where (?:are you|do you) (?:currently )?(?:based|live|located)",
+        (r"^(?!.*\b(?:prefer\w*|like)\b)(?:(?:current )?(?:location|city)\b|.*\bcity and state\b|.*where (?:are you|do you) (?:currently )?(?:based|live|located))",
          get("location")),
     ]
     said_otherwise = [
@@ -444,7 +458,7 @@ def _sort_out(item: dict, known) -> dict:
     if why := whose(item["label"], item["hint"], item["options"]):
         item.update(by=YOURS, note=why)
     elif item["kind"] == "file":
-        item.update(by=YOURS, note="Attach this one on the form.")
+        item.update(by=YOURS, note=ATTACH)
     else:
         label = item["label"].replace("’", "'")
         for pattern, value, only in known:
@@ -463,16 +477,19 @@ def _sort_out(item: dict, known) -> dict:
 def _sorted(asked, known) -> list[dict]:
     """Each question of a form as far as code alone can take it, in the form's order.
     One that only follows another names it (`after`), and is the person's when that is."""
-    items, before = [], None
+    items, before, theirs = [], None, ""         # theirs: why the last one that is the person's is
     for question in asked:
         item = {**_sort_out({**question, "hint": question.get("hint") or "", "options": question.get("options") or []}, known),
                 "after": ""}
         if not _follows(item["label"]):
             before = item
+            if item["by"] == YOURS and item["note"] != ATTACH:
+                theirs = item["note"]
         elif before:
             item["after"] = before["label"]
-            if item["by"] != YOURS and before["by"] == YOURS and before["kind"] != "file":
-                item.update(by=YOURS, answer="", note=before["note"])
+            why = theirs if _ANY_ABOVE.search(item["label"]) or before["by"] == YOURS and before["note"] != ATTACH else ""
+            if item["by"] != YOURS and why:
+                item.update(by=YOURS, answer="", note=why)
         items.append(item)
     return items
 
@@ -499,7 +516,8 @@ def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
     if barred:
         record["drafted"] = True                 # there is nothing more a build would do
     elif caller is not None and (todo or not asked):
-        saved = [a for a in _read_approved() if not a["only"]]
+        theirs = {_key(i["label"]) for i in items if i["by"] == YOURS}
+        saved = [a for a in _read_approved() if not a["only"] and _key(a["question"]) not in theirs]
         try:
             from pipeline.batch_evaluate import _call_with_retry
             got = _answers(_call_with_retry(caller, *_prompt(job, todo, profile, saved, jd),
@@ -517,7 +535,7 @@ def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
             else:
                 for n, raw in enumerate(got[:MAX_LIKELY], 1):
                     label = one_line(str(raw.get("question") or ""))[:300]
-                    if not label or whose(label):
+                    if not label or whose(label) or _follows(label):
                         continue
                     [item] = _sorted([{"id": f"likely-{n}", "label": label, "hint": "", "kind": "long",
                                        "options": [], "required": False}], known)
@@ -593,7 +611,7 @@ def _read_approved() -> list[dict]:
 
 
 def _key(question: str) -> str:
-    return " ".join(re.findall(r"[^\W_]+", _norm(question)))
+    return " ".join(re.findall(r"[^\W_]+[+#]*", _norm(question)))            # C++ is not C#
 
 
 def _asks(entry: dict, item: dict) -> bool:

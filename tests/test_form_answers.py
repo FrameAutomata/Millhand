@@ -113,6 +113,29 @@ class TestAFollowUpsAnswer:
         assert self.shown(kit) == [("blank", ""), ("blank", ""), ("yours", "")]
         assert "2009" not in user and "84,250" not in user and "Two weeks" in user
 
+    @pytest.mark.parametrize("first,then", [
+        ("Are you a U.S. citizen?", "If not, what is your immigration status?"),
+        ("Are you a protected veteran?", "If applicable, which branch did you serve in?"),
+        ("Are you subject to a non-compete?", "If you do, when does it expire?"),
+        ("What is your gender?", "If other was selected, please describe")])
+    def test_one_to_a_question_that_is_the_persons_is_theirs(self, kit, monkeypatch, first, then):
+        self.form(monkeypatch, first, then, "Why us?")
+        kit.make()
+        assert [s for s, _ in self.shown(kit)] == ["yours", "yours", "blank"]
+
+    def test_any_of_the_above_looks_past_the_question_before(self, kit, monkeypatch):
+        self.form(monkeypatch, "Have you ever been convicted of a felony?", "Are you willing to travel?",
+                  "If you answered yes to any of the above, please explain", "If yes, please describe")
+        kit.make()
+        assert [s for s, _ in self.shown(kit)] == ["yours", "blank", "yours", "blank"]
+
+    def test_an_if_in_a_note_is_not_one(self, kit, monkeypatch):
+        self.form(monkeypatch, "What is your gender?", "Desired salary (enter N/A if no preference)",
+                  "Have you used Kafka and, if so, for how long?")
+        made = kit.make()
+        assert [s for s, _ in self.shown(kit)] == ["yours", "blank", "blank"]
+        assert {i.get("after") for i in made.items.values()} <= {"", None}
+
     def test_a_file_to_attach_leaves_the_next_question_alone(self, kit, monkeypatch):
         monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
             _q("q1", "Work sample", "input_file"), _q("q2", "Please describe", "textarea")]})
@@ -153,7 +176,10 @@ class TestWhose:
         "Have you ever worked here?", "Do you know anyone who works at Globex?", "Have you applied to Globex before?",
         "Are you currently bound by any agreement with a former employer?", "Place of birth",
         "Did you use ChatGPT to write any of your answers?", "Is the information above accurate? It is true and correct",
-        "Did you use artificial intelligence to complete this application?", "The information I provided is accurate"])
+        "Did you use artificial intelligence to complete this application?", "The information I provided is accurate",
+        "Year of birth", "What is your birth year?", "May we contact?", "Please list two colleagues we can contact",
+        "Have you applied or interviewed within the last 12 months?", "I have read Globex's Code of Conduct",
+        "Please confirm that all details are correct", "If you prefer to self-describe, please specify"])
     def test_the_person_alone(self, label):
         assert fa.whose(label)
 
@@ -172,7 +198,7 @@ class TestWhose:
         "How many candidates have you interviewed and hired?", "Describe how you would send updates to stakeholders",
         "Do you have labor and birth experience?", "What have you read recently?", "Describe an AI application you built",
         "How do you identify risks early?", "How large is your current customer base?", "Which reference architectures have you used?",
-        "Do you have at least 18 months of Python experience?"])
+        "Do you have at least 18 months of Python experience?", "How many people have you interviewed within a year?"])
     def test_may_be_drafted(self, label):
         assert fa.whose(label) == ""
 
@@ -221,7 +247,10 @@ class TestBarsAI:
     @pytest.mark.parametrize("text", [
         "You will use AI where it is the right answer, and do not where it is not.",
         "Hands-on experience shipping with AI tools. Applicants without a degree are welcome.",
-        "We don't expect AI experience.", ""])
+        "We don't expect AI experience.", "",
+        "If you're excited about AI but don't meet every requirement, please submit your application anyway.",
+        "Applicants without AI experience are welcome to apply.", "You do not need AI experience to apply.",
+        "We do not use AI to make hiring decisions about applicants.", "You may ask for your application to be reviewed without AI."])
     def test_ordinary_wording_is_not_one(self, text):
         assert fa.bars_ai(text) == ""
 
@@ -258,7 +287,8 @@ class TestTheFormsQuestions:
         ("City, State, Zip", "Dallas, TX"), ("City/Town", "Dallas, TX"), ("Phone number where you can be reached", "555-0100"),
         ("First name (referrer)", ""), ("Email (hiring manager)", ""), ("Phone (Emergency)", ""), ("Location Preferred", ""),
         ("Location (which office are you applying to?)", ""), ("Location (where would you like to work?)", ""),
-        ("Location preference", ""), ("City where you'd like to work", ""), ("Phone screen availability", ""),
+        ("Location preference", ""), ("City where you'd like to work", ""), ("City and state where you would like to be based", ""),
+        ("In what city and state do you live?", "Dallas, TX"), ("Phone screen availability", ""),
         ("Email preferences", ""), ("First name of your team lead", ""), ("Portfolio password, if applicable", ""),
         ("Do you have experience with GitHub Actions?", ""), ("Which of our portfolio companies do you know?", ""),
         ("Share a GitHub repo or website you built with AI", ""), ("Do you follow us on LinkedIn?", "")])
@@ -275,6 +305,12 @@ class TestTheFormsQuestions:
         asked["description"] = "City of birth"
         monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [asked]})
         assert kit.make().items["City"]["answer"] == ""
+
+    def test_help_text_about_the_job_changes_nothing(self, kit, monkeypatch):
+        asked = _q("question_1", "Email")
+        asked["description"] = "Used by the hiring manager to contact you about the role you are applying for"
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [asked]})
+        assert kit.make().items["Email"]["status"] == "profile"
 
     def test_a_kit_built_before_a_rule_was_added_follows_it(self, kit, monkeypatch):
         """Contact details filled in too freely, and a follow-up nobody tied to its question."""
@@ -331,7 +367,8 @@ class TestTheFormsQuestions:
             raise ValueError("HTTP 404")
         monkeypatch.setattr(fa, "_get_json", broken)
         made = kit.make({"id": "likely-1", "question": "Are you authorized to work in the US?", "answer": "Yes.",
-                         "basis": [WORK]}, {"id": "likely-2", "question": "What is your gender?", "answer": "x"})
+                         "basis": [WORK]}, {"id": "likely-2", "question": "What is your gender?", "answer": "x"},
+                        {"id": "likely-3", "question": "If yes, please describe", "answer": "x"})
         assert kit.view()["from"] == fa.LIKELY and list(made.items) == ["Are you authorized to work in the US?"]
 
 
@@ -434,6 +471,26 @@ class TestApproved:
         kit.make(job=self.OTHER)
         item = next(i for i in kit.view(job=self.OTHER)["items"] if "authorized" in i["label"])
         assert (item["status"], item["answer"]) == ("approved", "Yes") and "whenever" in item["note"]
+
+    def test_c_plus_plus_is_not_c_sharp(self, kit, monkeypatch):
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
+            _q("q1", "Years of C++?"), _q("q2", "Years of C#?"), _q("q3", "Years of C?")]})
+        kit.make()
+        kit.approve("Years of C++?", "Eight")
+        kit.approve("Years of C#?", "None")
+        assert [i["answer"] for i in kit.view()["items"]] == ["Eight", "None", ""]
+
+    def test_one_a_form_now_shows_as_the_persons_is_not_sent(self, kit, monkeypatch):
+        """Its choices say so, which the saved answer alone cannot."""
+        kit.file.parent.mkdir(parents=True, exist_ok=True)
+        kit.file.write_text(json.dumps({"answers": [
+            {"question": "Which of these describes you?", "after": "", "answer": "Woman", "only": "", "on": "2026-12-27"}]}),
+            encoding="utf-8")
+        monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
+            _q("q1", "Which of these describes you?", "multi_value_single_select", ["Woman", "Man", "Non-binary"]),
+            _q("q2", "Notice period")]})
+        (_, user), = kit.make().sent
+        assert "Woman" not in user
 
     def test_one_about_this_employer_stays_with_it(self, kit):
         kit.make()
