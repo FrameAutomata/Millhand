@@ -30,7 +30,7 @@ on:
         required: false
         type: string
       status_overrides_json:
-        description: "Status changes: JSON object of {\"num\": \"Status\"} pairs (e.g. {\"1\":\"Applied\",\"3\":\"SKIP\"}); a value may also be {\"status\": ..., \"note\": ...} to append a Notes mark (the liveness re-check's Closed mark, the merge's Reopened mark). Used by the UI push button — much smaller than a full-file dispatch, avoids the GitHub input size limit."
+        description: "Status changes: JSON object of {\"num\": \"Status\"} pairs (e.g. {\"1\":\"Applied\",\"3\":\"SKIP\"}); a value may also be {\"status\": ..., \"note\": ...} to append a Notes mark (the liveness re-check's Closed mark, the merge's Reopened mark), and with \"company\" and \"role\" it is left out where that number is another role. Used by the UI push button — much smaller than a full-file dispatch, avoids the GitHub input size limit."
         required: false
         type: string
       applications_md_release_tag:

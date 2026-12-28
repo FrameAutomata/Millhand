@@ -9,6 +9,7 @@ import pytest
 from pipeline import tracker_layout
 from pipeline._batch_common import ADDITION_LABEL_LINE
 from pipeline.app import data
+from tests.conftest import nameless
 
 
 def _reset_contract_cache():
@@ -674,17 +675,17 @@ class TestPushPayload:
 
     def test_resolved_identity_targets_the_correct_row(self):
         plan = self._plan({"99": {"status": "Applied", "company": "Acme", "role": "Engineer"}})
-        assert plan["payload"] == {"3": "Applied"}     # resolved to Acme's real num
+        assert nameless(plan["payload"]) == {"3": "Applied"}     # resolved to Acme's real num
         assert plan["dispatched"] == ["99"] and plan["unresolved"] == []
 
     def test_plain_override_by_num(self):
-        assert self._plan({"5": "SKIP"})["payload"] == {"5": "SKIP"}
+        assert nameless(self._plan({"5": "SKIP"})["payload"]) == {"5": "SKIP"}
 
     def test_a_noted_override_is_dispatched_with_its_note(self):
         mark = "Closed 2026-09-06 (liveness re-check: HTTP 404)"
         plan = self._plan({"99": {"status": "Discarded", "company": "Acme", "role": "Engineer",
                                   "note": mark}})
-        assert plan["payload"] == {"3": {"status": "Discarded", "note": mark}}
+        assert nameless(plan["payload"]) == {"3": {"status": "Discarded", "note": mark}}
         text, applied = data.apply_cloud_overrides(self.APPS, plan["payload"])
         row = {r["num"]: r for r in data.parse_applications_text(text)}["3"]
         assert applied == 1
@@ -703,6 +704,51 @@ class TestPushPayload:
         # A dispatch applied twice (a cancelled, re-run workflow) does not stack the mark.
         again, applied = data.apply_cloud_overrides(text, {"5": {"status": "Evaluated", "note": mark}})
         assert again == text and applied == 0
+
+
+class TestTheCloudChecksWhoseRowItIs:
+    """A Push is applied by row number, possibly after the cloud's tracker was
+    replaced or its numbering restarted (#303)."""
+
+    APPS = TestPushPayload.APPS
+    RENUMBERED = APPS.replace("| 3 |", "| 9 |").replace("| 5 |", "| 3 |")      # 3 is Globex now
+
+    def test_each_entry_says_whose_row_it_is_for(self):
+        mark = "Closed 2026-09-06 (liveness re-check: HTTP 404)"
+        sent = data.plan_push(self.APPS, self.APPS, {
+            "3": "Applied", "5": {"status": "Discarded", "company": "Globex", "role": "Dev", "note": mark}})
+        assert sent["payload"] == {
+            "3": {"status": "Applied", "company": "Acme", "role": "Engineer"},
+            "5": {"status": "Discarded", "note": mark, "company": "Globex", "role": "Dev"}}
+        assert sent["pushed"] == {"3": "Applied", "5": {"status": "Discarded", "note": mark}}
+        text, applied = data.apply_cloud_overrides(self.APPS, sent["payload"])
+        assert applied == 2 and "company" not in text
+
+    def test_a_number_that_is_another_role_now_is_left_alone(self, capsys):
+        payload = data.plan_push(self.APPS, self.APPS, {"3": "Applied"})["payload"]
+        assert data.apply_cloud_overrides(self.RENUMBERED, payload) == (self.RENUMBERED, 0)
+        said = capsys.readouterr().out
+        assert "#3" in said and "Acme" not in said and "Globex" not in said      # the log is on GitHub
+
+    def test_the_same_name_written_another_way_is_the_same_role(self):
+        payload = {"3": {"status": "Applied", "company": "ACME ", "role": "engineer"}}
+        assert data.apply_cloud_overrides(self.APPS, payload)[1] == 1
+
+    def test_one_typed_into_the_workflow_by_hand_needs_no_name(self):
+        assert data.apply_cloud_overrides(self.RENUMBERED, {"3": "Applied"})[1] == 1
+
+    def test_and_the_board_takes_such_a_change_back(self):
+        """Left out there, it is waiting here again once this board sees the new numbering."""
+        ((key, row, value),) = data.pushed_off_their_row(
+            {"3": "Applied"}, data.parse_applications_text(self.APPS),
+            data.parse_applications_text(self.RENUMBERED))
+        assert key == "3" and row["company"] == "Acme" and data.override_status(value) == "Applied"
+
+    def test_the_names_count_towards_what_one_push_can_carry(self):
+        rows = [(n, "C" * 150 + str(n), "R" * 150, "Evaluated") for n in range(1, 400)]
+        plan = data.plan_push(_apps(*rows), _apps(*rows), {str(n): "Applied" for n, *_ in rows})
+        assert plan["later"] and len(plan["payload"]) + len(plan["later"]) == len(rows)
+        assert len(json.dumps({"inputs": {"status_overrides_json": json.dumps(plan["payload"])}})) < 65_535
 
 
 def _apps(*rows):
@@ -1028,12 +1074,12 @@ class TestPlanPush:
 
     def test_the_second_of_two_same_titled_reqs_gets_its_own_number(self):
         plan = data.plan_push(self.LOCAL, self.CLOUD, {"2": _ident("Applied", "Acme", "Eng")})
-        assert plan["payload"] == {"2": "Applied"} and plan["dispatched"] == ["2"]
+        assert nameless(plan["payload"]) == {"2": "Applied"} and plan["dispatched"] == ["2"]
 
     def test_a_local_only_row_is_written_locally_never_dispatched(self):
         plan = data.plan_push(self.LOCAL, self.CLOUD, {"4": _ident("Applied", "Beta", "Analyst"),
                                                        "3": "SKIP"})
-        assert plan["payload"] == {"3": "SKIP"}
+        assert nameless(plan["payload"]) == {"3": "SKIP"}
         assert plan["local"] == [("4", "4", _ident("Applied", "Beta", "Analyst"))]
 
     def test_a_bare_local_only_row_is_written_locally(self):
@@ -1328,7 +1374,7 @@ class TestOnePostingIsOneRole:
         cloud = _apps((1, "Acme", "Eng", "Evaluated"), (2, "Mercy", "Rep", "Evaluated", self.CLOUD))
         value = _ident("Applied", "Mercy", "Rep", url=self.URL, req="30")
         plan = data.plan_push(local, cloud, {"2": value})
-        assert plan["payload"] == {"2": "Applied"} and plan["local"] == []
+        assert nameless(plan["payload"]) == {"2": "Applied"} and plan["local"] == []
 
     def test_two_changes_naming_the_posting_share_a_slot(self):
         overrides = {"2": _ident("Applied", "Mercy", "Rep", url=self.URL, req="30")}
@@ -1352,7 +1398,7 @@ class TestOnePostingIsOneRole:
         assert row["num"] == "2"
         value = _ident("Applied", "Mercy", "Rep", url=pasted, req="30")
         assert data.row_locator(cloud)("7", value)["num"] == "2"
-        assert data.plan_push(local_md, cloud_md, {"2": value})["payload"] == {"2": "Applied"}
+        assert nameless(data.plan_push(local_md, cloud_md, {"2": value})["payload"]) == {"2": "Applied"}
         overrides = {"2": value}
         data._put_override(overrides, "2", _ident("Offer", "Mercy", "Rep", url=daily, req="2"))
         assert list(overrides) == ["2"]
@@ -1397,7 +1443,7 @@ class TestOnePostingIsOneRole:
         assert row["num"] == "2"
         value = _ident("Applied", "Mercy", "Rep", url=self.OTHER)
         assert data.row_locator(cloud)("7", value)["num"] == "2"
-        assert data.plan_push(local_md, cloud_md, {"2": value})["payload"] == {"2": "Applied"}
+        assert nameless(data.plan_push(local_md, cloud_md, {"2": value})["payload"]) == {"2": "Applied"}
 
 
 class TestARechecksDiscardIsAboutOnePosting:
@@ -1431,7 +1477,7 @@ class TestARechecksDiscardIsAboutOnePosting:
         plan = data.plan_push(local, cloud, {"1": self.CLOSURE})
         assert (plan["payload"], plan["unresolved"]) == ({}, ["1"])
         applied = _ident("Applied", "Mercy", "Rep", url=self.A)
-        assert data.plan_push(local, cloud, {"1": applied})["payload"] == {"1": "Applied"}
+        assert nameless(data.plan_push(local, cloud, {"1": applied})["payload"]) == {"1": "Applied"}
 
     def test_guard_a_newer_change_to_that_row_still_replaces_it(self):
         """Guard, as on main: the merge's reopen. No longer placed on the row,

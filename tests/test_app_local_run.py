@@ -364,7 +364,7 @@ def held_refresh(client, monkeypatch):
     from pipeline.app import server
     inside, release, out = threading.Event(), threading.Event(), {}
 
-    def slow_refresh(career_ops):
+    def slow_refresh(career_ops, **kw):
         with state_sync.one_sync_at_a_time():
             inside.set()
             assert release.wait(10), "the test never let the Refresh finish"

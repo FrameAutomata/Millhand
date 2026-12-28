@@ -513,20 +513,23 @@ refreshBtn.addEventListener("click", async () => {
       // A status set here on a role the cloud has only now picked up: the
       // cloud's copy still says Evaluated, so it is kept as a pending change.
       msg += ` Kept ${r.kept_statuses} status${r.kept_statuses === 1 ? "" : "es"} you set ` +
-             "on roles the cloud just picked up — press Push to send them.";
+             `on roles the cloud just picked up${r.push ? "." : " — press Push to send them."}`;
     }
     if (r.requeued) {
       // Changes already pushed or saved that did not land where they were
       // meant to (a renumbered cloud row, a tracker rewritten after a save).
       msg += ` ${r.requeued} change${r.requeued === 1 ? " you" : "s you"} pushed or saved ` +
              "earlier didn't stick and " + (r.requeued === 1 ? "is" : "are") +
-             " pending again — press Push to send " + (r.requeued === 1 ? "it." : "them.");
+             " pending again" + (r.push ? "." : ` — press Push to send ${r.requeued === 1 ? "it." : "them."}`);
     }
     // A card added here for a job the cloud has another card for: the server's
     // sentence names what this pull took off the board, or nothing would.
     if (r.taken_off) msg += ` ${r.taken_off}`;
     if (r.warning) msg += ` ${r.warning}`;
-    showAction(msg, r.warning ? "error" : "ok");
+    // Where a Refresh also sends what is waiting (PUSH_ON_REFRESH).
+    const sent = r.push ? pushDoneText(r.push) : { text: r.push_waits || "", kind: "" };
+    if (sent.text) msg += ` ${sent.text}`;
+    showAction(msg, r.warning || sent.kind === "error" ? "error" : "ok");
   } catch (e) {
     showAction(requestFailedText(e), "error");
   } finally {

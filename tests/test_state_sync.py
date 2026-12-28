@@ -18,6 +18,7 @@ import pytest
 from pipeline import state_sync
 from pipeline._batch_common import read_process_lock
 from pipeline.app import data
+from tests.conftest import nameless
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -139,7 +140,7 @@ class TestPushPending:
             "pushed": 1, "saved_locally": 0, "unresolved": 0, "save_failed": 0, "base": "local"}
         ((workflow, fields),) = offline
         assert workflow == state_sync.EDIT_WORKFLOW
-        assert json.loads(fields["status_overrides_json"]) == {"1": "Applied"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"1": "Applied"}
         assert data.load_status_overrides() == {}
         assert state_sync.load_pushed_overrides() == {"1": "Applied"}
 
@@ -455,7 +456,7 @@ class TestLocalOnlyRows:
         result = state_sync.push_pending(board.career_ops)      # offline: the last pulled cloud tracker
         assert (result["pushed"], result["saved_locally"], result["base"]) == (1, 1, "local")
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"1": "Interview"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"1": "Interview"}
         assert state_sync.load_pushed_overrides() == {"1": "Interview"}
 
     def test_an_identity_override_on_a_local_only_row_is_saved_not_dispatched(self, board):
@@ -481,7 +482,7 @@ class TestLocalOnlyRows:
         assert board.shown()["Beta"] == ("3", "Applied")
         state_sync.push_pending(board.career_ops)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"3": "Applied"}
 
     def test_a_status_set_here_is_kept_when_the_cloud_picks_the_role_up(self, board):
         """The cloud wins a shared row verbatim, so the Applied a Push saved on
@@ -494,7 +495,7 @@ class TestLocalOnlyRows:
         assert data.override_identity(data.load_status_overrides()["3"]) == ("Beta", "Analyst")
         state_sync.push_pending(board.career_ops)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"3": "Applied"}
 
     def test_a_newer_pending_change_is_not_overwritten_by_the_carry(self, board):
         """Applied was saved here, then the person moved Beta on to Interview;
@@ -509,7 +510,7 @@ class TestLocalOnlyRows:
         assert board.shown()["Beta"] == ("3", "Interview")
         state_sync.push_pending(board.career_ops)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"3": "Interview"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"3": "Interview"}
 
     def test_a_second_drag_after_a_renumber_replaces_the_first(self, board):
         """Beta's first change is still under #2, which the Refresh gave to
@@ -722,7 +723,7 @@ class TestLocalOnlyRows:
         assert (result["pushed"], result["saved_locally"]) == (1, 0)
         assert "Couldn't save a copy of the cloud tracker" in result["warning"]
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"2": "SKIP"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"2": "SKIP"}
 
     def test_a_carried_status_that_cannot_be_saved_leaves_the_tracker_unmerged(self, board,
                                                                                 monkeypatch):
@@ -766,7 +767,7 @@ class TestLocalOnlyRows:
         result = state_sync.push_pending(board.career_ops)
         assert (result["pushed"], result["unresolved"]) == (1, 0)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"3": "Applied"}
 
     def test_dragging_a_twin_again_replaces_a_change_nothing_can_place(self, board):
         """With no trace of its posting left (an older merge-tracker replaces
@@ -851,7 +852,7 @@ class TestLocalOnlyRows:
         result = state_sync.push_pending(board.career_ops)
         assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (1, 1, 0)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"2": "SKIP"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"2": "SKIP"}
 
     def test_and_carried_when_the_cloud_picks_that_req_up_too(self, board):
         """Kept beside the cloud's other req, the row's status must still be
@@ -870,7 +871,7 @@ class TestLocalOnlyRows:
         assert board.by_url() == {R100: ("2", "Evaluated"), R200: ("3", "Applied")}
         state_sync.push_pending(board.career_ops)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"3": "Applied"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"3": "Applied"}
 
     # One posting, evaluated by an Add-Job here and by the daily, whose Notes
     # merge-tracker's req pattern happens to read two ids out of ("posting
@@ -903,7 +904,7 @@ class TestLocalOnlyRows:
         assert board.by_url() == {self.DAILY: ("2", "Applied")}
         state_sync.push_pending(board.career_ops)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"2": "Applied"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"2": "Applied"}
 
     @pytest.mark.parametrize("pasted", PASTED, ids=["canonical", "trailing-slash", "tracking"])
     def test_and_a_pending_change_on_it_reaches_the_clouds_row(self, board, pasted):
@@ -919,7 +920,7 @@ class TestLocalOnlyRows:
         result = state_sync.push_pending(board.career_ops)
         assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (1, 0, 0)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {"2": "Applied"}
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"2": "Applied"}
 
     def test_two_reqs_behind_one_careers_page_stay_two_at_the_pull(self, board):
         """A careers page names no one posting, so req ids that disagree behind
@@ -1181,7 +1182,7 @@ class TestLocalOnlyRows:
         result = state_sync.push_pending(board.career_ops)
         assert (result["pushed"], result["saved_locally"], result["unresolved"]) == (2, 2, 0)
         ((_, fields),) = board.dispatches
-        assert json.loads(fields["status_overrides_json"]) == {
+        assert nameless(json.loads(fields["status_overrides_json"])) == {
             "1": {"status": "Discarded", "note": mark}, "2": "Interview"}
         rows = {r["company"]: r for r in board.rows()}
         assert rows["Delta"]["status_canonical"] == "Discarded" and mark in rows["Delta"]["notes"]
@@ -1448,7 +1449,7 @@ class TestAJobPostedAgain:
         board(self.OPEN)
         data.save_status_overrides({"1": self.closure()})
         board.push(self.OPEN)
-        assert board.sent() == [{"1": {"status": "Discarded", "note": self.MARK, "url": self.A}}]
+        assert [nameless(p) for p in board.sent()] == [{"1": {"status": "Discarded", "note": self.MARK, "url": self.A}}]
         board.refresh(self.OPEN)                              # results from before the change
         assert board.cards() == [("1", "Discarded", self.A)]
         board.refresh(self.reopened())
@@ -1651,7 +1652,7 @@ class TestAJobPostedAgain:
         board(self.OPEN)
         board.drag("1", "Discarded")
         board.push(self.OPEN)
-        assert board.sent() == [{"1": self.BY_HAND}]
+        assert [nameless(p) for p in board.sent()] == [{"1": self.BY_HAND}]
         board.refresh(self.CLOSED)
         assert board.cards() == [("1", "Discarded", self.A)]
         assert state_sync.statuses_set_on_the_board(board.tracker) == {"1": "Discarded"}
@@ -1696,7 +1697,7 @@ class TestAJobPostedAgain:
         board.drag("2", "Discarded")
         board.push(self.moved(1, "Evaluated", self.A, self.C))
         assert board.cards() == [("1", "Discarded", self.C)]
-        assert board.sent() == [{"1": self.BY_HAND}]
+        assert [nameless(p) for p in board.sent()] == [{"1": self.BY_HAND}]
 
     def test_a_merges_reopening_does_not_undo_applied_on_the_clouds_card(self, board):
         """This board's card moved on to B and was reopened; the person had set
@@ -1736,7 +1737,7 @@ class TestAJobPostedAgain:
                                     "5": self.change("Evaluated", self.B)})
         board.push(cloud)
         assert board.cards() == [("1", "Applied", self.A)]
-        assert board.sent() == ([{"1": "Applied"}] if applied == "waiting" else [])
+        assert [nameless(p) for p in board.sent()] == ([{"1": "Applied"}] if applied == "waiting" else [])
 
     @pytest.mark.parametrize("press", ["refresh", "push"])
     @pytest.mark.parametrize("old, new", [("Discarded", "Applied"), ("Rejected", "Applied"),
@@ -1789,7 +1790,7 @@ class TestAJobPostedAgain:
         board(self.OPEN, self.card(5), cloud=[self.OPEN])
         board.drag("5", "Applied")
         board.push(self.OPEN)
-        assert board.sent() == [{"1": "Applied"}]
+        assert [nameless(p) for p in board.sent()] == [{"1": "Applied"}]
 
     def test_guard_a_card_dropped_and_answered_in_one_pull_leaves_no_copy(self, board):
         """Guard, as on main. The re-check's Discard of A is dropped by the pull that keeps the
@@ -1809,7 +1810,7 @@ class TestAJobPostedAgain:
         board.recheck_closes("1")
         board.drag("5", "Discarded")
         board.push(self.reopened())
-        assert board.sent() == [{"1": self.BY_HAND}]
+        assert [nameless(p) for p in board.sent()] == [{"1": self.BY_HAND}]
         assert board.cards() == [("1", "Discarded", self.B)]
 
     def test_and_for_one_saved_on_the_card_kept(self, board):
@@ -1822,7 +1823,7 @@ class TestAJobPostedAgain:
               self.card(3, self.C, status="Applied"), cloud=[self.OPEN])
         board.push(self.moved(1, "Evaluated", self.A, self.C))
         assert board.cards() == [("1", "Applied", self.C)]
-        assert board.sent() == [{"1": "Applied"}]
+        assert [nameless(p) for p in board.sent()] == [{"1": "Applied"}]
 
     def test_and_is_saved_with_its_own_card_beside_the_clouds_closed_one(self, board):
         """By the title it landed on the card for the job posted again, over
@@ -2797,3 +2798,72 @@ class TestPushWaitsForAQueuedRun:
         assert statuses == {"Acme": "Evaluated", "Beta": "Rejected"}
         assert [data.override_status(v) for v in data.load_status_overrides().values()] == [
             "Applied"]
+
+
+class TestARefreshThatSends:
+    """`refresh(send=True)`, for a board refreshed on a timer: what is waiting
+    goes with it, and nothing about that can fail the Refresh (#194)."""
+
+    @pytest.fixture
+    def cloud(self, tmp_path, monkeypatch, career_ops):
+        """The daily's artifact, the same rows as here; returns the dispatches."""
+        art = tmp_path / "dl" / "pipeline-output-1"
+        (art / "data").mkdir(parents=True)
+        (art / "data" / "applications.md").write_text(TRACKER, encoding="utf-8")
+        pulls, sent = [], []
+        monkeypatch.setattr(state_sync.gh, "latest_successful_run", daily_only({"databaseId": 1}))
+        monkeypatch.setattr(state_sync.gh, "download_artifact", lambda *a: pulls.append(a) or art)
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow", lambda *a: sent.append(a))
+        self.pulls = pulls
+        return sent
+
+    @staticmethod
+    def waiting():
+        return {num: data.override_status(v) for num, v in data.load_status_overrides().items()}
+
+    def test_what_is_waiting_goes_with_it(self, career_ops, cloud, runs):
+        data.record_status_override("1", "Applied")
+        said = state_sync.refresh(career_ops, send=True)
+        assert said["rows"] and said["push"]["pushed"] == 1 and "push_waits" not in said
+        ((workflow, fields),) = cloud
+        assert workflow == state_sync.EDIT_WORKFLOW
+        assert nameless(json.loads(fields["status_overrides_json"])) == {"1": "Applied"}
+        assert data.load_status_overrides() == {}
+        assert state_sync.load_pushed_overrides() == {"1": "Applied"}
+        assert len(self.pulls) == 1                       # the Refresh's own, not a second
+        assert "push" not in state_sync.refresh(career_ops, send=True) and len(cloud) == 1
+
+    def test_nothing_goes_unless_asked(self, career_ops, cloud, runs):
+        data.record_status_override("1", "Applied")
+        assert not {"push", "push_waits"} & set(state_sync.refresh(career_ops))
+        assert cloud == [] and self.waiting() == {"1": "Applied"}
+
+    @pytest.mark.parametrize("status", ["in_progress", "queued", "pending"])
+    def test_never_behind_a_run_that_is_going(self, career_ops, cloud, runs, status):
+        """A Push by hand may wait there and says what could cancel it; nobody
+        would read that here."""
+        runs[:] = [_gh_run("daily-pipeline.yml", status)]
+        data.record_status_override("1", "Applied")
+        said = state_sync.refresh(career_ops, send=True)
+        assert said["push_waits"] == state_sync.PUSH_NEXT_TIME and "push" not in said
+        assert cloud == [] and self.waiting() == {"1": "Applied"}
+        runs[:] = []
+        assert state_sync.refresh(career_ops, send=True)["push"]["pushed"] == 1
+
+    def test_nor_when_the_runs_cannot_be_listed(self, career_ops, cloud, monkeypatch):
+        def fail(*a, **k):
+            raise state_sync.gh.GhError("HTTP 502")
+        monkeypatch.setattr(state_sync.gh, "recent_runs", fail)
+        data.record_status_override("1", "Applied")
+        assert state_sync.refresh(career_ops, send=True)["push_waits"] == state_sync.PUSH_NEXT_TIME
+        assert cloud == [] and self.waiting() == {"1": "Applied"}
+
+    @pytest.mark.parametrize("error", [state_sync.gh.GhError("HTTP 403"), OSError(28, "No space left")])
+    def test_a_send_that_fails_leaves_the_refresh_standing(self, career_ops, cloud, runs, monkeypatch, error):
+        def fail(*a):
+            raise error
+        monkeypatch.setattr(state_sync.gh, "trigger_workflow", fail)
+        data.record_status_override("1", "Applied")
+        said = state_sync.refresh(career_ops, send=True)
+        assert said["rows"] and str(error) in said["push_waits"]
+        assert self.waiting() == {"1": "Applied"}

@@ -978,15 +978,17 @@ def health(request: Request) -> dict:
 
 @app.post("/api/refresh")
 def refresh() -> JSONResponse:
-    """Wrapper over state_sync.refresh, behind _no_other_tracker_writer (which
+    """Wrapper over state_sync.refresh, which also sends the changes waiting here
+    when PUSH_ON_REFRESH says so, behind _no_other_tracker_writer (which
     holds _no_add_job_in_flight): it is the route a REMOTE user can reach, and mid-run
     sync_pulled_tracker would replace the tracker wholesale and rename report
     files under the subprocess minting new ones — the numbering collision
     _refuse_during_local_run exists to prevent — mid-sweep it drops the
     Discarded marks written so far, and between an Add-Job minting its numbers
     and merging its row it collides with those numbers (_add_job_running)."""
+    send = (os.environ.get(state_sync.PUSH_ON_REFRESH_ENV) or "").strip().lower() in _TRUTHY
     with _no_other_tracker_writer("refreshing"):
-        return _sync(state_sync.refresh)
+        return _sync(lambda career_ops: state_sync.refresh(career_ops, send=send))
 
 
 @app.post("/api/run")

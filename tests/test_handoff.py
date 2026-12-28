@@ -21,6 +21,7 @@ import pytest
 from pipeline import handoff
 from pipeline.resume_text import RENDERED_RESUME_PDF, RENDERED_SOURCE_MARK, render_mark
 from pipeline.app import data as app_data
+from tests.conftest import nameless
 
 
 # A compact but representative JOB_LOG.md. Exercises every parseable shape:
@@ -1287,7 +1288,7 @@ class TestTrackerStatusSync:
         cloud = self.APPS.replace("| 8 |", "| 42 |")
         plan = app_data.plan_push(cloud, cloud, app_data.load_status_overrides())
         assert not plan["unresolved"] and not plan["local"]
-        assert plan["payload"].get("42") == "Applied"      # re-anchored onto the cloud's num
+        assert plan["payload"]["42"]["status"] == "Applied"      # re-anchored onto the cloud's num
 
     def test_role_absent_from_tracker_is_skipped(self, tmp_path):
         apps = self._apps(tmp_path)
@@ -1536,7 +1537,7 @@ class TestRolesWithNoLatinName:
         overrides = app_data.load_status_overrides()
         assert [app_data.override_identity(v) for v in overrides.values()] == [self.JP[:2]]
         plan = app_data.plan_push(self.APPS, self.APPS, overrides)
-        assert plan["payload"] == {"1": "Applied"} and not plan["unresolved"]
+        assert nameless(plan["payload"]) == {"1": "Applied"} and not plan["unresolved"]
 
     def test_a_name_with_non_latin_letters_keys_in_full(self):
         """Not only a name with no ASCII at all: one holding any letter from

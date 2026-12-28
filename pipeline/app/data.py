@@ -248,6 +248,13 @@ def pushed_overlay_value(value):
             **({"url": override_url(value)} if _is_closure(value) and override_url(value) else {})}
 
 
+def _named(sent, row: dict) -> dict:
+    """A change as it is dispatched: with the company and role of the cloud row
+    it is for, which `apply_cloud_overrides` checks before it writes (#303)."""
+    return {**(sent if isinstance(sent, dict) else {"status": sent}),
+            "company": row.get("company") or "", "role": row.get("role") or ""}
+
+
 def pushed_change_landed(value, row: dict) -> bool:
     """Whether the tracker row at a pushed entry's number has taken the change,
     so the overlay is done with it: its Notes hold the mark that was sent,
@@ -880,9 +887,10 @@ PUSH_ROOM = 60_000
 def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
     """Decide what Push does with each pending override, given the local tracker
     and the last-pulled CLOUD tracker. Returns:
-      - payload: {cloud num: status | {status, note, url}} to dispatch —
+      - payload: {cloud num: {status, company, role, note, url}} to dispatch —
         edit-tracker.yml's input, always num-keyed (`pushed_overlay_value`
-        says what is in each) — with `dispatched`, the keys it carries, and
+        says what is in each, `_named` adds whose row it is, so the cloud can
+        tell) — with `dispatched`, the keys it carries, and
         `pushed`, what the pushed overlay keeps of each: the same, or the
         status alone where the cloud row held that by-hand mark already (the
         same mark twice in a day), since finding it there then proves nothing;
@@ -950,11 +958,12 @@ def plan_push(local_md: str, cloud_md: str, overrides: dict) -> dict:
         if (shared is not None and _same_row(row, shared)
                 and not closed_another_posting(value, shared)):
             sent = pushed_overlay_value(value)
-            room -= len(json.dumps(json.dumps({num: sent})))
+            wire = _named(sent, shared)
+            room -= len(json.dumps(json.dumps({num: wire})))
             if room < 0:
                 plan["later"].append(key)
                 continue
-            plan["payload"][num], note = sent, override_note(sent)
+            plan["payload"][num], note = wire, override_note(sent)
             plan["pushed"][num] = (override_status(value) if BY_HAND_RE.search(note)
                                    and note_landed(shared.get("notes"), note) else sent)
             plan["dispatched"].append(key)
@@ -1317,8 +1326,9 @@ def _on_its_posting(row: dict, rows: list[dict]) -> list[dict]:
 
 
 def apply_cloud_overrides(applications_md_text: str, overrides: dict) -> tuple[str, int]:
-    """Apply a Push payload — {num: status}, {num: {status, note}} or
-    {num: {status, note, url}} (`pushed_overlay_value`) — to the tracker text
+    """Apply a Push payload — {num: {status, company, role, note, url}}
+    (`pushed_overlay_value`, `_named`), or a bare {num: status} typed into the
+    workflow by hand — to the tracker text
     through the same row editor every local write uses. This is what
     edit-tracker.yml runs against the cloud's cached tracker. It replaced
     an inline copy that read fixed slots (`parts[6]` for Status: one cell off on
@@ -1326,13 +1336,21 @@ def apply_cloud_overrides(applications_md_text: str, overrides: dict) -> tuple[s
     re-check minted arrived at the cloud as a person's (#163). A dispatch can
     wait behind a daily, so the re-check's own Discard is left out where that
     daily evaluated the job posted again (`closed_another_posting`): it closed
-    an open role for good. Returns
+    an open role for good. And an entry that names a role is left out where the
+    row at its number is another one: the tracker was replaced, or its numbering
+    restarted, after the board sent it (#303), and the board puts such a change
+    back into its waiting ones at its next pull. Returns
     (new_text, rows changed); a dispatch applied twice changes nothing twice."""
     applied = 0
     rows = {str(row.get("num", "")).strip(): row
             for row in parse_applications_text(applications_md_text)}
     for num, value in overrides.items():
-        if closed_another_posting(value, rows.get(str(num).strip(), {})):
+        row = rows.get(str(num).strip(), {})
+        if closed_another_posting(value, row):
+            continue
+        if row and override_identity(value) and _row_identity(value) != _row_identity(row):
+            # By number alone: the run's log is on GitHub.
+            print(f"[sync] left #{num} as it is: that number is another role in this tracker now")
             continue
         edited = _edit_row_cells(applications_md_text, num, status=override_status(value),
                                  note=override_note(value) or None)

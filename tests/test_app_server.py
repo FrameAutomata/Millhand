@@ -25,6 +25,7 @@ from tests.test_agent_cli import _which
 
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
+from tests.conftest import nameless
 
 from tests.test_app_onboard import RETIRED_FORM_VALUES, _node_workdir, needs_npm_packages  # noqa: E402
 
@@ -610,7 +611,7 @@ def test_push_status_refreshes_applies_and_dispatches(client, tmp_path, mocker):
     assert wf == state_sync.EDIT_WORKFLOW
     import json
     overrides = json.loads(fields["status_overrides_json"])
-    assert overrides == {"1": "Applied"}
+    assert nameless(overrides) == {"1": "Applied"}
 
     # Pending cleared after a successful push.
     assert client.get("/api/jobs").json()["pending"] == 0
@@ -633,7 +634,7 @@ def test_push_carries_a_recheck_mark_to_the_cloud(client, mocker):
 
     assert client.post("/api/push-status").status_code == 200
     payload = json.loads(trigger.call_args.args[1]["status_overrides_json"])
-    assert payload == {"1": {"status": "Discarded", "note": mark}}
+    assert nameless(payload) == {"1": {"status": "Discarded", "note": mark}}
     assert json.loads(state_sync.PUSHED_OVERRIDES_FILE.read_text(encoding="utf-8")) == {
         "1": {"status": "Discarded", "note": mark}}
     assert client.get("/api/jobs").json()["rows"][0]["status_canonical"] == "Discarded"
@@ -693,7 +694,19 @@ def test_push_status_falls_back_to_local_when_refresh_fails(client, mocker):
     assert r.json()["base"] == "local"
     import json
     overrides = json.loads(trigger.call_args.args[1]["status_overrides_json"])
-    assert overrides == {"1": "Interview"}
+    assert nameless(overrides) == {"1": "Interview"}
+
+
+@pytest.mark.parametrize("setting, sends", [(None, False), ("", False), ("false", False), ("true", True), ("1", True)])
+def test_a_refresh_sends_what_is_waiting_only_when_told_to(client, monkeypatch, setting, sends):
+    from pipeline import state_sync
+    if setting is None:
+        monkeypatch.delenv(state_sync.PUSH_ON_REFRESH_ENV, raising=False)
+    else:
+        monkeypatch.setenv(state_sync.PUSH_ON_REFRESH_ENV, setting)
+    asked = []
+    monkeypatch.setattr(state_sync, "refresh", lambda co, *, send: asked.append(send) or {"rows": 1})
+    assert client.post("/api/refresh").status_code == 200 and asked == [sends]
 
 
 def test_push_status_surfaces_gh_error(client, mocker):
@@ -4638,7 +4651,7 @@ class TestWorkSlot:
     def test_refresh_and_push_do_not_ask(self, client, monkeypatch):
         from pipeline.app import server
         monkeypatch.setattr(server, "_work_running", ("setup", "running-save"))
-        monkeypatch.setattr(state_sync, "refresh", lambda co: {"pulled": True})
+        monkeypatch.setattr(state_sync, "refresh", lambda co, **kw: {"pulled": True})
         monkeypatch.setattr(state_sync, "push_pending", lambda co: {"pushed": 0})
         assert client.post("/api/refresh").status_code == 200
         assert client.post("/api/push-status").status_code == 200
@@ -5148,7 +5161,7 @@ class TestApplyKit:
 
     def test_refresh_and_push_do_not_wait_for_a_kit(self, kitting, monkeypatch):
         monkeypatch.setattr(kitting.server, "_work_running", ("kit", "building"))
-        monkeypatch.setattr(state_sync, "refresh", lambda co: {"pulled": True})
+        monkeypatch.setattr(state_sync, "refresh", lambda co, **kw: {"pulled": True})
         monkeypatch.setattr(state_sync, "push_pending", lambda co: {"pushed": 0})
         assert kitting.client.post("/api/refresh").status_code == 200
         assert kitting.client.post("/api/push-status").status_code == 200
