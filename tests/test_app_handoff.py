@@ -359,8 +359,23 @@ class TestRolePrompt:
     def test_a_linkedin_role_is_the_persons_to_send(self, client, monkeypatch, policy):
         monkeypatch.setenv(handoff.SUBMIT_POLICY_ENV, policy)
         r = client.get("/api/handoff/role-prompt/1")
-        assert r.status_code == 409 and r.json()["detail"] == handoff.BY_HAND
+        assert r.status_code == 409 and r.json()["detail"].startswith(handoff.BY_HAND)
         assert "Apply kit" in handoff.BY_HAND
+
+    @pytest.mark.by_hand
+    def test_its_employers_own_posting_goes_to_the_agent_instead(self, client, tmp_path):
+        """Once a kit or a work-order build has found it; the hand-off asks nobody."""
+        from pipeline import employer_posting, kit_files
+        from pipeline.role_select import ApplyJob
+        career_ops = tmp_path / "career-ops"
+        job = ApplyJob(num="1", company="Acme", role="AI Engineer",
+                       url="https://www.linkedin.com/jobs/view/101", score=4.8)
+        kit_files.save_jd(career_ops, job.url, job.role, "Build the tools our support team uses.")
+        employer_posting._save(career_ops, job, employer_posting.Posting(
+            employer_posting.CONFIRMED, url="https://careers.acme.example/7", checked="2026-12-01T00:00:00+00:00"))
+        prompt = client.get("/api/handoff/role-prompt/1").json()["prompt"]
+        assert "Posting: https://careers.acme.example/7" in prompt
+        assert "linkedin.com" not in prompt and '"found_as": "linkedin:101"' in prompt
 
     def test_unknown_num_404(self, client):
         assert client.get("/api/handoff/role-prompt/999").status_code == 404

@@ -83,7 +83,7 @@ from pipeline.batch_evaluate import (
     _detect_provider,
     PROVIDER_DEFAULTS,
 )
-from pipeline import net_guard, never_apply
+from pipeline import apply_mode, net_guard, never_apply
 from pipeline.role_select import job_for_row
 from pipeline.screen import (
     _MAX_DESCRIPTION_CHARS,
@@ -4205,10 +4205,14 @@ def handoff_role_prompt(num: str, request: Request, company: str | None = None,
             detail="This role has no posting URL in its tracker notes — nothing to hand off.",
         )
     _refuse_never_apply(row)
-    if handoff.by_hand(url):
-        raise HTTPException(status_code=409, detail=handoff.BY_HAND)
     company = row.get("company", "")
     career_ops = _career_ops_local()
+    found_at = ""
+    if handoff.by_hand(url):
+        # The employer's own posting, when a kit or a work-order build has found it.
+        found_at, url = url, apply_mode.agent_link(career_ops, job_for_row(row), never_apply.listed())
+        if not url or handoff.by_hand(url):
+            raise HTTPException(status_code=409, detail=f"{handoff.BY_HAND} {handoff.NO_EMPLOYER_LINK}")
     # Number-based lookup (not the link target) — tolerant of report renames,
     # same convention as the skills launchpad.
     report = data.find_report_file(career_ops / "reports", row.get("report_num", ""))
@@ -4245,6 +4249,7 @@ def handoff_role_prompt(num: str, request: Request, company: str | None = None,
         report=report,
         resume=resume,
         cover=kit["cover"],
+        found_at=found_at,
         career_ops=career_ops,
     )
     return JSONResponse({"company": company, "role": row.get("role", ""), "prompt": prompt})

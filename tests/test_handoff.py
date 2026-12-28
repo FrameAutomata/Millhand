@@ -18,7 +18,8 @@ from pathlib import Path
 
 import pytest
 
-from pipeline import handoff
+from pipeline import employer_posting, handoff, kit_files
+from pipeline.role_select import ApplyJob
 from pipeline.resume_text import RENDERED_RESUME_PDF, RENDERED_SOURCE_MARK, render_mark
 from pipeline.app import data as app_data
 from tests.conftest import nameless
@@ -4238,3 +4239,183 @@ class TestLinkedInAndIndeedAreByHand:
                          handoff.role_prompt("Acme", "Analyst", self.ELSEWHERE, policy=policy),
                          handoff.render_work_order_md([], total_queue=0, touched=0, policy=policy)):
                 assert rule in text
+
+
+@pytest.mark.by_hand
+class TestTheEmployersOwnPosting:
+    """A role found on LinkedIn or Indeed goes to an agent at the employer's own
+    posting, when that is certainly the same job, and otherwise not at all."""
+
+    LI, IN = "https://www.linkedin.com/jobs/view/4100000001", "https://www.indeed.com/viewjob?jk=0123456789abcdef"
+    AT = "https://careers.acme.example/7"
+
+    @pytest.fixture
+    def co(self, tmp_path):
+        (tmp_path / "co" / "data").mkdir(parents=True)
+        return tmp_path / "co"
+
+    @staticmethod
+    def rows(co, *rows, status="Evaluated"):
+        """(number, company, title, score, link, what else its Notes say)"""
+        (co / "data" / "applications.md").write_text(
+            "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+            "|---|---|---|---|---|---|---|---|---|\n" + "".join(
+                f"| {n} | 2026-12-01 | {company} | {title} | {score}/5 | {status} | ❌ | [{n:03d}](reports/{n:03d}-x.md)"
+                f" | {url} — {note} |\n" for n, company, title, score, url, note in rows), encoding="utf-8")
+
+    @staticmethod
+    def found(co, company, title, url, at, status="confirmed"):
+        job = ApplyJob("1", company, title, url, 4.5)
+        kit_files.save_jd(co, url, title, "Run the reports our support team uses.")
+        employer_posting._save(co, job, employer_posting.Posting(
+            status, url=at if status == "confirmed" else "", maybe=at, checked="2026-12-01T00:00:00+00:00"))
+
+    @staticmethod
+    def build(co, **kw):
+        out = co.parent / "handoff"
+        assert handoff.run(queue_path=co / "none.jsonl", out_dir=out, career_ops=co, **kw) == 0
+        return [r for f in sorted(out.glob("next-roles*.jsonl")) for r in handoff._iter_jsonl(f)]
+
+    @staticmethod
+    def write(co, status):
+        path = handoff.work_order_paths(co.parent / "handoff", "other")[0]
+        path.write_text("".join(json.dumps(r | {"status": status}) + "\n" for r in handoff._iter_jsonl(path)),
+                        encoding="utf-8")
+
+    @staticmethod
+    def ledger(co):
+        return handoff.load_tracker(co.parent / "handoff" / handoff.DEFAULT_TRACKER_NAME)
+
+    def status(self, co, num):
+        rows = handoff._data.parse_applications(co / "data" / "applications.md")
+        return next(r["status_canonical"] for r in rows if r["num"] == num)
+
+    @pytest.mark.parametrize("url,found_as", [(LI, "linkedin:4100000001"), (IN, "indeed:0123456789abcdef")])
+    def test_the_agent_gets_its_link_and_not_the_boards(self, co, capsys, url, found_as):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, url, "good"), (2, "Globex", "Clerk", 4.4, self.LI[:-1] + "2", "good"))
+        self.found(co, "Acme", "Analyst", url, self.AT)
+        [row] = self.build(co)
+        assert (row["url"], row["found_as"], row["board"], row["status"]) == (self.AT, found_as, "other", "")
+        for file in (co.parent / "handoff").glob("next-roles*"):
+            assert not re.search(r"linkedin\.com|indeed\.com", file.read_text(encoding="utf-8")), file.name
+        assert self.AT in handoff.work_order_paths(co.parent / "handoff", "other")[1].read_text(encoding="utf-8")
+        said = capsys.readouterr().out
+        assert "1 role(s) found on LinkedIn or Indeed are offered at the employer's own posting" in said
+        assert "left out 1 role(s) on LinkedIn or Indeed" in said
+
+    @pytest.mark.parametrize("status", ["unsure", "closed", "not listed", "not found"])
+    def test_one_that_is_not_certain_stays_the_persons(self, co, status):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        self.found(co, "Acme", "Analyst", self.LI, self.AT, status)
+        assert self.build(co) == []
+
+    def test_one_posting_is_given_once(self, co):
+        """The two boards spell its employer two ways, so the role's key can't tell."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"), (2, "Acme Widgets", "Analyst", 4.6, self.IN, "good"))
+        self.found(co, "Acme", "Analyst", self.LI, self.AT)
+        self.found(co, "Acme Widgets", "Analyst", self.IN, self.AT + "/")
+        assert [r["company"] for r in self.build(co)] == ["Acme Widgets"]
+        self.write(co, "applied")
+        assert self.build(co) == []
+
+    def test_not_when_it_is_a_card_of_its_own(self, co):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"), (2, "Acme Widgets", "Analyst", 4.6, self.AT, "good"))
+        tracker = co / "data" / "applications.md"
+        tracker.write_text(tracker.read_text(encoding="utf-8").replace("4.6/5 | Evaluated", "4.6/5 | Applied"),
+                           encoding="utf-8")
+        self.found(co, "Acme", "Analyst", self.LI, self.AT)
+        assert self.build(co) == []
+
+    def test_a_filled_form_comes_back_where_it_was_filled(self, co, capsys):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"), (2, "Acme", "Analyst", 4.1, self.IN, "good"))
+        self.found(co, "Acme", "Analyst", self.LI, self.AT)
+        self.build(co)
+        self.write(co, READY)
+        kit_files.kit_dir(co, self.LI, "Analyst").joinpath(kit_files.EMPLOYER_JSON).unlink()
+        for _ in range(3):
+            [row] = self.build(co)
+            assert (row["url"], row["status"], row["resume_from"]) == (self.AT, READY, READY)
+        [entry] = self.ledger(co)
+        assert (entry.url, entry.employer_url, entry.board) == (self.LI, self.AT, "other")
+        assert "already filled in" not in capsys.readouterr().out
+
+    def test_a_form_filled_on_the_board_itself_is_not_moved(self, co, capsys):
+        """The one at the employer is another form, and nobody filled it."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        self.found(co, "Acme", "Analyst", self.LI, self.AT)
+        out = co.parent / "handoff"
+        out.mkdir()
+        handoff.work_order_paths(out, "linkedin")[0].write_text(json.dumps(
+            {"company": "Acme", "role": "Analyst", "url": self.LI, "status": READY}) + "\n", encoding="utf-8")
+        assert self.build(co) == []
+        assert f"already filled in, and yours to check and send: Acme - Analyst: {self.LI}" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("wrote,shown", [("applied", "Applied"), ("skip:closed", "SKIP")])
+    def test_the_outcome_reaches_the_card_it_was_found_as(self, co, wrote, shown):
+        """Two cards share the title, and only the posting tells them apart."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"), (2, "Acme", "Analyst", 4.1, self.IN, "good"))
+        self.found(co, "Acme", "Analyst", self.LI, self.AT)
+        assert len(self.build(co)) == 1
+        self.write(co, wrote)
+        assert self.build(co) == []
+        assert (self.status(co, "1"), self.status(co, "2")) == (shown, "Evaluated")
+
+    def test_a_claim_that_went_stale_is_offered_there_again(self, co):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        self.found(co, "Acme", "Analyst", self.LI, self.AT)
+        self.build(co)
+        self.write(co, "claimed")
+        assert self.build(co) == []
+        later = datetime.now(timezone.utc) + timedelta(hours=handoff.DEFAULT_CLAIM_TTL_HOURS + 1)
+        assert [r["url"] for r in self.build(co, now=later)] == [self.AT]
+
+    def asked(self, monkeypatch):
+        asked = []
+        monkeypatch.setattr(employer_posting, "find", lambda co, jobs, areas: asked.extend(jobs))
+        return asked
+
+    def test_the_best_an_agent_could_apply_to_are_looked_up(self, co, monkeypatch):
+        monkeypatch.setattr(handoff._data, "commutable_area", lambda *a, **k: ["Dallas, TX"])
+        many = [(n, f"Co {n}", "Analyst", round(3 + n / 50, 2), f"{self.LI[:-2]}{n:02d}", "good") for n in range(10, 40)]
+        self.rows(co, *many, (50, "Skipped", "Analyst", 4.9, self.IN, "good — Decision: Skip"),
+                  (51, "Faraway", "Analyst", 4.9, self.IN + "1", "good — Work location: On-site Chicago, IL"))
+        asked = self.asked(monkeypatch)
+        self.build(co)
+        assert [j.company for j in asked] == [f"Co {n}" for n in range(39, 14, -1)]
+        assert len({j.num for j in asked}) == handoff.EMPLOYER_LOOKUPS
+        asked.clear()
+        self.build(co, limit=40)
+        assert len(asked) == len(many)                  # one too far away is not worth asking about
+
+    @pytest.mark.parametrize("board", ["linkedin", "indeed", "glassdoor"])
+    def test_a_build_for_another_site_looks_nothing_up(self, co, monkeypatch, board):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        asked = self.asked(monkeypatch)
+        assert self.build(co, board=board) == [] and asked == []
+
+    def test_a_failed_lookup_does_not_stop_the_build(self, co, monkeypatch, capsys):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"), (2, "Globex", "Clerk", 4.4, self.AT, "good"))
+        def broken(*a, **k):
+            raise RuntimeError("no network")
+        monkeypatch.setattr(employer_posting, "find", broken)
+        assert [r["company"] for r in self.build(co)] == ["Globex"]
+        assert "the employers could not be asked (RuntimeError: no network)" in capsys.readouterr().out
+
+    def test_its_resume_is_the_one_in_the_roles_own_kit(self, co, monkeypatch):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        self.found(co, "Acme", "Analyst", self.LI, self.AT)
+        monkeypatch.setattr(handoff, "_make_tailor_fn", lambda *a: lambda item: kit_files.kit_key(item.url, item.role))
+        assert self.build(co, tailor=True)[0]["resume_pdf"] == kit_files.kit_key(self.LI, "Analyst")
+
+    def test_the_row_a_single_hand_off_appends_reads_back(self, tmp_path):
+        prompt = handoff.role_prompt("Acme", "Analyst", self.AT, found_at=self.IN)
+        assert "indeed.com" not in prompt
+        path = tmp_path / "next-roles-other.jsonl"
+        path.write_text(prompt.rsplit("append a JSON line: ", 1)[1], encoding="utf-8")
+        [entry] = handoff.load_writeback(path)
+        assert (entry.url, entry.employer_url) == (self.IN, self.AT)
+
+    @pytest.mark.parametrize("junk", [None, 7, "", "linkedin:", "linkedin:12/../x", "indeed:a&b=c", "other:1",
+                                      "https://www.linkedin.com/jobs/view/1"])
+    def test_anything_else_in_found_as_is_ignored(self, junk):
+        assert handoff._found_url(junk) == ""

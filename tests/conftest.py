@@ -629,6 +629,9 @@ def _agents_may_apply_on_every_site(monkeypatch, request):
     every site. A test of the rule that no agent is given one there
     (handoff.BY_HAND_BOARDS) is marked `by_hand`."""
     if request.node.get_closest_marker("by_hand"):
+        # A build then looks those roles up at their employers, on the network.
+        from pipeline import employer_posting
+        monkeypatch.setattr(employer_posting, "find", lambda *a, **k: {})
         return
     from pipeline import handoff
     monkeypatch.setattr(handoff, "BY_HAND_BOARDS", ())
