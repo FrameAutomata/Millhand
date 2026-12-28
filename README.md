@@ -473,7 +473,17 @@ copy or download as text, and your standing answers with a Copy button each.
 Roles below the tailoring line (`APPLY_TAILOR_MIN_SCORE`, 4.0 by default) and
 roles the evaluation said to skip get your own résumé, labelled "not tailored",
 and no letter until you choose **Tailor anyway**; anything tailored uses your AI
-key. When you've applied, **Mark Applied** sets the role's status.
+key. When you've applied, **Mark Applied** sets the role's status; **Skip this
+role** does the same for one you decide against, and **Undo** takes back a wrong
+tap.
+
+The kit opens with what helps you decide, taken from the role's evaluation: the
+score and verdict, the pay, why it fits, and the biggest concern. Building it
+also looks for the same opening on the employer's own site, with no AI call, and
+puts that link first when it is certainly the same job. It warns you when the
+employer's site says the job is closed, and when the posting looks like a
+recruiter's that doesn't name the employer. The board, the report and the kit
+are laid out for a phone as well.
 
 Tailored résumés and cover letters now live in one folder per posting,
 `career-ops/output/kits/<id>/`, so two roles at the same company no longer
@@ -667,7 +677,10 @@ the line, since that uses no key; only the buttons that would use one are off,
 with the reason. The page shows the build's steps as they happen, and a build
 keeps going if the page is closed, so reopening the kit picks it up again. Once
 the application is sent, **Mark Applied** is the same status change as dragging
-the card, and Push sends it to the cloud tracker.
+the card, and Push sends it to the cloud tracker. **Skip this role** beside it
+works the same way. The server can't read an Indeed posting's own link to the
+employer (it has no scraper), so for those roles it searches the employer's job
+list instead.
 
 The sixth is **🎤 Interview prep** in a role's report: interview notes written on
 the board, with its AI key, from the role's evaluation, the person's profile and

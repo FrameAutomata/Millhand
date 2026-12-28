@@ -502,6 +502,16 @@ def _keep_resume_renders_in_tmp(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_employer_lookups(monkeypatch, request):
+    """An apply kit's build looks the role up on the employer's own site, which
+    is the network. A test of that step itself is marked `employer_lookup`."""
+    if request.node.get_closest_marker("employer_lookup"):
+        return
+    from pipeline import apply_kit
+    monkeypatch.setattr(apply_kit, "_look_up_employer", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
 def _keep_handoff_bootstrap_in_tmp(monkeypatch, tmp_path_factory):
     """bootstrap_handoff_dir rewrites the handoff folder's README and runbook and
     seeds PROFILE.md, and the wizard's Save and handoff.run call it on

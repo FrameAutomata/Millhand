@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import (apply_kit, cover_letters, handoff, kit_files, resume_build,
+from pipeline import (apply_kit, cover_letters, employer_posting, handoff, kit_files, resume_build,
                       resume_content, resume_tailor)
 from pipeline.app import data
 
@@ -287,7 +287,7 @@ class TestBuild:
         assert out == {"built": True, "resume": "tailored", "cover": "ready",
                        "notes": [both], "jd_source": apply_kit.JD_REPORT}
         assert kit.steps == [apply_kit.STEP_PROFILE, apply_kit.STEP_DESCRIPTION,
-                             apply_kit.STEP_RESUME, apply_kit.STEP_COVER, apply_kit.STEP_SAVE]
+                             apply_kit.STEP_EMPLOYER, apply_kit.STEP_RESUME, apply_kit.STEP_COVER, apply_kit.STEP_SAVE]
         assert len(kit.resume_calls) == 1 and len(kit.cover_calls) == 1
         from pipeline.batch_evaluate import PROVIDER_DEFAULTS
         assert kit.spent == [("gemini", PROVIDER_DEFAULTS["gemini"], 1)] * 2
@@ -700,3 +700,79 @@ def test_the_prompt_files_are_this_postings(kit):
     assert files["resume"].parent.name == kit_files.kit_key(LINKEDIN, "Engineer")
     assert apply_kit.current_files(kit.co, kit.row(notes="no link")) == {
         "resume": None, "cover": None}
+
+
+# ── what helps decide ────────────────────────────────────────────────────────
+
+class TestWhatHelpsDecide:
+    REPORT = ("# Evaluacion: Acme - Engineer\n\n## Machine Summary\n\n```yaml\nfinal_decision: Consider\n"
+              "hard_stops: []\nsoft_gaps: [No SQL.]\ntop_strengths: [Churn work.]\n```\n\n"
+              "## A) Resumen\n| Pay | $90,000 |\n")
+
+    def _found(self, kit, status, **kw):
+        row = kit.row()
+        employer_posting._save(kit.co, apply_kit.job_for_row(row), employer_posting.Posting(
+            status, checked="2026-12-02T10:00:00+00:00", **kw))
+        return kit.state(row)
+
+    def test_the_facts_are_the_rows_own_report_and_need_no_build(self, kit):
+        (kit.co / "reports" / "001-x.md").write_text(self.REPORT, encoding="utf-8")
+        state = kit.state(kit.row())
+        assert state["built"] is False
+        assert state["facts"] == {"decision": "Consider", "pay": "$90,000", "fits": ["Churn work."],
+                                  "concern": "No SQL.", "blocker": False}
+        assert kit.state(kit.row(n=2))["facts"]["pay"] == ""        # its own, not row 1's
+
+    def test_the_employers_link_only_when_it_is_the_same_job(self, kit):
+        assert kit.state(kit.row())["employer"] == {}               # never looked up
+        url = "https://careers.acme.example/1"
+        state = self._found(kit, employer_posting.CONFIRMED, url=url, reason="Found.")
+        assert state["employer"] == {"url": url, "closed": False, "note": "",
+                                     "checked": "2026-12-02"}
+        state = self._found(kit, employer_posting.UNSURE, maybe=url, reason="Its title differs.")
+        assert state["employer"]["url"] == "" and state["employer"]["closed"] is False
+        assert self._found(kit, employer_posting.CLOSED, maybe=url)["employer"]["closed"] is True
+        state = self._found(kit, employer_posting.NOT_LISTED, reason="Its job list doesn't have it.")
+        assert state["employer"]["note"] == "Its job list doesn't have it."
+
+    @pytest.mark.parametrize("company, jd, warned", [
+        ("Acme", "We build tools.", False), ("Acme", "", False),
+        ("Example Staffing", "We build tools.", True),
+        ("Acme", "Our client needs an engineer.", True)])
+    def test_a_recruiter_naming_no_employer_is_said(self, kit, company, jd, warned):
+        kit_files.save_jd(kit.co, LINKEDIN, "Engineer", jd)
+        assert bool(kit.state(kit.row(company=company))["ask_first"]) is warned
+
+
+@pytest.mark.employer_lookup
+class TestTheEmployerIsLookedUp:
+    @pytest.fixture
+    def asked(self, monkeypatch):
+        asked = []
+
+        def find(career_ops, jobs, areas, *, fetch):
+            asked.append(([j.url for j in jobs], fetch))
+            employer_posting._save(career_ops, jobs[0], employer_posting.Posting(
+                employer_posting.CONFIRMED, url="https://careers.acme.example/1",
+                checked="2026-12-02T10:00:00+00:00"))
+        monkeypatch.setattr(employer_posting, "find", find)
+        return asked
+
+    def test_a_build_looks_and_the_kit_says(self, kit, asked):
+        kit.build(kit.row())
+        # The description is the build's own to fetch, once.
+        assert asked == [([LINKEDIN], False)]
+        assert kit.state(kit.row())["employer"]["url"] == "https://careers.acme.example/1"
+
+    def test_a_failed_lookup_costs_the_kit_nothing(self, kit, monkeypatch, capsys):
+        def broken(*a, **k):
+            raise RuntimeError("no answer")
+        monkeypatch.setattr(employer_posting, "find", broken)
+        out = kit.build(kit.row())
+        assert out["built"] and out["resume"] == "tailored" and out["cover"] == "ready"
+        assert "was not looked up (RuntimeError: no answer)" in capsys.readouterr().out
+
+    def test_a_hosted_owners_link_is_checked_first(self, kit, asked):
+        row = kit.row(notes="http://127.0.0.1:8080/jobs/1 — x")
+        kit.build(row, hosted=True, public_only=True)
+        assert asked == []

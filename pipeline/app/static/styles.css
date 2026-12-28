@@ -383,6 +383,15 @@ tbody tr.selected { background: #233047; }
 .kit-progress { display: flex; flex-direction: column; gap: 2px; }
 .kit-step.done { color: var(--good); }
 .kit-step.current { color: var(--accent); }
+.kit-facts { display: flex; flex-direction: column; gap: 8px; }
+.kit-role { font-size: 14px; overflow-wrap: anywhere; }
+.kit-fact h4 { margin: 0; font-size: 12px; color: var(--muted); font-weight: 600; }
+.kit-fact ul { margin: 0; padding-left: 18px; }
+/* The one link to follow first: a button to look at, a link to use. */
+.kit-panel a.kit-go {
+  align-self: flex-start; padding: 7px 12px; border-radius: 6px;
+  background: var(--accent); color: #fff; font-weight: 600;
+}
 .kit-section { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--border); padding-top: 8px; }
 .kit-section h4 { margin: 0; font-size: 13px; color: var(--muted); font-weight: 600; }
 .kit-section > button { align-self: flex-start; }
@@ -656,4 +665,59 @@ tbody tr.selected { background: #233047; }
   white-space: nowrap;
   color: var(--muted);
   border: 1px solid var(--border);
+}
+
+/* ── On a phone ────────────────────────────────────────────────────────────
+   The toolbar scrolls away instead of filling a third of the screen, a role is
+   two lines rather than a table wider than the page, and an open role takes the
+   whole screen. In a kit, Applied and Skip stay in reach at the bottom. */
+@media (max-width: 700px) {
+  header { position: static; padding: 10px 12px; }
+  header h1 { margin-bottom: 8px; font-size: 16px; }
+  .toolbar { gap: 8px; }
+  .toolbar input[type="search"] { min-width: 0; }
+  main { display: block; height: auto; }
+
+  #jobs thead { display: none; }
+  #jobs, #jobs tbody { display: block; }
+  #jobs tr {
+    display: grid; grid-template-columns: auto 1fr auto; gap: 0 10px;
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+  }
+  #jobs td { padding: 0; border: 0; max-width: none; white-space: normal; overflow-wrap: anywhere; }
+  #jobs td:nth-child(1) { grid-row: 1 / span 2; align-self: center; width: auto; }
+  #jobs td:nth-child(2) { grid-column: 2; grid-row: 2; color: var(--muted); font-size: 13px; }
+  #jobs td:nth-child(3) { grid-column: 2 / span 2; grid-row: 1; font-weight: 600; }
+  #jobs td:nth-child(4) { grid-column: 3; grid-row: 2; }
+  #jobs td:nth-child(5) { display: none; }
+
+  #report-pane {
+    position: fixed; inset: 0; z-index: 5; width: auto; min-width: 0; border-left: 0;
+    display: block;
+  }
+  .report-head { flex-wrap: wrap; justify-content: flex-start; gap: 8px; padding: 8px 12px; z-index: 1; }
+  .report-head .spacer { display: none; }
+  .report-head #kit-btn, .report-head #prep-btn { margin-left: 0; }
+  #report-close { font-size: 20px; padding: 6px 10px 6px 0; }
+  .kit-panel, .prep-panel, .prep-bar, .kit-unavailable { margin-left: 8px; margin-right: 8px; }
+  #report-body { overflow-x: auto; }
+
+  /* Big enough for a thumb, and 16px so iOS doesn't zoom the page into a field. */
+  .kit-panel { font-size: 15px; }
+  .kit-panel button, .kit-panel a.kit-go, .kit-download, .report-head button, .report-head select {
+    min-height: 44px; font-size: 15px;
+  }
+  .kit-panel a.kit-go, .kit-download { display: inline-flex; align-items: center; }
+  .kit-panel input, .kit-panel textarea, .prep-panel textarea { font-size: 16px; }
+  .kit-finish {
+    position: sticky; bottom: 0; background: var(--bg);
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  }
+  .kit-finish h4 { display: none; }
+  .kit-finish .kit-row button { flex: 1; }
+}
+/* What these start runs in a terminal on the computer the board is on, so on a
+   phone they only push the kit down the screen. */
+@media (max-width: 700px) and (pointer: coarse) {
+  .report-head .skill-actions { display: none; }
 }
