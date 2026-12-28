@@ -512,6 +512,17 @@ def _no_employer_lookups(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _no_form_reads(monkeypatch):
+    """A kit's build reads a published form over the network; a test that wants
+    one sets this itself."""
+    from pipeline import form_answers
+
+    def refuse(url):
+        raise AssertionError(f"a test read {url}")
+    monkeypatch.setattr(form_answers, "_get_json", refuse)
+
+
+@pytest.fixture(autouse=True)
 def _keep_handoff_bootstrap_in_tmp(monkeypatch, tmp_path_factory):
     """bootstrap_handoff_dir rewrites the handoff folder's README and runbook and
     seeds PROFILE.md, and the wizard's Save and handoff.run call it on

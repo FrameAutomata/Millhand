@@ -44,7 +44,7 @@ import re
 from pathlib import Path
 
 from pipeline import (
-    apply_mode, cover_letters, employer_posting, handoff, kit_files, net_guard, never_apply,
+    apply_mode, cover_letters, employer_posting, form_answers, handoff, kit_files, net_guard, never_apply,
     report_facts, resume_content, resume_tailor, search_config,
 )
 from pipeline._batch_common import (
@@ -387,6 +387,22 @@ def _look_up_employer(co: Path, job, *, public_only: bool) -> None:
               f"({type(exc).__name__}: {exc})")
 
 
+def _profile_text() -> str:
+    """The profile every draft is made from and checked against."""
+    return profile_master_for_prompt(profile_path())
+
+
+def questions(career_ops, job) -> dict:
+    """The form's questions and answers for the page (form_answers.view)."""
+    return form_answers.view(career_ops, job, profile=_profile_text())
+
+
+def _form_links(co: Path, job) -> list[str]:
+    """The links whose form this role is applied to on: the employer's own
+    posting when it is certainly this job, then the posting itself."""
+    return [_employer(co, job).get("url") or "", job.url]
+
+
 def current_files(career_ops, row) -> dict:
     """{"resume": Path | None, "cover": Path | None}: this row's tailored résumé
     and cover letter when its posting's kit holds current ones — the files the
@@ -478,6 +494,7 @@ def kit_state(career_ops, root, row, *, hosted: bool) -> dict:
         "line_note": line_note,
         "resume": resume,
         "cover": cover,
+        "questions": questions(co, job),
         "answers": answers,
         "answers_note": "" if answers else NO_ANSWERS,
         "self_id_note": SELF_ID_LINE,
@@ -496,6 +513,7 @@ STEP_DESCRIPTION = "Reading the job description"
 STEP_EMPLOYER = "Looking for the employer's own posting"
 STEP_RESUME = "Getting your résumé ready"
 STEP_COVER = "Writing your cover letter"
+STEP_QUESTIONS = "Drafting answers to the form's questions"
 STEP_SAVE = "Saving the kit"
 
 
@@ -521,16 +539,17 @@ def _metered(make, **lead):
 
 
 def _plan(co: Path, job, row: dict, *, profile_dir, force_resume: bool, force_cover: bool,
-          tailor_below_line: bool) -> tuple[bool, bool]:
-    """(tailor the résumé, write the letter): what a build makes — each part
-    the line lets through (or the person asked for anyway) that is not
+          tailor_below_line: bool) -> tuple[bool, bool, bool]:
+    """(tailor the résumé, write the letter, draft answers to the form's
+    questions): what a build makes — each part the line lets through (or the person asked for anyway) that is not
     current, or that `force_*` names. The one answer behind build and
     would_spend."""
     if (row.get("skip_decided") or _below(row, tailor_line())) and not tailor_below_line:
-        return False, False
+        return False, False, False
     resume = force_resume or resume_content.resume_status(
         co, job, profile_dir=profile_dir)[0] != "tailored"
-    return resume, force_cover or cover_letters.letter_status(co, job)[0] != "ready"
+    return (resume, force_cover or cover_letters.letter_status(co, job)[0] != "ready",
+            force_cover or form_answers.status(co, job, profile=_profile_text()) != "ready")
 
 
 def would_spend(career_ops, row, *, force_resume: bool = False, force_cover: bool = False,
@@ -546,10 +565,10 @@ def would_spend(career_ops, row, *, force_resume: bool = False, force_cover: boo
     job = job_for_row(row)
     if job is None:
         return False
-    resume, cover = _plan(Path(career_ops), job, row, profile_dir=profile_path().parent,
+    resume, cover, answers = _plan(Path(career_ops), job, row, profile_dir=profile_path().parent,
                           force_resume=force_resume, force_cover=force_cover,
                           tailor_below_line=tailor_below_line)
-    return cover or (resume and not resume_content.render_tools_missing())
+    return cover or answers or (resume and not resume_content.render_tools_missing())
 
 
 def build(career_ops, root, row, *, force_resume: bool = False, force_cover: bool = False,
@@ -566,7 +585,8 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
     CV or profile at all the build stops there and nothing is spent — the
     sentence is features.profile_gap's); the description (only when something
     is to be written; one fetched is kept in the kit); the employer's own
-    posting (_look_up_employer); the résumé; the cover letter; then kit.json,
+    posting (_look_up_employer); the résumé; the cover letter; the form's
+    questions with a draft for each (form_answers.make); then kit.json,
     written atomically, which records reasons as codes
     for kit_state to word. A current résumé or letter is kept unless
     `force_resume` / `force_cover` (`_plan`). `public_only` sends a fetch
@@ -593,9 +613,9 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
     except OSError as exc:
         print(f"[kit] could not prepare the handoff folder ({exc})")
 
-    make_resume, make_cover = _plan(co, job, row, profile_dir=out_dir,
-                                    force_resume=force_resume, force_cover=force_cover,
-                                    tailor_below_line=tailor_below_line)
+    make_resume, make_cover, draft = _plan(co, job, row, profile_dir=out_dir,
+                                           force_resume=force_resume, force_cover=force_cover,
+                                           tailor_below_line=tailor_below_line)
     folder = kit_files.kit_dir(co, job.url, job.role)
     before = kit_files.read_kit_json(folder)
     jd_source = before.get("jd_source") or ""
@@ -611,7 +631,7 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
     cover_caller, cover_spent = _metered(cover_letters._resolve_caller, **cover_letters.COVER_LEAD)
     try:
         jd = ""
-        if make_resume or make_cover:
+        if make_resume or make_cover or draft:
             step(STEP_DESCRIPTION)
             jd, source = cover_letters.jd_for_job(co, None, job, public_only=public_only,
                                                   limit=None)
@@ -656,6 +676,13 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
             out["cover"] = "ready"
         if not cover_letters.letter_status(co, job)[0]:
             cover_from = ""
+
+        # Read again for a role held back from anything that costs: a form's
+        # published questions are free, and its contact details too.
+        if draft or form_answers.status(co, job, profile=_profile_text()) != "ready":
+            step(STEP_QUESTIONS)
+            form_answers.make(co, job, urls=_form_links(co, job), profile=_profile_text(), jd=jd,
+                              caller=cover_caller if draft else None)
     finally:
         if spend is not None:
             for spent in (resume_spent, cover_spent):

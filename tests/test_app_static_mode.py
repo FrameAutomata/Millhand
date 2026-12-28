@@ -2137,7 +2137,8 @@ _KIT_FUNCTIONS = (
     "showKitMessage", "watchTask", "kitElapsed", "showTaskProgress", "showKitProgress",
     "applyKitButtons", "resetKit", "openKit", "loadKit", "startKitBuild", "watchKitBuild",
     "finishKitBuild", "renderKit", "kitHead", "kitActions", "httpUrl", "kitDownload",
-    "kitCopyButton", "kitSection", "kitFacts", "kitSections", "kitFinish", "finishKit", "toggleKit",
+    "kitCopyButton", "kitSection", "kitQuestions", "showKitQuestion", "editKitQuestion",
+    "saveKitAnswer", "kitFacts", "kitSections", "kitFinish", "finishKit", "toggleKit",
     "scoreClass",
     "setupCanFix", "hostedMode", "kitBlocked", "requestFailedText",
 )
@@ -2252,6 +2253,7 @@ def _kit_state(**over) -> str:
         "answers": [{"label": "Work authorization", "value": "US citizen"},
                     {"label": "", "value": "Open to relocation"}],
         "answers_note": "", "self_id_note": apply_kit.SELF_ID_LINE, "jd_source": "queue",
+        "questions": {"state": "ready", "from": "form", "barred": "", "failed": False, "items": []},
         "jd_note": "", "report_num": "007", "building": None,
         "feature": {"available": True, "missing": [], "limits": [], "who": "you",
                     "message": "", "tailors": True},
@@ -2385,6 +2387,86 @@ class TestTheKitPanel:
         assert links(found) == [("https://careers.acme.example/1", "kit-go"), (posting, "")]
         assert links(closed) == links(bad) == [(posting, "kit-go")]
         assert "said this job is closed on 2026-12-02" in closed["text"]
+
+    _ITEMS = [
+        {"id": "a", "label": "Why Acme?", "hint": "", "kind": "long", "options": [], "required": True,
+         "answer": "I like it <b>here</b>.", "basis": "Cut churn by 30%", "note": "", "status": "draft"},
+        {"id": "b", "label": "Which have you used?", "hint": "", "kind": "choices", "options": ["SQL", "Excel", "R"],
+         "required": False, "answer": "SQL\nR", "basis": "", "note": "", "status": "approved"},
+        {"id": "c", "label": "Start date", "hint": "", "kind": "text", "options": [], "required": True,
+         "answer": "", "basis": "", "note": "Not in your profile.", "status": "blank"},
+        {"id": "d", "label": "Email", "hint": "", "kind": "text", "options": [], "required": True,
+         "answer": "pat@example.com", "basis": "", "note": "", "status": "profile"},
+        {"id": "e", "label": "Pronouns", "hint": "", "kind": "choice", "options": ["x"], "required": False,
+         "answer": "", "basis": "", "note": "Yours to answer.", "status": "yours"}]
+
+    def _questions(self, script, **over):
+        """The questions section after `script`, which has `box(n)`, one question's box."""
+        q = {"state": "ready", "from": "form", "barred": "", "failed": False, "items": self._ITEMS, **over}
+        return _kit(f"""
+          kitUi.job = __job();
+          renderKit(Object.assign({_kit_state(questions=q)}));
+          const box = (n) => __flat(kitUi.panel).filter((e) => e.className === "kit-question")[n];
+          const press = (el, label) => __flat(el).find((n) => n.tagName === "button" && n.textContent === label).click();
+          const buttons = (el) => __flat(el).filter((n) => n.tagName === "button").map((n) => n.textContent);
+          {script}
+        """)
+
+    def test_each_question_offers_what_can_be_done_with_it(self):
+        offered, text = self._questions("""
+          __out.push([0, 1, 2, 3, 4].map((n) => buttons(box(n))), kitUi.panel.textContent);""")
+        assert offered == [["Copy", "✓ Approve", "✎ Edit"], ["Copy", "✎ Edit"], ["✎ Write an answer"], ["Copy"], []]
+        assert "Questions on the form" in text and "Why Acme? *Not approved" in text
+        assert "From your profile: “Cut churn by 30%”" in text and "Yours to answer." in text
+
+    def test_guesses_say_so_and_a_form_that_bars_ai_warns(self):
+        guess, barred, none = [self._questions("__out.push(kitUi.panel.textContent);", **over)[0] for over in (
+            {"from": "likely"}, {"barred": "Please do not use AI.", "items": []}, {"items": []})]
+        assert "Questions it may ask" in guess and "guesses from the posting" in guess
+        assert "asks applicants not to use AI: “Please do not use AI.”" in barred
+        assert "Questions" not in none
+
+    def test_approve_saves_the_draft_as_it_stands(self):
+        saved = dict(self._ITEMS[0], status="approved", basis="", note="Used whenever a form asks this.")
+        answer = {"state": "ready", "from": "form", "items": [saved]}
+        sent, shown, kept = self._questions(f"""
+          __answer = () => __json(200, {json.dumps(answer)});
+          await press(box(0), "✓ Approve");
+          __out.push(__asked[0], __dump(box(0)), kitUi.state.questions.items.length);""")
+        assert sent == {"url": "/api/kit/answer", "method": "POST", "body": {
+            "num": "7", "company": "Acme", "role": "Analyst", "url": "https://www.linkedin.com/jobs/view/123", "req": "",
+            "id": "a", "question": "Why Acme?", "answer": "I like it <b>here</b>."}}
+        assert set(sent["body"]) == set(server.KitAnswerRequest.model_fields)
+        assert "✓ Approved" in shown["text"] and "Not approved" not in shown["text"] and kept == 1
+
+    def test_edit_text_tick_choices_and_forget(self):
+        empty, typed, ticked, forgot, cancelled = self._questions("""
+          __answer = () => __json(500, {detail: "no"});
+          const body = () => __asked[__asked.length - 1].body.answer;
+          await press(box(2), "✎ Write an answer");
+          await press(box(2), "Save as approved");               // nothing typed, nothing sent
+          __out.push([__asked.length, box(2).said.textContent]);
+          __flat(box(2)).find((n) => n.tagName === "textarea").value = "In two weeks";
+          await press(box(2), "Save as approved");
+          __out.push([__asked.length, body(), box(2).textContent.includes("Not saved.")]);
+          await press(box(1), "✎ Edit");
+          const ticks = __flat(box(1)).filter((n) => n.type === "checkbox");
+          const before = ticks.map((t) => t.checked);
+          ticks[1].checked = true;
+          await press(box(1), "Save as approved");
+          __out.push([before, body()]);
+          await press(box(1), "Forget it");
+          __out.push(body());
+          await press(box(1), "Cancel");
+          __out.push(buttons(box(1)));""")
+        assert empty == [0, "Write an answer first."] and typed == [1, "In two weeks", True]
+        assert ticked == [[True, False, True], "SQL\nExcel\nR"]
+        assert forgot == "" and cancelled == ["Copy", "✎ Edit"]
+
+    def test_missing_answers_are_a_part_to_build(self):
+        labels = [self._questions("__out.push(kitUi.buttons[0].textContent);", state=s)[0]
+                  for s in ("ready", "none", "stale")]
+        assert labels == ["↻ Build again", "↻ Build what's missing", "↻ Bring it up to date"]
 
     def test_a_link_that_is_not_a_web_address_is_not_offered(self):
         (panel,) = _kit(f"""
