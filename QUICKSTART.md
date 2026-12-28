@@ -497,7 +497,7 @@ Millhand/
     ├── modes/_profile.md        # Career narrative and deal-breakers
     ├── data/
     │   ├── pipeline.md          # Jobs queued for evaluation
-    │   ├── scan-history.tsv     # Dedup record (added, screened-dead, screened-offsite)
+    │   ├── scan-history.tsv     # Dedup record (added, screened-dead, screened-offsite, repeat)
     │   └── applications.md      # Your application tracker
     ├── batch/
     │   ├── batch-input.tsv      # Evaluation queue
