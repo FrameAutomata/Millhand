@@ -1964,6 +1964,29 @@ def _cv_section_body(cv_md: str, name: str) -> str:
     return "\n".join(lines[start + 1:end]).strip()
 
 
+# What a skills section can be called: the `skills` titles of setup-profile.mjs's
+# RESUME_TITLES, which gives any other résumé's cv.md the heading "Skills". A
+# Markdown résumé's cv.md is a copy and keeps the person's own.
+# tests/test_resume_to_cv.py holds the two to one pattern.
+_SKILLS_TITLES = (
+    r"(?:(?:technical|core|key|professional|relevant|additional|computer|clinical|administrative|software|"
+    r"transferable|job|special|soft|hard|other) )?(?:skills|competenc(?:y|ies)|proficiencies)|"
+    r"skills? (?:summary|sets?)|summary of skills|areas of expertise|"
+    r"(?:(?:technical|core|key) )?(?:expertise|strengths)|technologies")
+# Level 1 or 2 only: a "### Technologies" is usually one project's.
+_SKILLS_HEADING_RE = re.compile(rf"^\s*#{{1,2}}\s+({_SKILLS_TITLES})\s*:?\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def _cv_skills_name(cv_md: str) -> str:
+    """The cv.md's name for its skills section, "Skills" when it has none. A
+    heading that says just that wins, then the first by another name; any
+    further one stays where it stands."""
+    if re.search(r"^\s*#{1,6}\s*skills\b", cv_md, re.IGNORECASE | re.MULTILINE):
+        return "Skills"
+    m = _SKILLS_HEADING_RE.search(cv_md)
+    return m[1] if m else "Skills"
+
+
 # How a résumé writes a date of birth, an age and a marital status: the same
 # patterns as setup-profile.mjs, which says what each is for.
 # tests/test_resume_to_cv.py holds the two to one list of lines.
@@ -2247,9 +2270,10 @@ def render_profile_md(*, cv_md: str = "", profile: dict | None = None,
     superpowers = _slist(narr.get("superpowers"))
     summary_name = "Professional Summary" if _cv_section_body(cv_md, "Professional Summary") else "Summary"
     summary = _cv_section_body(cv_md, summary_name)
-    skills = _cv_section_body(cv_md, "Skills")
+    skills_name = _cv_skills_name(cv_md)
+    skills = _cv_section_body(cv_md, skills_name)
     experience = "\n\n".join(filter(None, (
-        _cv_before_experience(cv_md, (summary_name, "Skills"), {str(v).strip() for v in cand.values()}),
+        _cv_before_experience(cv_md, (summary_name, skills_name), {str(v).strip() for v in cand.values()}),
         _cv_experience_body(cv_md))))
     # Fold the two extra sources verbatim, but nest their headings (demote) and
     # drop _profile.md's sections that just duplicate profile.yml (section-select).
