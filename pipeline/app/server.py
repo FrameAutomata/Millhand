@@ -4273,13 +4273,8 @@ def handoff_role_prompt(num: str, request: Request, company: str | None = None,
         found_at, url = url, apply_mode.agent_link(career_ops, job_for_row(row), never_apply.listed())
         if not url or handoff.by_hand(url):
             raise HTTPException(status_code=409, detail=f"{why} {handoff.NO_EMPLOYER_LINK}")
-        # Never one with a card of its own, as in a build (handoff._employer_links).
-        posting = data._posting(url)
-        for other in state_sync.board_rows(career_ops / "data" / "applications.md"):
-            if other["num"] != row["num"] and data._posting(data._row_url(other)) == posting:
-                raise HTTPException(status_code=409, detail=(
-                    f"The employer's own posting of this role has a card of its own: {other['company']}, {other['role']} "
-                    f"(row {other['num']}, {other['status_canonical']}). Use that one, so nobody applies to one job twice."))
+    if why := handoff.already_given(career_ops, handoff.default_out_dir(), row, url, found_at=found_at):
+        raise HTTPException(status_code=409, detail=why)
     # Number-based lookup (not the link target) — tolerant of report renames,
     # same convention as the skills launchpad.
     report = data.find_report_file(career_ops / "reports", row.get("report_num", ""))

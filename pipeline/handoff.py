@@ -1269,24 +1269,49 @@ def reconcile(
 _SENT_STATUSES = frozenset({"Applied", "Responded", "Interview", "Offer", "Rejected", "Hired"})
 
 
-def _sent_on_the_board(cards: list[dict]) -> list[TrackedRole]:
-    """The roles the board shows as applied to, as the ledger would hold them. One the
-    person sent by hand is recorded nowhere else, and its twin on another site must
-    not go to an agent. Not Discarded or SKIP: the twin of a closed posting may be
-    the live one."""
-    return [TrackedRole(key=role_key(r["company"], r["role"]), company=r["company"], role=r["role"],
-                        status="applied", url=_data._row_url(r), source="board")
-            for r in cards if r.get("status_canonical") in _SENT_STATUSES]
+def _sent_on_the_board(co: Path, cards: list[dict]) -> list[TrackedRole]:
+    """The roles the board shows as applied to, as the ledger would hold them, with the
+    employer's posting where a kit has found it. One the person sent by hand is
+    recorded nowhere else, and its twin on another site must not go to an agent. Not
+    Discarded or SKIP: the twin of a closed posting may be the live one."""
+    from pipeline import employer_posting
+    from pipeline.role_select import ApplyJob
+    out = []
+    for r in cards:
+        if r.get("status_canonical") in _SENT_STATUSES:
+            url = _data._row_url(r)
+            kit = employer_posting.saved(co, ApplyJob(r["num"], r["company"], r["role"], url, None)) if url else None
+            out.append(TrackedRole(key=role_key(r["company"], r["role"]), company=r["company"], role=r["role"],
+                                   status="applied", url=url, source="board", employer_url=kit.url if kit else ""))
+    return out
+
+
+def already_given(co: Path, out_dir: Path, row: dict, url: str, *, found_at: str = "") -> str:
+    """Why no agent is sent to `url` for `row`: the role that posting was already sent or
+    worked on for, or, when it is not the row's own link (`found_at` is), any card that
+    has it. "" when there is none. What `run` does for a build, for one role."""
+    posting, own = _data._posting(url), (role_key(row["company"], row["role"]), _data._posting(found_at or url))
+    others = [r for r in state_sync.board_rows(co / "data" / "applications.md") if r["num"] != row["num"]]
+    sent = [t for t in _sent_on_the_board(co, others) if posting in (_data._posting(t.url), _data._posting(t.employer_url))]
+    worked = [t for t in [*load_tracker(out_dir / DEFAULT_TRACKER_NAME), *load_all_writeback(out_dir)]
+              if t.status != "skipped" and _opening(t) != own and _data._posting(t.employer_url or t.url) == posting]
+    same = [(t.company, t.role) for t in [*sent, *worked]] + [
+        (r["company"], r["role"]) for r in others if found_at and _data._posting(_data._row_url(r)) == posting]
+    return "" if not same else (
+        f"An agent would be sent to the same posting as for another role, {same[0][0]} - {same[0][1]}, "
+        "and nobody should apply to one job twice. See that role's card first.")
 
 
 def _left_to_the_person(theirs: list[QueueRole], tracked: list[TrackedRole], stale: list[TrackedRole],
-                        forms: list[TrackedRole], cards: list[dict], *, looked: bool) -> list[tuple[TrackedRole, str]]:
+                        forms: list[TrackedRole], cards: list[dict], queue: list[QueueRole], *,
+                        looked: bool) -> list[tuple[TrackedRole, str]]:
     """(role, link) for each form filled in, or role started, at a posting no agent is
     given any more (`theirs`): no work-order brings it back, so `run` names it. One at
     the employer's own site comes back there, unless the lookup (`looked`) no longer
     gives it."""
     postings, titles = {_opening(q): q for q in theirs}, {_opening(q)[0]: q for q in theirs}
     on_a_card = {(role_key(r["company"], r["role"]), _data._posting(_data._row_url(r))) for r in cards}
+    on_a_card |= {_opening(q) for q in queue}        # a scored export's rows may have no card
     left: dict[tuple[str, str], tuple[TrackedRole, str]] = {}
     for t in [*tracked, *stale, *forms]:
         # Its own card, or the title's once no card holds its posting. Never another
@@ -1582,18 +1607,27 @@ def other_openings(queue: list[QueueRole], tracker: list[TrackedRole],
     for key, posting in map(_opening, [*offered, *tracker]):
         if posting:
             named.setdefault(key, set()).add(posting)
+    # A card already sent also holds back its title when it has no link, or when only a
+    # bracket tells the two titles apart (build_work_order's _fuzzy_touched).
+    sent: dict[str, list[frozenset[str]]] = {}
+    for t in tracker:
+        if t.source == "board":
+            named.setdefault(t.key, set())
+            sent.setdefault(_stripped_key(t.company, t.role), []).append(_paren_texts(t.role))
     out = []
     for q in queue:
         key, posting = _opening(q)
         status = _data.canonical_status(q.status) or _ACTIONABLE_STATUS
-        if (key in named and posting not in named[key]
+        twin = key in named or any(_one_scope(_paren_texts(q.role), s)
+                                   for s in sent.get(_stripped_key(q.company, q.role), ()))
+        if (twin and posting not in named.get(key, ())
                 and not q.skip_decided and status == _ACTIONABLE_STATUS):
             out.append(q)
     return out
 
 
 def _without_sent_forms(queue: list[QueueRole], tracked: list[TrackedRole], forms: set[tuple[str, str]],
-                        applications_md: Path, theirs: list[QueueRole] = ()) -> list[QueueRole]:
+                        applications_md: Path, theirs=()) -> list[QueueRole]:
     """`queue` less the openings that would come back as a form nobody filled:
     the ledger's `ready-to-submit` for their title is another posting's, whose
     own card has left Evaluated (the person clicked Submit and marked it), or
@@ -3159,7 +3193,7 @@ def run(
 
     applications = co / "data" / "applications.md"
     cards = state_sync.board_rows(applications) if applications.exists() else []
-    acted_on = [*tracked, *_sent_on_the_board(cards)]
+    acted_on = [*tracked, *_sent_on_the_board(co, cards)]
     # Only the session employers' own sites are in can gain a role from the lookup.
     looked = _is_combined(board) or board == OTHER_BOARD
     held: list[QueueRole] = []                   # the same job as another, so not offered
@@ -3173,7 +3207,7 @@ def run(
         if given := [q for q in theirs if q.employer_url]:
             print(f"[handoff] {len(given)} role(s) found on {BY_HAND_NAMES} are offered at the employer's own posting")
             queue, theirs = [*queue, *given], [q for q in theirs if not q.employer_url]
-    left = _left_to_the_person(theirs, tracked, stale, [t for t in written_back if _opening(t) in forms], cards,
+    left = _left_to_the_person(theirs, tracked, stale, [t for t in written_back if _opening(t) in forms], cards, queue,
                                looked=looked)
     # A claim among them stays in the ledger, which keeps the title from an agent, and
     # is said again until the person marks the card.
@@ -3194,7 +3228,7 @@ def run(
             print("[handoff]   an agent had started this one and may have sent it, so look at the site's own list of "
                   f"your applications first: {t.company} - {t.role}: {at}")
     # The employer's posting an agent worked on, now a card of its own under another name.
-    worked = {_data._posting(t.employer_url): t.key for t in tracked if t.employer_url}
+    worked = {_data._posting(t.employer_url): t.key for t in acted_on if t.employer_url}
     twins = [q for q in queue if not q.employer_url
              and worked.get(_data._posting(q.url), _opening(q)[0]) != _opening(q)[0]]
     held += twins
@@ -3230,7 +3264,7 @@ def run(
     # each site). A specific --board narrows the build to that one site.
     skipped: list[QueueRole] = []
     sessions = build_sessions(
-        _without_sent_forms(queue, tracked, forms, applications, theirs),
+        _without_sent_forms(queue, tracked, forms, applications, [*theirs, *(t for t, _ in left)]),
         acted_on, limit=limit, skipped=skipped, forms=forms)
     # #183: said, because a role that silently stops appearing is the failure
     # this build is careful to name. Counted by the build itself, so a Skip that

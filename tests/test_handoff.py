@@ -4492,6 +4492,31 @@ class TestAFormThatChecksForBotsIsByHand:
         self.mark(co, 1, "Discarded")                    # a closed posting's twin may be the live one
         assert [r["url"] for r in self.build(co)] == [self.SEEN[0]]
 
+    @pytest.mark.parametrize("sent, title, twin", [
+        ("no link kept", "Analyst", "Analyst"), (LI, "Analyst", "Analyst (Payments)"), (LI, "Analyst (Remote)", "Analyst")])
+    def test_a_twin_held_back_is_always_named(self, co, capsys, sent, title, twin):
+        self.rows(co, (1, "Acme", title, 4.5, sent, "good"), (2, "Acme", twin, 4.4, self.SEEN[0], "good"),
+                  (3, "Globex", "Clerk", 4.3, self.SEEN[1], "good"))
+        self.mark(co, 1, "Applied")
+        assert [r["company"] for r in self.build(co)] == ["Globex"]
+        assert f"(row 2, 4.4/5): {self.SEEN[0]}" in capsys.readouterr().out
+
+    def test_an_employers_posting_the_person_applied_to_is_not_given_for_another_card(self, co, capsys):
+        """Both cards' kits name it, and only the board says it was sent."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"),
+                  (2, "Acme Widgets", "Analyst", 4.4, TestTheEmployersOwnPosting.IN, "good"))
+        for company, link in (("Acme", self.LI), ("Acme Widgets", TestTheEmployersOwnPosting.IN)):
+            TestTheEmployersOwnPosting.found(co, company, "Analyst", link, self.SEEN[0])
+        self.mark(co, 1, "Applied")
+        assert self.build(co) == [] and "(row 2, 4.4/5)" in capsys.readouterr().out
+
+    def test_a_form_whose_card_moved_is_not_another_cards(self, co, capsys):
+        """Filled in on LinkedIn, its card now has a Greenhouse link."""
+        self.older(co, ("Acme", self.LI, READY))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"), (2, "Acme", "Analyst", 4.4, self.SEEN[0], "good"))
+        assert not [r for r in self.build(co) if r["status"]]
+        assert f"yours to check and send: Acme - Analyst: {self.LI}" in capsys.readouterr().out
+
     def test_a_filled_form_comes_back_beside_a_twin_that_was_sent(self, co):
         self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"), (2, "Acme", "Analyst", 4.4, self.CHECKED[0], "good"))
         TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.SEEN[0])
