@@ -1972,9 +1972,10 @@ function kitActions(state) {
                                    || ["ready", "stale"].includes(cover));
   // What a build without force would make (apply_kit.build): every part not
   // current. A résumé the server can't make is no shortfall a build could fix.
+  const asks = (state.questions || {}).state;
   const missing = (tailors && !["tailored", "stale"].includes(resume))
-    || !["ready", "stale"].includes(cover);
-  const stale = (tailors && resume === "stale") || cover === "stale";
+    || !["ready", "stale"].includes(cover) || asks === "none";
+  const stale = (tailors && resume === "stale") || cover === "stale" || asks === "stale";
   const row = kitEl("div", "kit-row");
   // `spends`: whether the build it asks for calls the AI (apply_kit.would_spend),
   // which is what a blocked server refuses.
@@ -1997,8 +1998,8 @@ function kitActions(state) {
   } else if (!heldBack || askedAnyway) {
     button("↻ Build again", false, () => {
       if (!confirm(tailors
-        ? "Build this kit again? Your résumé is tailored and the cover letter written afresh, which uses your AI key."
-        : "Build this kit again? The cover letter is written afresh, which uses your AI key.")) return;
+        ? "Build this kit again? Your résumé is tailored, the cover letter written and answers drafted afresh, which uses your AI key. Answers you approved are kept."
+        : "Build this kit again? The cover letter is written and answers drafted afresh, which uses your AI key. Answers you approved are kept.")) return;
       startKitBuild({ force: true, tailorBelowLine: askedAnyway });
     });
   }
@@ -2024,8 +2025,8 @@ function kitActions(state) {
       "This builds only the parts the kit is missing or has out of date, and keeps the rest. It uses your AI key."));
   } else if (!state.built && !blocked) {
     box.appendChild(kitEl("p", "hint", tailors
-      ? "Building tailors your résumé to this role and writes a cover letter. It uses your AI key and takes a minute or two."
-      : "Building writes a cover letter for this role. It uses your AI key and takes a minute or so."));
+      ? "Building tailors your résumé to this role, writes a cover letter and drafts answers to the form's questions. It uses your AI key and takes a few minutes."
+      : "Building writes a cover letter for this role and drafts answers to the form's questions. It uses your AI key and takes a minute or two."));
     // What this server can't make, said before anything is built: without it,
     // "Build the kit to tailor a résumé" would promise a résumé it won't get.
     for (const gap of Array.isArray(f && f.missing) ? f.missing : []) {
@@ -2133,6 +2134,9 @@ function kitSections(state) {
   parts.push(cover);
   if (state.jd_note) parts.push(kitEl("p", "hint", state.jd_note));
 
+  const questions = kitQuestions(state.questions);
+  if (questions) parts.push(questions);
+
   // Each answer as the profile records it, to copy into a form; then the line
   // that self-identification is the person's own to answer, with nothing to
   // copy, since nothing is stored for it.
@@ -2154,6 +2158,144 @@ function kitSections(state) {
 
   parts.push(kitFinish());
   return parts;
+}
+
+// The questions the form asks, in its order, or the ones it is likely to ask
+// (form_answers), each with what there is to answer it with. A draft says it is
+// not approved until the person taps Approve or saves their own words.
+function kitQuestions(questions) {
+  const q = questions && typeof questions === "object" ? questions : {};
+  const items = Array.isArray(q.items) ? q.items : [];
+  if (!items.length && !q.barred && !q.failed) return null;
+  const section = kitSection(q.from === "form" ? "Questions on the form" : "Questions it may ask");
+  if (q.barred) {
+    section.appendChild(kitEl("p", "kit-warn",
+      `⚠ It asks applicants not to use AI: “${q.barred}” So no answers were drafted. Check this before you use the cover letter or tailored résumé.`));
+  } else if (q.failed) {
+    section.appendChild(kitEl("p", "hint",
+      "The AI couldn't draft answers this time. Build what's missing again in a minute."));
+  }
+  if (items.length && q.from !== "form") {
+    section.appendChild(kitEl("p", "hint",
+      "This form doesn't publish its questions, so these are guesses from the posting."));
+  }
+  for (const item of items) {
+    const box = kitEl("div", "kit-question");
+    showKitQuestion(box, item);
+    section.appendChild(box);
+  }
+  return section;
+}
+
+function showKitQuestion(box, item) {
+  box.textContent = "";
+  box.said = kitEl("p", "kit-warn", "");     // why a save was refused
+  box.said.hidden = true;
+  box.appendChild(box.said);
+  const head = kitEl("div", "kit-row");
+  head.appendChild(kitEl("strong", "", item.label + (item.required ? " *" : "")));
+  if (item.status === "draft") head.appendChild(kitEl("span", "kit-tag kit-unapproved", "Not approved"));
+  if (item.status === "approved") head.appendChild(kitEl("span", "kit-tag kit-approved", "✓ Approved"));
+  box.appendChild(head);
+  if (item.hint) box.appendChild(kitEl("p", "hint", item.hint));
+  if (item.answer) box.appendChild(kitEl("div", "kit-answer-text", item.answer));
+  if (item.basis) box.appendChild(kitEl("p", "hint", `From your profile: “${item.basis}”`));
+  if (item.note) box.appendChild(kitEl("p", "hint", item.note));
+  const row = kitEl("div", "kit-row");
+  if (item.answer) row.appendChild(kitCopyButton("Copy", item.answer));
+  const button = (label, onClick) => {
+    const b = kitEl("button", "", label);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    row.appendChild(b);
+  };
+  if (item.status === "draft") button("✓ Approve", () => saveKitAnswer(box, item, item.answer));
+  if (["draft", "approved", "blank"].includes(item.status)) {
+    button(item.answer ? "✎ Edit" : "✎ Write an answer", () => editKitQuestion(box, item));
+  }
+  if (row.children.length) box.appendChild(row);
+}
+
+// The person's own words for one question, or their choice from the form's. Saved
+// is approved. Nothing here is checked against the profile: they wrote it.
+function editKitQuestion(box, item) {
+  showKitQuestion(box, Object.assign({}, item, { answer: "", basis: "", note: "", status: "" }));
+  const options = Array.isArray(item.options) ? item.options : [];
+  let read;
+  if (item.kind === "choices" && options.length) {
+    const had = String(item.answer || "").split("\n");
+    const ticks = options.map((option) => {
+      const label = kitEl("label", "kit-tick");
+      const tick = kitEl("input", "");
+      tick.type = "checkbox";
+      tick.checked = had.includes(option);
+      label.appendChild(tick);
+      label.appendChild(kitEl("span", "", option));
+      box.appendChild(label);
+      return [tick, option];
+    });
+    read = () => ticks.filter(([tick]) => tick.checked).map(([, option]) => option).join("\n");
+  } else {
+    const field = kitEl(options.length ? "select" : "textarea", "kit-field");
+    for (const option of options.length ? ["", ...options] : []) {
+      const o = kitEl("option", "", option || "Choose…");
+      o.value = option;
+      field.appendChild(o);
+    }
+    if (!options.length) field.rows = item.kind === "text" ? 2 : 6;
+    field.value = item.answer || "";
+    field.setAttribute("aria-label", item.label);
+    box.appendChild(field);
+    read = () => field.value;
+  }
+  const row = kitEl("div", "kit-row");
+  const button = (label, primary, onClick) => {
+    const b = kitEl("button", primary ? "primary" : "", label);
+    b.type = "button";
+    b.addEventListener("click", onClick);
+    row.appendChild(b);
+  };
+  button("Save as approved", true, () => {
+    if (read().trim()) return saveKitAnswer(box, item, read());
+    box.said.textContent = options.length ? "Choose an answer first." : "Write an answer first.";
+    box.said.hidden = false;
+  });
+  button("Cancel", false, () => showKitQuestion(box, item));
+  if (item.status === "approved") button("Forget it", false, () => saveKitAnswer(box, item, ""));
+  box.appendChild(row);
+}
+
+async function saveKitAnswer(box, item, answer) {
+  const { job, view } = kitUi;
+  const say = (text) => {
+    box.said.textContent = text;
+    box.said.hidden = false;
+  };
+  let resp, body;
+  try {
+    resp = await kitFetch("/api/kit/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ num: String(job.num), ...rowIdentity(job),
+                             id: item.id, question: item.label, answer }),
+    });
+    body = await resp.json().catch(() => null);
+  } catch (e) {
+    say(`Not saved. ${e.message}`);
+    return;
+  }
+  if (view !== kitUi.view) return;
+  if (resp.status === 409) {
+    await kitRefused(resp, body, view);
+    return;
+  }
+  const now = resp.ok && body && Array.isArray(body.items) && body.items.find((i) => i.id === item.id);
+  if (!now) {
+    say(`Not saved. ${kitRefusal(resp, body)}`);
+    return;
+  }
+  if (kitUi.state) kitUi.state.questions = body;
+  showKitQuestion(box, now);
 }
 
 // Applying is the person's, by hand; saying afterwards that they did, or that

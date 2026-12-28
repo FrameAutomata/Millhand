@@ -51,8 +51,8 @@ def kit(tmp_path, monkeypatch):
     """A copy with a CV, profile.yml (the name downloads are saved under), a
     PROFILE.md in a tmp handoff folder, a PDF résumé, and every paid or
     outside thing stood in. `h.row(...)` parses one tracker row as the UI
-    does; `h.resume_calls` / `h.cover_calls` are the requests each caller
-    sent; `h.fetches` the pages fetched; `h.steps` and `h.spent` what build
+    does; `h.resume_calls` / `h.cover_calls` / `h.answer_calls` are the
+    requests sent for each; `h.fetches` the pages fetched; `h.steps` and `h.spent` what build
     reported."""
     co = tmp_path / "career-ops"
     root = tmp_path / "checkout"
@@ -73,6 +73,7 @@ def kit(tmp_path, monkeypatch):
     monkeypatch.setattr(resume_content, "render_tools_missing", lambda: "")
 
     h = SimpleNamespace(co=co, root=root, out=out, resume_calls=[], cover_calls=[],
+                        answer_calls=[], answers={"answers": []},
                         fetches=[], steps=[], spent=[], cover_answer="Dear Acme,\n\nPat Doe",
                         build_why="")
 
@@ -90,6 +91,9 @@ def kit(tmp_path, monkeypatch):
         def make(provider, model, *, on_request=None):
             def call(system, user):
                 on_request()
+                if "=== CANDIDATE PROFILE ===" in user:      # the form's questions
+                    h.answer_calls.append(user)
+                    return json.dumps(h.answers)
                 calls.append(user)
                 value = answer()
                 if isinstance(value, BaseException):
@@ -287,10 +291,12 @@ class TestBuild:
         assert out == {"built": True, "resume": "tailored", "cover": "ready",
                        "notes": [both], "jd_source": apply_kit.JD_REPORT}
         assert kit.steps == [apply_kit.STEP_PROFILE, apply_kit.STEP_DESCRIPTION,
-                             apply_kit.STEP_EMPLOYER, apply_kit.STEP_RESUME, apply_kit.STEP_COVER, apply_kit.STEP_SAVE]
-        assert len(kit.resume_calls) == 1 and len(kit.cover_calls) == 1
+                             apply_kit.STEP_EMPLOYER, apply_kit.STEP_RESUME, apply_kit.STEP_COVER,
+                             apply_kit.STEP_QUESTIONS, apply_kit.STEP_SAVE]
+        assert len(kit.resume_calls) == len(kit.cover_calls) == len(kit.answer_calls) == 1
         from pipeline.batch_evaluate import PROVIDER_DEFAULTS
-        assert kit.spent == [("gemini", PROVIDER_DEFAULTS["gemini"], 1)] * 2
+        # The letter's caller drafts the answers too, so its line counts both.
+        assert kit.spent == [("gemini", PROVIDER_DEFAULTS["gemini"], n) for n in (1, 2)]
         state = kit.state(kit.row())
         key = kit_files.kit_key(LINKEDIN, "Engineer")
         assert state["built"] is True and state["built_at"]

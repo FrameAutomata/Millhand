@@ -4910,7 +4910,7 @@ def kitting(client, tmp_path, monkeypatch):
             def call(system, user):
                 on_request()
                 h.calls.append(user)
-                return answer
+                return '{"answers": []}' if "=== CANDIDATE PROFILE ===" in user else answer
             return call
         return resolve
     monkeypatch.setattr(resume_tailor, "_resolve_caller", make("{}"))
@@ -4971,7 +4971,7 @@ class TestApplyKit:
         assert state["building"] is None and state["feature"]["available"] is True
         lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("[spend]")]
         assert lines == [f"[spend] mode=local feature=kit provider=gemini "
-                         f"model={kitting.server.PROVIDER_DEFAULTS['gemini']} calls=1"] * 2
+                         f"model={kitting.server.PROVIDER_DEFAULTS['gemini']} calls={n}" for n in (1, 2)]
 
     def test_the_poll_says_nothing_personal(self, kitting):
         task = kitting.run()
@@ -5121,7 +5121,7 @@ class TestApplyKit:
         assert state["line_note"] == ""
         task = kitting.run()
         assert task["result"]["resume"] == "tailored" and task["result"]["cover"] == "ready"
-        assert len(kitting.calls) == 2                       # both made, no Tailor anyway sent
+        assert len(kitting.calls) == 3     # résumé, letter and answers, no Tailor anyway sent
         assert kitting.client.post("/api/status", json={**KIT_ROW, "status": "Applied"}
                                    ).status_code == 200
         assert kitting.client.get(_kit_query()).json()["status"] == "Applied"
@@ -5221,8 +5221,9 @@ class TestApplyKit:
         c = owner.client(login=login)
         sentence = ("Only this board's owner can do that, and this sign-in isn't theirs. If "
                     "it should be, ask whoever runs this server.")
-        r = c.post("/api/kit/build", json=KIT_ROW)
-        assert r.status_code == 403 and r.json()["detail"] == sentence
+        for path in ("/api/kit/build", "/api/kit/answer"):
+            r = c.post(path, json=KIT_ROW)
+            assert r.status_code == 403 and r.json()["detail"] == sentence, path
         for url in (_kit_query(), f"/api/kit/file/{key}/resume", f"/api/kit/file/{key}/cover",
                     f"/api/kit/file/{key}/base-resume", "/api/tasks/anything"):
             r = c.get(url)
@@ -5233,7 +5234,8 @@ class TestApplyKit:
     def test_a_lan_viewer_is_refused_everything(self, lan, kitting):
         key = kitting.build_here()
         c = lan.peer(LAN_PEER)
-        assert c.post("/api/kit/build", json=KIT_ROW).status_code == 403
+        for path in ("/api/kit/build", "/api/kit/answer"):
+            assert c.post(path, json=KIT_ROW).status_code == 403, path
         for url in (_kit_query(), f"/api/kit/file/{key}/resume", f"/api/kit/file/{key}/cover",
                     "/api/tasks/anything"):
             r = c.get(url)
@@ -5243,8 +5245,44 @@ class TestApplyKit:
         from pipeline.app import server
         kit_reads = {"/api/kit/{num}", "/api/kit/file/{key}/{kind}", "/api/tasks/{task_id}"}
         assert kit_reads <= server._LOCAL_ONLY_READS and kit_reads <= server._OWNER_READS
-        assert ("POST", "/api/kit/build") in server._OWNER_MUTABLE
+        assert {("POST", "/api/kit/build"), ("POST", "/api/kit/answer")} <= server._OWNER_MUTABLE
         assert server._CONTROL_ROUTES["kit-btn"] == ("POST", "/api/kit/build")
+
+
+class TestKitAnswer:
+    """`POST /api/kit/answer` keeps the person's answer to one question of a kit."""
+
+    @staticmethod
+    def _ask(kitting):
+        """A built kit whose form asks two questions."""
+        from pipeline import kit_files
+        kitting.run()
+        path = kit_files.kit_dir(kitting.co, KIT_URL, "Eng") / kit_files.QUESTIONS_JSON
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        blank = {"hint": "", "options": [], "required": True, "by": "", "answer": "", "basis": "", "note": ""}
+        saved["questions"] = [{**blank, "id": "q1", "label": "Tell us about a project", "kind": "long"},
+                              {**blank, "id": "q2", "label": "Pronouns", "kind": "text", "by": "yours"}]
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+        def post(**body):
+            return kitting.client.post("/api/kit/answer", json={
+                **KIT_ROW, "id": "q1", "question": "Tell us about a project", "answer": "I built one.", **body})
+        return post
+
+    def test_a_saved_answer_reads_back_approved(self, kitting):
+        r = self._ask(kitting)()
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        for questions in (r.json(), kitting.client.get(_kit_query()).json()["questions"]):
+            assert [(i["status"], i["answer"]) for i in questions["items"]] == [
+                ("approved", "I built one."), ("yours", "")]
+
+    def test_what_is_refused(self, kitting):
+        post = self._ask(kitting)
+        for body, status in [({"id": "q2", "question": "Pronouns"}, 400), ({"id": "q9"}, 400),
+                             ({"question": "Do you agree?"}, 400), ({"company": "Initech"}, 409)]:
+            r = post(**body)
+            assert r.status_code == status and r.json()["detail"], body
+        assert kitting.client.get(_kit_query()).json()["questions"]["items"][0]["status"] == "blank"
 
 
 class TestKitFileRoute:

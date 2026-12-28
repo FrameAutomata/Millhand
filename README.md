@@ -508,6 +508,26 @@ employer's site says the job is closed, and when the posting looks like a
 recruiter's that doesn't name the employer. The board, the report and the kit
 are laid out for a phone as well.
 
+**The form's questions.** Where the employer uses Greenhouse, which publishes
+its forms, the kit lists that form's own questions in order. Elsewhere your AI
+suggests up to six the form is likely to ask. Your contact details are filled in
+from your profile, and the rest get a drafted answer marked **Not approved**,
+with the line of your profile it rests on. **✓ Approve** keeps an answer, **✎
+Edit** lets you write your own, and an approved answer is offered again when
+another form asks the same question (one about that employer stays with that
+role). Nothing is sent anywhere: you copy each answer into the form yourself.
+
+- A draft is thrown away, with the reason, when it names a tool, an employer or a
+  number that isn't in your profile. This catches invented facts, not every
+  overstatement, so read each draft before you approve it.
+- Self-identification, ID numbers, consent and certification, agreements with an
+  employer, criminal record, citizenship and other people's details are never
+  drafted or stored. You answer those on the form.
+- If the posting or the form asks applicants not to use AI, nothing is drafted
+  and the kit quotes the sentence.
+
+Approved answers are kept in `approved-answers.json`, beside your `PROFILE.md`.
+
 Tailored résumés and cover letters now live in one folder per posting,
 `career-ops/output/kits/<id>/`, so two roles at the same company no longer
 share, and overwrite, one file (two openings listed on one careers page get a
@@ -683,9 +703,10 @@ refused at once rather than left waiting.
 
 The fifth is the **📋 Apply kit** in a role's report, for applying to it by hand:
 the posting link, a résumé tailored to the role as a PDF, a cover letter to copy
-or download, and the person's standing answers (work authorization, pay,
-location) each with a Copy button, then a reminder that self-identification
-questions are theirs to answer on the form. A role that scored below the
+or download, answers to the form's questions for the person to approve, and their
+standing answers (work authorization, pay, location) each with a Copy button,
+then a reminder that self-identification questions are theirs to answer on the
+form. A role that scored below the
 tailoring line, or one its evaluation said to skip, gets the person's own
 résumé, labelled "not tailored", and no letter, until they choose **Tailor
 anyway**. Tailoring uses the board's AI key, and the page asks first before a
@@ -714,7 +735,7 @@ A board runs one AI task at a time (an evaluation, a Setup save, an apply kit or
 interview prep) and refuses a second with a sentence. Each of those tasks logs a line for each
 AI caller it paid, counting the requests it sent, such as
 `[spend] mode=owner feature=add_job provider=gemini model=… calls=1` — an apply
-kit can log two, one for the résumé and one for the letter, which may use
+kit can log two, one for the résumé and one for the letter and answers, which may use
 different providers or models — so whoever runs the server can see what was
 spent on whose key. Each refusal or failure is explained in a plain sentence,
 and the ones only the server's admin can fix say "Ask whoever runs this

@@ -392,6 +392,14 @@ tbody tr.selected { background: #233047; }
   align-self: flex-start; padding: 7px 12px; border-radius: 6px;
   background: var(--accent); color: #fff; font-weight: 600;
 }
+.kit-question { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; border-top: 1px dashed var(--border); }
+.kit-question .kit-answer-text { white-space: pre-wrap; }
+.kit-question p { margin: 0; }
+.kit-question .kit-tag { margin-left: 0; }
+.kit-tag.kit-unapproved { color: var(--warn); border-color: var(--warn); }
+.kit-tag.kit-approved { color: var(--good); border-color: var(--good); }
+.kit-field { width: 100%; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font: inherit; }
+.kit-tick { display: flex; gap: 8px; align-items: center; min-height: 32px; }
 .kit-section { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--border); padding-top: 8px; }
 .kit-section h4 { margin: 0; font-size: 13px; color: var(--muted); font-weight: 600; }
 .kit-section > button { align-self: flex-start; }
@@ -708,7 +716,7 @@ tbody tr.selected { background: #233047; }
     min-height: 44px; font-size: 15px;
   }
   .kit-panel a.kit-go, .kit-download { display: inline-flex; align-items: center; }
-  .kit-panel input, .kit-panel textarea, .prep-panel textarea { font-size: 16px; }
+  .kit-panel input, .kit-panel textarea, .kit-panel select, .prep-panel textarea { font-size: 16px; }
   .kit-finish {
     position: sticky; bottom: 0; background: var(--bg);
     padding-bottom: calc(8px + env(safe-area-inset-bottom));

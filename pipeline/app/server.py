@@ -107,7 +107,7 @@ from pipeline.tailoring_guidance import read_guidance
 # routes here are wrappers. Read its paths through the module, never bound
 # here: a copy bound here is one a test could redirect while the core wiped
 # the real .ui-cache.
-from pipeline import apply_kit, handoff, hosted, kit_files, recheck, state_sync
+from pipeline import apply_kit, form_answers, handoff, hosted, kit_files, recheck, state_sync
 # The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
 # against: the digest's own figure.
 from pipeline.daily_digest import MONTHLY_MINUTES
@@ -325,6 +325,7 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/run"),
     ("POST", "/api/recheck-liveness"),
     ("POST", "/api/kit/build"),
+    ("POST", "/api/kit/answer"),
     ("POST", "/api/skills/start"),
 })
 # The apply kit's reads: its state and its files.
@@ -3816,6 +3817,41 @@ def kit_view(num: str, request: Request, company: str | None = None, role: str |
     # Never cached, as the kit's files are not: it holds the whole letter and
     # the pay and work-authorization answers, on what may be a shared phone.
     return JSONResponse(state, headers={"Cache-Control": "no-store"})
+
+
+class KitAnswerRequest(BaseModel):
+    num: str
+    company: str | None = None
+    role: str | None = None
+    url: str | None = None
+    req: str | None = None
+    id: str
+    # The question as the page showed it: a kit built again since may have
+    # another under the same id.
+    question: str
+    answer: str                      # blank forgets the approved one
+
+
+@app.post("/api/kit/answer")
+def kit_answer(req: KitAnswerRequest) -> JSONResponse:
+    """Save the person's own or approved answer to one of a kit's questions
+    (form_answers.approve), and answer the questions as they now stand. Calls
+    no AI. The row as the board showed it (409), then form_answers' refusals,
+    each a sentence (400)."""
+    row = _resolve_row(req.num, req.company, req.role, req.url, req.req,
+                       again=_KIT_AGAIN, overlaid=True)
+    job = job_for_row(row)
+    if job is None:
+        raise HTTPException(status_code=400, detail=_KIT_NO_LINK)
+    co = _career_ops_local()
+    try:
+        form_answers.approve(co, job, id=req.id, label=req.question, answer=req.answer)
+    except form_answers.NotSaved as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except OSError as exc:
+        print(f"[kit] an approved answer was not saved ({type(exc).__name__}: {exc})")
+        raise HTTPException(status_code=500, detail="Your answer couldn't be saved. Try again.") from None
+    return JSONResponse(apply_kit.questions(co, job), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/kit/file/{key}/{kind}")
