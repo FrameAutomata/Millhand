@@ -5438,7 +5438,7 @@ class TestNoUnredactedProfileReads:
         "if master := read_profile_master(base / HANDOFF_PROFILE):":
             "resolve_profile_md; both prompt consumers redact on the way out",
         "master = resolve_profile_md()":
-            "collect_secret_blobs uploads it as PROFILE_MASTER_B64; the cloud "
+            "the Setup Save uploads it as PROFILE_MASTER_B64; the cloud "
             "evaluator redacts it on the way into the prompt, as local eval does",
         "profile_master=resolve_profile_md(career_ops),":
             "eval_system_prompt hands it to build_system_prompt, which redacts it",

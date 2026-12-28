@@ -2002,12 +2002,11 @@ _EXPERIENCE_MARKERS = re.compile(
 )
 
 
-def _cv_section_span(lines: list[str], name: str) -> tuple[int, int]:
-    """Where a `## <name>` section sits, else one headed by a line that is only
-    `<NAME>`: its heading's index and the index of the next markdown heading or
-    experience marker. (0, 0) without one. The markdown heading is looked for first,
-    and "Skills:" or "Skills: Epic" is no heading: it can label a line of a job."""
-    heads = (rf"^\s*#{{1,6}}\s*{re.escape(name)}\b", rf"^\s*{re.escape(name)}\s*$")
+def _cv_section_span(lines: list[str], heads: tuple[str, ...]) -> tuple[int, int]:
+    """Where a cv.md section sits: the index of the first line the earliest of
+    `heads` matches, and that of the next markdown heading or experience marker.
+    (0, 0) without one, or with nothing under it: what its heading says ("Skills
+    (Epic, Excel)") then stays in the fact bank."""
     stop = re.compile(r"^\s*#{1,6}\s+\S")
     start = next((i for head in heads for i, ln in enumerate(lines)
                   if re.match(head, ln, re.IGNORECASE)), None)
@@ -2015,16 +2014,18 @@ def _cv_section_span(lines: list[str], name: str) -> tuple[int, int]:
         return 0, 0
     end = next((i for i in range(start + 1, len(lines))
                 if stop.match(lines[i]) or _EXPERIENCE_MARKERS.match(lines[i])), len(lines))
-    return start, end
+    return (start, end) if any(ln.strip() for ln in lines[start + 1:end]) else (0, 0)
 
 
-def _cv_section_body(cv_md: str, name: str) -> str:
-    """The lines under a `## <name>` (or bare `<NAME>`) heading, up to the next
-    markdown heading or experience marker. Best-effort — an unrecognized layout
+def _cv_section_body(lines: list[str], span: tuple[int, int]) -> str:
+    """The lines under a section's heading. Best-effort — an unrecognized layout
     returns "" (the content is still carried whole by _cv_experience_body)."""
-    lines = cv_md.splitlines()
-    start, end = _cv_section_span(lines, name)
-    return "\n".join(lines[start + 1:end]).strip()
+    return "\n".join(lines[span[0] + 1:span[1]]).strip()
+
+
+def _summary_heads(name: str) -> tuple[str, ...]:
+    """A `## <name>` heading, whatever follows it, else a line that is only the name."""
+    return rf"^\s*#{{1,6}}\s*{name}\b", rf"^\s*{name}\s*$"
 
 
 # What a skills section can be called: the `skills` titles of setup-profile.mjs's
@@ -2036,18 +2037,21 @@ _SKILLS_TITLES = (
     r"transferable|job|special|soft|hard|other) )?(?:skills|competenc(?:y|ies)|proficiencies)|"
     r"skills? (?:summary|sets?)|summary of skills|areas of expertise|"
     r"(?:(?:technical|core|key) )?(?:expertise|strengths)|technologies")
-# Level 1 or 2 only: a "### Technologies" is usually one project's.
-_SKILLS_HEADING_RE = re.compile(rf"^\s*#{{1,2}}\s+({_SKILLS_TITLES})\s*:?\s*$", re.IGNORECASE | re.MULTILINE)
-
-
-def _cv_skills_name(cv_md: str) -> str:
-    """The cv.md's name for its skills section, "Skills" when it has none. A
-    heading that says just that wins, then the first by another name; any
-    further one stays where it stands."""
-    if re.search(r"^\s*#{1,6}\s*skills\b", cv_md, re.IGNORECASE | re.MULTILINE):
-        return "Skills"
-    m = _SKILLS_HEADING_RE.search(cv_md)
-    return m[1] if m else "Skills"
+# "Skills & Tools", "Skills (clinical)", "Skills Overview"
+_SKILLS_LONGER = (r"skills(?:\s*[&/,+|(•·]|\s+(?:and|[–—-])\s|\s+(?:summary|sets?|overview|inventory|profile|"
+                  r"matrix|highlights|snapshot|list|at a glance|by category)\W*$)")
+# The headings a cv.md's skills section can have, the surest first; a second such
+# section stays where it stands. Level 1 or 2 first, since a deeper one is usually a
+# job's or a project's ("### Technologies" always is). Never just any heading that
+# starts with "Skills", which can be a job title ("Skills Trainer"), nor a "Skills:"
+# line with no #, which can label a line of a job.
+_SKILLS_HEADS = (
+    rf"^\s*#{{1,2}}\s*(?:skills\W*$|{_SKILLS_LONGER})",
+    rf"^\s*#{{1,2}}\s+(?:{_SKILLS_TITLES})\W*$",
+    r"^\s*#{3,6}\s*skills\W*$",
+    rf"^\s*#{{3,6}}\s*{_SKILLS_LONGER}",
+    r"^\s*skills\s*$",
+)
 
 
 # How a résumé writes a date of birth, an age and a marital status: the same
@@ -2130,20 +2134,17 @@ def _without_self_id(text: str) -> str:
     return "\n".join(out)
 
 
-def _cv_before_experience(cv_md: str, carried: tuple[str, ...], contact: set[str]) -> str:
+def _cv_before_experience(cv_md: str, carried: tuple[tuple[int, int], ...], contact: set[str]) -> str:
     """What the cv.md holds above its first experience/projects marker that no other
     section of the seed carries: education or certifications listed first, an
     objective, a heading nobody expected. Left out are the title, the line of
-    `contact` details, the `carried` sections (Summary, Skills), what
+    `contact` details, the `carried` sections (the Summary's and Skills' spans), what
     `_without_self_id` takes out and HTML comments, which are the person's notes to
     themselves."""
     m = _EXPERIENCE_MARKERS.search(cv_md)
     if not m:
         return ""                   # _cv_experience_body has the whole body
-    lines = cv_md.splitlines()
-    skip: set[int] = set()
-    for name in carried:
-        skip |= set(range(*_cv_section_span(lines, name)))
+    skip = {i for span in carried for i in range(*span)}
     # Comments first, each leaving its line breaks: an answer inside one could take
     # its "-->" along, and the rest of the comment would be read as text.
     above = re.sub(r"(?s)<!--.*?-->", lambda c: "\n" * (len(c[0].splitlines()) - 1), cv_md[:m.start()])
@@ -2331,12 +2332,15 @@ def render_profile_md(*, cv_md: str = "", profile: dict | None = None,
         cand.get("email"), cand.get("phone"), cand.get("location"),
         cand.get("linkedin"), cand.get("github")) if v)
     superpowers = _slist(narr.get("superpowers"))
-    summary_name = "Professional Summary" if _cv_section_body(cv_md, "Professional Summary") else "Summary"
-    summary = _cv_section_body(cv_md, summary_name)
-    skills_name = _cv_skills_name(cv_md)
-    skills = _cv_section_body(cv_md, skills_name)
+    cv_lines = cv_md.splitlines()
+    summary_at = _cv_section_span(cv_lines, _summary_heads("Professional Summary"))
+    if not _cv_section_body(cv_lines, summary_at):
+        summary_at = _cv_section_span(cv_lines, _summary_heads("Summary"))
+    summary = _cv_section_body(cv_lines, summary_at)
+    skills_at = _cv_section_span(cv_lines, _SKILLS_HEADS)
+    skills = _cv_section_body(cv_lines, skills_at)
     experience = "\n\n".join(filter(None, (
-        _cv_before_experience(cv_md, (summary_name, skills_name), {str(v).strip() for v in cand.values()}),
+        _cv_before_experience(cv_md, (summary_at, skills_at), {str(v).strip() for v in cand.values()}),
         _cv_experience_body(cv_md))))
     # Fold the two extra sources verbatim, but nest their headings (demote) and
     # drop _profile.md's sections that just duplicate profile.yml (section-select).

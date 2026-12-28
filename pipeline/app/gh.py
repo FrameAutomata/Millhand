@@ -399,6 +399,11 @@ def set_secret(name: str, value: str) -> None:
     _run(["secret", "set", name, *_repo_args()], stdin=value)
 
 
+def delete_secret(name: str) -> None:
+    """Remove a repository secret. gh fails on one that isn't there."""
+    _run(["secret", "delete", name, *_repo_args()])
+
+
 def set_variable(name: str, value: str) -> None:
     """Set a repository variable (non-secret config, e.g. BATCH_PROVIDER)."""
     _run(["variable", "set", name, *_repo_args(), "--body", value])

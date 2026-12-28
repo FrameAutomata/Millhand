@@ -2877,6 +2877,7 @@ def _save_setup(payload: dict, resume_bytes: bytes, filename: str, provider: str
                  "Your setup is saved, but this board couldn't refresh the profile it keeps "
                  "for its AI features. Ask whoever runs this server.")
         blobs = onboard.collect_secret_blobs(ROOT)
+        too_big = onboard.profile_master_too_big()
     except onboard.OnboardError as e:
         if owner:
             # Node's own output is for whoever runs the server.
@@ -2946,6 +2947,13 @@ def _save_setup(payload: dict, resume_bytes: bytes, filename: str, provider: str
             if value:
                 put_secret(secret_name, value)
         _write_digest_variables(payload, put_variable)
+        # A PROFILE.md too big to send must not leave the one sent before it: the
+        # cloud reads that ahead of the CV and profile it was just given. Last,
+        # so a refusal here holds nothing else back.
+        removed = too_big and "PROFILE_MASTER_B64" in present
+        if removed:
+            sending[0] = "PROFILE_MASTER_B64"
+            gh.delete_secret("PROFILE_MASTER_B64")
     except gh.GhError as e:
         # This server's files are already the new setup, and GitHub has what
         # it took before the refusal: both halves said, and what to do. The
@@ -2959,6 +2967,16 @@ def _save_setup(payload: dict, resume_bytes: bytes, filename: str, provider: str
             status_code=502,
             detail=_refused_part_way(saved, took, refused, _gh_problem(e, owner, about=about),
                                      owner))
+
+    if too_big:
+        limit = onboard.PROFILE_MASTER_MAX_B64 * 3 // 4 // 1000
+        warn(f"PROFILE.md is over the {limit} KB a GitHub secret can hold, so your daily cloud "
+             "run scores jobs from your CV and profile settings instead"
+             + (", and the older PROFILE.md on GitHub was removed" if removed else "")
+             + ". To use it there, shorten PROFILE.md in your handoff folder and Save.",
+             "Your setup is saved, but the profile this board keeps has grown too long for "
+             "GitHub, so your copy's daily run scores jobs from your CV and answers instead. "
+             "Ask whoever runs this server.")
 
     # Sidecar the (non-sensitive parts of the) payload so the next wizard
     # visit can prefill instead of forcing a full re-fill.

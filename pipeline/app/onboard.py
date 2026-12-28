@@ -139,6 +139,8 @@ SEARCH_EXAMPLE = "config/search.example.yml"
 # agent-grown secret source, so we bound the base64 blob and skip it (the cloud
 # degrades to the seed profile) rather than fail the whole onboard when it
 # outgrows the cap — which would also strand the provider-key write that follows.
+# The Save then removes the copy sent before it (profile_master_too_big), which
+# would otherwise outrank those seeds.
 PROFILE_MASTER_MAX_B64 = 45_000
 
 # Sidecar of the last submitted onboarding payload (minus the API key), so a
@@ -914,6 +916,20 @@ def run_generation(root: Path, payload: dict, timeout: int = 120) -> dict:
     return {"ok": True}
 
 
+def _profile_master_blob() -> str:
+    """PROFILE.md as PROFILE_MASTER_B64 would carry it, "" without one. Read
+    through resolve_profile_md: it lives at HANDOFF_OUT_DIR, not under root."""
+    from pipeline.handoff import resolve_profile_md
+    master = resolve_profile_md()
+    return base64.b64encode(master.encode("utf-8")).decode("ascii")
+
+
+def profile_master_too_big() -> bool:
+    """Whether PROFILE.md is more than a repository secret holds, so
+    collect_secret_blobs left it out."""
+    return len(_profile_master_blob()) > PROFILE_MASTER_MAX_B64
+
+
 def collect_secret_blobs(root: Path) -> dict[str, str]:
     """Read the generated artifacts and return {SECRET_NAME: base64}. Raises if a
     required artifact is missing (generation didn't produce it)."""
@@ -926,13 +942,9 @@ def collect_secret_blobs(root: Path) -> dict[str, str]:
             raise OnboardError(f"expected generated file {rel} was not produced")
 
     # PROFILE_MASTER_B64: the browser agent's living PROFILE.md, so the cloud
-    # evaluator scores against the same master as local eval. Optional and
-    # special-cased — it lives at HANDOFF_OUT_DIR (resolve_profile_md), not a
-    # repo-relative path, and a user who hasn't grown one yet just ships the seeds.
-    from pipeline.handoff import resolve_profile_md
-    master = resolve_profile_md()
-    if master:
-        blob = base64.b64encode(master.encode("utf-8")).decode("ascii")
+    # evaluator scores against the same master as local eval. Optional: a user
+    # who hasn't grown one yet just ships the seeds.
+    if blob := _profile_master_blob():
         if len(blob) <= PROFILE_MASTER_MAX_B64:
             blobs["PROFILE_MASTER_B64"] = blob
         else:
