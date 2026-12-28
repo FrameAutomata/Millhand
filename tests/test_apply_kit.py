@@ -424,12 +424,38 @@ class TestBuild:
 
     def test_a_part_kept_keeps_where_it_was_written_from(self, kit):
         """A later build that writes the letter from a description it has now
-        found keeps the résumé's own record: it was still written blind."""
+        found keeps the résumé's own record when the résumé could not be made
+        again: it was still written blind."""
         kit.build(kit.row())
         kit_files.save_jd(kit.co, LINKEDIN, "Engineer", "THE DESCRIPTION, FOUND SINCE")
-        out = kit.build(kit.row(), force_cover=True)
+        kit.build_why = resume_content.RENDER_FAILED
+        out = kit.build(kit.row())
         assert out["jd_source"] == cover_letters.JD_SAVED
-        assert kit.state(kit.row())["jd_note"] == apply_kit.report_only_note(True, False)
+        state = kit.state(kit.row())
+        assert (state["resume"]["state"], state["resume"]["note"]) == ("stale", apply_kit.STALE_BLIND)
+        assert (state["cover"]["state"], state["cover"]["note"], state["jd_note"]) == ("ready", "", "")
+
+    def test_parts_written_blind_are_made_again_once_the_description_is_here(self, kit):
+        row = kit.row()
+        kit.build(row)
+        assert kit.state(row)["jd_note"] == apply_kit.report_only_note(True, True)
+        assert not apply_kit.would_spend(kit.co, row)
+        kit_files.save_jd(kit.co, LINKEDIN, "Engineer", "THE DESCRIPTION, FOUND SINCE")
+        state = kit.state(row)
+        assert [state[p]["note"] for p in ("resume", "cover")] == [apply_kit.STALE_BLIND] * 2
+        assert state["jd_note"] == "" and apply_kit.would_spend(kit.co, row)
+        kit.build(row)
+        for calls in (kit.resume_calls, kit.cover_calls, kit.answer_calls):
+            assert len(calls) == 2 and "FOUND SINCE" in calls[1]
+        assert not apply_kit.would_spend(kit.co, row)
+
+    def test_a_changed_cv_writes_the_letter_again(self, kit):
+        row = kit.row()
+        kit.build(row)
+        (kit.co / "cv.md").write_text("# Pat Doe\nCut churn 40%.", encoding="utf-8")
+        assert kit.state(row)["cover"]["note"] == apply_kit.STALE_COVER
+        kit.build(row)
+        assert len(kit.cover_calls) == 2 and "40%" in kit.cover_calls[1]
 
     def test_a_markdown_resume_note_follows_what_is_on_disk(self, kit, fake_soffice,
                                                             monkeypatch):
@@ -769,6 +795,20 @@ class TestTheEmployerIsLookedUp:
         # The description is the build's own to fetch, once.
         assert asked == [([LINKEDIN], False)]
         assert kit.state(kit.row())["employer"]["url"] == "https://careers.acme.example/1"
+
+    def test_a_form_found_by_the_build_itself_is_read_with_the_postings_rules(self, kit, monkeypatch):
+        """The kit was current until the lookup found a form that publishes its questions.
+        The description is read for them, since it may bar answers from an AI."""
+        row, form = kit.row(), "https://job-boards.greenhouse.io/acme/jobs/1"
+        kit_files.save_jd(kit.co, LINKEDIN, "Engineer", "THE DESCRIPTION")
+        kit.build(row)
+        monkeypatch.setattr(employer_posting, "find", lambda co, jobs, *a, **k: employer_posting._save(
+            co, jobs[0], employer_posting.Posting(employer_posting.CONFIRMED, url=form,
+                                                  checked="2026-12-02T10:00:00+00:00")))
+        kit.build(row)
+        assert len(kit.answer_calls) == 2 and "THE DESCRIPTION" in kit.answer_calls[1]
+        assert len(kit.resume_calls) == len(kit.cover_calls) == 1
+        assert not apply_kit.would_spend(kit.co, row)        # that form was tried: not asked for again
 
     def test_a_failed_lookup_costs_the_kit_nothing(self, kit, monkeypatch, capsys):
         def broken(*a, **k):

@@ -20,6 +20,7 @@ from the CV/report."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -64,13 +65,23 @@ def _written_for(job) -> str:
     return f"{role}\nreport {report}"
 
 
+def _letter_mark(career_ops: Path, job) -> str:
+    """The letter's marker: _written_for, and the CV it was written from, by
+    content, since a setup file is often rewritten with nothing changed in it."""
+    try:
+        cv = read_text(Path(career_ops) / "cv.md")
+    except (OSError, UnicodeDecodeError):
+        cv = ""
+    return f"{_written_for(job)}\ncv {hashlib.sha256(cv.encode('utf-8')).hexdigest()[:16]}"
+
+
 def letter_status(career_ops: Path, job) -> tuple[str, str]:
     """What the opening's kit holds for `job`: ("ready", text) for a letter
-    written for this role and this evaluation; ("stale", text) for this role
-    and an earlier evaluation; ("", "") for none — no letter, one with no
-    marker (write_letter was interrupted), or one written for another role
-    sharing the kit (a job board's posting under two titles), which is not this
-    role's to show."""
+    written for this role from this evaluation and the CV as it is now;
+    ("stale", text) for this role and an earlier one of either; ("", "") for
+    none — no letter, one with no marker (write_letter was interrupted), or one
+    written for another role sharing the kit (a job board's posting under two
+    titles), which is not this role's to show."""
     try:
         cover, marker = letter_paths(career_ops, job)
     except ValueError:
@@ -81,7 +92,7 @@ def letter_status(career_ops: Path, job) -> tuple[str, str]:
         return "", ""
     if not text:
         return "", ""
-    written, want = kit_files.read_marker(marker), _written_for(job).strip()
+    written, want = kit_files.read_marker(marker), _letter_mark(career_ops, job).strip()
     if written == want:
         return "ready", text
     role = (getattr(job, "role", "") or "").strip()
@@ -226,7 +237,8 @@ def build_prompt(profile: ApplyProfile, cv: str, job, report_text: str,
         # The report carries proof-point phrases the evaluator tagged for cover-
         # letter use. It ALSO contains gap/blocker analysis — the system prompt
         # forbids fabricating mitigations for those.
-        parts += ["", "=== EVALUATION NOTES (use positives only; do not address gaps) ===",
+        parts += ["", "=== EVALUATION NOTES (use positives only; do not address gaps; they may "
+                  "quote an older CV, so take every number and date from the CV above) ===",
                   report_text[:6000]]
     parts += ["", "Write the cover letter now."]
     return system, "\n".join(parts)
@@ -283,7 +295,7 @@ def write_letter(career_ops: Path, job, *, caller, jd_text: str | None = None,
     # interruption leaves a letter with no marker, which reads as none and is
     # written again, never one still marked for another role or evaluation.
     kit_files.replace_marked(marker, lambda: atomic_write_text(cover, text + "\n"),
-                             _written_for(job))
+                             _letter_mark(career_ops, job))
     return text
 
 

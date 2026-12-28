@@ -395,6 +395,7 @@ def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
     items = [_sort_out(i, known) for i in asked]
     barred = bars_ai(jd) or bars_ai("\n".join(f"{i['label']}\n{i['hint']}" for i in asked))
     record = {"role": job.role, "from": FORM if asked else LIKELY, "source": source, "barred": barred,
+              "tried": [u for u in urls if u],
               "profile": profile_mark(profile), "drafted": False, "failed": False,
               "made_at": datetime.now().isoformat(timespec="seconds")}
     todo = [i for i in items if not i["by"]]
@@ -445,12 +446,16 @@ def _read(career_ops, job) -> dict | None:
     return record if ok else None
 
 
-def status(career_ops, job, *, profile: str) -> str:
-    """"ready", "stale" (the profile has changed since) or "" (never made, or the AI
-    failed, or nothing was drafted because the role was held back)."""
+def status(career_ops, job, *, profile: str, urls=()) -> str:
+    """"ready", "stale" (the profile has changed since, or the questions were guessed and
+    one of `urls` is a form that publishes them, not found until now) or "" (never made,
+    or the AI failed, or nothing was drafted because the role was held back)."""
     record = _read(career_ops, job)
     if not record or not record.get("drafted") or record.get("failed"):
         return ""
+    if record.get("from") == LIKELY and any(
+            u and u not in (record.get("tried") or []) and _greenhouse(u, job.company) for u in urls):
+        return "stale"
     return "ready" if record.get("profile") == profile_mark(profile) else "stale"
 
 
@@ -504,7 +509,7 @@ def _quoted(line: str) -> str:
     return line if len(line) <= 200 else line[:200].rsplit(" ", 1)[0] + "…"
 
 
-def view(career_ops, job, *, profile: str) -> dict:
+def view(career_ops, job, *, profile: str, urls=()) -> dict:
     """The kit's questions as the page shows them: {"state", "from", "barred", "failed",
     "items"}, each item with a `status`: approved, draft, blank, profile or yours."""
     record = _read(career_ops, job)
@@ -518,7 +523,7 @@ def view(career_ops, job, *, profile: str) -> dict:
             shown.update(status="approved", answer=a["answer"], basis="",
                          note=f"Approved {a['on']}" + (" for this role." if a["only"] else ". Used whenever a form asks this."))
         items.append(shown)
-    return {"state": status(career_ops, job, profile=profile) or "none", "from": record.get("from") or "",
+    return {"state": status(career_ops, job, profile=profile, urls=urls) or "none", "from": record.get("from") or "",
             "barred": record.get("barred") or "", "failed": bool(record.get("failed")), "items": items}
 
 

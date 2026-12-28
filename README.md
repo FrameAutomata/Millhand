@@ -84,7 +84,7 @@ First create your profile in the terminal with `node setup-profile.mjs` ([QUICKS
 1. **Actions tab → "I understand my workflows, go ahead and enable them".**
 2. **Actions → Daily Job Pipeline → Run workflow** to do a test run before the scheduled cron fires. It runs every configured search pass (including any easy-apply pass) in one go.
 3. **Read results**: Actions tab → open the run → download the `pipeline-output-*` artifact, or use the local UI's **↻ Refresh** button to pull it without leaving the browser.
-   The artifact holds **that run's** new reports plus the current tracker — not the whole report history, which would grow every artifact without bound and eventually exhaust your account's Actions storage quota (an exhausted quota stops GitHub creating workflow runs at all). Refresh merges each run's reports into your local `career-ops/`, so the accumulated history builds up there; the cloud's own copy lives in the Actions cache. It also holds the job descriptions of that run's roles scored 4.0 or higher (`jds/`, named by a hash of the posting's link), which Refresh and Push keep in each role's apply kit so a résumé, cover letter or interview prep can read the posting, never replacing one already there. A description is the posting's own public text, but verbatim, so it can name a recruiter. Only the newest successful run is pulled: a day you don't Refresh leaves that day's descriptions behind, and Export Reports does not carry them.
+   The artifact holds **that run's** new reports plus the current tracker — not the whole report history, which would grow every artifact without bound and eventually exhaust your account's Actions storage quota (an exhausted quota stops GitHub creating workflow runs at all). Refresh merges each run's reports into your local `career-ops/`, so the accumulated history builds up there; the cloud's own copy lives in the Actions cache. It also holds the job descriptions of that run's roles scored 4.0 or higher and of your 100 best open ones (`jds/`, named by a hash of the posting's link), which Refresh and Push keep in each role's apply kit so a résumé, cover letter or interview prep can read the posting, never replacing one already there. Beside them is where the employer's own site lists each Indeed role. A description is the posting's own public text, but verbatim, so it can name a recruiter. Only the newest successful run is pulled: a day you don't Refresh leaves that day's descriptions behind, and Export Reports does not carry them.
 
 ### Pulling updates from the template later
 
@@ -748,9 +748,11 @@ with the reason. The page shows the build's steps as they happen, and a build
 keeps going if the page is closed, so reopening the kit picks it up again. Once
 the application is sent, **Mark Applied** is the same status change as dragging
 the card, and Push sends it to the cloud tracker. **Skip this role** beside it
-works the same way. The server can't read an Indeed posting's own link to the
-employer (it has no scraper), so for those roles it searches the employer's job
-list instead.
+works the same way. The server can't ask Indeed for a posting's description or its
+link to the employer (it has no scraper), so the cloud's daily run looks both up for
+the best open roles and the next Refresh brings them. A kit built before that says so
+and offers to be brought up to date. For an Indeed role the daily run didn't cover,
+the server searches the employer's job list instead.
 
 The sixth is **🎤 Interview prep** in a role's report: interview notes written on
 the board, with its AI key, from the role's evaluation, the person's profile and

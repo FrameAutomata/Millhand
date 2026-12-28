@@ -72,8 +72,8 @@ RETENTION_CEILING = 7
 #   "picked" — restored every run and accumulating, like "delta", but never
 #             shipped as a directory or by run_artifact. A step of its own
 #             copies out only the files THIS run's strong roles were evaluated
-#             from (pipeline/artifact_jds.py, #299), so the artifact stays one
-#             run's size.
+#             from and a fixed number of the best open ones
+#             (pipeline/artifact_jds.py, #299), so the artifact's size is bounded.
 #   "local" — never leaves the cache.
 #
 # A table rather than a blocklist, and asserted EXACT against the workflow

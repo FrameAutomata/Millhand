@@ -3,14 +3,16 @@ roles' descriptions, and a pull keeps them in their kits (#299)."""
 
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
-from pipeline import _batch_common, artifact_jds, kit_files, run_artifact
+from pipeline import _batch_common, artifact_jds, employer_posting, kit_files, run_artifact
 from pipeline._batch_common import APPLICATIONS_HEADER
 
 LINKEDIN = "https://www.linkedin.com/jobs/view/{}"
 CAREERS = "https://example.com/careers"
+INDEED = "https://www.indeed.com/viewjob?jk={:016x}"
 
 
 class Daily:
@@ -46,6 +48,8 @@ class Daily:
             APPLICATIONS_HEADER + "".join(self.rows), encoding="utf-8")
         (self.root / "batch" / "batch-api-state.json").write_text(
             json.dumps({"jobs": self.jobs}), encoding="utf-8")
+        (self.root / "batch" / "batch-input.tsv").write_text("id\turl\tsource\tnotes\n" + "".join(
+            f"{n}\t{job['url']}\tx\t\n" for n, job in self.jobs.items()), encoding="utf-8")
 
     def stage(self):
         return artifact_jds.stage(self.root, self.into, self.manifest)
@@ -65,7 +69,8 @@ def _name(url, role="Engineer"):
 
 
 class TestStage:
-    def test_only_this_runs_roles_at_the_line(self, daily):
+    def test_only_this_runs_roles_at_the_line(self, daily, monkeypatch):
+        monkeypatch.setattr(artifact_jds, "OPEN_ROLES", 0)
         daily.role(1)                        # yesterday's
         daily.snapshot()
         daily.role(2, score="4.0/5")
@@ -94,9 +99,21 @@ class TestStage:
         assert daily.stage() == 1
         assert len(next(iter(daily.staged().values()))) == artifact_jds.MAX_CHARS
 
-    def test_no_manifest_stages_nothing(self, daily):
+    def test_no_manifest_is_no_role_of_this_run(self, daily, monkeypatch):
+        monkeypatch.setattr(artifact_jds, "OPEN_ROLES", 0)
         daily.role(1)
         assert daily.stage() == 0
+
+    def test_the_best_open_roles_go_too(self, daily, monkeypatch):
+        """A board that never had their descriptions gets them, up to a limit: the
+        artifact must not grow with the tracker."""
+        monkeypatch.setattr(artifact_jds, "OPEN_ROLES", 2)
+        for n, score in enumerate(("4.1/5", "4.6/5", "3.9/5", "4.4/5"), 1):
+            daily.role(n, score=score, url=LINKEDIN.format(1000 + n))
+        daily.role(5, score="4.9/5", url=CAREERS)      # whose description it is can't be told
+        daily.snapshot()
+        assert daily.stage() == 2
+        assert set(daily.staged().values()) == {"DESCRIPTION 2", "DESCRIPTION 4"}
 
     def test_no_artifact_tree_is_not_made(self, daily):
         """A tree holding only descriptions would upload as an artifact with no
@@ -112,6 +129,54 @@ class TestStage:
         assert artifact_jds.main(["--root", str(daily.root), "--manifest",
                                   str(daily.manifest), "--into", str(daily.into)]) == 0
         assert "boom" in capsys.readouterr().out
+
+
+class TestTheEmployersPosting:
+    """The daily asks Indeed and the employer's site, since a hosted board can't."""
+
+    @pytest.fixture
+    def looked_up(self, monkeypatch):
+        asked = []
+
+        def find(career_ops, jobs, areas):
+            asked.append([j.num for j in jobs])
+            for job in jobs[:1] + jobs[2:]:        # the second was never reached
+                employer_posting._save(career_ops, job, employer_posting.Posting(
+                    employer_posting.CONFIRMED, url=f"https://careers.example.com/{job.num}",
+                    checked="2026-12-02T10:00:00+00:00"))
+        monkeypatch.setattr(employer_posting, "find", find)
+        return asked
+
+    def test_indeeds_are_looked_up_once_each_and_reach_the_kit(self, daily, looked_up, tmp_path):
+        daily.role(1, url=INDEED.format(1))
+        daily.snapshot()
+        daily.role(2, url=INDEED.format(2))
+        daily.role(3)                                                       # LinkedIn's
+        daily.role(4, url=INDEED.format(4), score="4.1/5")
+        daily.stage()
+        assert looked_up == [["2", "4", "1"]]
+        co, artifact_key = tmp_path / "board", kit_files.kit_key(INDEED.format(2), "Engineer")
+        assert artifact_jds.save(daily.into, co) == 4
+        job = SimpleNamespace(url=INDEED.format(2), role="Engineer")
+        assert employer_posting.saved(co, job).url == "https://careers.example.com/2"
+        assert (daily.into / "jds" / f"{artifact_key}.json").is_file()
+        assert {p.stem for p in (daily.into / "jds").glob("*.json")} == {
+            artifact_key, kit_files.kit_key(INDEED.format(1), "Engineer")}
+
+    def test_a_failed_lookup_keeps_the_descriptions(self, daily, monkeypatch, capsys):
+        def broken(*a):
+            raise RuntimeError("no node")
+        monkeypatch.setattr(employer_posting, "find", broken)
+        daily.role(1, url=INDEED.format(1))
+        daily.snapshot()
+        daily.role(2)
+        assert daily.stage() == 2 and "no node" in capsys.readouterr().out
+
+    def test_a_broken_tracker_reader_keeps_this_runs(self, daily, looked_up, monkeypatch):
+        monkeypatch.setattr(artifact_jds, "_open_roles", lambda root: 1 / 0)
+        daily.snapshot()
+        daily.role(1, url=INDEED.format(1))
+        assert daily.stage() == 1 and looked_up == [["1"]]
 
 
 class TestSave:
@@ -160,7 +225,7 @@ class TestSave:
         assert path.read_bytes() == b"HALF AND THE REST"
         assert [p.name for p in tmp_path.iterdir()] == ["jd.txt"]
 
-    @pytest.mark.parametrize("name", ["jd.txt", "0123456789ABCDEF.txt",
+    @pytest.mark.parametrize("name", ["jd.txt", "0123456789ABCDEF.txt", "employer.json",
                                       "0123456789abcdef.md", "0123456789abcdef0.txt",
                                       "..txt"])
     def test_only_a_kit_key_names_a_file(self, tmp_path, name):

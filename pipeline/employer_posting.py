@@ -26,6 +26,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pipeline import cover_letters, kit_files, places, screen
 from pipeline._batch_common import atomic_write_text, extract_req_id
@@ -37,6 +38,8 @@ CLOSED = "closed"
 NOT_LISTED = "not listed"
 NOT_FOUND = "not found"
 NOT_CHECKED = "not checked"          # said, never saved
+SAVED = {CONFIRMED, UNSURE, CLOSED, NOT_LISTED, NOT_FOUND}
+MAX_LINK, MAX_REASON = 2000, 500     # of an answer that came from outside (keep)
 
 SAME_TEXT = 0.89
 MIN_WORDS = 80                       # a shorter text proves nothing either way
@@ -154,21 +157,60 @@ def decide(title: str, jd: str, answer: dict, areas=()) -> Posting:
 
 # ── what is kept ─────────────────────────────────────────────────────────────
 
-def saved(career_ops, job, *, days: float | None = None, now: datetime | None = None) -> Posting | None:
-    """The answer kept for this role, or None. `days` leaves out an older one."""
+def _read(path: Path, now: datetime | None = None) -> tuple[Posting, timedelta] | None:
+    """(the answer in a file, its age), or None."""
     try:
-        raw = json.loads((kit_files.kit_dir(career_ops, job.url, job.role)
-                          / kit_files.EMPLOYER_JSON).read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
         kept = Posting(**{k: str(raw[k]) for k in Posting.__dataclass_fields__})
-        age = (now or datetime.now(timezone.utc)) - datetime.fromisoformat(kept.checked)
+        return kept, (now or datetime.now(timezone.utc)) - datetime.fromisoformat(kept.checked)
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def saved(career_ops, job, *, days: float | None = None, now: datetime | None = None) -> Posting | None:
+    """The answer kept for this role, or None. `days` leaves out an older one."""
+    found = _read(kit_files.kit_dir(career_ops, job.url, job.role) / kit_files.EMPLOYER_JSON, now)
+    if found is None:
+        return None
+    kept, age = found
     return None if days is not None and not timedelta(0) <= age < timedelta(days=days) else kept
 
 
 def _save(career_ops, job, posting: Posting) -> None:
     folder = kit_files.kit_dir(career_ops, job.url, job.role)
     atomic_write_text(folder / kit_files.EMPLOYER_JSON, json.dumps(asdict(posting), indent=2) + "\n")
+
+
+def _web_link(link: str) -> bool:
+    try:
+        parts = urlsplit(link)
+        return parts.scheme in ("http", "https") and bool(parts.hostname) and len(link) <= MAX_LINK
+    except ValueError:
+        return False
+
+
+def keep(career_ops, key: str, path: Path) -> bool:
+    """Keep the answer in `path`, which the cloud daily found, as that of the kit
+    `key` names, unless the kit has one as new. The file came from outside: anything
+    but a dated answer this module could have saved, holding web links alone, is not
+    kept. ValueError for anything that is not a kit key."""
+    if not kit_files.KEY_RE.match(key):
+        raise ValueError("not a kit key")
+    now = datetime.now(timezone.utc)
+    found = _read(path, now)
+    if found is None:
+        return False
+    posting, age = found
+    if (posting.status not in SAVED or age < timedelta(0) or len(posting.reason) > MAX_REASON
+            or not all(_web_link(u) for u in (posting.url, posting.maybe) if u)
+            or bool(posting.url) != (posting.status == CONFIRMED)):
+        return False
+    dest = Path(career_ops) / kit_files.KITS_DIR / key / kit_files.EMPLOYER_JSON
+    ours = _read(dest, now)
+    if ours is not None and timedelta(0) <= ours[1] <= age:
+        return False
+    atomic_write_text(dest, json.dumps(asdict(posting), indent=2) + "\n")
+    return True
 
 
 # ── looking ──────────────────────────────────────────────────────────────────
