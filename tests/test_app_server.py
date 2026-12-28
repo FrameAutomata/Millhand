@@ -2562,6 +2562,36 @@ class _InlineScriptFinder(HTMLParser):
                 self.found.append(f"javascript: URL on <{tag}> at line {self.getpos()[0]}")
 
 
+class TestTheAccessLog:
+    def test_it_names_no_company(self, client, caplog):
+        """uvicorn's own server and formatter, since the names travel in the address."""
+        import asyncio
+        import logging
+
+        import uvicorn
+        from uvicorn.logging import AccessFormatter
+        from pipeline.app import server
+
+        async def ask():
+            running = uvicorn.Server(uvicorn.Config(server.app, port=0, log_config=None, lifespan="off"))
+            serving = asyncio.create_task(running.serve())
+            while not running.started:
+                await asyncio.sleep(0.01)
+            port = running.servers[0].sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"GET /api/kit/1?company=Globex&role=Analyst HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            await reader.read()
+            writer.close()
+            running.should_exit = True
+            await serving
+
+        with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+            asyncio.run(asyncio.wait_for(ask(), 20))
+        [record] = [r for r in caplog.records if r.name == "uvicorn.access"]
+        line = AccessFormatter("%(client_addr)s %(request_line)s %(status_code)s", use_colors=False).format(record)
+        assert "GET /api/kit/1 HTTP/1.1" in line and "Globex" not in line and "Analyst" not in line
+
+
 class TestSecurityHeaders:
     """Reports are model-written from untrusted postings and inserted with
     innerHTML, so the page runs no script that is not a file of its own. Every
