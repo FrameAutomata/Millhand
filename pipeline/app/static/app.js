@@ -1142,7 +1142,7 @@ async function pollHandoffBuild(jobId) {
   const sessions = r.sessions || [];
   if (!sessions.length) {
     handoffUi.result.innerHTML =
-      `<p class="hint">No fresh roles to hand off. Every evaluated role is already handled, or left out for a reason given in the log above.</p>`;
+      `<p class="hint">No roles for an agent. LinkedIn and Indeed roles are yours to send, with 📋 Apply kit on each card. Every other evaluated role is already handled, or left out for a reason given in the log above.</p>`;
     return;
   }
   // One paste-ready kickoff per site session — the agent works one site at a time.

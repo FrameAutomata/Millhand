@@ -3098,14 +3098,16 @@ class TestSubmitPolicy:
     def test_default_is_stop_before_submit(self):
         assert handoff.submit_policy({}) == "stop-before-submit"
         assert handoff.DEFAULT_SUBMIT_POLICY == "stop-before-submit"
-        assert list(handoff.SUBMIT_POLICIES) == ["stop-before-submit", "submit-easy-apply", "submit-all"]
+        assert list(handoff.SUBMIT_POLICIES) == ["stop-before-submit", "submit-all"]
 
     @pytest.mark.parametrize("value", list(handoff.SUBMIT_POLICIES))
     def test_each_id_reads_back(self, value):
         assert handoff.submit_policy({handoff.SUBMIT_POLICY_ENV: value}) == value
 
     @pytest.mark.parametrize("alias,canonical", [
-        ("review", "stop-before-submit"), ("easy-apply", "submit-easy-apply"), ("all", "submit-all"),
+        ("review", "stop-before-submit"), ("all", "submit-all"),
+        # Submitted forms only on sites no agent is given now: the default is what is left.
+        ("easy-apply", "stop-before-submit"), ("submit-easy-apply", "stop-before-submit"),
         ("Review", "stop-before-submit"), (" SUBMIT-ALL ", "submit-all"),
     ])
     def test_aliases_accepted_on_read(self, alias, canonical):
@@ -3137,7 +3139,7 @@ class TestSubmitPolicy:
 
     def test_policy_line_carries_id_and_gloss(self):
         for pid, gloss in handoff.SUBMIT_POLICIES.items():
-            assert handoff.policy_line(pid) == f"Submit policy: `{pid}` — {gloss}."
+            assert handoff.policy_line(pid).startswith(f"Submit policy: `{pid}` — {gloss}. ")
 
 
 class TestStatusPrecedence:
@@ -3738,11 +3740,6 @@ class TestPolicyText:
         assert f"- `{READY}` — " in md                       # the legend bullet
         assert "HANDOFF_SUBMIT_POLICY" in md                 # how to change it
 
-    def test_readme_easy_apply_wording(self):
-        md = handoff.render_handoff_readme(policy="submit-easy-apply")
-        assert "submit only rows marked easy_apply" in md
-        assert f"everything else stops before Submit as {READY}" in md
-
     @pytest.mark.parametrize("policy", list(handoff.SUBMIT_POLICIES))
     def test_readme_tells_the_agent_not_to_submit_ready_rows(self, policy):
         # The README is addressed to the agent; the click on a ready row is the
@@ -3770,28 +3767,6 @@ class TestPolicyText:
         p = handoff.role_prompt("Acme", "SWE", url, policy="submit-all")
         assert p.splitlines()[0] == "Apply to this role through the browser, then record the outcome."
         assert '"status": "applied"' in p
-        # Unknown easy_apply under submit-easy-apply: the two-case instruction,
-        # and the SAFE fallback — a row saying applied would contradict the
-        # "stop unless board-hosted" the same prompt just gave.
-        p = handoff.role_prompt("Acme", "SWE", url, policy="submit-easy-apply")
-        first = p.splitlines()[0]
-        assert "if it is a board-hosted" in first and "otherwise" in first
-        assert f'"status": "{READY}"' in p and '"status": "applied"' not in p
-
-    @pytest.mark.parametrize("easy_apply,status,phrase", [
-        (True, "applied", "This is a board-hosted one-click application"),
-        (False, READY, "This is not a board-hosted one-click application"),
-    ])
-    def test_role_prompt_easy_apply_flag_decides_under_submit_easy_apply(self, easy_apply, status, phrase):
-        url = "https://www.indeed.com/viewjob?jk=1"
-        p = handoff.role_prompt("Acme", "SWE", url, policy="submit-easy-apply", easy_apply=easy_apply)
-        assert p.splitlines()[0].startswith(phrase)
-        assert json.dumps({"company": "Acme", "role": "SWE", "url": url, "status": status}) in p
-        # The flag only matters under submit-easy-apply.
-        assert '"status": "applied"' in handoff.role_prompt(
-            "Acme", "SWE", url, policy="submit-all", easy_apply=False)
-        assert f'"status": "{READY}"' in handoff.role_prompt(
-            "Acme", "SWE", url, policy="stop-before-submit", easy_apply=True)
 
     def test_default_surfaces_are_stop_before_submit(self, tmp_path):
         # With no env (conftest clears it) every renderer defaults to the safe policy.
@@ -4058,7 +4033,7 @@ class TestOutOfAreaIsNeverAutoSubmitted:
     @pytest.mark.parametrize("policy", sorted(handoff.SUBMIT_POLICIES))
     def test_every_policy_hands_an_out_of_area_role_back_to_the_person(self, policy):
         p = handoff.role_prompt("UCAN", "Coordinator", "https://www.linkedin.com/jobs/view/1",
-                                policy=policy, easy_apply=True, area=self.AREA)
+                                policy=policy, area=self.AREA)
         # The two surfaces that actually tell the agent what to do: the FIRST
         # line, and the status the fallback row is pre-filled with. Asserting
         # merely that a status word appears somewhere is vacuous — the legend
@@ -4072,8 +4047,8 @@ class TestOutOfAreaIsNeverAutoSubmitted:
         """The override is scoped to the out-of-area row, not a policy change."""
         plain = handoff.role_prompt("Metrocare", "Coordinator",
                                     "https://www.linkedin.com/jobs/view/2",
-                                    policy=policy, easy_apply=True)
-        expected = handoff._role_prompt_lead(policy, True)[0]
+                                    policy=policy)
+        expected = handoff._role_prompt_lead(policy)[0]
         assert plain.startswith(expected)
 
     def test_the_work_order_says_the_same_thing(self):
@@ -4174,3 +4149,75 @@ class TestGateOffIsVisible:
         out = capsys.readouterr().out
         assert "gate OFF" in out and "carries no `area` field" in out
         assert "out of area: 0 of" not in out
+
+
+@pytest.mark.by_hand
+class TestLinkedInAndIndeedAreByHand:
+    """Both forbid automating an application, a form a person then submits
+    included, so no agent is ever given a role there (BY_HAND_BOARDS)."""
+
+    LINKS = ["https://www.linkedin.com/jobs/view/4100000001", "https://www.linkedin.com/comm/jobs/view/4100000001",
+             "https://uk.linkedin.com/jobs/view/4100000001", "https://www.indeed.com/viewjob?jk=0123456789abcdef",
+             "https://de.indeed.com/viewjob?jk=0123456789abcdef"]
+    ELSEWHERE = "https://jobs.example.com/openings/7"
+
+    def _co(self, tmp_path, *rows):
+        co = tmp_path / "co"
+        (co / "data").mkdir(parents=True, exist_ok=True)
+        (co / "data" / "applications.md").write_text(
+            "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
+            + "".join(f"| {n} | 2026-12-01 | {company} | Analyst | 4.5/5 | Evaluated | ❌ | [{n:03d}](reports/{n:03d}-x.md)"
+                      f" | {url} — good |\n" for n, company, url in rows), encoding="utf-8")
+        return co
+
+    def _run(self, tmp_path, co, **kw):
+        out = tmp_path / "handoff"
+        assert handoff.run(queue_path=tmp_path / "none.jsonl", out_dir=out, career_ops=co, **kw) == 0
+        return out
+
+    @pytest.mark.parametrize("url", LINKS)
+    @pytest.mark.parametrize("policy", [*handoff.SUBMIT_POLICIES, "submit-easy-apply", None])
+    def test_no_prompt_is_written_for_one_under_any_policy(self, url, policy):
+        with pytest.raises(ValueError, match="yours to send"):
+            handoff.role_prompt("Acme", "Analyst", url, policy=policy)
+
+    def test_no_work_order_holds_one(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setenv(handoff.SUBMIT_POLICY_ENV, "submit-all")
+        rows = [(n, f"Co {n}", url) for n, url in enumerate(self.LINKS, 1)]
+        out = self._run(tmp_path, self._co(tmp_path, *rows, (9, "Globex", self.ELSEWHERE)))
+        offered = [r for f in out.glob("next-roles*.jsonl") for r in handoff._iter_jsonl(f)]
+        assert [r["company"] for r in offered] == ["Globex"]
+        assert f"left out {len(self.LINKS)} role(s) on LinkedIn or Indeed" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("board", ["both", "linkedin", "other"])
+    def test_a_file_from_before_is_emptied_and_never_offered(self, tmp_path, board):
+        out = tmp_path / "handoff"
+        out.mkdir()
+        old = handoff.work_order_paths(out, "linkedin")[0]
+        old.write_text(json.dumps({"company": "Acme", "role": "Analyst", "url": self.LINKS[0], "status": ""}) + "\n",
+                       encoding="utf-8")
+        assert handoff.session_summaries(out) == []                      # before any build
+        self._run(tmp_path, self._co(tmp_path, (1, "Acme", self.LINKS[0]), (2, "Globex", self.ELSEWHERE)), board=board)
+        assert list(handoff._iter_jsonl(old)) == []
+        assert "Acme" not in old.with_suffix(".md").read_text(encoding="utf-8")
+
+    def test_a_form_already_filled_in_there_is_named(self, tmp_path, capsys):
+        """The person's to finish, and no work-order brings it back."""
+        out = tmp_path / "handoff"
+        out.mkdir()
+        handoff.work_order_paths(out, "linkedin")[0].write_text(json.dumps(
+            {"company": "Acme", "role": "Analyst", "url": self.LINKS[0], "status": READY}) + "\n", encoding="utf-8")
+        self._run(tmp_path, self._co(tmp_path, (1, "Acme", self.LINKS[0]), (2, "Globex", self.LINKS[3])))
+        said = capsys.readouterr().out
+        assert f"already filled in, and yours to check and send: Acme - Analyst: {self.LINKS[0]}" in said
+        assert "Globex" not in said
+
+    def test_every_instruction_to_the_agent_says_so(self, tmp_path):
+        rule = "Never open, fill in or submit an application on LinkedIn or Indeed"
+        work_order = handoff.work_order_paths(tmp_path, "other")[0]
+        for policy in handoff.SUBMIT_POLICIES:
+            for text in (handoff.render_handoff_readme(policy=policy), handoff.kickoff_prompt(work_order, policy=policy),
+                         handoff.role_prompt("Acme", "Analyst", self.ELSEWHERE, policy=policy),
+                         handoff.render_work_order_md([], total_queue=0, touched=0, policy=policy)):
+                assert rule in text

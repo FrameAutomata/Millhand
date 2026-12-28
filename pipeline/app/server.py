@@ -1440,13 +1440,16 @@ def _find_role(num: str) -> dict | None:
     return None
 
 
-def _skill_role(num: str) -> tuple[str, str, Path | None]:
+def _skill_role(num: str, skill: str) -> tuple[str, str, Path | None]:
     """(company, title, report file) of triaged role `num` for a skill, or a
-    404. The report resolves to an absolute path from the *active* data dir —
+    404; for the Apply assistant, a 409 where only the person may apply
+    (handoff.by_hand). The report resolves to an absolute path from the *active* data dir —
     it may live in a Refresh artifact cache, not under career-ops/reports/."""
     role = _find_role(num)
     if role is None:
         raise HTTPException(status_code=404, detail=f"No triaged role #{num}.")
+    if skill == "apply" and handoff.by_hand(data.extract_url(role.get("notes", "")) or ""):
+        raise HTTPException(status_code=409, detail=handoff.BY_HAND)
     report_file = data.find_report_file(_career_ops() / "reports", role.get("report_num", ""))
     return role.get("company") or "company", role.get("role") or "role", report_file
 
@@ -1563,7 +1566,7 @@ def run_skill(req: SkillRequest) -> JSONResponse:
     spec = skills.SKILLS.get(req.skill)
     if spec is None:
         raise HTTPException(status_code=404, detail=f"Unknown skill {req.skill!r}.")
-    company, title, report_file = _skill_role(req.num)
+    company, title, report_file = _skill_role(req.num, req.skill)
 
     if req.path == "cli":
         if not skills.cli_available():
@@ -1647,7 +1650,7 @@ def launch_skill(req: SkillLaunchRequest) -> JSONResponse:
             detail=f"No agent CLI found (looked for '{skills.cli_name()}'). "
                    "Install one or set BATCH_CLI.",
         )
-    command = _cli_skill_command(req.skill, *_skill_role(req.num))
+    command = _cli_skill_command(req.skill, *_skill_role(req.num, req.skill))
     # Launch from the repo root so the `cd career-ops` at the start of the
     # command resolves consistently regardless of where the UI was launched.
     try:
@@ -4200,6 +4203,8 @@ def handoff_role_prompt(num: str, request: Request, company: str | None = None,
             detail="This role has no posting URL in its tracker notes — nothing to hand off.",
         )
     _refuse_never_apply(row)
+    if handoff.by_hand(url):
+        raise HTTPException(status_code=409, detail=handoff.BY_HAND)
     company = row.get("company", "")
     career_ops = _career_ops_local()
     # Number-based lookup (not the link target) — tolerant of report renames,
@@ -4238,7 +4243,6 @@ def handoff_role_prompt(num: str, request: Request, company: str | None = None,
         report=report,
         resume=resume,
         cover=kit["cover"],
-        easy_apply=row.get("easy_apply"),   # so submit-easy-apply's first line/fallback fit THIS row
         career_ops=career_ops,
     )
     return JSONResponse({"company": company, "role": row.get("role", ""), "prompt": prompt})

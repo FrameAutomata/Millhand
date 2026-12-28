@@ -259,12 +259,15 @@ Evaluating is where the pipeline stops. Applying is a separate, explicit step, a
 ./run.sh --skip-scrape --skip-filter --handoff        # or the UI's 🤝 Hand off button
 ```
 
-That writes one *work-order* per job board into `output/handoff/` —
-`next-roles-linkedin.jsonl`, `next-roles-indeed.jsonl`, each with a readable `.md`
-twin — holding that board's best-scoring roles with the posting link, the score
-and (with `--handoff-tailor`) a tailored résumé. You hand a file to a browser
-agent, which logs into that board once and works down the list in your own
-browser.
+That writes one *work-order* per site into `output/handoff/` — such as
+`next-roles-other.jsonl`, each with a readable `.md` twin — holding that site's
+best-scoring roles with the posting link, the score and (with `--handoff-tailor`)
+a tailored résumé. You hand a file to a browser agent, which works down the list
+in your own browser.
+
+**LinkedIn and Indeed roles are left out: you send those yourself**, with the
+📋 Apply kit on each card. Both sites forbid automating an application, even one you
+submit yourself (README, "Why LinkedIn and Indeed are by hand").
 
 ### What happens at the Submit button — your call
 
@@ -281,7 +284,6 @@ that:
 | Policy | What the agent does |
 |---|---|
 | `stop-before-submit` *(default)* | Fills and reviews every application, stops before Submit, records `ready-to-submit`. You click Submit and record `applied`. |
-| `submit-easy-apply` | Submits the one-click board applications (Indeed Apply, LinkedIn Easy Apply) itself; everything else stops as `ready-to-submit`. |
 | `submit-all` | Submits everything it prepares. |
 
 The other statuses the agent writes back are `claimed` (in progress), `handoff`
@@ -519,7 +521,7 @@ Millhand/
 | `SEARCH_CONFIG` | `config/search.yml` | Path to search config |
 | `BATCH_CLI` | `opencode` | The agent CLI that applies for you and runs `--batch`. `python -m pipeline.agent_cli --list` prints the ids, tiers and what's installed. |
 | `AGENT_MODEL` | per-CLI | Model the agent CLI starts with, in `--batch` and in the commands the UI's career skills give you (not in a session you start yourself). Unset, each CLI uses its own — except `gemini`, which gets one with a workable free-tier quota. With `opencode`, [choose one](README.md#opencodes-free-models-and-your-data): its default can be a free model that keeps or trains on your CV. |
-| `HANDOFF_SUBMIT_POLICY` | `stop-before-submit` | What the browser agent does at the Submit button: `stop-before-submit`, `submit-easy-apply`, or `submit-all`. |
+| `HANDOFF_SUBMIT_POLICY` | `stop-before-submit` | What the browser agent does at the Submit button: `stop-before-submit` or `submit-all`. LinkedIn and Indeed roles never go to an agent. |
 | `HANDOFF_OUT_DIR` | `output/handoff` | Where the per-board work-orders are written. |
 | `BATCH_PROVIDER` | auto-detect | LLM provider for `--evaluate-batch` (overrides detection) |
 | `BATCH_MODEL` | per-provider default | Model name for `--evaluate-batch` |
