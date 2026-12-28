@@ -635,10 +635,38 @@ class TestExtractDescription:
                      "Care coordinator role</div>")
         assert extract_description(html_body) == "var tracking = 1; Care coordinator role"
 
-    def test_a_container_nothing_closes_falls_back_to_the_body(self):
-        html_body = ('<html><body><div class="show-more-less-html__markup">'
-                     "Care coordinator role</body></html>")
-        assert extract_description(html_body) == "Care coordinator role"
+    def test_a_container_nothing_closes_is_read_to_the_end_of_the_page(self):
+        html_body = ('<html><body>Sign in <div class="show-more-less-html__markup">'
+                     "<div>Care coordinator role</div>Nights only.</body></html>")
+        assert extract_description(html_body) == "Care coordinator role Nights only."
+
+    @pytest.mark.parametrize("opening", [
+        '<div class="show-more-less-html__markup">',
+        '<div id="jobDescriptionText">',
+        '<div class="jobDescriptionContent">',
+    ])
+    @pytest.mark.parametrize("inside", [
+        "<div>About us</div><div>Required: RN license</div>",
+        "<div>About us<div>Required: RN license</div></div>",
+        "<DIV\nclass='x'>About us</DIV >Required: RN license",
+        "<div title='a <b> c'>About us</div>Required: RN license",
+        "<script>el = '<div>'</script>About us<div>Required: RN license</div>",
+    ], ids=["side-by-side", "nested", "spelling", "lt-in-attribute", "div-in-script"])
+    def test_a_description_built_of_blocks_is_read_whole(self, opening, inside):
+        """#326: it ended at the first block's </div>, before what is required."""
+        text = extract_description(f"<body><div>nav</div>{opening}{inside}</div><div>footer</div>")
+        assert "About us" in text and "Required: RN license" in text
+        assert "nav" not in text and "footer" not in text
+
+    def test_an_extra_closing_tag_ends_the_description_as_in_a_browser(self):
+        html_body = ('<div id="jobDescriptionText"><div>About us</div></div>'
+                     "<div>footer</div></div>")
+        assert extract_description(html_body) == "About us"
+
+    def test_another_element_named_like_a_div_is_not_one(self):
+        html_body = ('<div id="jobDescriptionText">About <divider></divider>us'
+                     "<div-x></div-x> all</div><div>footer</div>")
+        assert "footer" not in extract_description(html_body)
 
     def test_a_container_that_cleans_to_nothing_tries_the_next_site(self):
         html_body = ('<div class="show-more-less-html__markup"><br></div>'
@@ -661,6 +689,9 @@ _LINEAR_PAGES = {
     "linkedin-no-gt": '<div class="show-more-less-html__markup',
     "indeed-unclosed": '<div id="jobDescriptionText">',
     "div-unclosed": "<div",
+    "blocks": "<div>a</div>",
+    "indeed-nested": '<div id="jobDescriptionText"><div>',
+    "indeed-empty": '<div id="jobDescriptionText"></div>',
     "class-unclosed": '<div class="',
     "condition": "until the position has been filled ",
     "limited": "this job is closed to agencies ",     # a match that is not a closure
@@ -1841,6 +1872,13 @@ class TestRemoteConsistencyGuard:
         + "</div></body></html>"
     )
 
+    # What it says about working remotely is in its second block (#326).
+    REMOTE_IN_A_LATER_BLOCK = (
+        '<html><body>Apply now! <div class="show-more-less-html__markup"><div>'
+        + "Acme has served its community for thirty years. " * 10
+        + "</div><div>This role is fully remote.</div></div></body></html>"
+    )
+
     def _cfg(self, tmp_path, guard=None, filter_extra=""):
         cfg = tmp_path / "search.yml"
         flag = "" if guard is None else f"  remote_requires_mention: {guard}\n"
@@ -1890,6 +1928,17 @@ class TestRemoteConsistencyGuard:
         out = capsys.readouterr().out
         assert "dropped remote-pass on-site posting: Acme · Rep · Spartanburg, SC" in out
         assert "offsite: 1" in out
+
+    def test_a_role_that_says_remote_in_a_later_block_is_kept(self, tmp_path, monkeypatch, mocker):
+        filtered = tmp_path / "filtered_jobs.csv"
+        write_filtered_csv(filtered, DESC_COLS, [self._row("https://far.com", "Tampa, FL")])
+        monkeypatch.setattr(screen_mod, "FILTERED_PATH", filtered)
+        mocker.patch.object(
+            screen_mod, "fetch_and_classify",
+            return_value=("active", "apply control visible", self.REMOTE_IN_A_LATER_BLOCK))
+
+        assert run(self._cfg(tmp_path)) == 0
+        assert "fully remote" in self._rows(filtered)["https://far.com"]["description"]
 
     def test_a_later_run_skips_the_offsite_url_before_fetching(self, tmp_path, monkeypatch, mocker):
         cfg = self._cfg(tmp_path)

@@ -250,7 +250,7 @@ _MAX_DESCRIPTION_CHARS = 8000
 
 # Site-specific JD containers, tried before falling back to body extraction.
 # Each pattern finds the opening tag of the description block, and the block
-# runs to the first </div> after it (`_element_inner`). A tag pattern reads
+# runs to its own </div> (`_div_inner`), past the blocks inside it. A pattern reads
 # that tag alone — `[^<>]`, and a lookahead nothing backtracks into — so the
 # page is read in linear time (see `_HARD_EXPIRED`): the `<div[^>]*…(.*?)</div>`
 # these replaced rescanned the rest of the page from every unclosed opening tag.
@@ -265,7 +265,10 @@ _SITE_DESCRIPTION_TAGS = [
     # Glassdoor JD container.
     re.compile(r'<div(?=[^<>]*?class="[^"<>]*?jobDescriptionContent)[^<>]*>', re.I),
 ]
-_DIV_CLOSE_RE = re.compile(r"</div>", re.I)
+# A <div> opening or closing, its name alone read: a `<` in an attribute must
+# not hide an opening tag, or the block would end one </div> early. Group 1
+# takes part in a closing one.
+_DIV_TAG_RE = re.compile(r"<(/)?div(?=[\s/>])", re.I)
 _BODY_OPEN_RE = re.compile(r"<body[^<>]*>", re.I)
 _BODY_CLOSE_RE = re.compile(r"</body>", re.I)
 
@@ -593,6 +596,23 @@ def _element_inner(page: str, open_re, close_re) -> str | None:
     return None if close is None else page[m.end():close.start()]
 
 
+def _div_inner(page: str, open_re) -> str | None:
+    """What lies between the first <div> `open_re` finds in `page` and the
+    </div> that closes it, the ones inside it counted: a description is often
+    built of blocks, and the first </div> ended it at "About us" (#326). When
+    nothing closes it, the rest of the page, since losing a requirement is
+    worse than keeping a footer. None when there is no such <div>."""
+    m = open_re.search(page)
+    if m is None:
+        return None
+    depth = 1
+    for tag in _DIV_TAG_RE.finditer(page, m.end()):
+        depth += -1 if tag.group(1) else 1
+        if not depth:
+            return page[m.end():tag.start()]
+    return page[m.end():]
+
+
 def extract_description(html_body: str) -> str:
     """Pull the visible job description text from a fetched page.
 
@@ -601,8 +621,10 @@ def extract_description(html_body: str) -> str:
     `<body>` so unknown sites still produce *something* usable."""
     if not html_body:
         return ""
+    # First, so that a <div> written in a script is not counted as a block.
+    html_body = _strip_script_style(html_body)
     for open_tag in _SITE_DESCRIPTION_TAGS:
-        inner = _element_inner(html_body, open_tag, _DIV_CLOSE_RE)
+        inner = _div_inner(html_body, open_tag)
         if inner is not None:
             cleaned = _clean_html(inner)
             if cleaned:
