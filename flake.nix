@@ -323,6 +323,9 @@
           PLAYWRIGHT_DRIVER_VERSION = pkgs.playwright-driver.version;
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
           PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
+          # The Python Playwright (requirements-forms.txt) brings a node of its own
+          # that will not start here either.
+          PLAYWRIGHT_NODEJS_PATH = "${pkgs.nodejs_24}/bin/node";
 
           shellHook = ''
             # npm's default global prefix is inside the read-only store, so

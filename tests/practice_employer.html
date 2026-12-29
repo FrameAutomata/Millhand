@@ -1,0 +1,152 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Job Application at Globex</title>
+<style>
+  body { font: 16px sans-serif; margin: 20px; max-width: 700px; overflow-x: hidden }
+  .field { margin: 14px 0 } .select__control { border: 1px solid #999; padding: 6px; min-height: 22px }
+  .select__input { opacity: 0; width: 100% } .requiredInput { opacity: 0; position: absolute; width: 100% }
+  .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0) }
+  .trap { position: absolute; left: -5000px } .error { color: #b00 }
+</style>
+<main>
+  <div class="job__header"><h1 class="job__title"></h1><div class="job__location">Springfield</div></div>
+  <div class="job__description"></div>
+  <form id="application-form" novalidate></form>
+</main>
+<script>
+// Stands in for a hiring system's page, with the habits of the real ones that
+// catch out a form filler: it is drawn before its code runs, a list opens as a key
+// comes up and shows its choice in other words, text counts only once the page has
+// heard about it, and a file is swapped for its name.
+const how = /*HOW*/null, on = (host) => `http://${host}.localhost:${location.port}`, send = `${on("boards")}/send/jobs/${how.id}`;
+window.__remixContext = { state: { loaderData: {
+  root: { boardConfiguration: { disable_captcha: how.check === "off" } },
+  job: { jobPost: { company_name: "Globex", title: how.title, job_post_location: "Springfield" } } } } };
+document.querySelector(".job__title").textContent = how.title;
+document.querySelector(".job__description").textContent = how.posting;
+
+const form = document.querySelector("form"), state = {}, make = (html) => {
+  const t = document.createElement("template");
+  t.innerHTML = html.trim();
+  return t.content.firstElementChild;
+};
+const star = (q) => (q.required ? '<span aria-hidden="true">*</span>' : "");
+const at = (id) => document.getElementById(id);
+
+function field(q, live) {
+  const hint = q.hint ? `<div id="${q.key}-description">${q.hint}</div>` : "";
+  const listed = ["list", "lookup"].includes(q.type);     // a list does not point to its hint
+  const named = `id="${q.key}" aria-labelledby="${q.key}-label" aria-describedby="${listed ? "" : `${q.key}-description`} ${q.key}-error" aria-required="${!!q.required}"`;
+  const title = `<label id="${q.key}-label" for="${q.key}">${q.label}${star(q)}</label>`;
+  let el;
+  if (listed) {
+    el = make(`<div class="field">${title}<div><div class="select__control"><div class="select__value"></div><input class="select__input" role="combobox" aria-expanded="false" autocomplete="off" ${named}></div>
+      <input class="requiredInput" aria-hidden="true" tabindex="-1" required></div>${hint}</div>`);
+    if (live) list(q, el);
+  } else if (q.type === "file") {
+    el = make(`<div class="field"><div role="group" aria-labelledby="upload-label-${q.key}" aria-required="${!!q.required}"><div id="upload-label-${q.key}">${q.label}${star(q)}</div><div class="slot"></div></div></div>`);
+    file(q, el.querySelector(".slot"), live);
+  } else if (q.type === "drawn") {
+    el = make(`<div class="field"><div id="${q.key}" role="checkbox" aria-checked="true" tabindex="0">${q.label}</div></div>`);
+    state[q.key] = "yes";
+  } else if (q.type === "tick") {
+    if (q.ticked) state[q.key] = q.options;
+    el = make(`<div class="field"><fieldset aria-required="${!!q.required}">${q.label ? `<legend>${q.label}${star(q)}</legend>` : ""}${q.options.map((o, i) =>
+      `<div><input type="checkbox" id="${q.key}_${i}" name="${q.key}" ${q.ticked ? "checked" : ""} ${q.after && !state[q.after]?.length ? "disabled" : ""}><label for="${q.key}_${i}">${o}</label></div>`).join("")}</fieldset></div>`);
+    if (live) el.onchange = () => {
+      state[q.key] = q.options.filter((_, i) => at(`${q.key}_${i}`).checked);
+      for (const later of how.questions) if (later.after === q.key) later.options.forEach((_, i) => { at(`${later.key}_${i}`).disabled = !state[q.key].length; });
+    };
+  } else {
+    const tag = q.type === "textarea" ? `<textarea ${named}></textarea>` : `<input type="${q.type}" ${named} maxlength="${q.max || 255}">`;
+    el = make(`<div class="field ${q.trap ? "trap" : ""}">${title}${tag}${hint}<div class="error" id="${q.key}-error"></div></div>`);
+    const box = el.querySelector("input,textarea");
+    if (live) {
+      box.oninput = () => { state[q.key] = box.value; heard(q); };
+      box.onblur = () => { box.value = q.type === "tel" ? laidOut(state[q.key] || "") : state[q.key] || ""; };
+    }
+  }
+  return el;
+}
+const laidOut = (n) => n.replace(/\D/g, "").replace(/^1?(\d{3})(\d{3})(\d{4})$/, "($1) $2-$3");
+
+function list(q, el) {
+  const input = el.querySelector(".select__input"), show = el.querySelector(".select__value");
+  const shut = () => { at(`${q.key}-box`)?.remove(); input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-controls"); };
+  const offer = (options) => {
+    shut();
+    const box = make(`<div id="${q.key}-box" role="listbox" aria-multiselectable="${!!q.many}"></div>`);
+    for (const o of options.filter((o) => !(q.many && (state[q.key] || []).includes(o)))) {
+      const option = make(`<div role="option" aria-selected="${(state[q.key] || []).includes(o)}">${o}</div>`);
+      option.onclick = () => {
+        state[q.key] = q.many ? [...(state[q.key] || []), o] : [o];
+        show.innerHTML = state[q.key].map((v) => `<span class="${q.many ? "select__multi-value__label" : "select__single-value"}">${(q.shows || {})[v] || v}</span>`).join("");
+        input.value = "";
+        shut();
+        heard(q, o);
+      };
+      box.append(option);
+    }
+    el.append(box);
+    input.setAttribute("aria-expanded", "true");
+    input.setAttribute("aria-controls", box.id);
+  };
+  input.onkeyup = (e) => { if (["Escape", "Tab"].includes(e.key)) shut(); else if (e.key !== "Enter" && !at(`${q.key}-box`)) offer(q.type === "lookup" ? [] : q.options); };
+  input.onblur = () => { shut(); input.value = ""; };
+  if (q.type === "lookup") input.oninput = async () => {
+    const got = await (await fetch(`/places?text=${encodeURIComponent(input.value)}`)).json();
+    if (input.getAttribute("aria-expanded") === "true") offer(got);
+  };
+}
+
+function file(q, slot, live) {
+  slot.innerHTML = `<button type="button">Attach</button><label class="hidden" for="${q.key}">Attach</label><input class="hidden" type="file" id="${q.key}" accept=".pdf,.docx">`;
+  if (!live) return;
+  slot.querySelector("input").onchange = async (e) => {
+    const f = e.target.files[0];
+    slot.innerHTML = '<div role="progressbar"></div>';
+    const ok = await fetch(`${on("files")}/upload`, { method: "POST", body: f }).then((r) => r.ok, () => false);
+    if (!ok) return file(q, slot, live);
+    state[q.key] = f.name;
+    slot.innerHTML = `<div class="file-upload__filename"><p>${f.name}</p><button type="button" aria-label="Remove file"></button></div>`;
+    // A résumé reader, which writes over what it finds.
+    if (how.reader) setTimeout(() => { state.first_name = at("first_name").value = "RESUME"; }, how.reader);
+  };
+}
+
+// What answering one question does to the rest of the page, and whatever else the
+// job has it do then.
+function heard(q, value) {
+  if (q.adds && value === q.adds.when && !at(q.adds.question.key)) form.querySelector("hr").before(field(q.adds.question, true));
+  if (how.then) new Function("q", how.then)(q);
+}
+
+const challenge = () => form.append(make(`<iframe src="${on("check")}/recaptcha/api2/bframe?k=1" width="300" height="400"></iframe>`));
+
+async function press() {
+  form.querySelectorAll(".error").forEach((e) => { e.textContent = ""; });
+  const missing = how.questions.filter((q) => q.required && !(state[q.key] || "").length);
+  for (const q of missing) if (at(`${q.key}-error`)) at(`${q.key}-error`).textContent = `${q.label} is required`;
+  if (missing.length) return;
+  if (how.check === "pressed") return challenge();
+  const got = await fetch(send, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answers: state, robot: navigator.webdriver }) }).catch(() => null);
+  if (!got) return;
+  if (got.ok) return void (how.confirms !== "never" && location.assign(`${location.pathname}/confirmation`));
+  const said = await got.json();
+  if (said.security_code_recipient) form.append(make(`<fieldset><legend>Enter the code we sent to ${said.security_code_recipient}</legend><input id="security-input-0" type="text" maxlength="1"></fieldset>`));
+}
+
+function draw(live) {
+  form.replaceChildren(...how.questions.map((q) => field(q, live)), make("<hr>"), make(`<p>${how.small_print || ""}</p>`), make(`<button type="submit">${how.button || "Submit application"}</button>`));
+  if (how.check === "shown") challenge();
+  if (how.login) form.prepend(make('<div>Sign in <input type="password" aria-label="Password"></div>'));
+  if (how.cover) form.after(make('<div style="position:fixed;inset:0;background:#fff8">We use cookies</div>'));
+  if (live) form.onsubmit = (e) => { e.preventDefault(); press(); };
+}
+if (how.no_form) form.remove();
+else {
+  draw(false);
+  setTimeout(() => draw(true), 300);
+  if (how.goodbye) addEventListener("pagehide", () => navigator.sendBeacon(send, JSON.stringify(state)));
+}
+</script>

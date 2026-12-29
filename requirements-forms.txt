@@ -1,0 +1,4 @@
+# The form filler, pipeline/form_runner.py: Playwright, which drives the browser.
+# It downloads none here. The runner uses the Chromium pipeline/agent_cli.py finds
+# (setup.sh's), else the Chrome that is installed.
+playwright>=1.48  # context.route_web_socket
