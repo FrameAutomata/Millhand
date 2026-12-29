@@ -33,6 +33,7 @@ const APPLICATION_SETTLE_MS = 600;
 const APPLICATION_TAGS = {
   "ready": "Ready to send", "not sent": "Not sent", "open": "Not finished",
   "approved": "Being sent", "sending": "Being sent", "unconfirmed": "May have been sent",
+  "by hand": "Yours to do by hand",
 };
 const APPLICATION_RUNS = {
   start: (t) => `Getting it ready for ${t}. This can take a few minutes, and nothing is sent.`,
@@ -155,10 +156,14 @@ function toggleApplication() {
 // address, so a phone that loads the page again comes back to it.
 function openLinkedApplication() {
   const ref = new URLSearchParams(location.search).get("application");
-  if (!ref || appUi.btn.classList.contains(MODE_OFF)) return;
+  if (!ref) return;
+  if (appUi.btn.classList.contains(MODE_OFF)) {
+    showAction("Applications can only be opened on the computer this board runs on. Open the link there.", "warn");
+    return;
+  }
   const job = JOBS.find((j) => j.application_ref === ref && j.report_num);
   if (!job) {
-    showAction("That application isn't on your board any more.", "warn");
+    showAction("That application isn't on this board. It is on the computer that filled it in, unless its role is gone.", "warn");
     return;
   }
   if (applicationOf(job)) view = "ready";
@@ -374,7 +379,9 @@ function showApplication(card) {
   if (card.stopped) {
     panel.appendChild(kitEl("p", "kit-warn", "Applications are stopped. Switch them back on at the top of the board."));
   }
+  if (card.closed) panel.appendChild(kitEl("p", "kit-warn", "The posting has closed, so there is nothing to apply to any more."));
   if (card.why) panel.appendChild(kitEl("p", "kit-warn", card.why));
+  if (card.last) panel.appendChild(kitEl("p", "hint", `What became of your last yes: ${card.last}`));
   panel.appendChild(appUi.progress);
   panel.appendChild(appUi.msg);
   const draw = { "": drawNothingYet, "open": drawOpen, "ready": drawReady, "approved": drawApproved, "sending": drawSending,
@@ -390,7 +397,7 @@ function showApplication(card) {
 // The list goes by the row, so it is told what the card has just learned.
 function tagApplication(card) {
   const held = (card.state === "ready" && card.why) || (card.state === "approved" && !card.task && !card.held);
-  const tag = held ? "not sent" : APPLICATION_TAGS[card.state] ? card.state : "";
+  const tag = held ? "not sent" : APPLICATION_TAGS[card.state] && (card.state !== "by hand" || card.listed) ? card.state : "";
   if ((appUi.job.application || "") === tag) return;
   appUi.job.application = tag;
   render();

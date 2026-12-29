@@ -15,11 +15,15 @@ first. Each becomes one of two things:
   be sent in a day (`per_day`). **Nothing is ever sent from here.** Those already
   waiting come first: one that was cut short, or that an answer given since or a
   new résumé has moved on, is filled in again. A form that can't be filled in
-  leaves its role a packet.
+  leaves its role a packet, and one that failed sits out a few runs (`_sit_out`).
 
 Left out: a posting that has closed, a recruiter's posting that names no employer
 (counted as waiting for the person's decision), a third role at one employer, and
 a job already applied to, whichever board it was found on.
+
+With no AI to be had, what is ready stays, and nothing that needs it is built. With a
+search config that can't be read nothing is prepared at all: it says who is on the
+never-apply list.
 
 The list is `packets.json` under career-ops' output; the board marks those roles
 (`flag`) and shows them on their own. One Discord message a day says how many are
@@ -40,7 +44,7 @@ import time
 import traceback
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from pipeline import (application_card, applications, apply_form, apply_kit, employer_posting, form_runner, hosted,
@@ -57,15 +61,16 @@ LIMIT_ENV = "PACKETS_LIMIT"
 DEFAULT_LIMIT = 5
 PER_EMPLOYER = 2             # ready, waiting or already applied to
 MAX_FAILURES = 3             # in a row: the AI, or the browser, is down, and the next would fail too
-LOOKUPS = 20                 # roles whose employer is looked up before the day's applications are picked
+LOOKUPS = 20                 # roles whose employer is looked up in a day, before its applications are picked
 TURN = 600                   # seconds to wait while the board is filling in or sending one
 CUT_SHORT = 3600             # seconds after which nobody can still be getting one ready
 
 READY, ASK = "ready", "ask"
+FAILED, ASKED = "failed", "asked"                # what the next run is to know: `_sit_out`, `_whom_to_ask`
 # A role in one of these is not one the person has applied to.
 _NOT_APPLIED = {"Evaluated", "Discarded", "SKIP"}
 
-BLOCKED, STOPPED = "blocked", "stopped"
+BLOCKED, STOPPED, UNREADABLE = "blocked", "stopped", "unreadable"
 
 
 def _log(text: str) -> None:
@@ -84,11 +89,13 @@ class Day:
     forms: int = 0           # how many applications may be waiting or on their way at once
     trouble: str = ""        # why no form is filled in though the person asked for it
     waiting: list[str] = field(default_factory=list)     # applications it is the person's turn for
-    others: int = 0          # under way, and not their turn: approved, or still being got ready
+    others: int = 0          # under way, and not their turn: approved, or being got ready now
     made: int = 0            # of `waiting`, how many are today's
     read: int = 0            # forms opened today
     barred: int = 0          # of those, how many the person's hidden_check setting leaves to them
     missed: int = 0          # in a row: the form filler itself failed
+    bad: set[str] = field(default_factory=set)           # the forms it failed on
+    resting: set[str] = field(default_factory=set)       # the forms that sit this run out
 
     @property
     def broke(self) -> bool:
@@ -96,14 +103,21 @@ class Day:
 
     @property
     def room(self) -> bool:
-        """May one more form be filled in?"""
-        return (len(self.waiting) + self.others < self.forms and self.read < 2 * self.forms
-                and self.missed < MAX_FAILURES)
+        """May one more form be opened?"""
+        return len(self.waiting) + self.others < self.forms and self.read < 2 * self.forms
+
+    def fills(self, form: str) -> bool:
+        """Is this form to be tried today?"""
+        return bool(form and self.forms) and self.missed < MAX_FAILURES and form not in self.resting
+
+    def miss(self, form: str) -> None:
+        self.missed += 1
+        self.bad.add(form)
 
     @property
     def nothing_new(self) -> bool:
         """Were roles there to prepare that couldn't be?"""
-        return self.broke or bool(self.failed) and not (self.ready or self.waiting)
+        return self.broke or self.trouble == UNREADABLE or bool(self.failed) and not (self.ready or self.waiting)
 
 
 # ── which roles ──────────────────────────────────────────────────────────────
@@ -149,6 +163,7 @@ class _Taken:
     def __init__(self) -> None:
         self.openings: set = set()           # (employer, title), and the names of applications
         self.employers: Counter = Counter()
+        self.done: set[str] = set()          # kit keys there is nothing more to do for today
 
     def add(self, company: str, role: str, form: str = "") -> None:
         names = _names(company, role)
@@ -173,11 +188,15 @@ def _forms(co: Path, root: Path, *, owner: bool) -> tuple[int, str]:
     trouble = ""
     try:
         applications.settle(wait=TURN)
-    except Refused as exc:                       # a record that can't be read, or one being sent for ten minutes
+    except (Refused, OSError) as exc:            # a record that can't be read, or one being sent for ten minutes
         print(f"[form] {exc}")
         trouble = BLOCKED
-    if not apply_form.prepares():
-        return 0, ""
+    try:
+        if not apply_form.prepares():
+            return 0, ""
+    except Refused as exc:
+        print(f"[form] {exc}")
+        return 0, UNREADABLE
     if applications.stopped():
         return 0, STOPPED
     gap = features.first_blocker(features.application_gaps(co, hosted=owner, root=root))
@@ -197,6 +216,30 @@ def _in_hand(rows: list[dict], never) -> list[tuple[dict, dict]]:
                 if row.get("status_canonical") == "Evaluated" and not row.get("never_apply"):
                     out.append((row, app))
     return sorted(out, key=lambda pair: -(pair[0].get("score_value") or 0))
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _whom_to_ask(co: Path, jobs: list, asked: dict) -> list:
+    """The roles whose employer is looked up today: those whose own link is no form that
+    is known and that have no recent answer, best first among the ones never asked about
+    and then the ones asked longest ago, so that each has its turn."""
+    waiting = [job for job in jobs if not apply_form.id_in(job.url, job.company)
+               and not employer_posting.saved(co, job, days=employer_posting.FRESH_DAYS)]
+    return sorted(waiting, key=lambda job: asked.get(kit_files.kit_key(job.url, job.role), ""))[:LOOKUPS]
+
+
+def _sit_out(last: dict, day: Day) -> dict:
+    """{a form: [how many times in a row the form filler has failed on it, how many runs it
+    now sits out]}. As many as it has failed: a passing fault is soon over, and a form
+    that never works must not use up the day's tries for the others."""
+    out = {form: [times, left - 1] for form, (times, left) in last.items() if left > 0}
+    for form in day.bad:
+        times = last.get(form, [0])[0] + 1
+        out[form] = [times, times]
+    return out
 
 
 def _look_up(co: Path, jobs: list, *, owner: bool) -> None:
@@ -219,7 +262,7 @@ def _waits(co: Path, row: dict, app: dict) -> bool:
     return notices.waits(app, _left(co, row, app))
 
 
-def _read(co: Path, row: dict, never, day: Day, *, owner: bool) -> dict | None:
+def _read(co: Path, row: dict, form: str, never, day: Day, *, owner: bool) -> dict | None:
     """Open this role's form, with no AI and nothing filled in. The application, or None
     when that failed, which says nothing about the role: it stays a packet."""
     day.read += 1
@@ -230,7 +273,7 @@ def _read(co: Path, row: dict, never, day: Day, *, owner: bool) -> dict | None:
         app = application_card.of_row(co, row)
         if app and apply_form.on_never_list(app, never):
             return app
-        day.missed += 1
+        day.miss(form)
         return None
     if app["state"] == BY_HAND:                  # else filling it in says whether the form filler works
         day.missed = 0
@@ -249,7 +292,7 @@ def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool) -> dict:
         day.missed = 0
     except Refused as exc:
         print(f"[form] {exc}")
-        day.missed += 1
+        day.miss(app["id"])
         app = applications.load(app["id"])       # as it is on record, not as this left it
     return app
 
@@ -257,30 +300,34 @@ def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool) -> dict:
 def _finish(co: Path, root: Path, hand: list[tuple[dict, dict]], taken: _Taken, day: Day, *, owner: bool) -> None:
     """Take the applications already under way as far as they go without the person, and
     count those that wait for them. One the board or a terminal is at is left alone, and
-    one whose form wouldn't fill in is a packet for today."""
+    one whose form can't be filled in today is a packet, and takes no other's place."""
     for row, app in hand:
-        job, new = apply_form.job_for_row(row), False
+        job = apply_form.job_for_row(row)
+        key, new = kit_files.kit_key(job.url, job.role), not app["kit"]
         if taken.has(app["company"], app["role"], app["id"]):
             continue                             # applied to on another board meanwhile
         try:
             print(f"── {app['company']} — {app['role']} ({app['id']}, {app['state']})")
+            ours = app["state"] in (OPEN, FILLED_IN) and (app["kit"] or applications.age(app) > CUT_SHORT)
             if day.forms and app["state"] in (OPEN, FILLED_IN) and _closed(co, job):
                 day.closed += 1
+                taken.done.add(key)
                 continue
-            if app["state"] in (OPEN, FILLED_IN) and day.forms and day.missed < MAX_FAILURES and not day.broke and (
-                    app["kit"] or applications.age(app) > CUT_SHORT):
-                new = not app["kit"]
+            if ours and day.fills(app["id"]):
                 if _kit(co, root, row, job, day, owner=owner):
                     app = _fill(co, row, app, day, owner=owner)
+                elif new:                        # paid for once today, and no packet without it
+                    taken.done.add(key)
+                    continue
             if app["state"] == BY_HAND:
                 continue
             if _waits(co, row, app):
                 day.waiting.append(app["id"])
                 day.made += new
+            elif app["state"] == OPEN and ours:
+                continue
             else:
                 day.others += 1
-                if app["state"] == OPEN and app["kit"]:
-                    continue
         except Exception:                        # noqa: BLE001 - one bad one must not cost the day
             traceback.print_exc()
             day.failed += 1
@@ -289,8 +336,8 @@ def _finish(co: Path, root: Path, hand: list[tuple[dict, dict]], taken: _Taken, 
 
 def _on_record(co: Path, row: dict, rows: list[dict], never) -> tuple[bool, dict | None]:
     """(is this role to be left out today?, its application when that leaves the form to
-    the person, today at least). One under way on another row of the same job needs no
-    second. One that was sent never gets here (`gather`)."""
+    the person, today at least). One that was sent, or is under way on another row of the
+    same job, needs no second. The board may have done either since this run began."""
     if not applications.names():
         return False, None
     try:
@@ -304,8 +351,8 @@ def _on_record(co: Path, row: dict, rows: list[dict], never) -> tuple[bool, dict
         return True, None
     if app["state"] == BY_HAND:
         return False, app if apply_form.still_by_hand(co, row, app) else None
-    if apply_form.is_for(app, row):              # it wouldn't fill in (_finish)
-        return False, app
+    if apply_form.is_for(app, row):              # `open` is one that wouldn't fill in (_finish)
+        return app["state"] != OPEN, app
     own = [r.get("status_canonical") for r in rows if apply_form.is_for(app, r)]
     return "Evaluated" in own or "SKIP" in own, None
 
@@ -321,11 +368,15 @@ def _load(co: Path) -> dict:
 
 
 def _kit(co: Path, root: Path, row: dict, job, day: Day, *, owner: bool) -> bool:
-    """Build this role's kit unless it is current. Whether it is complete now."""
+    """Build this role's kit unless it is current, or the AI is down. Whether it is
+    complete now."""
     try:
-        if apply_kit.would_spend(co, row):
-            apply_kit.build(co, root, row, hosted=owner, public_only=owner,
-                            spend=lambda *paid: print("[spend] feature=packets", *paid))
+        if not apply_kit.would_spend(co, row):
+            return True
+        if day.broke:
+            return False
+        apply_kit.build(co, root, row, hosted=owner, public_only=owner,
+                        spend=lambda *paid: print("[spend] feature=packets", *paid))
         done = not apply_kit.would_spend(co, row)
     except Exception:                            # noqa: BLE001 - counted, and the next role goes on
         traceback.print_exc()
@@ -337,47 +388,62 @@ def _kit(co: Path, root: Path, row: dict, job, day: Day, *, owner: bool) -> bool
 
 def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool) -> Day:
     """Get up to `limit` kits and `day.forms` applications ready, and record the kits."""
+    last = _load(co)
+    was_ready, failed, asked = last.get(READY) or [], last.get(FAILED) or {}, last.get(ASKED) or {}
+    day.resting = {form for form, (_, left) in failed.items() if left > 0}
     rows = state_sync.board_rows(co / "data" / "applications.md")
     pairs = candidates(rows, role_select.select(co, min_score=apply_kit.tailor_line()))
     never, taken = never_apply.listed(root=search_config.ROOT), _Taken()
     for r in rows:
         if r.get("status_canonical") not in _NOT_APPLIED:
             job = role_select.job_for_row(r)
-            taken.add(r.get("company", ""), r.get("role", ""), apply_form.form_of(co, job, ask=False) if job else "")
+            taken.add(r.get("company", ""), r.get("role", ""), apply_form.form_of(co, job) if job else "")
     for app in application_card.records():
         if app["state"] in (APPLIED, UNCONFIRMED):
             taken.add(app["company"], app["role"], app["id"])
     hand = _in_hand(rows, never)
     if day.forms:
-        _look_up(co, [*(apply_form.job_for_row(r) for r, _ in hand), *(job for _, job in pairs[:LOOKUPS])], owner=owner)
+        keys = {kit_files.kit_key(job.url, job.role): job for _, job in pairs}
+        ask = _whom_to_ask(co, [job for _, job in pairs], asked)
+        _look_up(co, [*(apply_form.job_for_row(r) for r, _ in hand), *ask], owner=owner)
+        # An answer that couldn't be kept is remembered here, or it would be asked for every day.
+        now = _utc()
+        asked = {key: now if job in ask else asked[key] for key, job in keys.items() if job in ask or key in asked}
     _finish(co, root, hand, taken, day, owner=owner)
     for row, job in pairs:
         full = len(day.ready) >= limit
-        if day.broke or full and not day.room:
+        if full and not day.room:
             break
-        if taken.full(job.company) or taken.has(job.company, job.role):     # one posted twice is one job
-            continue
         key = kit_files.kit_key(job.url, job.role)
+        if key in taken.done or taken.full(job.company) or taken.has(job.company, job.role):     # one posted twice is one job
+            continue
         try:
+            if day.broke and apply_kit.would_spend(co, row):
+                if key in was_ready and not full:                # out of date, and still there to apply with
+                    day.ready.append(key)
+                    taken.add(job.company, job.role, apply_form.form_of(co, job))
+                continue
             _one(co, root, row, job, key, rows, never, taken, day, full=full, owner=owner)
         except Exception:                        # noqa: BLE001 - one bad role must not cost the day
             traceback.print_exc()
             day.failed += 1
             day.in_a_row += 1
-    day.new = len(set(day.ready) - set(_load(co).get(READY) or []))
+    day.new = len(set(day.ready) - set(was_ready))
     atomic_write_text(co / PACKETS_JSON, json.dumps(
-        {"made_at": datetime.now().isoformat(timespec="seconds"), READY: day.ready, ASK: day.ask}, indent=1) + "\n")
+        {"made_at": datetime.now().isoformat(timespec="seconds"), READY: day.ready, ASK: day.ask,
+         FAILED: _sit_out(failed, day), ASKED: asked}, indent=1) + "\n")
     return day
 
 
 def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Taken, day: Day, *, full: bool, owner: bool) -> None:
     """One role: an application if its form can be filled in, else a packet. With the
     packets `full` it is only looked at for its form."""
-    form = apply_form.form_of(co, job, ask=bool(day.forms))
+    form = apply_form.form_of(co, job)
     if taken.has(job.company, job.role, form):
         return
     leave, app = _on_record(co, row, rows, never)
-    try_form = bool(form) and app is None and day.room
+    try_form = (app is None and day.room and day.fills(form) and bool(row.get("report_num"))     # the board opens it by that
+                and bool(apply_form.address(co, job)))
     if leave or full and not try_form:
         return
     print(f"── {job.company} — {job.role} ({key})")
@@ -389,7 +455,7 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
         day.closed += 1
         return
     if try_form:
-        app = _read(co, row, never, day, owner=owner)
+        app = _read(co, row, form, never, day, owner=owner)
         if app and apply_form.on_never_list(app, never):
             return
     if app and app["state"] == BY_HAND and app["why"] == form_runner.WHY["closed"]:
@@ -411,7 +477,10 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
             day.made += 1
             taken.add(job.company, job.role, app["id"])
             return
-        day.others += app["state"] != BY_HAND
+        if app["state"] not in (OPEN, BY_HAND):              # they have approved it meanwhile, say
+            day.others += 1
+            taken.add(job.company, job.role, app["id"])
+            return
     if not full:
         day.ready.append(key)
         taken.add(job.company, job.role, form)
@@ -441,14 +510,17 @@ def _are(n: int, what: str, many: str) -> str:
 def message(day: Day) -> str:
     """The day's one message, or "" when there is nothing to say. Counts and a link, no names."""
     lines, waiting = [], len(day.waiting)
+    if day.trouble == UNREADABLE:
+        return "\n".join(filter(None, ("Your search settings can't be read, so nothing was got ready today. The log says why.",
+                                       notices.link("#ready"))))
     if day.trouble == STOPPED:
         lines.append("Applications are stopped, so no forms were filled in.")
     elif day.forms and waiting:
         full = not day.made and waiting + day.others >= day.forms
         lines.append(_are(waiting, "application", "applications") + " waiting for you"
                      + (", so no new ones were filled in." if full else "."))
-    if day.trouble == BLOCKED or day.missed >= MAX_FAILURES:
-        lines.append("Forms couldn't be filled in today. The log says why.")
+    if day.trouble == BLOCKED or day.missed >= MAX_FAILURES or day.missed and not waiting:
+        lines.append(f"{'Some forms' if day.made else 'Forms'} couldn't be filled in today. The log says why.")
     elif day.barred and day.barred == day.read:
         lines.append("The forms opened today check for bots out of sight, and your settings leave those to you "
                      "(applications: hidden_check).")
@@ -482,22 +554,25 @@ def run(co: Path, root: Path, *, limit: int, owner: bool, notify: bool = True, u
     from pipeline.app import features
     path = co / PACKETS_LOG
     path.parent.mkdir(parents=True, exist_ok=True)
+    day, gap, say = Day(), None, []
     with open(path, "w", encoding="utf-8", buffering=1) as log, \
             contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-        forms, trouble = _forms(co, root, owner=owner)
-        day = Day(forms=forms, trouble=trouble)
-        gap = features.first_blocker(features.kit_gaps(co, hosted=owner))
-        if gap:
-            print(gap.message)
-            day.failed = 1
-        else:
-            gather(co, root, day, limit=limit, owner=owner)
-        say = news(co, day.waiting if day.forms else []) if notify else []
+        try:
+            day.forms, day.trouble = _forms(co, root, owner=owner)
+            gap = features.first_blocker(features.kit_gaps(co, hosted=owner))
+            if gap:
+                print(gap.message)
+                day.in_a_row = MAX_FAILURES      # as if the AI were down
+            if day.trouble != UNREADABLE:
+                gather(co, root, day, limit=limit, owner=owner)
+            say = news(co, day.waiting if day.forms else []) if notify else []
+        except Exception:                        # noqa: BLE001 - into the log, since it can name things
+            traceback.print_exc()
+            day.in_a_row = MAX_FAILURES
     if gap:
         _log(gap.message)
-    else:
-        _log(f"{len(day.ready)} ready ({day.new} new), {len(day.waiting)} applications waiting ({day.made} new), "
-             f"{len(day.ask)} to decide on, {day.closed} closed, {day.failed} failed; details in {path}")
+    _log(f"{len(day.ready)} ready ({day.new} new), {len(day.waiting)} applications waiting ({day.made} new), "
+         f"{len(day.ask)} to decide on, {day.closed} closed, {day.failed} failed; details in {path}")
     if notify:
         if text := message(day):
             notices.send(text, urlopen=urlopen)

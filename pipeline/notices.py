@@ -12,9 +12,10 @@ said by the next run."""
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
-from pipeline import applications, apply_form
-from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED
+from pipeline import applications, apply_form, form_runner
+from pipeline.applications import APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED
 
 WEBHOOK_ENV = "PACKETS_DISCORD_WEBHOOK"
 BOARD_URL_ENV = "PACKETS_BOARD_URL"
@@ -22,6 +23,7 @@ BOARD_URL_ENV = "PACKETS_BOARD_URL"
 WAITING = "waiting"
 FILLED_IN = "An application is filled in. Look it over, and approve it if it is right."
 NOT_SENT = "An application you approved wasn't sent. Open it to see why."
+CLOSED = "An application you approved couldn't be sent: the posting has closed."
 AFTER_A_YES = {
     READY: NOT_SENT,
     OPEN: NOT_SENT,
@@ -40,15 +42,27 @@ def waits(app: dict, left: int) -> bool:
     return app["state"] == READY or app["state"] == OPEN and app["kit"] and left > 0
 
 
+def ended(app: dict) -> dict:
+    """How the last yes ended: the entry after it in the record's history (`state`, `at`
+    and `why`), whatever the daily run has done to the form since. {} when it went as it
+    should, hasn't ended, or was taken back by the person's own hand."""
+    history = app.get("history") or []
+    yes = max((i for i, was in enumerate(history) if was["state"] in (APPROVED, SENDING)), default=len(history))
+    was = history[yes + 1] if yes + 1 < len(history) else {}
+    own = was.get("why") in (apply_form.TOOK_BACK, applications.HELD_BACK)
+    return was if was.get("why") and not own else {}     # one that was sent has no reason
+
+
 def about(app: dict, left: int | None = None) -> tuple[str, str]:
     """(what to remember having said, the sentence), or two blanks when there is nothing
     new. How one they approved ended is said whenever it did, except as it should, which
-    the board shows, or by their own hand. One that waits for them is said once, and only
-    when `left`, how many things it still needs from them, is given."""
-    said, why, history = applications.told(app["id"]), app.get("why") or "", app.get("history") or []
-    after_a_yes = len(history) > 1 and history[-2]["state"] in (APPROVED, SENDING)
-    if after_a_yes and why and app["state"] != APPLIED and why not in (apply_form.TOOK_BACK, applications.HELD_BACK):
-        what, text = f"{app['state']} {history[-1]['at']}", AFTER_A_YES.get(app["state"], "")
+    the board shows. One that waits for them is said once, and only when `left`, how many
+    things it still needs from them, is given."""
+    said = applications.told(app["id"])
+    if was := ended(app):
+        what = f"{was['state']} {was['at']}"
+        text = CLOSED if was["why"] == form_runner.WHY["closed"] else (
+            AFTER_A_YES.get(BY_HAND if app["state"] == BY_HAND else was["state"], ""))
     elif left is not None and not said and waits(app, left):
         what = WAITING
         text = FILLED_IN if app["state"] == READY else (
@@ -84,7 +98,15 @@ def tell(app_id: str, what: str, text: str, ref: str, *, urlopen=None) -> bool:
     return sent
 
 
-def after_sending(app_id: str) -> None:
+def _moved_on(career_ops, app: dict) -> bool:
+    """Has the person skipped its role meanwhile, or marked it Applied?"""
+    try:
+        return apply_form._on_board(apply_form._rows(Path(career_ops)), app).get("status_canonical") != "Evaluated"
+    except applications.Refused:                 # no such row now, which is why it wasn't sent
+        return False
+
+
+def after_sending(career_ops, app_id: str) -> None:
     """Say how one the board was sending ended, when it isn't as it should. Best effort:
     what happened is on record, and the daily run says what this couldn't."""
     if not (os.environ.get(WEBHOOK_ENV) or "").strip():
@@ -92,7 +114,7 @@ def after_sending(app_id: str) -> None:
     try:
         app = applications.load(app_id)
         what, text = about(app)
-        if text:
+        if text and (app["state"] == UNCONFIRMED or not _moved_on(career_ops, app)):
             tell(app_id, what, text, app["ref"])
     except Exception as exc:                     # noqa: BLE001 - its text could name the employer
         _log(f"nothing sent ({type(exc).__name__})")

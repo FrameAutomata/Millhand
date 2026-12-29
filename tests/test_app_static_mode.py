@@ -2168,6 +2168,22 @@ class TestTheReadyList:
     def test_the_whole_table_is_what_opens_otherwise(self):
         assert self._rows("__out.push(view, nums());") == ["table", [2, 3, 4, 1]]
 
+    def test_an_application_left_to_the_person_is_listed_with_those_to_do_by_hand(self):
+        """After the forms that wait for them, and with the packets."""
+        assert self._rows("""JOBS[0].application = "open"; JOBS[1].application = "by hand"; JOBS[2].application = "ready";
+                             __out.push(nums());""", "#ready") == [[3, 1, 2, 4]]
+
+    @pytest.mark.parametrize("state,opens", [("by hand", "kit"), ("", "kit"), ("ready", "card")])
+    def test_and_opens_on_its_kit(self, state, opens):
+        opened = _js_function("openReport")
+        body = opened[opened.index("  // From the day's list"):opened.index("  await showReportBody")]
+        got = _run_node("\n".join([
+            "const view = 'ready', applicationOf = (j) => j.application, MODE_OFF = 'off';",
+            "const kitUi = { btn: { hidden: false, classList: { contains: () => false } } };",
+            "const openApplication = () => __out.push('card'), openKit = () => __out.push('kit');"]),
+            f"const job = {{ application: {json.dumps(state)} }};\n{body}")
+        assert got == [opens]
+
     def test_a_role_marked_applied_leaves_at_once(self):
         assert self._rows("""JOBS[3].status_canonical = "Applied"; __out.push(nums());""", "#ready") == [[1, 2]]
 
@@ -3885,11 +3901,24 @@ class TestTheApplicationCard:
           await go("?application=bbbb", "");
           await go("?application=cccc", "ready");
           await go("", "ready");
-          appUi.btn.classList.add(MODE_OFF);       // for whom the page has no applications
+          appUi.btn.classList.add(MODE_OFF);       // another device on the home network
           await go("?application=bbbb", "ready");
+          await go("", "ready");
         """ % _card("ready", waiting=False))
         assert got == [["8", "ready", ["/api/application/8"], 0], ["8", "table", ["/api/application/8"], 0],
-                       [None, "table", [], 1], [None, "table", [], 0], [None, "table", [], 0]]
+                       [None, "table", [], 1], [None, "table", [], 0], [None, "table", [], 1], [None, "table", [], 0]]
+
+    def test_the_card_says_what_has_changed_around_it(self):
+        def shown(state="ready", **card):
+            return _application(f'await __open({_card(state, waiting=False, **card)}); __out.push(__text());')[0]
+        closed, last = "The posting has closed", "What became of your last yes: It has changed."
+        assert closed in shown(closed=True) and last in shown(last="It has changed.")
+        assert closed not in (plain := shown()) and "last yes" not in plain
+
+    def test_one_left_to_the_person_is_on_the_list_only_where_the_server_says_so(self):
+        def tag(**card):
+            return _application(f'await __open({_card("by hand", waiting=False, **card)}); __out.push(appUi.job.application || "");')
+        assert tag(listed=True) == ["by hand"] and tag(listed=False) == [""]
 
     def test_a_new_resume_is_said_beside_the_old_one(self):
         def shown(outdated):

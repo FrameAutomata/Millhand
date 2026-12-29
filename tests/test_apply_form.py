@@ -4,6 +4,7 @@ made-up employer of tests/practice_employer.py, who counts what arrives."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import re
 import sys
@@ -94,7 +95,7 @@ def desk(tmp_path, monkeypatch):
     def board(*rows):
         head = "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n|---|---|---|---|---|---|---|---|---|\n"
         tracker.write_text(head + "".join(
-            f"| {n} | 2026-12-01 | {company} | {role} | 4.4/5 | {status} | ❌ | - | {url} |\n"
+            f"| {n} | 2026-12-01 | {company} | {role} | 4.4/5 | {status} | ❌ | [{n}](reports/{n}-x.md) | {url} |\n"
             for n, (company, role, url, status) in enumerate(rows, 1)), encoding="utf-8")
 
     def row(num="1"):
@@ -153,12 +154,53 @@ def _applied_already(desk, other):
 @pytest.mark.parametrize("other,asks", [
     (("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Applied"), True),
     (("Globex Inc", "Platform Person", FORM + "?gh_src=x", "Interview"), True),              # the same posting
+    (("Globex Inc", "Platform Person", "https://careers.globex.example/jobs?gh_jid=77", "Applied"), True),
+    (("Globex", "Senior Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Applied"), True),
+    (("Globex (US)", "Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Applied"), True),
     (("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Discarded"), False),
     (("Globex", "Platform Person", "https://www.linkedin.com/jobs/view/4000000001", "Applied"), False)])
 def test_one_applied_to_by_hand_elsewhere_is_asked_about_first(desk, other, asks):
     app = _applied_already(desk, other)
     assert (app["state"], desk.filler.sent) == ((OPEN, 0) if asks else (APPLIED, 1))
     assert ["already applied" in a["text"] for a in app["asks"]] == [True] * asks
+
+
+def test_an_employers_posting_on_its_own_site_names_the_same_job(desk):
+    """Found on LinkedIn, applied to by hand, and its kit knows the employer's own link."""
+    desk.filler()
+    app = desk.ready()
+    found = ("Globex Inc", "Platform Person", "https://www.linkedin.com/jobs/view/4000000001", "Applied")
+    desk.board(("Globex", "Data Engineer", FORM, "Evaluated"), found)
+    employer_posting._save(desk.co, apply_form.job_for_row(desk.row("2")), employer_posting.Posting(
+        employer_posting.CONFIRMED, url="https://careers.globex.example/jobs?gh_jid=77", checked="2026-12-01T00:00:00+00:00"))
+    assert "already applied" in desk.send(app)["asks"][0]["text"] and desk.filler.sent == 0
+
+
+def test_a_new_resume_never_touches_the_one_on_record(desk):
+    """The computer goes off between the copy and the save: what was approved still goes."""
+    desk.filler()
+    app = desk.ready()
+    job = apply_form.job_for_row(desk.row())
+    (kit_files.kit_dir(desk.co, job.url, job.role) / kit_files.RESUME_PDF).write_bytes(b"%PDF another")
+    apply_form._copy_files(desk.co, desk.row(), job, applications.load(app["id"]), owner=False)
+    assert desk.send(app)["state"] == APPLIED
+
+
+def test_a_fault_on_this_computer_is_no_verdict_on_the_form(desk):
+    desk.filler()
+    (applications.DIR).mkdir(exist_ok=True)
+    (applications.DIR / applications.SELF_ID).write_text("{", encoding="utf-8")
+    with pytest.raises(Refused, match="self-identification.json"):
+        apply_form.read_form(desk.co, desk.row())
+    assert applications.names() == []
+
+
+def test_the_form_fillers_errors_go_where_ours_do(desk, monkeypatch, tmp_path, capfd):
+    """The daily run keeps its own in a log: they can hold a home folder's name."""
+    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", "import sys; sys.stderr.write('[form] /home/pat')"))
+    with open(tmp_path / "log", "w", encoding="utf-8") as log, contextlib.redirect_stderr(log):
+        apply_form._run({"url": FORM}, "read")
+    assert (tmp_path / "log").read_text(encoding="utf-8") == "[form] /home/pat" and "pat" not in capfd.readouterr().err
 
 
 def test_what_changed_meanwhile_is_not_undone(desk):
@@ -571,7 +613,7 @@ def test_nothing_changes_under_an_approval(desk, change):
     shown = applications.digest(app)
     applications.approve(app, shown)
     if change == "file":
-        (applications.folder(app["id"]) / "resume.pdf").write_bytes(b"another")
+        (applications.folder(app["id"]) / app["files"]["resume"]["path"]).write_bytes(b"another")
     else:
         app[change] = {"answers": {}, "blank": ["email"], "seen": "v9", "agreed": ["x"]}[change]
         applications.save(app)

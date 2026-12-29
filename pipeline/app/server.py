@@ -4197,7 +4197,7 @@ def _application_worker(req, request: Request, doing: str, work, before=None, af
             if isinstance(exc, applications.Refused):
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             raise
-        _start_worker(task_id, _run_application, task_id, lambda: work(co, app), after and (lambda: after(app["id"])))
+        _start_worker(task_id, _run_application, task_id, lambda: work(co, app), after and (lambda: after(co, app["id"])))
     return JSONResponse({"task_id": task_id})
 
 

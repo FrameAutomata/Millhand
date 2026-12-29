@@ -452,7 +452,10 @@ The best roles whose form it knows are then filled in and wait for your yes, up 
 `per_day` (5) at a time. It still sends nothing by itself. Each one gets a Discord
 message of its own, which says whether it needs answers or only your yes and links to
 it on your board. You also get a message when one you approved wasn't sent, or may not
-have been. A role whose form can't be filled in stays in the list to apply to by hand.
+have been. A role whose form can't be filled in stays in the list to apply to by hand,
+and a form that keeps failing is tried less and less often. If a search config can't be
+read, nothing is prepared that day and the message says so, since your never-apply list
+is in there.
 
 "Nothing twice" is kept in `output/applications/` on the computer that sent it, so use
 the form filler on one computer only. A hosted board can't fill in forms yet.
@@ -614,7 +617,9 @@ board's own daily refresh. With `applications: prepare: true` it also fills in f
 - A recruiter's posting that doesn't name the employer is listed for you to decide
   on, and nothing is built for it once that is known.
 - Set `PACKETS_DISCORD_WEBHOOK` and `PACKETS_BOARD_URL` where it runs (`--no-send`
-  sends nothing). What each build did, names included, is in
+  sends nothing). If it fills in forms, that has to be the board on that same computer:
+  the applications are kept there, and can only be opened there. What each build did,
+  names included, is in
   `career-ops/output/packets.log` on that machine only.
 
 Tailored résumés and cover letters now live in one folder per posting,

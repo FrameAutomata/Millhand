@@ -81,14 +81,34 @@ def _settings(root: Path | None) -> list[Path]:
     return [p for p in dict.fromkeys(p.resolve() for p in paths) if p.exists()]
 
 
+def _cant_be_read(what: str, path: Path) -> Refused:
+    return Refused(f"{what} in {path.name} can't be read, so nothing is filled in until it is put right.")
+
+
+def settings(root: Path | None = None) -> list[tuple[Path, list[str] | None, dict]]:
+    """(the file, its never-apply list if it has one, its `applications` section) for each
+    search config in effect. Refused when one can't be read: who is on its list?"""
+    import yaml
+    out = []
+    for path in _settings(root):
+        try:
+            cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            names, own = (cfg.get("filter") or {}).get(never_apply.KEY), cfg.get("applications") or {}
+            own.get("per_day")
+        except (OSError, ValueError, AttributeError, yaml.YAMLError):
+            raise _cant_be_read("The settings", path) from None
+        names = [names] if isinstance(names, str) else names
+        if names is not None and (not isinstance(names, list) or any(
+                not isinstance(n, str) or not never_apply._words(n) for n in names)):
+            raise _cant_be_read("The never-apply list", path)
+        out.append((path, names, own))
+    return out
+
+
 def prepares(root: Path | None = None) -> bool:
     """Is the daily run (pipeline/packets.py) to fill in forms? Only where a search config
     says `applications: prepare: true` and none says otherwise."""
-    import yaml
-    said = []
-    for path in _settings(root):                 # read_rules is who complains of one that can't be read
-        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
-            said.append(yaml.safe_load(path.read_text(encoding="utf-8"))["applications"]["prepare"])
+    said = [own["prepare"] for _, _, own in settings(root) if "prepare" in own]
     return bool(said) and all(answer is True for answer in said)
 
 
@@ -96,29 +116,18 @@ def read_rules(root: Path | None = None) -> Rules:
     """The never-apply list and the `applications` settings, from every search config in
     effect, the more cautious where two differ. Refused when one can't be read or has no
     never-apply list to go by: nothing is sent on a guess that there is none."""
-    import yaml
     never, days, hidden = None, [], []
-    for path in _settings(root):
-        def wrong(what: str) -> Refused:
-            return Refused(f"{what} in {path.name} can't be read, so nothing is filled in until it is put right.")
-        try:
-            cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            section, own = cfg.get("filter") or {}, cfg.get("applications") or {}
-            names, limit, check = section.get(never_apply.KEY), own.get("per_day"), own.get("hidden_check")
-        except (OSError, ValueError, AttributeError, yaml.YAMLError):
-            raise wrong("The settings") from None
+    for path, names, own in settings(root):
+        limit, check = own.get("per_day"), own.get("hidden_check")
         if names is not None:
-            names = [names] if isinstance(names, str) else names
-            if not isinstance(names, list) or any(not isinstance(n, str) or not never_apply._words(n) for n in names):
-                raise wrong("The never-apply list")
             never = (never or []) + names
         if limit is not None:
             if type(limit) is not int or limit < 0:
-                raise wrong("applications: per_day")
+                raise _cant_be_read("applications: per_day", path)
             days.append(limit)
         if check is not None:
             if check not in ("send", "stop"):
-                raise wrong("applications: hidden_check (send or stop)")
+                raise _cant_be_read("applications: hidden_check (send or stop)", path)
             hidden.append(check == "send")
     if never is None:
         raise Refused("Say which employers you never want to apply to first: add never_apply under filter "
@@ -176,7 +185,9 @@ def _applied_on_the_board(co: Path, job, app: dict) -> bool:
     """Does the board show this job, or this title at this employer, as applied to? One
     applied to by hand, from another job board's row, is on record nowhere else."""
     from pipeline import handoff
-    return any(role.key == handoff.role_key(job.company, job.role) or app["id"] in map(applications.id_of, (role.url, role.employer_url))
+    return any(role.key == handoff.role_key(job.company, job.role)
+               or _same_employer(role.company, job.company) and employer_posting.same_title(role.role, job.role)
+               or app["id"] in (id_in(role.url, role.company), id_in(role.employer_url, role.company))
                for role in handoff._sent_on_the_board(co, _rows(co)))
 
 
@@ -364,6 +375,15 @@ def unanswered(app: dict, items: list[dict]) -> int:
 
 # ── the form filler ──────────────────────────────────────────────────────────
 
+def _errors():
+    """Where this process's own errors go now: the daily run keeps them in its log."""
+    try:
+        sys.stderr.fileno()
+        return sys.stderr
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def _run(app: dict, mode: str, *, ready=None, **job) -> dict:
     """One run of the form filler. Its events by name, with `done` always there.
     `ready` is called once the form is filled in to be sent, and what it raises stops
@@ -373,7 +393,7 @@ def _run(app: dict, mode: str, *, ready=None, **job) -> dict:
     answers = {key: {"file": _attached(app, a["file"])} if "file" in a else a for key, a in (job.pop("answers", None) or {}).items()}
     applications.still_here()
     process = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                               cwd=ROOT, env=node_env(), start_new_session=True)
+                               cwd=ROOT, env=node_env(), start_new_session=True, stderr=_errors())
     clock = threading.Timer(form_runner.MAX_SECONDS + 60, process.terminate)
     clock.start()
     events, told, problem = {}, False, None
@@ -440,20 +460,31 @@ def _picture(app: dict, name: str, event: dict) -> None:
 
 # ── start, fill in, send ─────────────────────────────────────────────────────
 
-def _address(career_ops, job, *, ask: bool = True) -> str:
-    """The form of this role, on a hiring system the form filler knows: the employer's
-    own posting where it is certainly the same job, else the link the role was found at.
-    `ask` is whether the system itself may be asked about a link on the employer's site."""
+def _links(career_ops, job) -> list[str]:
+    """Where this role's form may be: the employer's own posting where it is certainly the
+    same job, and the link the role was found at."""
     posting = employer_posting.saved(career_ops, job)
-    links = [posting.url if posting and posting.status == employer_posting.CONFIRMED else "", job.url]
-    known = next((link for link in links if applications.id_of(link)), "") or (
-        form_answers.form_address(links, job.company) if ask else "")
+    return [posting.url if posting and posting.status == employer_posting.CONFIRMED else "", job.url]
+
+
+def address(career_ops, job) -> str:
+    """The form of this role, on a hiring system the form filler knows. The system itself
+    is asked about a link on the employer's own site."""
+    links = _links(career_ops, job)
+    known = next((link for link in links if applications.id_of(link)), "") or form_answers.form_address(links, job.company)
     return known.split("?")[0].split("#")[0].rstrip("/")
 
 
-def form_of(career_ops, job, *, ask: bool = True) -> str:
+def id_in(url: str, company: str) -> str:
+    """The name of the application for the job a link is about, one on the employer's own
+    site (`?gh_jid=`) included, or "". Read from the link, with nobody asked."""
+    return applications.id_of(url) or next(
+        (f"greenhouse-{job_id}" for *_, job_id in form_answers._greenhouse(url or "", company)), "")
+
+
+def form_of(career_ops, job) -> str:
     """The name this role's application has, or would have, or "" for a form nobody knows."""
-    return applications.id_of(_address(career_ops, job, ask=ask))
+    return next(filter(None, (id_in(link, job.company) for link in _links(career_ops, job))), "")
 
 
 def _kit_files(career_ops, row: dict, job, *, owner: bool):
@@ -481,10 +512,10 @@ def _copy_files(career_ops, row: dict, job, app: dict, *, owner: bool) -> None:
     """Put the kit's résumé and letter in the application, as they are now."""
     app["files"] = {}
     for which, kit, media, name, content in _kit_files(career_ops, row, job, owner=owner):
-        at = applications.folder(app["id"]) / f"{which}{Path(name).suffix}"
+        sha = hashlib.sha256(content).hexdigest()    # in its name: the record on the disk may still mean the last one
+        at = applications.folder(app["id"]) / f"{which}-{sha[:12]}{Path(name).suffix}"
         at.write_bytes(content)
-        app["files"][which] = {"name": name, "type": media.split(";")[0], "path": at.name,
-                               "sha": hashlib.sha256(content).hexdigest(), "note": kit["note"] or "",
+        app["files"][which] = {"name": name, "type": media.split(";")[0], "path": at.name, "sha": sha, "note": kit["note"] or "",
                                "label": kit.get("label") or "Cover letter"}
     app["kit"] = True
 
@@ -527,10 +558,10 @@ def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0) ->
     applications.refuse_if_stopped()
     rules, co = read_rules(), Path(career_ops)
     job = _role(rules, row)
-    url = _address(co, job)
+    url = address(co, job)
     if not url:
         apply_kit._look_up_employer(co, job, public_only=owner, fetch=True)
-        url = _address(co, job)
+        url = address(co, job)
     app_id = applications.id_of(url)
     if not app_id:
         raise Refused(NOT_KNOWN)
@@ -550,8 +581,9 @@ def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0) ->
         _take(app, events["form"])
         try:
             return _judged(app, _look(co, rules, job, app)[0])
-        except Refused as exc:                   # a never-apply employer's, under another name: that is kept,
-            _judged(app, str(exc))               # so nobody opens the form again
+        except Refused as exc:
+            if on_never_list(app, rules.never):  # under another name: kept, so nobody opens the form again
+                _judged(app, str(exc))
             raise
 
 
@@ -577,7 +609,6 @@ def with_kit(career_ops, row: dict, app: dict, *, owner: bool = False, wait: flo
     with applications.one_at_a_time(wait):
         rules = read_rules()
         applications.refuse_if_sent(app["id"])
-        applications.refuse_if_changed(app)
         job = _role(rules, _on_board(_rows(co), app))
         _copy_files(co, row, job, app, owner=owner)
         return _judged(app, _look(co, rules, job, app)[0])

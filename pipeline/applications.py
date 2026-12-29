@@ -278,10 +278,7 @@ def one_at_a_time(wait: float = 0, still_wanted=lambda: None):
     DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     _take_turn(wait, still_wanted)
     try:
-        for app in everything():
-            if app["state"] not in (APPLIED, UNCONFIRMED, BY_HAND) and sent_at(app["id"]):
-                app["sent_at"] = app.get("sent_at") or sent_at(app["id"])
-                save(app, UNCONFIRMED, CUT_OFF)
+        _tell_cut_off()
         yield
     finally:
         try:
@@ -290,15 +287,37 @@ def one_at_a_time(wait: float = 0, still_wanted=lambda: None):
             _threads.release()
 
 
+def _tell_cut_off() -> None:
+    """Every record that can be read is put right before one that can't stops the rest."""
+    unreadable = None
+    for name in names():
+        try:
+            app = load(name)
+            if app and app["state"] not in (APPLIED, UNCONFIRMED, BY_HAND) and sent_at(name):
+                app["sent_at"] = app.get("sent_at") or sent_at(name)
+                save(app, UNCONFIRMED, CUT_OFF)
+        except Refused as exc:
+            unreadable = unreadable or exc
+    if unreadable:
+        raise unreadable
+
+
 def settle(wait: float = 0) -> None:
     """Put right what a board or a terminal that was shut down left behind: a send that
-    was cut off (`one_at_a_time` does those), and a yes nobody is acting on any more."""
+    was cut off (`one_at_a_time` does those), and a yes nobody is acting on any more,
+    older than anyone waits for a turn."""
     if not names():
         return
-    with one_at_a_time(wait), changing:
-        for app in everything():
-            if app["state"] == APPROVED and age(app) > LONGEST_WAIT + form_runner.MAX_SECONDS:
-                withdraw(app, LOST)
+    try:
+        with one_at_a_time(wait):
+            pass
+    finally:
+        with changing:
+            for name in names():
+                with contextlib.suppress(Refused):
+                    app = load(name)
+                    if app and app["state"] == APPROVED and age(app) > LONGEST_WAIT + form_runner.MAX_SECONDS:
+                        withdraw(app, LOST)
 
 
 # ── approving and sending ────────────────────────────────────────────────────

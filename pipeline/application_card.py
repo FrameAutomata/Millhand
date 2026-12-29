@@ -18,7 +18,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, never_apply
+from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, form_runner, never_apply, notices
 from pipeline.app import data
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from pipeline.role_select import job_for_row
@@ -68,7 +68,7 @@ def of_row(career_ops, row: dict) -> dict | None:
     job = job_for_row(row)
     posting = employer_posting.saved(career_ops, job)
     links = [job.url, posting.url if posting and posting.status == employer_posting.CONFIRMED else ""]
-    return next((a for link in links if (app_id := applications.id_of(link)) and (a := applications.load(app_id))), None)
+    return next((a for link in links if (app_id := apply_form.id_in(link, job.company)) and (a := applications.load(app_id))), None)
 
 
 def _settled(app: dict) -> dict:
@@ -115,8 +115,7 @@ def _may_know(co: Path, job) -> bool:
     posting = employer_posting.saved(co, job)
     if not posting or posting.status != employer_posting.CONFIRMED:
         return True
-    return any(applications.id_of(url) or next(iter(form_answers._greenhouse(url, job.company)), None)
-               for url in (posting.url, job.url))
+    return bool(apply_form.form_of(co, job))
 
 
 def _application(co: Path, row: dict, job, app: dict) -> dict:
@@ -126,7 +125,9 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
            **{k: about.get(k) or "" for k in ("company", "title", "place")},
            "again": not sent, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
            "asks": [{**a, "agreed": a["text"] in app["agreed"]} for a in app.get("asks") or []],
-           "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False}
+           "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
+           "listed": bool(_tag(app)), "closed": not sent and bool(apply_kit._employer(co, job).get("closed")),
+           "last": "" if app.get("why") else notices.ended(app).get("why", "")}
     if app.get("form"):
         items = apply_form.sort_out(co, job, app)
         out["items"] = [_item(app, item) for item in items]
@@ -209,6 +210,14 @@ NOT_SENT = "not sent"
 _summaries: dict[Path, tuple] = {}               # the board asks for every record on every load
 
 
+def _tag(app: dict) -> str:
+    """What the list says of it. One the form filler had to leave to the person stays on it
+    from when its kit was built, until they move the role on."""
+    if app["state"] == BY_HAND:
+        return BY_HAND if app.get("kit") and app.get("why") != form_runner.WHY["closed"] else ""
+    return "" if app["state"] == APPLIED else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
+
+
 def _summary(path: Path) -> tuple | None:
     """(whose row, what the list says of it, its name in a link) for one record."""
     try:
@@ -217,8 +226,7 @@ def _summary(path: Path) -> tuple | None:
         if (kept := _summaries.get(path)) and kept[0] == stamp:
             return kept[1]
         app = applications.load(path.parent.name)
-        tag = "" if app["state"] in (APPLIED, BY_HAND) else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
-        got = (app["company"], app["role"], posting_key(app["found"])), tag, app["ref"]
+        got = (app["company"], app["role"], posting_key(app["found"])), _tag(app), app["ref"]
     except (OSError, Refused, KeyError):
         return None
     _summaries[path] = (stamp, got)
@@ -227,7 +235,7 @@ def _summary(path: Path) -> tuple | None:
 
 def flag(rows: list[dict], working=lambda row: False) -> None:
     """Set `application` on each row still waiting for one: open, ready, not sent (it was
-    approved, and something kept it), approved, sending, unconfirmed, or "". `working`
+    approved, and something kept it), approved, sending, unconfirmed, by hand, or "". `working`
     says whether this board is filling in or sending a row's. And, whatever the row's
     status, `application_ref`, by which a message's link finds it."""
     tags = {}

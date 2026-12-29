@@ -14,7 +14,7 @@ import pytest
 from pipeline import (application_card, applications, apply_form, apply_kit, employer_posting, form_answers, form_runner,
                       kit_files, never_apply, notices, packets, state_sync)
 from pipeline.app import features
-from pipeline.applications import APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
+from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from tests.test_apply_form import NAME, RESUME, Filler, desk, q  # noqa: F401 - a fixture
 
 BOARD = "https://board.example"
@@ -265,6 +265,33 @@ def test_a_posting_the_form_filler_finds_closed_is_no_packet(daily):
         assert daily.by_hand() == [] and daily.built == [] and form.modes() == ["read"]
 
 
+def test_every_role_has_its_turn_at_being_looked_up(daily, monkeypatch):
+    """Not the same few best ones for good: never asked first, and an answer that couldn't
+    be kept counts as having been asked."""
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    monkeypatch.setattr(packets, "LOOKUPS", 2)
+    for n in range(1, 6):
+        daily.role(n, url=f"https://www.linkedin.com/jobs/view/400000000{n}")
+    daily.role(6)                                # its own link is the form
+    daily.role(7, url="https://www.linkedin.com/jobs/view/4000000007")            # the cloud's daily has just asked
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(7)), employer_posting.Posting(
+        employer_posting.NOT_FOUND, checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    looked, clock = [], iter(range(10, 60))
+
+    def look(co, jobs, *, owner):
+        looked.append([j.company for j in jobs])
+        for job in jobs:
+            if job.company in ("Co 1", "Co 4"):
+                employer_posting._save(co, job, employer_posting.Posting(
+                    employer_posting.NOT_FOUND, checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    monkeypatch.setattr(packets, "_look_up", look)
+    monkeypatch.setattr(packets, "_utc", lambda: f"2026-12-01T00:00:{next(clock)}+00:00")
+    for _ in range(4):
+        daily.run(limit=1)
+    waiting = ["Co 6"]                           # under way, so it is asked about every day
+    assert looked == [["Co 1", "Co 2"], [*waiting, "Co 3", "Co 4"], [*waiting, "Co 5", "Co 2"], [*waiting, "Co 3", "Co 2"]]
+
+
 def test_a_role_found_on_a_job_board_is_opened_at_its_employers(daily, monkeypatch):
     """And nowhere else: its own link is never handed to the form filler."""
     found = "https://www.linkedin.com/jobs/view/4000000001"
@@ -292,10 +319,12 @@ def test_the_employers_are_asked_in_one_go(daily, monkeypatch, capsys):
     monkeypatch.setattr(employer_posting, "find", find)
     monkeypatch.setattr(packets, "LOOKUPS", 1)
     daily.role(1)
-    daily.role(2)
+    for n in (2, 3):
+        daily.role(n, url=f"https://www.linkedin.com/jobs/view/400000000{n}")
     daily.run()
     daily.run()
-    assert len(asked[0]) == 1 and len(asked[1]) == 3 and daily.app(1)["state"] == daily.app(2)["state"] == READY
+    assert sorted(asked[0] + asked[1]) == ["Co 1", "Co 2", "Co 3"] and asked[1][0] == "Co 1"
+    assert daily.app(1)["state"] == READY and len(daily.by_hand()) == 2
     assert "Globex" not in "".join(capsys.readouterr())
 
 
@@ -332,18 +361,65 @@ def test_a_form_that_would_not_fill_in_is_tried_again(daily):
     said = daily.run()
     assert daily.app(1)["state"] == OPEN and daily.by_hand() == ["Co 1"] and len(said) == 1    # nothing says "needs 0 answers"
     form.on_prepare = None
+    daily.run()                                  # a day of rest
     daily.run()
     assert daily.app(1)["state"] == READY and daily.by_hand() == []
 
 
-def test_one_that_never_fills_in_stays_a_packet_and_takes_a_place(daily):
+def test_one_that_never_fills_in_stays_a_packet_and_takes_no_others_place(daily):
+    """It is tried on fewer and fewer days: the first, the third, the sixth."""
     daily.desk.settings.write_text(ON + "  per_day: 1\n", encoding="utf-8")
-    daily.role(1, None, prepare=NOT_THERE)
+    form, tries = daily.role(1, None, prepare=NOT_THERE), []
     daily.role(2)
-    for _ in range(3):
+    for _ in range(7):
         daily.run()
-        assert set(daily.by_hand()) == {"Co 1", "Co 2"} and applications.names() == ["greenhouse-1"]
-    assert daily.built == ["Co 1", "Co 2"] or daily.built == ["Co 2", "Co 1"]
+        tries.append(form.modes().count("prepare"))
+        assert daily.app(2)["state"] == READY and daily.by_hand() == ["Co 1"]
+    assert tries == [1, 1, 2, 2, 2, 3, 3] and sorted(daily.built) == ["Co 1", "Co 2"]
+
+
+@pytest.mark.parametrize("fault", ["read", "prepare"])
+def test_forms_that_never_work_do_not_keep_the_others_out(daily, monkeypatch, fault):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    for n in range(1, 4):
+        daily.role(n, None, **{fault: NOT_THERE})
+    for n in range(4, 7):
+        daily.role(n)
+    assert "couldn't be filled in" in daily.run()[0]
+    said = daily.run()
+    assert [daily.app(n)["state"] for n in range(4, 7)] == [READY] * 3 and "couldn't be filled in" not in said[0]
+    assert set(daily.by_hand()) >= {"Co 1", "Co 2", "Co 3"}
+
+
+def test_two_that_fail_are_said_too(daily):
+    """Fewer than it takes to give up for the day, and still nobody has a form to look at."""
+    for n in (1, 2):
+        daily.role(n, None, prepare=NOT_THERE)
+    assert "\nForms couldn't be filled in today." in "\n" + daily.run()[0]
+
+
+def test_one_failure_beside_what_waits_is_not_worth_a_line(daily, monkeypatch):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    daily.role(1)
+    daily.role(2, None, read=NOT_THERE)
+    assert "couldn't be filled in" not in daily.run()[0]
+
+
+def test_a_link_that_leads_to_no_form_is_no_failure_of_the_form_filler(daily, monkeypatch):
+    """It names a Greenhouse job, and nobody can tell whose."""
+    monkeypatch.setattr(form_answers, "form_address", lambda links, company: "")
+    daily.role(1, url="https://careers.example/jobs?gh_jid=1")
+    said = daily.run()
+    assert daily.by_hand() == ["Co 1"] and "couldn't be filled in" not in said[0]
+
+
+def test_a_day_that_filled_in_some_says_some(daily, monkeypatch):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    daily.role(1)
+    for n in range(2, 5):
+        daily.role(n, None, read=NOT_THERE)
+    said = daily.run()
+    assert said[0].startswith("1 application is waiting for you.\nSome forms couldn't be filled in today.")
 
 
 def test_one_whose_posting_closed_no_longer_waits_and_makes_room(daily, monkeypatch):
@@ -352,8 +428,49 @@ def test_one_whose_posting_closed_no_longer_waits_and_makes_room(daily, monkeypa
     daily.run()
     daily.role(2)
     monkeypatch.setattr(apply_kit, "_employer", lambda co, job: {"closed": job.company == "Co 1"})
+    looked = []
+    monkeypatch.setattr(packets.screen, "classify_liveness_each", lambda jobs, url_of, **k: looked.extend(jobs) or iter(()))
     said = daily.run()
     assert daily.app(2)["state"] == READY and said[0].startswith("1 application is waiting for you.\n") and daily.by_hand() == []
+
+
+def test_a_closed_one_is_looked_at_and_counted_once(daily, monkeypatch, capsys):
+    daily.role(1, None, NAME, RESUME, WORKED)
+    daily.run()
+    looked = []
+    monkeypatch.setattr(packets, "_closed", lambda co, job: looked.append(job.company) or True)
+    capsys.readouterr()
+    daily.run()
+    assert looked == ["Co 1"] and " 1 closed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("off", ["setting", "switch", "missing"])
+def test_one_cut_short_is_a_packet_while_no_form_can_be_filled_in(daily, monkeypatch, off):
+    daily.role(1)
+    daily.broken.add("Co 1")
+    daily.run()
+    daily.broken.clear()
+    daily.later("greenhouse-1", packets.CUT_SHORT + 60)
+    if off == "setting":
+        daily.desk.settings.write_text(ON.replace("prepare: true", "prepare: false"), encoding="utf-8")
+    elif off == "switch":
+        applications.stop()
+    else:
+        monkeypatch.setattr(features, "application_gaps", lambda *a, **k: [features.Gap("x", "you", "It isn't installed.")])
+    daily.run()
+    assert daily.by_hand() == ["Co 1"]
+
+
+def test_a_kit_that_cannot_be_built_is_paid_for_once_a_day_and_takes_no_place(daily):
+    daily.desk.settings.write_text(ON + "  per_day: 1\n", encoding="utf-8")
+    daily.role(1)
+    daily.broken.add("Co 1")
+    daily.run()
+    daily.later("greenhouse-1", packets.CUT_SHORT + 60)
+    daily.role(2)
+    daily.built.clear()
+    daily.run()
+    assert sorted(daily.built) == ["Co 1", "Co 2"] and daily.app(2)["state"] == READY
 
 
 def test_one_the_page_turns_away_at_the_last_step_is_a_packet_the_same_day(daily):
@@ -363,6 +480,20 @@ def test_one_the_page_turns_away_at_the_last_step_is_a_packet_the_same_day(daily
     form.on_prepare = {"outcome": "not_sent", "why": "login"}
     said = daily.run()
     assert daily.app(1)["state"] == BY_HAND and daily.by_hand() == ["Co 1"] and "application" not in said[0]
+
+
+def test_also_when_there_are_packets_enough(daily, monkeypatch):
+    """It was theirs to answer yesterday, and must not drop off the list without a word."""
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    daily.role(1, url="https://careers.example/1")
+    form = daily.role(2, None, NAME, RESUME, WORKED)
+    daily.run(limit=1)
+    _answer(daily, 2, WORKED["label"], "No")
+    form.on_prepare = {"outcome": "not_sent", "why": "login"}
+    for _ in range(2):
+        daily.run(limit=1)
+        application_card.flag(rows := state_sync.board_rows(daily.desk.tracker))
+        assert daily.by_hand() == ["Co 1"] and [r["application"] for r in rows] == ["", "by hand"]
 
 
 def test_a_resume_that_is_out_of_date_and_cannot_be_made_again(daily):
@@ -505,6 +636,71 @@ def test_an_employer_added_to_the_list_since(daily, monkeypatch, added):
     assert daily.run() == [] and daily.by_hand() == []
 
 
+def test_the_same_posting_on_the_employers_own_site_that_was_applied_to_by_hand(daily):
+    form = daily.role(1, "Acme")
+    daily.rows[2] = ("Acme", "Data Engineer, Platform", "https://careers.acme.example/jobs?gh_jid=1", "Applied")
+    daily.write()
+    daily.run()
+    assert daily.by_hand() == [] and form.runs == [] and applications.names() == []
+
+
+def test_two_rows_of_one_form_that_wants_a_login_are_one_packet(daily):
+    form = daily.role(1, "Acme", read={"outcome": "not_sent", "why": "login"})
+    daily.rows[2] = ("Acme", "Data Engineer, Platform", _form(1) + "?gh_src=x", "Evaluated")
+    daily.write()
+    daily.run()
+    assert daily.by_hand() == ["Acme"] and form.modes() == ["read"]
+
+
+@pytest.mark.parametrize("known", ["ask", "closed"])
+def test_what_only_the_kit_finds_out_still_counts(daily, monkeypatch, known):
+    """The description comes with it, and the employer's own posting."""
+    monkeypatch.setattr(apply_kit, "_ask_first", lambda co, job: "A recruiter." if known == "ask" and daily.built else "")
+    monkeypatch.setattr(apply_kit, "_employer", lambda co, job: {"closed": known == "closed" and bool(daily.built)})
+    daily.role(1, url="https://careers.example/1")
+    said = daily.run()
+    assert daily.built == ["Co 1"] and daily.by_hand() == [] and ("decision" in "".join(said)) is (known == "ask")
+
+
+@pytest.mark.parametrize("state", [READY, APPROVED, SENDING, UNCONFIRMED, APPLIED])
+def test_one_taken_on_at_the_board_while_the_day_runs_is_no_packet(daily, monkeypatch, state):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    daily.role(1, url="https://careers.example/1")
+    daily.role(2)
+    build = apply_kit.build
+
+    def meanwhile(co, root, row, **how):
+        if row["company"] == "Co 1":
+            applications.save(apply_form.prepare(co, daily.row(2)), state)
+        return build(co, root, row, **how)
+    monkeypatch.setattr(apply_kit, "build", meanwhile)
+    said = daily.run()
+    assert daily.by_hand() == ["Co 1"] and said[0].startswith("1 role is ready to apply to by hand.")
+
+
+def test_one_approved_while_the_day_was_filling_it_in_is_no_packet(daily, monkeypatch):
+    daily.role(1)
+    with_kit = apply_form.with_kit
+
+    def meanwhile(co, row, app, **how):
+        monkeypatch.setattr(apply_form, "with_kit", with_kit)
+        apply_form.prepare(co, row)
+        _approve(daily, 1)
+        return with_kit(co, row, app, **how)
+    monkeypatch.setattr(apply_form, "with_kit", meanwhile)
+    daily.run()
+    assert daily.app(1)["state"] == APPROVED and daily.by_hand() == []
+
+
+def test_a_role_the_board_cannot_open_stays_a_packet(daily):
+    """Added by hand, with no report: nobody could look its form over."""
+    form = daily.role(1)
+    tracker = daily.desk.tracker
+    tracker.write_text(tracker.read_text(encoding="utf-8").replace("[1](reports/1-x.md)", "-"), encoding="utf-8")
+    daily.run()
+    assert form.runs == [] and daily.by_hand() == ["Co 1"]
+
+
 def test_two_openings_of_one_title_are_one_job(daily):
     daily.role(1, "Acme")
     daily.role(2, "Acme")
@@ -547,6 +743,7 @@ def test_a_job_that_was_sent_is_not_offered_on_another_row(daily, on, ends):
     apply_form.send(daily.co, "greenhouse-1")
     daily.rows[1] = ("Acme", "Data Engineer", _form(1), "Evaluated")          # the board's own write failed, say
     daily.rows[2] = ("Acme", "Data Engineer, Platform", _form(1) + "?gh_src=x", "Evaluated")
+    daily.rows[3] = ("Acme", "Data Engineer, Infrastructure", "https://careers.acme.example/jobs?gh_jid=1", "Evaluated")
     daily.write()
     if not on:
         daily.desk.settings.write_text("filter:\n  never_apply: []\n", encoding="utf-8")
@@ -578,7 +775,7 @@ def test_only_one_row_of_a_job_whose_form_wont_fill_in_is_a_packet(daily, monkey
     daily.run()
     rows = state_sync.board_rows(daily.desk.tracker)
     packets.flag(daily.co, rows)
-    assert [r["role"] for r in rows if r["packet"]] == ["Data Engineer"] and form.modes() == ["read", "prepare", "prepare"]
+    assert [r["role"] for r in rows if r["packet"]] == ["Data Engineer"] and form.modes() == ["read", "prepare"]
 
 
 def test_one_applied_to_by_hand_on_another_board_is_not_taken_further(daily):
@@ -613,6 +810,48 @@ def test_a_record_nobody_can_read_stops_the_forms_and_not_the_day(daily):
     said = daily.run()
     assert form.runs == [] and daily.by_hand() == ["Co 2"]        # and nothing for the one that may have been sent
     assert "Forms couldn't be filled in today." in said[0]
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_nor_does_it_hide_how_the_others_ended(daily, on):
+    for n in (1, 2, 3):
+        daily.role(n)
+    daily.run()
+    applications.begin(_approve(daily, 2), 5)
+    _approve(daily, 3)
+    (applications.folder("greenhouse-1") / applications.RECORD).write_text("{", encoding="utf-8")
+    daily.later("greenhouse-3", applications.LONGEST_WAIT + form_runner.MAX_SECONDS + 60)
+    if not on:
+        daily.desk.settings.write_text(ON.replace("prepare: true", "prepare: false"), encoding="utf-8")
+    said = daily.run()
+    assert daily.app(2)["state"] == UNCONFIRMED and daily.app(3)["why"] == applications.LOST
+    assert {line.split("\n")[0] for line in said if "?application=" in line} == {notices.AFTER_A_YES[UNCONFIRMED], notices.NOT_SENT}
+
+
+def test_a_folder_it_cannot_write_to_costs_the_forms_and_not_the_day(daily, monkeypatch, capfd):
+    def full(*a, **k):
+        raise PermissionError(13, "Permission denied", "/home/pat/output/applications/greenhouse-1")
+    monkeypatch.setattr(applications, "settle", full)
+    daily.role(1)
+    [text] = daily.run()
+    assert "Forms couldn't be filled in today." in text and daily.by_hand() == ["Co 1"]
+    monkeypatch.setattr(packets, "gather", full)
+    [text] = daily.run()
+    assert "New ones couldn't be prepared today." in text and daily.code == 1
+    assert "pat" not in "".join(capfd.readouterr())
+    assert "greenhouse-1" in (daily.co / packets.PACKETS_LOG).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("settings", [ON + "  per_day: [\n", ON.replace("[Initech]", "{Initech: yes}")])
+def test_nothing_is_prepared_by_settings_nobody_can_read(daily, settings):
+    """They hold the never-apply list. What was ready stays."""
+    daily.role(1, url="https://careers.example/1")
+    daily.run()
+    daily.desk.settings.write_text(settings, encoding="utf-8")
+    daily.role(2, "Initech", url="https://careers.example/2")
+    [text] = daily.run()
+    assert text == "Your search settings can't be read, so nothing was got ready today. The log says why.\nhttps://board.example/#ready"
+    assert daily.built == ["Co 1"] and daily.by_hand() == ["Co 1"] and daily.code == 1
 
 
 @pytest.mark.parametrize("limit,said", [("", True), ("no_forms", False)])
@@ -654,6 +893,43 @@ def test_a_dead_ai_is_said_beside_what_is_ready(daily):
     assert "New ones couldn't be prepared today. The log says why." in text and daily.code == 1
 
 
+def test_a_dead_ai_takes_nothing_off_the_list(daily, monkeypatch):
+    """Day after day, with applications under way whose kits it never got to build."""
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    for n in (1, 2):
+        daily.role(n, url=f"https://careers.example/{n}")
+    daily.run()
+    for n in range(3, 8):
+        daily.role(n)
+        daily.broken.add(f"Co {n}")
+    for _ in range(3):
+        daily.built.clear()
+        [text] = daily.run()
+        assert daily.by_hand() == ["Co 1", "Co 2"] and len(daily.built) == packets.MAX_FAILURES and daily.code == 1
+        assert "2 roles are ready to apply to by hand, none of them new.\nNew ones couldn't be prepared today." in text
+        for name in applications.names():
+            daily.later(name, packets.CUT_SHORT + 60)
+    daily.current.discard(("Co 1", "Data Engineer"))         # out of date now, and still there to apply with
+    daily.run()
+    assert daily.by_hand() == ["Co 1", "Co 2"]
+
+
+def test_a_missing_key_still_counts_and_announces_what_waits(daily, monkeypatch):
+    daily.role(1)
+    daily.role(2, None, NAME, RESUME, WORKED)
+    daily.role(3, url="https://careers.example/3")
+    daily.run(notify=False)
+    _answer(daily, 2, WORKED["label"], "No")
+    monkeypatch.setattr(features, "kit_gaps", lambda co, hosted: [features.Gap("provider", "you", "There is no AI key.")])
+    daily.role(4, url="https://careers.example/4")
+    daily.current.discard(("Co 1", "Data Engineer"))         # a kit out of date is no reason to ask a dead AI
+    daily.built.clear()
+    said = daily.run()
+    assert said[0].startswith("2 applications are waiting for you.\n1 role is ready to apply to by hand, none of them new.\n"
+                              "New ones couldn't be prepared today.")
+    assert [line.split("\n")[0] for line in said[1:]] == [notices.FILLED_IN] * 2 and daily.built == [] and daily.code == 1
+
+
 def test_a_day_that_made_only_applications_is_no_failure(daily):
     daily.role(1)
     daily.role(2, url="https://careers.example/2")
@@ -692,6 +968,81 @@ def test_one_cut_off_while_it_was_sent_is_said_once(daily):
     assert said == [f"{notices.AFTER_A_YES[UNCONFIRMED]}\n{_link(app)}"] and daily.run() == []
 
 
+@pytest.mark.parametrize("lost", [True, False])
+def test_it_is_said_even_when_the_form_was_filled_in_again_first(daily, lost):
+    """The board couldn't say it, and the daily run has a new résumé or a new form to fill in."""
+    form = daily.role(1)
+    daily.run()
+    app = _approve(daily, 1)
+    if lost:
+        daily.later("greenhouse-1", applications.LONGEST_WAIT + form_runner.MAX_SECONDS + 60)
+        job = apply_form.job_for_row(daily.row(1))
+        (kit_files.kit_dir(daily.co, job.url, job.role) / kit_files.RESUME_PDF).write_bytes(b"%PDF another")
+    else:
+        form.form["seen"] = "v2"
+        apply_form.send(daily.co, "greenhouse-1")
+    daily.discord = 500                          # nor does Discord take it that day
+    daily.run()
+    assert daily.app(1)["state"] == READY and daily.app(1)["why"] == ""
+    daily.discord = 204
+    assert daily.run()[1:] == [f"{notices.NOT_SENT}\n{_link(app)}"]
+    assert len(daily.run()) == 1 and application_card.card(daily.co, daily.row(1))["last"]
+
+
+def test_one_taken_back_after_a_message_is_not_announced_again(daily):
+    daily.role(1)
+    daily.run()
+    _approve(daily, 1)
+    applications.withdraw(daily.app(1), "It has changed.")
+    assert len(daily.run()) == 2
+    _approve(daily, 1)
+    applications.withdraw(daily.app(1), apply_form.TOOK_BACK)
+    assert len(daily.run()) == 1
+
+
+def test_one_whose_posting_closed_is_not_called_theirs_to_do(daily):
+    form = daily.role(1)
+    daily.run()
+    app = _approve(daily, 1)
+    form.ends = {"outcome": "not_sent", "why": "closed", "page": "", "picture": ""}
+    apply_form.send(daily.co, "greenhouse-1")
+    assert f"{notices.CLOSED}\n{_link(app)}" in daily.run()
+
+
+def test_one_ruled_out_since_says_so_now(daily):
+    app = {"id": "greenhouse-1", "state": BY_HAND, "why": "It asks for a login.", "history": [
+        {"state": APPROVED, "at": "1", "why": ""}, {"state": OPEN, "at": "2", "why": "It has changed."},
+        {"state": BY_HAND, "at": "3", "why": "It asks for a login."}]}
+    assert notices.about(app) == ("open 2", notices.AFTER_A_YES[BY_HAND])
+    # An answer they changed themselves took the yes back.
+    app["history"][1]["why"] = ""
+    assert notices.about(app) == ("", "")
+
+
+@pytest.mark.parametrize("status,state,said", [
+    ("SKIP", READY, 0), ("Applied", READY, 0), ("Evaluated", READY, 1), (None, READY, 1), ("Applied", UNCONFIRMED, 1)])
+def test_nothing_is_said_once_they_have_moved_the_role_on(daily, status, state, said):
+    """Before its turn came. A role that is gone from the board is why it wasn't sent, and
+    one that may have gone is theirs to know of whatever they did meanwhile."""
+    daily.role(1)
+    daily.run()
+    _approve(daily, 1)
+    if status:
+        daily.role(1, status=status)
+    else:
+        daily.rows[1] = ("Other", "Role", "https://careers.example/1", "Evaluated")
+        daily.write()
+    applications.save(daily.app(1), state, "It has changed.")
+    sent = []
+    daily.said.append(sent)
+    notices.tell, tell = (lambda *a, **k: sent.append(a)), notices.tell
+    try:
+        notices.after_sending(daily.co, "greenhouse-1")
+    finally:
+        notices.tell = tell
+    assert len(sent) == said
+
+
 def test_after_sending(daily, monkeypatch):
     """What the board's own process says once a send has ended."""
     said = []
@@ -707,29 +1058,29 @@ def test_after_sending(daily, monkeypatch):
 
     app = go()
     applications.withdraw(app, apply_form.TOOK_BACK)
-    notices.after_sending("greenhouse-1")
+    notices.after_sending(daily.co, "greenhouse-1")
     assert said == []                            # by their own hand
     app = go()
     applications.stop()
-    notices.after_sending("greenhouse-1")
+    notices.after_sending(daily.co, "greenhouse-1")
     applications.resume()
     assert said == []                            # and again
     go()
     form.form["seen"] = "v2"
     apply_form.send(daily.co, "greenhouse-1")
     for _ in range(2):
-        notices.after_sending("greenhouse-1")
+        notices.after_sending(daily.co, "greenhouse-1")
     assert said == [f"{notices.NOT_SENT}\n{_link(app)}"]
     form.form["seen"] = "v1"                     # another yes, another day, and the same thing happens to it
     go()
     applications.withdraw(applications.load("greenhouse-1"), "It has changed.")
     applications.keep_told("greenhouse-1", notices.about(daily.app(1))[0])
     daily.later("greenhouse-1", -100)
-    notices.after_sending("greenhouse-1")
+    notices.after_sending(daily.co, "greenhouse-1")
     assert said == [f"{notices.NOT_SENT}\n{_link(app)}"]
     go({"outcome": "not_sent", "why": "refused", "page": "", "picture": ""})
     apply_form.send(daily.co, "greenhouse-1")
-    notices.after_sending("greenhouse-1")
+    notices.after_sending(daily.co, "greenhouse-1")
     assert said == [f"{notices.AFTER_A_YES[BY_HAND]}\n{_link(app)}"]
 
 
@@ -749,16 +1100,16 @@ def test_nothing_is_said_of_one_that_was_sent_as_it_should_or_that_they_moved_on
 
 def test_a_board_with_no_channel_says_nothing(daily, monkeypatch, capsys):
     monkeypatch.setenv(notices.WEBHOOK_ENV, "")
-    notices.after_sending("greenhouse-1")
+    notices.after_sending(daily.co, "greenhouse-1")
     assert capsys.readouterr().out == ""
     monkeypatch.setenv(notices.WEBHOOK_ENV, "https://discord.example/x")
-    notices.after_sending("greenhouse-1")        # no such record
+    notices.after_sending(daily.co, "greenhouse-1")        # no such record
 
     def broken(app):
         raise RuntimeError("Globex")
     monkeypatch.setattr(notices, "about", broken)
     monkeypatch.setattr(applications, "load", lambda app_id: {"id": app_id})
-    notices.after_sending("greenhouse-1")
+    notices.after_sending(daily.co, "greenhouse-1")
     out = capsys.readouterr().out
     assert "RuntimeError" in out and "greenhouse" not in out and "Globex" not in out
 
@@ -790,7 +1141,8 @@ def test_the_switch_that_asks_for_it(tmp_path):
     assert say(shared, "applications: {prepare: true}\n") is True
     assert say(local, "searches: []\n") is True
     assert say(local, "applications: {prepare: false}\n") is False
-    assert say(local, "applications: [\n") is True               # which read_rules refuses to go by
+    with pytest.raises(Refused, match="search.local.yml"):
+        say(local, "applications: [\n")
 
 
 def test_the_kit_drafts_are_no_answers(daily):
