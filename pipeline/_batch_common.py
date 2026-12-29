@@ -850,6 +850,13 @@ def report_for_prompt(text: str) -> str:
     return "".join(kept)
 
 
+def _report_logged(path: str) -> str:
+    """A report in a log line, by its number: its file's name says which employer it is
+    about, and a server's log is read by others."""
+    number = re.match(r"\d+", Path(path).name)
+    return f"report {number[0]}" if number else "a report with no number"
+
+
 def read_report(base: Path, report_path: str, *, label: str = "report",
                 company: str = "", num_text: str = "") -> str:
     """The text of the report a tracker row links to, for a prompt
@@ -864,10 +871,10 @@ def read_report(base: Path, report_path: str, *, label: str = "report",
         return ""
     found = resolve_report(base, report_path, num_text=num_text, company=company)
     if found is None:
-        print(f"[{label}] report {report_path} not found — building from the JD alone")
+        print(f"[{label}] {_report_logged(report_path)} not found — building from the JD alone")
         return ""
     if found != _linked_report(base, report_path):
-        print(f"[{label}] report link {report_path} is dead — using {found.name} (same number)")
+        print(f"[{label}] the link to {_report_logged(report_path)} is dead — using {_report_logged(found.name)}")
     return report_for_prompt(read_text(found))
 
 

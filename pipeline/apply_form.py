@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -38,9 +39,10 @@ from pathlib import Path
 
 from pipeline import (applications, apply_kit, apply_mode, cover_letters, employer_posting, form_answers,
                       form_runner, kit_files, never_apply, places, search_config, state_sync)
-from pipeline._batch_common import _employer_tokens, companies_match_ignoring_corporate_form
+from pipeline._batch_common import _employer_tokens, companies_match_ignoring_corporate_form, node_env
 from pipeline.applications import (APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused)
 from pipeline.app import data
+from pipeline.hosted import owner_mode
 from pipeline.role_select import job_for_row
 from pipeline.screen import posting_key
 from pipeline.stdio import line_buffer_stdout
@@ -55,6 +57,10 @@ ROUNDS = 6                       # a form that asks more as it is filled in is f
 _TRY_AGAIN = ("bad_job", "browser", "broke", "slow", "not_loaded", "no_go", "upload")
 # The form is not the one that was approved, or no longer takes an answer.
 _LOOK_AGAIN = ("changed", "unanswered", "gone", "no_option", "two_options")
+NOT_KNOWN = ("The form filler can't fill in this role's form: so far it knows Greenhouse's, reached from "
+             "a link that is certainly this job's. Use its apply kit.")
+TOOK_BACK = "You took it back before it was sent."
+NOT_ON_A_BOARD = "This board can't fill in application forms yet. Ask whoever runs this server."
 _NO_BROWSER = (" It needs Playwright (pip install -r requirements-forms.txt) and a Chromium, "
                "which setup.sh installs, or Chrome.")
 
@@ -137,7 +143,8 @@ def statements(words: list[str], questions: list[dict]) -> list[str]:
     asked = {text for q in questions for text in (q["label"], q["hint"], *(q["options"] or [])) if text}
     for text in sorted(asked, key=len, reverse=True):
         form = re.sub(rf"(?<!\w){re.escape(text)}(?!\w)\s*\*?", "\n", form)
-    said = [s for s in _SENTENCE.split(form) if form_answers.whose("", s) == form_answers.CONSENT]
+    said = [s for s in _SENTENCE.split(form)     # one too long to be read whole is theirs to read
+            if len(s) > form_answers.TOO_LONG or form_answers.whose("", s) == form_answers.CONSENT]
     said += [s for s in _SENTENCE.split("\n".join(posting)) if _BY_APPLYING.search(s)]
     return list(dict.fromkeys(s.strip() for s in said))
 
@@ -275,6 +282,7 @@ def answer(career_ops, job, app: dict, item: dict, said: str) -> None:
         raise Refused("The form insists on an answer to that one.")
     if item["max"] and len(said) > item["max"]:
         raise Refused(f"The form takes {item['max']} characters, and that has {len(said)}.")
+    applications.refuse_if_sent(app["id"])
     app["given"].pop(item["id"], None)
     if said and item["status"] not in (form_answers.YOURS, form_answers.PROFILE):
         try:
@@ -283,12 +291,41 @@ def answer(career_ops, job, app: dict, item: dict, said: str) -> None:
             raise Refused(str(exc)) from None
     else:
         app["given"][item["id"]] = {"label": item["label"], "answer": said}
-    applications.save(app)
+    applications.reopen(app)
 
 
 def agree(app: dict, text: str) -> None:
-    app["agreed"] = [*app["agreed"], text]
-    applications.save(app)
+    """Take the person's yes to one of the lines they were shown whole."""
+    if text not in [a["text"] for a in app["asks"]]:
+        raise Refused("The application has changed since you looked at it. Look at it again first.")
+    if text not in app["agreed"]:
+        app["agreed"] = [*app["agreed"], text]
+        applications.reopen(app)
+
+
+def keep_self_id(app: dict, items: list[dict], said: dict[str, str]) -> int:
+    """Save the person's own answers (by question id) to this form's self-identification
+    questions, for every form that asks the same; an empty one forgets it. How many are
+    kept now."""
+    kept = _self_id_answers()
+    for item in items:
+        if not item["self_id"] or item["id"] not in said:
+            continue
+        given = said[item["id"]].strip()
+        if given and not (given := _fits(given, item)):
+            raise Refused("Choose one of the form's own answers.")
+        if not given and not item["answer"]:     # one they have may not fit this form: they weren't shown it
+            continue
+        kept = [a for a in kept if not form_answers._asks({"question": a.get("question"), "after": a.get("after")}, item)]
+        if given:
+            kept.append({"question": item["label"], "after": item["after"], "answer": given})
+    applications._write(applications.DIR / applications.SELF_ID, {"answers": kept})
+    if not applications.sent_at(app["id"]):
+        if app["state"] == BY_HAND and app.get("only_self_id"):
+            applications.save(app, OPEN)         # which was all that stood in the way
+        else:
+            applications.reopen(app)
+    return len(kept)
 
 
 def unanswered(app: dict, items: list[dict]) -> bool:
@@ -302,10 +339,12 @@ def _run(app: dict, mode: str, *, ready=None, **job) -> dict:
     """One run of the form filler. Its events by name, with `done` always there.
     `ready` is called once the form is filled in to be sent, and what it raises stops
     that: only its return says go."""
+    if owner_mode():
+        raise Refused(NOT_ON_A_BOARD)            # its browser would hold the board's keys and its home network
     answers = {key: {"file": _attached(app, a["file"])} if "file" in a else a for key, a in (job.pop("answers", None) or {}).items()}
     applications.still_here()
     process = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                               cwd=ROOT, start_new_session=True)
+                               cwd=ROOT, env=node_env(), start_new_session=True)
     clock = threading.Timer(form_runner.MAX_SECONDS + 60, process.terminate)
     clock.start()
     events, told, problem = {}, False, None
@@ -316,7 +355,7 @@ def _run(app: dict, mode: str, *, ready=None, **job) -> dict:
             event = json.loads(line)
             name = event.pop("event")
             events[name] = event
-            if name == "ready":
+            if name == "ready" and not (told or problem):
                 try:
                     ready(event)
                 except Exception as exc:         # noqa: BLE001 - raised again below, once the browser is gone
@@ -325,7 +364,7 @@ def _run(app: dict, mode: str, *, ready=None, **job) -> dict:
                     told = True
                     process.stdin.write("go\n")
                 process.stdin.close()
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass                                     # it died, or said something odd: `done` is missing
     finally:
         clock.cancel()
@@ -380,13 +419,13 @@ def _address(career_ops, job) -> str:
     return known.split("?")[0].split("#")[0].rstrip("/")
 
 
-def _copy_files(career_ops, row: dict, job, app: dict) -> None:
+def _copy_files(career_ops, row: dict, job, app: dict, *, owner: bool) -> None:
     """Put the kit's résumé and letter in the application, as they are now."""
-    kit = apply_kit.kit_state(career_ops, ROOT, row, hosted=False)
+    kit = apply_kit.kit_state(career_ops, ROOT, row, hosted=owner)
     app["files"] = {}
     for which in ("resume", "cover"):
         kind = (kit[which]["url"] or "").rsplit("/", 1)[-1]
-        found = apply_kit.kit_file(career_ops, ROOT, kit_files.kit_key(job.url, job.role), kind, owner=False) if kind else None
+        found = apply_kit.kit_file(career_ops, ROOT, kit_files.kit_key(job.url, job.role), kind, owner=owner) if kind else None
         if found is None:
             continue
         path, media, name = found
@@ -396,6 +435,7 @@ def _copy_files(career_ops, row: dict, job, app: dict) -> None:
         app["files"][which] = {"name": name, "type": media.split(";")[0], "path": at.name,
                                "sha": hashlib.sha256(content).hexdigest(), "note": kit[which]["note"] or "",
                                "label": kit[which].get("label") or "Cover letter"}
+    app["kit"] = True
 
 
 def _take(app: dict, form: dict) -> None:
@@ -404,25 +444,55 @@ def _take(app: dict, form: dict) -> None:
                about={k: form.get(k) or "" for k in ("company", "title", "place")})
 
 
-def read_form(career_ops, row: dict) -> dict:
+def _rows(co: Path) -> list[dict]:
+    return state_sync.board_rows(co / "data" / "applications.md")
+
+
+def is_for(app: dict, row: dict) -> bool:
+    """Is this the row on the board the application was started from?"""
+    return ((row["company"], row["role"]) == (app["company"], app["role"])
+            and posting_key(data.extract_url(row["notes"])) == posting_key(app["found"]))
+
+
+def _on_board(rows: list[dict], app: dict) -> dict:
+    """This application's row as the board shows it now. Its number may have changed."""
+    mine = [r for r in rows if is_for(app, r)]
+    if len(mine) != 1:
+        raise Refused(f"The board has {len(mine) or 'no'} roles for this posting, so it isn't clear which one this is.")
+    return mine[0]
+
+
+def started_elsewhere(rows: list[dict], app: dict, row: dict) -> dict | None:
+    """The other row of the same job, found on another job board, that this application
+    belongs to and that is still open, if there is one."""
+    others = [r for r in rows if is_for(app, r) and r.get("status_canonical") == "Evaluated"]
+    return others[0] if len(others) == 1 and not is_for(app, row) and app["state"] != BY_HAND else None
+
+
+def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0) -> dict:
     """Open this role's application and read its form, with no AI and nothing filled in.
-    The record comes back `open`, or `by hand` when the form or its page rules it out."""
+    The record comes back `open`, or `by hand` when the form or its page rules it out.
+    `owner` is a hosted board's: a link of theirs is not followed onto its network."""
     applications.refuse_if_stopped()
     rules, co = read_rules(), Path(career_ops)
     job = _role(rules, row)
     url = _address(co, job)
     if not url:
-        apply_kit._look_up_employer(co, job, public_only=False, fetch=True)
+        apply_kit._look_up_employer(co, job, public_only=owner, fetch=True)
         url = _address(co, job)
     app_id = applications.id_of(url)
     if not app_id:
-        raise Refused("The form filler can't fill in this role's form: so far it knows Greenhouse's, reached from "
-                      "a link that is certainly this job's. Use its apply kit.")
-    with applications.one_at_a_time():
-        app = applications.load(app_id) or {"id": app_id, "given": {}, "agreed": [], "files": {}}
+        raise Refused(NOT_KNOWN)
+    with applications.one_at_a_time(wait):
+        applications.refuse_if_stopped()
+        rules = read_rules()                     # both may have changed while this waited
+        job = _role(rules, row)
+        app = applications.load(app_id) or applications.new(app_id)
         applications.refuse_if_sent(app["id"])
-        app.update(url=url, num=job.num, company=job.company, role=job.role, found=job.url, answers={}, blank=[], approved="")
-        applications.save(app, OPEN)
+        if app.get("rev") and (other := started_elsewhere(_rows(co), app, row)):
+            raise Refused(f"This is the same job as role {other['num']} on your board, and its application is there.")
+        app.update(url=url, num=job.num, company=job.company, role=job.role, found=job.url, answers={}, blank=[],
+                   approved="", kit=False, only_self_id=False)
         events = _run(app, "read")
         if "form" not in events or events["done"]["outcome"] != form_runner.READ:
             return _stopped(app, events["done"])
@@ -431,66 +501,75 @@ def read_form(career_ops, row: dict) -> dict:
         return applications.save(app, BY_HAND if barred else OPEN, barred)
 
 
-def start(career_ops, row: dict) -> dict:
+def start(career_ops, row: dict, *, owner: bool = False, wait: float = 0, on_step=None, **kit) -> dict:
     """`read_form`, and for a form that isn't ruled out the role's kit, built or brought
     up to date (which may cost AI calls), and its files put in the application."""
-    app = read_form(career_ops, row)
+    on_step = on_step or (lambda label: None)
+    on_step("Reading the employer's form")
+    app = read_form(career_ops, row, owner=owner, wait=wait)
     if app["state"] == BY_HAND:
         return app
-    rules, co = read_rules(), Path(career_ops)
-    job = _role(rules, row)
-    built = apply_kit.build(co, ROOT, row)
+    co = Path(career_ops)
+    built = apply_kit.build(co, ROOT, row, hosted=owner, public_only=owner, on_step=on_step, **kit)
     if not built["built"]:
         raise Refused(" ".join(built["notes"]))
-    with applications.one_at_a_time():
-        app = applications.load(app["id"])
+    with applications.one_at_a_time(wait):
+        rules, app = read_rules(), applications.load(app["id"])
         applications.refuse_if_sent(app["id"])
-        _copy_files(co, row, job, app)
-        return _look(co, rules, job, app)[0]
+        job = _role(rules, _on_board(_rows(co), app))
+        _copy_files(co, row, job, app, owner=owner)
+        return _judged(app, _look(co, rules, job, app)[0])
+
+
+def prepare(career_ops, row: dict, *, wait: float = 0, on_step=None, **how) -> dict:
+    """`start`, and the form filled in when nothing in it is the person's to answer."""
+    app = start(career_ops, row, wait=wait, on_step=on_step, **how)
+    if app["state"] != OPEN or unanswered(app, sort_out(career_ops, job_for_row(row), app)):
+        return app
+    if on_step:
+        on_step("Filling in the form")
+    return fill_in(career_ops, app, wait=wait)
 
 
 def _jd(co: Path, job) -> str:
     return cover_letters.jd_for_job(co, None, job, limit=None, fetch=False)[0]
 
 
-def _look(co: Path, rules: Rules, job, app: dict) -> tuple[dict, list[dict]]:
-    """Put the form as it was last read to the rules. (the record: `open` or `by hand`,
-    its questions sorted out)."""
+def _look(co: Path, rules: Rules, job, app: dict) -> tuple[str, list[dict]]:
+    """Put the form as it was last read to the rules. (why it is the person's to do by
+    hand, or "", its questions sorted out). Nothing is saved."""
     barred, app["asks"] = _checks(rules, job, _jd(co, job), app)
     app["agreed"] = [t for t in app["agreed"] if t in [a["text"] for a in app["asks"]]]
     items = sort_out(co, job, app)
-    if not barred and (stops := [i for i in items if i["state"] == STOPS]):
-        mine = all(i["self_id"] for i in stops)
-        barred = ("It insists on self-identification: " if mine else "It asks for something the form filler can't give it: "
-                  ) + "; ".join(i["label"] for i in stops) + (
-                  f". To have it filled in, save your answers: python -m pipeline.apply_form self-id {app['num']}" if mine else "")
-    return applications.save(app, BY_HAND if barred else OPEN, barred), items
+    stops = [i for i in items if i["state"] == STOPS]
+    app["only_self_id"] = bool(stops) and not barred and all(i["self_id"] for i in stops)
+    if stops and not barred:
+        barred = ("It insists on self-identification: " if app["only_self_id"] else
+                  "It asks for something the form filler can't give it: ") + "; ".join(i["label"] for i in stops) + "."
+    return barred, items
 
 
-def _on_board(co: Path, app: dict) -> dict:
-    """This application's row as the board shows it now. Its number may have changed."""
-    rows = [r for r in state_sync.board_rows(co / "data" / "applications.md")
-            if (r["company"], r["role"]) == (app["company"], app["role"])
-            and posting_key(data.extract_url(r["notes"])) == posting_key(app["found"])]
-    if len(rows) != 1:
-        raise Refused(f"The board has {len(rows) or 'no'} roles for this posting, so it isn't clear which one this is.")
-    return rows[0]
+def _judged(app: dict, barred: str, why: str = "") -> dict:
+    app["approved"] = ""
+    return applications.save(app, BY_HAND if barred else OPEN, barred or why)
 
 
-def fill_in(career_ops, app: dict) -> dict:
+def fill_in(career_ops, app: dict, *, wait: float = 0) -> dict:
     """Fill in the form with what there is, with the network cut, and take its picture.
     The record comes back `ready`, `open` when something is still the person's to answer,
     or `by hand`."""
-    applications.refuse_if_stopped()
-    rules, co = read_rules(), Path(career_ops)
-    job = _role(rules, _on_board(co, app))
-    with applications.one_at_a_time():
+    co = Path(career_ops)
+    with applications.one_at_a_time(wait):
+        applications.refuse_if_stopped()
+        rules, app = read_rules(), applications.load(app["id"])
         applications.refuse_if_sent(app["id"])
-        app["approved"] = ""
+        if not app.get("kit"):
+            raise Refused("Getting this application ready was cut short. Start it again.")
+        job = _role(rules, _on_board(_rows(co), app))
         for _ in range(ROUNDS):
-            app, items = _look(co, rules, job, app)
-            if app["state"] == BY_HAND or unanswered(app, items):
-                return app
+            barred, items = _look(co, rules, job, app)
+            if barred or unanswered(app, items):
+                return _judged(app, barred)
             app["answers"] = {i["id"]: _for_runner(i) for i in items if i["state"] == FILLED}
             app["blank"] = [i["id"] for i in items if i["state"] == BLANK]
             events = _run(app, "prepare", answers=app["answers"], blank=app["blank"])
@@ -498,7 +577,7 @@ def fill_in(career_ops, app: dict) -> dict:
             if form and form["seen"] != app["seen"]:
                 _take(app, form)
             elif done["outcome"] == form_runner.PREPARED:
-                app.update(added=events["held"]["added"], held=events["held"]["held"], later=events["held"]["later"])
+                app.update(added=events["held"]["added"], held=events["held"]["held"], later=events["held"]["later"], approved="")
                 _picture(app, "filled.jpg", events["held"])
                 return applications.save(app, READY)
             elif done["why"] == "unanswered":    # what it asks now that the others are answered
@@ -513,67 +592,98 @@ def fill_in(career_ops, app: dict) -> dict:
         return applications.save(app, BY_HAND, "The form kept changing as it was filled in.")
 
 
-def send(career_ops, app_id: str) -> dict:
+def send(career_ops, app_id: str, *, wait: float = 0) -> dict:
     """Send an approved application, once. The record comes back `applied`,
     `unconfirmed`, `by hand` (the employer's site said no, or stopped it), or `open` when
-    the form has changed since it was approved and has to be looked at again."""
-    applications.refuse_if_stopped()
-    rules, co = read_rules(), Path(career_ops)
-    with applications.one_at_a_time():
-        app = applications.load(app_id)
-        if app is None:
-            raise Refused("There is no such application.")
-        applications.refuse_if_sent(app["id"])
-        job = _role(rules, _on_board(co, app))
-        if app["state"] != APPROVED or app["approved"] != applications.digest(app):
-            raise Refused("This application hasn't been approved as it stands.")
-        app, items = _look(co, rules, job, app)  # by today's rules
-        if app["state"] == BY_HAND or unanswered(app, items):
-            return app
-        applications.approve(applications.save(app, READY), app["approved"])
+    the form has changed since it was approved and has to be looked at again. Refused
+    when anything else keeps it from going: the record then says so, and the yes is spent."""
+    def still_wanted() -> None:
+        applications.refuse_if_sent(app_id)
+        app = applications.load(app_id) or {}
+        if app.get("state") != APPROVED:
+            raise Refused(app.get("why") or TOOK_BACK)
+    try:
+        with applications.one_at_a_time(wait, still_wanted):
+            return _send(Path(career_ops), app_id)
+    except BaseException as exc:
+        said, why = isinstance(exc, Refused), ""
+        with contextlib.suppress(Refused, OSError), applications.changing:
+            app = applications.load(app_id)
+            if app and app["state"] == APPROVED and not applications.sent_at(app_id):
+                applications.withdraw(app, "It was stopped before it was sent." if not said else
+                                      applications.HELD_BACK if str(exc) == applications.STOPPED else str(exc))
+            why = app["why"] if app and said and app["state"] == READY else ""
+        if why:                                  # taken back meanwhile, say: one reason, wherever it is read
+            raise Refused(why) from None
+        raise
 
-        def ready(event: dict) -> None:
-            app["held"] = event["held"]
-            _picture(app, "filled.jpg", event)
-            applications.begin(app, read_rules().per_day)
-        try:
-            done = _run(app, "send", ready=ready, answers=app["answers"], blank=app["blank"], seen=app["seen"],
-                        added=app["added"], hidden_check="send" if rules.hidden_check else "stop")["done"]
-        except Refused:
-            applications.save(app, READY)
-            raise
-        except BaseException:
-            if app["state"] == SENDING:          # Ctrl-C, say, after it was told to go
-                applications.save(app, UNCONFIRMED, "It was cut off while it was being sent.")
-            raise
-        return _ended(co, app, done)
+
+def _send(co: Path, app_id: str) -> dict:
+    applications.refuse_if_stopped()
+    rules, app = read_rules(), applications.load(app_id)
+    if app is None:
+        raise Refused("There is no such application.")
+    applications.refuse_if_sent(app["id"])
+    if app["state"] != APPROVED or app["approved"] != applications.digest(app):
+        raise Refused("This application hasn't been approved as it stands.")
+    applications.refuse_if_full(rules.per_day)
+    job = _role(rules, _on_board(_rows(co), app))
+    barred, items = _look(co, rules, job, app)   # by today's rules
+    if barred or unanswered(app, items):
+        return _judged(app, barred, "It wasn't sent: there is something here that needs an answer from you first.")
+    if app["approved"] != applications.digest(app):
+        applications.withdraw(app, "What you said yes to has changed since you approved it. Look at it again first.")
+        raise Refused(app["why"])
+
+    def ready(event: dict) -> None:
+        """The last moment: whatever the person changed since is what counts."""
+        now = read_rules()
+        _role(now, _on_board(_rows(co), app))
+        if never_apply.matches(app["about"]["company"], now.never):
+            raise Refused(never_apply.REFUSAL.format(company=app["about"]["company"]))
+        app["held"] = event["held"]
+        _picture(app, "filled.jpg", event)
+        applications.begin(app, now.per_day)
+    try:
+        done = _run(app, "send", ready=ready, answers=app["answers"], blank=app["blank"], seen=app["seen"],
+                    added=app["added"], hidden_check="send" if rules.hidden_check else "stop")["done"]
+    except BaseException:
+        if app["state"] == SENDING:              # Ctrl-C, say, after it was told to go
+            applications.save(app, UNCONFIRMED, applications.CUT_OFF)
+        raise
+    return _ended(co, app, done)
 
 
 def _ended(co: Path, app: dict, done: dict) -> dict:
-    _picture(app, "sent.jpg", done)
     app["said"] = done.get("page") or ""
     if done["outcome"] == form_runner.CONFIRMED:
         applications.save(app, APPLIED)
         app["on_board"] = _mark_applied(co, app)
-        return applications.save(app)
-    if done["outcome"] == form_runner.UNCONFIRMED:
-        return applications.save(app, UNCONFIRMED, _why(done))
-    if app["state"] == SENDING:                  # told to go, and the employer's site said no
-        return applications.save(app, BY_HAND, _why(done))
-    app["approved"] = ""
-    if done["why"] in _LOOK_AGAIN:
-        return applications.save(app, OPEN, _why(done))
-    applications.save(app, READY)
-    return _stopped(app, done)
+        applications.save(app)
+    elif done["outcome"] == form_runner.UNCONFIRMED:
+        applications.save(app, UNCONFIRMED, _why(done))
+    elif app["state"] == SENDING:                # told to go, and the employer's site said no
+        applications.save(app, BY_HAND, _why(done))
+    elif done["why"] in _LOOK_AGAIN:
+        app["approved"] = ""
+        applications.save(app, OPEN, _why(done))
+    else:
+        _stopped(app, done)
+    try:
+        _picture(app, "sent.jpg", done)
+    except OSError as exc:                       # how it ended is on record, and that is what counts
+        print(f"[apply] the last picture was not kept ({type(exc).__name__})")
+    return app
 
 
 def _mark_applied(co: Path, app: dict) -> bool:
     """Show the role as Applied on the board, wherever its row is by now."""
     try:
-        row = _on_board(co, app)
+        rows = _rows(co)
+        row = _on_board(rows, app)
         if row["status_canonical"] != "Evaluated":
             return False
-        data.record_status_change(co / "data" / "applications.md", row["num"], "Applied", company=app["company"], role=app["role"])
+        data.record_row_status(rows, row, "Applied", note=data.by_hand_note_for(row["notes"], "Applied") or None)
         return True
     except Exception as exc:                     # noqa: BLE001 - it was sent, and that is on record
         print(f"[apply] the board was not updated ({type(exc).__name__})")
@@ -646,9 +756,15 @@ def as_sent(app: dict, item: dict) -> str | None:
     return app["files"][got["file"]]["name"] if "file" in got else got.get("find") or got.get("text") or "; ".join(got["pick"])
 
 
+def attached(app: dict) -> list[dict]:
+    """The files the form is given: a letter it has no place for is not one."""
+    return [app["files"][a["file"]] for a in app["answers"].values() if "file" in a]
+
+
 def _show(app: dict, items: list[dict]) -> None:
     where = applications.folder(app["id"])
-    print(f"\n{app['about']['title']} at {app['about']['company']}\n{app['url']}\n")
+    about = app["about"]
+    print(f"\n{about['title']} at {about['company']}{', ' if about['place'] else ''}{about['place']}\n{app['url']}\n")
     for n, item in enumerate(items, 1):
         if held := as_sent(app, item):
             print(f"{n:4}. {item['label']}\n      {held}")
@@ -658,7 +774,7 @@ def _show(app: dict, items: list[dict]) -> None:
             print(f"  To have self-identification filled in: python -m pipeline.apply_form self-id {app['num']}")
     for text in app["agreed"]:
         print(f"\nYou said yes to: {text}")
-    for kept in app["files"].values():
+    for kept in attached(app):
         print(f"\n{kept['label']}: {(where / kept['path']).as_uri()}" + (f"\n  {kept['note']}" if kept["note"] else ""))
     print(f"\nThe form, filled in: {(where / 'filled.jpg').as_uri()}")
     if app["later"]:
@@ -678,6 +794,8 @@ _ENDED = {
 
 def _said(app: dict) -> int:
     print(f"\n{_ENDED[app['state']]}" + (f"\n{app['why']}" if app["why"] else ""))
+    if app["state"] == BY_HAND and app.get("only_self_id"):
+        print(f"To have it filled in, save your answers: python -m pipeline.apply_form self-id {app['num']}")
     if app["state"] == APPLIED:
         print("It is marked Applied on this computer's board. Press Push there to update your other copies."
               if app.get("on_board") else "The board wasn't updated: mark the role Applied there yourself.")
@@ -735,18 +853,14 @@ def save_self_id(career_ops, num: str, ask=input) -> int:
         return 0
     print("\nYour answers are kept on this computer, never shown to an AI, and filled in wherever a form asks "
           "the same question. Declining is an answer too. Leave one empty and forms that allow it stay blank.")
-    kept = _self_id_answers()
+    said = {}
     for item in items:
         while True:
-            said = _put({**item, "state": NEEDED, "required": False, "note": ""}, ask) or ""
-            if not said or _fits(said, item):
+            said[item["id"]] = _put({**item, "state": NEEDED, "required": False, "note": ""}, ask) or ""
+            if not said[item["id"]] or _fits(said[item["id"]], item):
                 break
             print("  Choose one of the form's own answers.")
-        kept = [a for a in kept if not form_answers._asks({"question": a.get("question"), "after": a.get("after")}, item)]
-        if said:
-            kept.append({"question": item["label"], "after": item["after"], "answer": _fits(said, item)})
-    applications._write(applications.DIR / applications.SELF_ID, {"answers": kept})
-    print(f"\nSaved. {len(kept)} answer(s) are filled in from now on.")
+    print(f"\nSaved. {keep_self_id(app, items, said)} answer(s) are filled in from now on.")
     return 0
 
 
@@ -757,8 +871,10 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.what == "stop":
-            applications.stop()
+            on_its_way = applications.stop()
             print("Stopped. Nothing is filled in or sent until: python -m pipeline.apply_form resume")
+            if on_its_way:
+                print("One was already on its way to the employer and can't be called back.")
         elif args.what == "resume":
             applications.resume()
             print("Switched back on.")

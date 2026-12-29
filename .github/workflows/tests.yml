@@ -114,4 +114,4 @@ jobs:
         env:
           MILLHAND_REQUIRE_BROWSER: '1'
           PLAYWRIGHT_CHROMIUM_PATH: ${{ runner.os == 'Linux' && '/usr/bin/google-chrome' || '' }}
-        run: pytest tests/test_form_runner.py tests/test_apply_form.py -v --tb=short
+        run: pytest tests/test_form_runner.py tests/test_apply_form.py tests/test_application_page.py -v --tb=short

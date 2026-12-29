@@ -12,7 +12,11 @@ ended), the files that are sent, and a picture of the form before and after.
   nobody here can say whether it arrived.
 - **What was approved is what is sent.** `approve` keeps a digest of the form, the
   answers, the files and everything agreed to; `begin` refuses when it differs now.
+- **Two windows can't undo each other.** Each save is of the record as it was last read
+  (`rev`); one from before another window's change is refused, and `changing` is held
+  around a read, a change and a save in this process.
 - **The switch.** While output/applications/STOP is there, nothing is filled in or sent.
+  Throwing it takes back every yes that hasn't gone, so switching back on sends nothing.
 - **A record that can't be read stops all sending**, since it may be the one that
   counts towards the day's limit.
 
@@ -26,12 +30,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
 from pipeline import form_runner
-from pipeline._batch_common import acquire_process_lock, refresh_process_lock, release_process_lock
+from pipeline._batch_common import acquire_process_lock, process_lock_active, refresh_process_lock, release_process_lock
 
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "output" / "applications"
@@ -46,7 +52,13 @@ UNCONFIRMED = "unconfirmed"      # it may have arrived
 BY_HAND = "by hand"              # the form filler can't, and says why
 
 _ID = re.compile(r"\A[a-z]+-\d+\Z")
+CUT_OFF = "It was cut off while it was being sent."
+BUSY = "Another application is being filled in. Try again in a few minutes."
+STOPPED = "Applications are stopped. Nothing is filled in or sent until you switch them back on."
+HELD_BACK = "It wasn't sent: applications were stopped. Approve it again to send it."
+_LOCK_AGE = form_runner.MAX_SECONDS + 300
 _threads = threading.Lock()
+changing = threading.RLock()     # held around reading a record, changing it and saving it
 
 
 class Refused(Exception):
@@ -70,12 +82,16 @@ def _write(path: Path, data: dict) -> None:
     must come back knowing it."""
     DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.parent.mkdir(exist_ok=True, mode=0o700)
-    new = path.with_name(f".{path.name}.new")
-    with open(new, "w", encoding="utf-8") as out:
-        json.dump(data, out, ensure_ascii=False, indent=1)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(new, path)
+    new = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.new")
+    try:
+        with open(new, "w", encoding="utf-8") as out:
+            json.dump(data, out, ensure_ascii=False, indent=1)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(new, path)
+    except BaseException:                        # a full disk, say: no half copy of the answers
+        new.unlink(missing_ok=True)
+        raise
     _on_disk(path.parent)
 
 
@@ -88,6 +104,11 @@ def _on_disk(folder_: Path) -> None:
             os.close(at)
 
 
+def _named(path: Path) -> str:
+    """A file here by a name anyone may be told: never where this computer keeps it."""
+    return "output/applications/" + path.relative_to(DIR).as_posix()
+
+
 def _read(path: Path) -> dict | None:
     if not path.exists():
         return None
@@ -97,31 +118,53 @@ def _read(path: Path) -> dict | None:
             return got
     except (OSError, ValueError):
         pass
-    raise Refused(f"{path} can't be read, so nothing is sent until it is put right.")
+    raise Refused(f"{_named(path)} can't be read, so nothing is sent until it is put right.")
 
 
 def load(app_id: str) -> dict | None:
     app = _read(folder(app_id) / RECORD)
     if app is not None and (app.get("id") != app_id or not isinstance(app.get("state"), str)):
-        raise Refused(f"{folder(app_id) / RECORD} isn't a record of that application.")
+        raise Refused(f"{_named(folder(app_id) / RECORD)} isn't a record of that application.")
+    if app is not None and not app.get("ref"):   # made before the board had a card for it
+        app.update(ref=hashlib.sha256(app_id.encode()).hexdigest()[:16], kit=bool(app.get("files")))
     return app
+
+
+def new(app_id: str) -> dict:
+    """A record for an application nothing is known about yet. `ref` is its name in a
+    link: the folder's own says which employer it is."""
+    return {"id": app_id, "ref": secrets.token_hex(8), "given": {}, "agreed": [], "answers": {}, "blank": [],
+            "approved": "", "files": {}, "kit": False}
 
 
 def save(app: dict, state: str = "", why: str = "") -> dict:
     """Keep the record, moved on to `state` when one is given. Refused for a copy from
-    before the application was sent, by another window say."""
-    if not app.get("sent_at"):
-        refuse_if_sent(app["id"])
-    if state:
-        app.update(state=state, why=why)
-        app.setdefault("history", []).append({"at": _now().isoformat(timespec="seconds"), "state": state, "why": why})
-    _write(folder(app["id"]) / RECORD, app)
-    return app
+    before another window changed it or sent it. Once it was sent its record is the
+    sender's alone, and always kept."""
+    with changing:
+        if not app.get("sent_at"):
+            refuse_if_sent(app["id"])
+            refuse_if_changed(app)
+        if state:
+            app.update(state=state, why=why)
+            app.setdefault("history", []).append({"at": _now().isoformat(timespec="seconds"), "state": state, "why": why})
+        rev = app.get("rev", 0) + 1
+        _write(folder(app["id"]) / RECORD, {**app, "rev": rev})
+        app["rev"] = rev
+        return app
+
+
+def refuse_if_changed(app: dict) -> None:
+    if ((load(app["id"]) or {}).get("rev", 0)) != app.get("rev", 0):
+        raise Refused("This application was changed in another window. Look at it again first.")
+
+
+def names() -> list[str]:
+    return sorted(p.name for p in DIR.iterdir() if p.is_dir() and _ID.match(p.name)) if DIR.is_dir() else []
 
 
 def everything() -> list[dict]:
-    names = sorted(p.name for p in DIR.iterdir() if p.is_dir() and _ID.match(p.name)) if DIR.is_dir() else []
-    return [app for name in names if (app := load(name))]
+    return [app for name in names() if (app := load(name))]
 
 
 def _now() -> datetime:
@@ -134,9 +177,21 @@ def stopped() -> bool:
     return (DIR / STOP).exists()
 
 
-def stop() -> None:
+def stop() -> bool:
+    """Throw the switch and take back every yes that hasn't gone. Whether one was already
+    on its way, which nothing can call back."""
     DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     (DIR / STOP).touch()
+    on_its_way = False
+    with changing:                               # `begin` has it too: this comes before its check, or after SENT
+        for name in names():
+            with contextlib.suppress(Refused, OSError):
+                app = load(name)
+                if app and app["state"] == APPROVED and not sent_at(name):
+                    withdraw(app, HELD_BACK)
+                elif app and app["state"] in (APPROVED, SENDING):
+                    on_its_way |= _threads.locked() or held_elsewhere()
+    return on_its_way
 
 
 def resume() -> None:
@@ -145,7 +200,7 @@ def resume() -> None:
 
 def refuse_if_stopped() -> None:
     if stopped():
-        raise Refused("Applications are stopped. Nothing is filled in or sent until you switch them back on.")
+        raise Refused(STOPPED)
 
 
 def sent_at(app_id: str) -> str:
@@ -156,7 +211,7 @@ def sent_at(app_id: str) -> str:
     except FileNotFoundError:
         return ""
     except (OSError, ValueError):
-        raise Refused(f"{path} can't be read, so nothing is sent until it is put right.") from None
+        raise Refused(f"{_named(path)} can't be read, so nothing is sent until it is put right.") from None
 
 
 def sent_today() -> int:
@@ -165,30 +220,53 @@ def sent_today() -> int:
     return sum(at.startswith((today, "at")) for app in everything() if (at := sent_at(app["id"])))
 
 
+def held_elsewhere() -> bool:
+    """Is another process, a terminal's say, filling one in or sending it now?"""
+    return process_lock_active(DIR / LOCK, max_age=_LOCK_AGE)
+
+
 def still_here() -> None:
     """Keep the hold of `one_at_a_time` from looking abandoned."""
     refresh_process_lock(DIR / LOCK)
 
 
+def _take_turn(wait: float, still_wanted) -> None:
+    until = time.monotonic() + wait
+    while True:
+        if _threads.acquire(blocking=False):
+            try:
+                if acquire_process_lock(DIR / LOCK, max_age=_LOCK_AGE):
+                    return
+            except BaseException:
+                _threads.release()
+                raise
+            _threads.release()
+        if time.monotonic() >= until:
+            raise Refused(BUSY)
+        time.sleep(0.5)
+        still_wanted()
+        refuse_if_stopped()
+
+
 @contextlib.contextmanager
-def one_at_a_time():
+def one_at_a_time(wait: float = 0, still_wanted=lambda: None):
     """Hold the folder: one form is filled in or sent at a time, on this whole machine.
-    A record still `sending` with nobody holding it was cut off."""
-    if not _threads.acquire(blocking=False):
-        raise Refused("Another application is being filled in. Try again in a few minutes.")
+    `wait` is how many seconds to wait for a turn, and `still_wanted` is asked meanwhile
+    and raises once there is no point. A record with a `SENT` that doesn't
+    say how it ended, and nobody holding it, was cut off."""
+    DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _take_turn(wait, still_wanted)
     try:
-        DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if not acquire_process_lock(DIR / LOCK, max_age=form_runner.MAX_SECONDS + 300):
-            raise Refused("Another application is being filled in. Try again in a few minutes.")
-        try:
-            for app in everything():
-                if app["state"] == SENDING:
-                    save(app, UNCONFIRMED, "It was cut off while it was being sent.")
-            yield
-        finally:
-            release_process_lock(DIR / LOCK)
+        for app in everything():
+            if app["state"] not in (APPLIED, UNCONFIRMED, BY_HAND) and sent_at(app["id"]):
+                app["sent_at"] = app.get("sent_at") or sent_at(app["id"])
+                save(app, UNCONFIRMED, CUT_OFF)
+        yield
     finally:
-        _threads.release()
+        try:
+            release_process_lock(DIR / LOCK)
+        finally:
+            _threads.release()
 
 
 # ── approving and sending ────────────────────────────────────────────────────
@@ -203,8 +281,27 @@ def approve(app: dict, shown: str) -> dict:
     """The person's yes to what they were shown (`digest` as it was then)."""
     if app["state"] not in (READY, APPROVED) or shown != digest(app):
         raise Refused("The application has changed since you looked at it. Look at it again first.")
+    if app["state"] == APPROVED:                 # the same yes again, which may be on its way already
+        return app
     app["approved"] = shown
     return save(app, APPROVED)
+
+
+def withdraw(app: dict, why: str = "") -> dict:
+    """Take the yes back, for as long as it hasn't been sent."""
+    refuse_if_sent(app["id"])
+    app["approved"] = ""
+    return save(app, READY, why) if app["state"] == APPROVED else app
+
+
+def reopen(app: dict) -> dict:
+    """Keep what the person has just changed. What was filled in or approved without it
+    is to be filled in again."""
+    refuse_if_sent(app["id"])
+    app["approved"] = ""
+    if app["state"] == OPEN:
+        app["why"] = ""                          # which was about how it was before
+    return save(app, OPEN if app["state"] in (READY, APPROVED) else "")
 
 
 def refuse_if_sent(app_id: str) -> None:
@@ -213,24 +310,30 @@ def refuse_if_sent(app_id: str) -> None:
         raise Refused(f"This application {how} ({at[:10]}), so it isn't sent again.")
 
 
+def refuse_if_full(per_day: int) -> None:
+    if (n := sent_today()) >= per_day:
+        raise Refused(f"{n} application{'s were' if n != 1 else ' was'} sent today, which is your limit of {per_day}.")
+
+
 def begin(app: dict, per_day: int) -> dict:
     """Mark it `sending`, the last thing before the form filler is told to go. Refused
     unless it is approved as it stands, the switch is on and the day has room."""
-    refuse_if_stopped()
-    refuse_if_sent(app["id"])
-    if app["state"] != APPROVED or app.get("approved") != digest(app):
-        raise Refused("This application hasn't been approved as it stands.")
-    if (n := sent_today()) >= per_day:
-        raise Refused(f"{n} application{'s were' if n != 1 else ' was'} sent today, which is your limit of {per_day}.")
-    at = _now().isoformat(timespec="seconds")
-    try:
-        with open(folder(app["id"]) / SENT, "x", encoding="utf-8") as out:
-            out.write(at)
-            out.flush()
-            os.fsync(out.fileno())
-    except FileExistsError:
+    with changing:
+        refuse_if_stopped()
         refuse_if_sent(app["id"])
-        raise
-    _on_disk(folder(app["id"]))
-    app["sent_at"] = at
-    return save(app, SENDING)
+        refuse_if_changed(app)
+        if app["state"] != APPROVED or app.get("approved") != digest(app):
+            raise Refused("This application hasn't been approved as it stands.")
+        refuse_if_full(per_day)
+        at = _now().isoformat(timespec="seconds")
+        try:
+            with open(folder(app["id"]) / SENT, "x", encoding="utf-8") as out:
+                out.write(at)
+                out.flush()
+                os.fsync(out.fileno())
+        except FileExistsError:
+            refuse_if_sent(app["id"])
+            raise
+        _on_disk(folder(app["id"]))
+        app["sent_at"] = at
+        return save(app, SENDING)

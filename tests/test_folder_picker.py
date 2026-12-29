@@ -71,7 +71,7 @@ from pipeline.app import server            # noqa: E402
 
 class TestPickFolderEndpoint:
     def _client(self):
-        return TestClient(server.app)
+        return TestClient(server.app, base_url="http://localhost")
 
     def test_returns_chosen_path(self, monkeypatch):
         monkeypatch.setattr("pipeline.app.folder_picker.pick_directory",

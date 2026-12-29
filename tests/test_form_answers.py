@@ -233,6 +233,11 @@ class TestWhose:
     def test_an_ordinary_choice_does_not(self):
         assert fa.whose("How did you hear about us?", "", ["A current employee", "Veterans' job board"]) == ""
 
+    def test_a_very_long_one_is_the_persons_and_is_not_read_to_the_end(self):
+        """The patterns took a minute over twice this, and the whole board waits for them."""
+        assert fa.whose("ever " * 700 + "work " * 700) == fa.CONSENT
+        assert fa.whose("Which gender do you identify with? " + "Please read this. " * 100) == fa.SELF_ID
+
 
 class TestBarsAI:
     @pytest.mark.parametrize("text", [

@@ -258,10 +258,12 @@ def _ask(career_ops: Path, jobs, links: dict[str, str]) -> dict[int, dict]:
     return answers
 
 
-def find(career_ops, jobs, areas=(), *, force: bool = False, fetch: bool = True) -> dict[str, Posting]:
+def find(career_ops, jobs, areas=(), *, force: bool = False, fetch: bool = True,
+         public_only: bool = False) -> dict[str, Posting]:
     """{role number: Posting} for each of `jobs` (role_select.ApplyJob), from the kits
     where a recent answer is kept, and otherwise looked up and kept. `fetch` False reads
-    only the descriptions already saved."""
+    only the descriptions already saved; `public_only` fetches one through net_guard, as a
+    hosted board must."""
     career_ops = Path(career_ops)
     found = {} if force else {j.num: p for j in jobs if (p := saved(career_ops, j, days=FRESH_DAYS))}
     todo = [j for j in jobs if j.num not in found]
@@ -274,7 +276,7 @@ def find(career_ops, jobs, areas=(), *, force: bool = False, fetch: bool = True)
     stop = time.monotonic() + READ_SECONDS
     for i, job in enumerate(todo):
         answer = answers.get(i) or {}
-        jd = _description(career_ops, job, fetch=fetch and time.monotonic() < stop)
+        jd = _description(career_ops, job, fetch=fetch and time.monotonic() < stop, public_only=public_only)
         posting = decide(html.unescape(job.role), jd, answer, areas)
         posting.checked = datetime.now(timezone.utc).isoformat(timespec="seconds")
         found[job.num] = posting
@@ -286,10 +288,10 @@ def find(career_ops, jobs, areas=(), *, force: bool = False, fetch: bool = True)
     return found
 
 
-def _description(career_ops: Path, job, *, fetch: bool) -> str:
+def _description(career_ops: Path, job, *, fetch: bool, public_only: bool = False) -> str:
     """The description the role was scored from. One that had to be fetched is kept in
     the kit, so LinkedIn is asked for it once."""
-    text, source = cover_letters.jd_for_job(career_ops, None, job, limit=None, fetch=fetch)
+    text, source = cover_letters.jd_for_job(career_ops, None, job, limit=None, fetch=fetch, public_only=public_only)
     if text and source == cover_letters.JD_FETCHED:
         kit_files.save_jd(career_ops, job.url, job.role, text)
     return text

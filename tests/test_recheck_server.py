@@ -48,7 +48,7 @@ def server_mod(tmp_path, monkeypatch):
 
 @pytest.fixture
 def client(server_mod):
-    return TestClient(server_mod.app)
+    return TestClient(server_mod.app, base_url="http://localhost")
 
 
 def _wait_done(client, timeout=5.0):

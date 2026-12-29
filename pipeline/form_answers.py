@@ -136,13 +136,19 @@ def _follows(label: str) -> bool:
     return bool(_EXPLAIN.search(label)) and all(w in _NOTHING_ELSE for w in re.findall(r"[^\W_]+", label.casefold()))
 
 
+# The patterns take far longer on a longer text, so the rest isn't read, and it is the
+# person's to look at.
+TOO_LONG = 1000
+
+
 def whose(label: str, hint: str = "", options=()) -> str:
     """Why the person must answer this one themselves, or "" when it may be drafted."""
-    label, hint = label.replace("’", "'"), hint.replace("’", "'")
+    long = max(len(label), len(hint)) > TOO_LONG
+    label, hint = (text[:TOO_LONG].replace("’", "'") for text in (label, hint))
     whole, choices = f"{label} {hint}", "\n".join(options)
     return next((why for text, rules in ((label, _YOURS), (whole, _YOURS_IN_FULL),
                                          (choices, [*_YOURS_IN_FULL[:1], *_YOURS_BY_CHOICE]))
-                 for pattern, why in rules if pattern.search(text)), "")
+                 for pattern, why in rules if pattern.search(text)), CONSENT if long else "")
 
 
 # A posting that asks for answers written without AI.

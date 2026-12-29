@@ -29,7 +29,7 @@ def client(tmp_path, monkeypatch):
     from pipeline.app import server
     importlib.reload(server)
     monkeypatch.setattr(server, "ROOT", tmp_path)
-    return TestClient(server.app), tmp_path
+    return TestClient(server.app, base_url="http://localhost"), tmp_path
 
 
 def _local_file(root):

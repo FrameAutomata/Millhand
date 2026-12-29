@@ -44,7 +44,7 @@ def client(tmp_path, monkeypatch):
 
     from pipeline.app import server
     importlib.reload(server)
-    return TestClient(server.app)
+    return TestClient(server.app, base_url="http://localhost")
 
 
 def _fake_run(out_dir, rows=0, board="linkedin", ready=0):

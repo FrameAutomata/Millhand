@@ -369,6 +369,11 @@ def _ask_first(co: Path, job) -> str:
     return apply_mode.ask_first(job.company, job.role, kit_files.read_jd(co, job.url, job.role), never_apply.listed())
 
 
+def _logged(job) -> str:
+    """A role in a log line: its kit's key, since a server's log is read by others."""
+    return kit_files.kit_key(job.url, job.role)
+
+
 def _look_up_employer(co: Path, job, *, public_only: bool, fetch: bool = False) -> None:
     """Find the employer's own posting and keep the answer in the kit
     (employer_posting.find; a recent one is reused). No AI. Best effort: a kit
@@ -380,9 +385,9 @@ def _look_up_employer(co: Path, job, *, public_only: bool, fetch: bool = False) 
             net_guard.check_url(job.url)
         passes = [p for p in search_config.load_search_config().get("searches") or []
                   if isinstance(p, dict)]
-        employer_posting.find(co, [job], areas(passes), fetch=fetch)
+        employer_posting.find(co, [job], areas(passes), fetch=fetch, public_only=public_only)
     except Exception as exc:
-        print(f"[kit] {job.company}: the employer's posting was not looked up "
+        print(f"[kit] {_logged(job)}: the employer's posting was not looked up "
               f"({type(exc).__name__}: {exc})")
 
 
@@ -668,7 +673,7 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
             pdf, why = resume_content.build_resume(co, job, profile_dir=out_dir,
                                                    caller=resume_caller, jd_text=jd, force=True)
             if pdf is None:
-                print(f"[kit] {job.company}: no tailored résumé ({why})")
+                print(f"[kit] {_logged(job)}: no tailored résumé ({why})")
             else:
                 resume_from = jd_source
         if resume_content.cached_resume(co, job, profile_dir=out_dir):
@@ -688,7 +693,7 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
                 cover_from = jd_source
             except Exception as exc:
                 cause = exc.__cause__
-                print(f"[kit] {job.company}: no cover letter ({exc}"
+                print(f"[kit] {_logged(job)}: no cover letter ({exc}"
                       + (f": {type(cause).__name__}: {cause}" if cause else "") + ")")
                 cover_why = COVER_CALL_FAILED
         if cover_letters.current_letter(co, job):

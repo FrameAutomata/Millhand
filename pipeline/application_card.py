@@ -1,0 +1,247 @@
+"""What the board shows of one application (pipeline/apply_form.py fills it in and sends
+it, pipeline/applications.py keeps it), read from disk and nothing else: no AI, no
+fetch, nothing filled in.
+
+- **What is shown is what is sent.** Once the form is filled in, every answer on the
+  card is the one the record holds (`apply_form.as_sent`), not the one the person's saved
+  answers give today; one that has changed since says so. `shown` is the record's digest,
+  and Approve sends it back.
+- **A picture or a file has its content in its link**, so a page can't show an old one
+  beside new answers. Links name the application by its random `ref`, never by the
+  employer's posting.
+- A role found on two job boards is one application, which belongs to the row it was
+  started from. The other row's card says where it is."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import re
+from pathlib import Path
+
+from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers
+from pipeline.app import data
+from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
+from pipeline.role_select import job_for_row
+from pipeline.screen import posting_key
+
+PICTURES = {"filled": "filled.jpg", "sent": "sent.jpg"}
+KINDS = (*PICTURES, "resume", "cover")
+_REF = re.compile(r"\A[0-9a-f]{16}\Z")
+_DONE = (APPLIED, UNCONFIRMED, BY_HAND)
+
+ONLY_YOU = "Only you can answer this. Your answer is used for this application alone."
+FROM_KIT = "This comes from the role's apply kit. Build it again there, then start this one again."
+FROM_PROFILE = "Your city comes from your profile."
+NOT_FILLED = ("In a search box like this the form filler can only put your city, and only when your profile has your "
+              "city, state and country. This one is left blank.")
+
+
+def _names() -> list[str]:
+    """Every application, the one that counts for its row last: one that was sent, else
+    the last changed. An employer who posts a job again gives its row a second."""
+    def key(name: str) -> tuple:
+        at = applications.folder(name)
+        try:
+            return (at / applications.SENT).exists(), (at / applications.RECORD).stat().st_mtime_ns
+        except OSError:
+            return False, 0
+    return sorted(applications.names(), key=key)
+
+
+def _records():
+    """Every record that can be read. One that can't is the sender's to stop at, and must
+    not take the board down with it."""
+    for name in _names():
+        with contextlib.suppress(Refused):
+            if app := applications.load(name):
+                yield app
+
+
+def by_ref(ref: str) -> dict | None:
+    return next((a for a in _records() if a.get("ref") == ref), None) if _REF.match(ref) else None
+
+
+def of_row(career_ops, row: dict) -> dict | None:
+    """The application of this row, or of the same job found on another job board."""
+    if own := [a for a in _records() if apply_form.is_for(a, row)]:
+        return own[-1]
+    job = job_for_row(row)
+    posting = employer_posting.saved(career_ops, job)
+    links = [job.url, posting.url if posting and posting.status == employer_posting.CONFIRMED else ""]
+    return next((a for link in links if (app_id := applications.id_of(link)) and (a := applications.load(app_id))), None)
+
+
+def _settled(app: dict) -> dict:
+    """The record, with a send that nobody is running any more told as it is."""
+    if app["state"] in _DONE or not applications.sent_at(app["id"]):
+        return app
+    with contextlib.suppress(Refused):           # somebody is: the terminal, say
+        with applications.one_at_a_time():
+            pass
+    return applications.load(app["id"])
+
+
+def card(career_ops, row: dict, *, busy: bool = False) -> dict:
+    """The JSON behind the card. `busy` is whether this board is working on it now."""
+    co, job = Path(career_ops), job_for_row(row)
+    if job is None:
+        raise Refused("This role has no link to a posting.")
+    app, elsewhere = of_row(co, row), None
+    if app and not busy:
+        app = _settled(app)
+    if app and not apply_form.is_for(app, row) and not applications.sent_at(app["id"]):
+        elsewhere = apply_form.started_elsewhere(apply_form._rows(co), app, row)
+        app = None
+    out = {"state": "", "why": "", "refused": "", "elsewhere": elsewhere and elsewhere["num"],
+           "stopped": applications.stopped(), "sent_today": 0, "per_day": None, "status": row.get("status", ""),
+           "score": row.get("score_value"), "area": job.area, "facts": apply_kit._facts(co, job), "ask_first": apply_kit._ask_first(co, job)}
+    try:
+        rules = apply_form.read_rules()
+        out.update(per_day=rules.per_day, hidden_check=rules.hidden_check, sent_today=applications.sent_today())
+        if not (app and applications.sent_at(app["id"])):
+            apply_form._role(rules, row)
+            if not app and not _may_know(co, job):
+                raise Refused(apply_form.NOT_KNOWN)
+    except Refused as exc:
+        out["refused"] = str(exc)
+    return {**out, **_application(co, job, app)} if app else out
+
+
+def _may_know(co: Path, job) -> bool:
+    """Could the form filler know this role's form? No only when it is certain: the
+    employer's own posting was found, and neither link is of a system it knows."""
+    posting = employer_posting.saved(co, job)
+    if not posting or posting.status != employer_posting.CONFIRMED:
+        return True
+    return any(applications.id_of(url) or next(iter(form_answers._greenhouse(url, job.company)), None)
+               for url in (posting.url, job.url))
+
+
+def _application(co: Path, job, app: dict) -> dict:
+    state, sent = app["state"], applications.sent_at(app["id"])
+    about = app.get("about") or {}
+    out = {"state": state, "why": app.get("why") or "", "url": app["url"], "sent_at": sent,
+           **{k: about.get(k) or "" for k in ("company", "title", "place")},
+           "again": not sent, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
+           "asks": [{**a, "agreed": a["text"] in app["agreed"]} for a in app.get("asks") or []],
+           "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False}
+    if app.get("form"):
+        items = apply_form.sort_out(co, job, app)
+        out["items"] = [_item(app, item) for item in items]
+        out["waiting"] = apply_form.unanswered(app, items)
+        which = [a["file"] for a in app["answers"].values() if "file" in a] if state not in (OPEN, BY_HAND) else (
+            [i["answer"] for i in items if i["kind"] == "file" and i["answer"]])
+        out["files"] = [_file(app, w) for w in which]
+    if state == APPROVED:                        # a terminal may be sending it
+        out["held"] = applications.held_elsewhere()
+    if state in (READY, APPROVED):
+        out.update(shown=applications.digest(app), later=bool(app.get("later")))
+    for kind in ("filled",) if state in (READY, APPROVED) else PICTURES if sent else ():
+        if made := _picture(app, kind):
+            out["pictures"][kind] = made
+    return out
+
+
+def _item(app: dict, item: dict) -> dict:
+    out = {k: item[k] for k in ("id", "label", "hint", "after", "note", "kind", "options", "required", "max", "self_id",
+                                "status", "state", "answer", "basis")}
+    if item["self_id"]:
+        out["note"] = ""
+    elif item["status"] == form_answers.YOURS and item["state"] != apply_form.STOPS:
+        out["note"] = ONLY_YOU
+    out["fixed"] = FROM_KIT if item["kind"] == "file" else "" if not item["lookup"] else FROM_PROFILE if item.get("city") else NOT_FILLED
+    out["changed"] = False
+    if app["state"] in (OPEN, BY_HAND) and not app.get("sent_at"):
+        if out["fixed"] and item["answer"]:
+            out["shown"] = app["files"][item["answer"]]["name"] if item["kind"] == "file" else item["city"]["find"]
+        return out
+    now = apply_form._for_runner(item) if item["state"] == apply_form.FILLED else None
+    out.update(shown=apply_form.as_sent(app, item) or "",
+               changed=app["state"] == READY and now != app["answers"].get(item["id"]),
+               state=apply_form.FILLED if item["id"] in app["answers"] else apply_form.BLANK)
+    return out
+
+
+def _version(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()[:12]
+
+
+def _link(app: dict, kind: str, content: bytes) -> str:
+    return f"/api/application/file/{app['ref']}/{kind}?v={_version(content)}"
+
+
+def _picture(app: dict, kind: str) -> str:
+    try:
+        return _link(app, kind, (applications.folder(app["id"]) / PICTURES[kind]).read_bytes())
+    except OSError:
+        return ""
+
+
+def _file(app: dict, which: str) -> dict:
+    kept = app["files"][which]
+    content = (applications.folder(app["id"]) / kept["path"]).read_bytes()
+    return {"which": which, "label": kept["label"], "name": kept["name"], "note": kept["note"], "url": _link(app, which, content),
+            "text": content.decode("utf-8", "replace") if which == "cover" else ""}
+
+
+def file(ref: str, kind: str, version: str) -> tuple[bytes, str, str] | None:
+    """(content, media type, name) of what one of the card's links names, or None when it
+    is not there or no longer what the link was made for."""
+    app = by_ref(ref) if kind in KINDS else None
+    if app is None:
+        return None
+    kept = {"path": PICTURES[kind], "type": "image/jpeg", "name": PICTURES[kind]} if kind in PICTURES else app["files"].get(kind)
+    if not kept:
+        return None
+    try:
+        content = (applications.folder(app["id"]) / kept["path"]).read_bytes()
+    except OSError:
+        return None
+    return (content, kept["type"], kept["name"]) if version == _version(content) else None
+
+
+# ── the board's list ─────────────────────────────────────────────────────────
+
+NOT_SENT = "not sent"
+_summaries: dict[Path, tuple] = {}               # the board asks for every record on every load
+
+
+def _summary(path: Path) -> tuple | None:
+    """(whose row, what the list says of it) for one record."""
+    try:
+        at = path.stat()
+        stamp = (at.st_mtime_ns, at.st_size)
+        if (kept := _summaries.get(path)) and kept[0] == stamp:
+            return kept[1]
+        app = applications.load(path.parent.name)
+        tag = "" if app["state"] in (APPLIED, BY_HAND) else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
+        got = (app["company"], app["role"], posting_key(app["found"])), tag
+    except (OSError, Refused, KeyError):
+        return None
+    _summaries[path] = (stamp, got)
+    return got
+
+
+def flag(rows: list[dict], working=lambda row: False) -> None:
+    """Set `application` on each row still waiting for one: open, ready, not sent (it was
+    approved, and something kept it), approved, sending, unconfirmed, or "". `working`
+    says whether this board is filling in or sending a row's."""
+    tags = {}
+    for name in _names():
+        if got := _summary(applications.folder(name) / applications.RECORD):
+            tags[got[0]] = name, got[1]
+    for row in rows:
+        row["application"] = ""
+        if tags and row.get("status_canonical") == "Evaluated":
+            name, tag = tags.get((row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", ""))
+            if tag in (APPROVED, SENDING) and not working(row) and not applications.held_elsewhere():
+                tag = _dropped(name)
+            row["application"] = tag
+
+
+def _dropped(name: str) -> str:
+    """What to call one that nobody is sending any more: the board was restarted, say."""
+    try:
+        return UNCONFIRMED if applications.sent_at(name) else NOT_SENT
+    except Refused:
+        return UNCONFIRMED

@@ -782,7 +782,7 @@ class TestTheEmployerIsLookedUp:
     def asked(self, monkeypatch):
         asked = []
 
-        def find(career_ops, jobs, areas, *, fetch):
+        def find(career_ops, jobs, areas, *, fetch, public_only=False):
             asked.append(([j.url for j in jobs], fetch))
             employer_posting._save(career_ops, jobs[0], employer_posting.Posting(
                 employer_posting.CONFIRMED, url="https://careers.acme.example/1",

@@ -2151,7 +2151,8 @@ class TestTheReadyList:
             _declarations(js, ["view", "ACTIONED_STATUSES"]),
             "let sortKey = 'score_value', sortDir = -1, hideActioned = true;",
             "const els = { filter: { value: '' }, statusFilter: { value: '' } };",
-            *(_js_function(n, js) for n in ("gated", "packetOf", "visibleRows")),
+            *(_js_function(n, js) for n in ("gated", "packetOf", "readyRank", "visibleRows")),
+            "const applicationOf = (j) => j.application || '';",
             """let JOBS = [
               { num: 1, company: "A", score_value: 4.1, status_canonical: "Evaluated", packet: "ready" },
               { num: 2, company: "B", score_value: 4.9, status_canonical: "Evaluated", packet: "ask" },
@@ -2183,7 +2184,7 @@ _KIT_FUNCTIONS = (
     "kitEl", "rowIdentity", "sameRowNow", "kitFeature", "kitBlockedSentence", "kitSetupLink",
     "applyKitFeature", "kitFetch", "kitRefusal", "followRefusal", "kitRefused",
     "showKitMessage", "watchTask", "kitElapsed", "showTaskProgress", "showKitProgress",
-    "applyKitButtons", "resetKit", "openKit", "loadKit", "startKitBuild", "watchKitBuild",
+    "applyKitButtons", "resetKit", "openKit", "loadKit", "startKitBuild", "watchKitBuild", "kitField",
     "finishKitBuild", "renderKit", "kitHead", "kitActions", "httpUrl", "kitDownload",
     "kitCopyButton", "kitSection", "kitQuestions", "showKitQuestion", "editKitQuestion",
     "saveKitAnswer", "kitFacts", "kitSections", "kitFinish", "finishKit", "toggleKit",
@@ -2246,6 +2247,7 @@ let __reloads = 0;
 async function loadJobs() { __reloads += 1; JOBS = __nextJobs; }
 let __closed = 0;
 function closeReportPane() { __closed += 1; resetKit(); }
+function resetApplication() {}
 let __action = null;
 function showAction(text, kind) { __action = { text, kind }; }
 const __writes = [];
@@ -3789,6 +3791,370 @@ def test_a_prep_another_tab_made_is_read_again_after_the_refusal():
     assert seen["start"] == "↻ Prepare again" and seen["bar"].startswith("🎤 Interview prep")
 
 
+# ── one application's card, run under node ───────────────────────────────────
+
+_CARD = {
+    "state": "open", "why": "", "refused": "", "elsewhere": None, "stopped": False, "sent_today": 1, "per_day": 5,
+    "hidden_check": True, "status": "Evaluated", "score": 4.4, "area": "", "facts": {}, "ask_first": "", "task": None,
+    "url": "https://job-boards.greenhouse.io/acme/jobs/1", "sent_at": "", "company": "Acme", "title": "Analyst", "place": "",
+    "again": True, "only_self_id": False, "kit": True, "asks": [], "items": [], "files": [], "pictures": {}, "check": False,
+    "later": False, "waiting": True, "shown": "d1"}
+
+
+def _card(state="open", **over) -> str:
+    """A card as GET /api/application/{num} answers it, as a JS expression."""
+    return json.dumps({**_CARD, "state": state, **over})
+
+
+def _question(id_, state="needed", **over) -> dict:
+    return {"id": id_, "label": f"Question {id_}", "hint": "", "after": "", "note": "", "kind": "text", "options": [],
+            "required": True, "max": 0, "self_id": False, "status": "blank", "state": state, "answer": "", "basis": "",
+            "fixed": "", "changed": False, **over}
+
+
+def _application(scenario: str) -> list:
+    """All of application.js, over app.js's own helpers."""
+    js = _js()
+    dom = _KIT_DOM.replace("function resetApplication() {}\n", "").replace(
+        "contains: (c) => classes.has(c) },", "contains: (c) => classes.has(c), toggle() {} }, scrollIntoView() {},\n"
+        "    get firstChild() { return this.children[0]; },")
+    return _run_node(dom + "\n".join(_js_function(n, js) for n in _KIT_FUNCTIONS) + "\n"
+                     + _js_block("const kitUi = {", js) + "\n" + _js_block("const KIT_DONE = {", js) + "\n"
+                     + _declarations(js, _KIT_DECLS) + "\nconst escapeHtml = String, escapeAttr = String;\n"
+                     + (STATIC / "application.js").read_text(encoding="utf-8") + """
+      const prepUi = {};
+      let __renders = 0;
+      function render() { __renders += 1; }
+      const __button = (label, at = appUi.panel) => __flat(at).find(
+        (n) => n.tagName === "button" && n.textContent === label);
+      const __labels = () => __flat(appUi.panel).filter((n) => n.tagName === "button" && !n.disabled).map((n) => n.textContent);
+      const __text = () => appUi.panel.textContent;
+      const __posts = () => __asked.filter((a) => a.method === "POST").map((a) => [a.url.split("/").pop(), a.body]);
+      async function __open(card) {
+        selectedJob = __job();
+        JOBS = __nextJobs = [selectedJob];
+        __answer = (url) => __json(200, card);
+        await openApplication(selectedJob);
+        __asked.length = 0;
+      }
+    """, scenario)
+
+
+class TestTheApplicationCard:
+    @pytest.mark.parametrize("card,offered", [
+        (_card(""), ["Fill in the form"]),
+        (_card("", refused="Not this one."), ["📋 Open the apply kit"]),
+        (_card("open"), ["↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("open", waiting=False), ["Fill in the form", "↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("open", kit=False), ["Carry on", "✕ Skip this role"]),
+        (_card("ready", waiting=False), ["Approve and send", "↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("ready", stopped=True), ["↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("ready", refused="Not today."), ["✕ Skip this role"]),
+        (_card("open", refused="On your never-apply list.", items=[_question("a")]), ["📋 Open the apply kit", "✕ Skip this role"]),
+        (_card("open", refused="Skipped.", status="SKIP"), ["📋 Open the apply kit"]),
+        (_card("approved"), ["Send it now", "Don't send this one"]),
+        (_card("sending"), []),
+        (_card("applied", status="Applied", sent_at="2026-12-29T10:00:00"), []),
+        (_card("applied", sent_at="2026-12-29T10:00:00"), ["✓ Mark Applied"]),
+        (_card("unconfirmed", sent_at="2026-12-29T10:00:00"), ["✓ Mark Applied", "✕ Skip this role"]),
+        (_card("by hand", why="No."), ["📋 Open the apply kit", "Try again", "✕ Skip this role"]),
+        (_card("by hand", again=False, sent_at="2026-12-29T10:00:00"), ["📋 Open the apply kit", "✕ Skip this role"]),
+    ])
+    def test_what_each_state_offers(self, card, offered):
+        assert _application(f"await __open({card}); __out.push(__labels());") == [offered]
+
+    def test_approve_sends_back_what_was_shown_and_can_be_taken_back(self):
+        """Once it is approved the card is read again, since only that one offers the way back."""
+        ready, waiting = _card("ready", waiting=False), _card("approved", task={"id": "t1", "doing": "send"})
+        got = _application(f"""
+          await __open({ready});
+          __answer = (url, o) => (o ? __json(200, {{ task_id: "t1" }}) : url.includes("/tasks/")
+            ? __json(200, {{ status: "pending", steps: [], elapsed: 1 }}) : __json(200, {waiting}));
+          await __button("Approve and send").click();
+          await __settle();
+          __out.push(__posts(), __labels(), __text().includes("On its way"));
+        """)
+        ident = {"num": "7", "company": "Acme", "role": "Analyst", "url": "https://www.linkedin.com/jobs/view/123", "req": ""}
+        assert got == [[["send", {**ident, "shown": "d1"}]], ["Don't send this one"], True]
+
+    def test_a_double_tap_is_one_request(self):
+        got = _application(f"""
+          await __open({_card("ready", waiting=False)});
+          __answer = () => new Promise(() => {{}});
+          const b = __button("Approve and send");
+          b.click(); b.click();
+          await __settle();
+          __out.push(__posts().length, b.disabled);
+        """)
+        assert got == [1, True]
+
+    def test_nothing_is_approved_while_an_answer_is_unsaved(self):
+        card = _card("ready", waiting=False, items=[_question("a", "filled", answer="Old", shown="Old")])
+        got = _application(f"""
+          await __open({card});
+          await __button("✎ Edit").click();
+          __out.push(__button("Approve and send").disabled, __labels(), appUi.unsaved.hidden);
+          await __button("Cancel").click();
+          __out.push(__button("Approve and send").disabled, appUi.unsaved.hidden);
+        """)
+        assert got == [True, ["Save", "Cancel"], False, False, True]
+
+    def test_an_answered_question_keeps_its_place(self):
+        """The next one must not slide under a thumb that is still tapping."""
+        a, b = _question("a", "draft", answer="Drafted."), _question("b", "draft", answer="Another.")
+        got = _application(f"""
+          await __open({_card(items=[a, b])});
+          __answer = () => __json(200, {_card(items=[{**a, "state": "filled"}, b])});
+          await __button("✓ Approve").click();
+          const boxes = __flat(appUi.panel).filter((n) => n.className === "kit-question");
+          __out.push(__posts()[0][1].answer, boxes.map((n) => n.textContent));
+        """)
+        assert got[0] == "Drafted."
+        assert [t.split(" *")[0] for t in got[1]] == ["Question a", "Question b"] and "✓ Approve" not in got[1][0]
+
+    @pytest.mark.parametrize("question,buttons,sends", [
+        (_question("a", kind="choice", options=["Yes", "No"]), ["Yes", "No"], "Yes"),
+        (_question("a", kind="choices", options=["I agree."]), ["☑ Tick this"], "I agree."),
+        (_question("a", kind="choices", options=["I agree " + "x" * 80]), ["✎ Answer"], None),
+        (_question("a", kind="choices", options=["Go", "Rust"], required=False), ["✎ Answer", "Leave it blank"], None),
+        (_question("a", kind="choice", options=["A", "B", "C", "D"]), ["✎ Answer"], None)])
+    def test_one_tap_where_the_form_gives_the_answers(self, question, buttons, sends):
+        got = _application(f"""
+          await __open({_card(items=[question])});
+          const box = __flat(appUi.panel).find((n) => n.className === "kit-question");
+          const there = __flat(box).filter((n) => n.tagName === "button");
+          __out.push(there.map((n) => n.textContent));
+          await there[0].click();
+          __out.push(__posts().map(([, body]) => body.answer));
+        """)
+        assert got == [buttons, [sends] if sends else []]
+
+    @pytest.mark.parametrize("state,line", [("needed", "I agree to arbitration."), ("blank", "Send me offers."),
+                                            ("needed", "I agree to " + "a long line " * 9)])
+    def test_a_box_to_tick_says_what_it_is_a_yes_to(self, state, line):
+        """Its heading is the question's label, and the line itself its one choice."""
+        item = _question("a", state, label="Acknowledgement", kind="choices", options=[line])
+        (text,) = _application(f"await __open({_card(items=[item])}); __out.push(__text());")
+        assert text.count(line) == 1
+
+    def test_a_second_tap_says_yes_to_nothing_that_has_just_moved_up(self):
+        a, b = _question("a", "draft", answer="Drafted."), _question("b", "draft", answer="Another.")
+        got = _application(f"""
+          await __open({_card(items=[a, b])});
+          __answer = () => __json(200, {_card(items=[{**a, "state": "filled"}, b])});
+          await __button("✓ Approve").click();
+          __out.push(__labels());
+          for (const t of __timers.splice(0)) t();
+          __out.push(__labels().includes("✓ Approve"), __posts().length);
+        """)
+        assert got == [[], True, 1]
+
+    def test_a_run_whose_end_cannot_be_read_leaves_the_card_usable(self):
+        got = _application(f"""
+          await __open({_card("ready", waiting=False)});
+          __answer = (url, o) => (o ? __json(200, {{ task_id: "t1" }}) : url.includes("/tasks/")
+            ? __json(200, {{ status: "done", result: {{}} }}) : __json(502, {{}}));
+          await __button("Approve and send").click();
+          for (let i = 0; i < 5; i += 1) {{ await __settle(); for (const t of __timers.splice(0)) t(); }}
+          __out.push(appUi.msg.className, appUi.msg.hidden, appUi.msg.textContent.length > 10, appUi.watching, __labels().length > 0);
+        """)
+        assert got == ["kit-msg error", False, True, None, True]
+
+    def test_nothing_being_typed_is_lost(self):
+        me = [_question("a", "filled", answer="Old"), _question("g", "blank", label="Gender", self_id=True, required=False)]
+        got = _application(f"""
+          await __open({_card(items=me, waiting=False)});
+          await __button("✎ Edit").click();
+          __answer = () => __json(200, {{ stopped: true, on_its_way: true }});
+          await pressStopSwitch();
+          __out.push(appUi.editing, __asked.length, __action.text.includes("can't be called back"));
+          await __button("Answer them instead").click();
+          const cancels = __flat(appUi.panel).filter((n) => n.tagName === "button" && n.textContent === "Cancel");
+          cancels[cancels.length - 1].click();
+          __out.push(appUi.editing, __text().includes("Save or cancel the other answer"));
+        """)
+        assert got == [1, 1, True, 2, True]
+
+    @pytest.mark.parametrize("card,tag", [
+        (_card("ready"), "ready"), (_card("ready", why="Stopped."), "not sent"), (_card("open"), "open"), (_card("applied"), ""),
+        (_card("approved"), "not sent"), (_card("approved", held=True), "approved"), (_card("approved", task={"id": "t", "doing": "send"}), "approved")])
+    def test_the_list_learns_what_the_card_says(self, card, tag):
+        got = _application(f"""
+          await __open({card});
+          const first = __renders;
+          __answer = () => __json(200, {card});
+          await loadApplication(appUi.job, appUi.view);
+          __out.push(appUi.job.application || "", first, __renders);
+        """)
+        assert got == [tag, *([1, 1] if tag else [0, 0])]
+
+    @pytest.mark.parametrize("before", [True, False])
+    @pytest.mark.parametrize("opens,item", [("✎ Edit", _question("a", "filled", answer="Old")), (
+        "Answer them instead", _question("g", "blank", label="Gender", self_id=True, required=False))])
+    def test_cancelling_an_edit_does_not_undo_the_switch(self, before, opens, item):
+        """The card on the screen is from before it was pressed."""
+        got = _application(f"""
+          await __open({_card(items=[item], waiting=False, stopped=before)});
+          await __button({json.dumps(opens)}).click();
+          __answer = (url) => __json(200, url.endsWith("/stop") ? {{ stopped: {json.dumps(not before)} }}
+            : {_card(items=[item], waiting=False, stopped=not before)});
+          await pressStopSwitch();
+          __asked.length = 0;
+          await __button("Cancel").click();
+          await __settle();
+          __out.push(CAPS.applications_stopped, appUi.stop.textContent.includes("switch back on"),
+                     __text().includes("Applications are stopped."), __asked.length);
+        """)
+        assert got == [not before, not before, not before, 1]
+
+    def test_the_list_after_stop(self):
+        got = _application(f"""
+          await __open({_card("open")});
+          JOBS.push({{ ...__job(), num: "8", application: "approved" }}, {{ ...__job(), num: "9", application: "sending" }});
+          __answer = (url) => __json(200, url.endsWith("/stop") ? {{ stopped: true }} : {_card("open", stopped=True)});
+          await pressStopSwitch();
+          __out.push(JOBS.map((j) => j.application));
+        """)
+        assert got == [["open", "not sent", "sending"]]
+
+    @pytest.mark.parametrize("ends", ["done", "error"])
+    def test_a_send_is_followed_to_its_end_with_its_card_closed(self, ends):
+        got = _application(f"""
+          await __open({_card("ready", waiting=False)});
+          let status = "pending";
+          __answer = (url, o) => (o ? __json(200, {{ task_id: "t1" }}) : url.includes("/tasks/")
+            ? __json(200, {{ status, result: {{}}, error: "No.", steps: [], elapsed: 1 }})
+            : __json(200, {_card("approved", task={"id": "t1", "doing": "send"})}));
+          await __button("Approve and send").click();
+          await __settle();
+          resetApplication();
+          const before = __reloads;
+          __nextJobs = [{{ ...__job(), status_canonical: "Applied", application: "" }}];
+          status = {json.dumps(ends)};
+          for (let i = 0; i < 3; i += 1) {{ for (const t of __timers.splice(0)) t(); await __settle(); }}
+          __out.push(__reloads - before, selectedJob === JOBS[0], els.reportStatus.value, appUi.panel.hidden, __timers.length);
+        """)
+        assert got == [1, True, "Applied", True, 0]
+
+    def test_a_send_nobody_can_follow_says_nothing_on_another_card(self):
+        got = _application(f"""
+          await __open({_card("ready", waiting=False)});
+          __answer = (url, o) => (o ? __json(200, {{ task_id: "t1" }}) : url.includes("/tasks/")
+            ? __json(200, {{ status: "pending", steps: [], elapsed: 1 }}) : __json(200, {_card("approved")}));
+          await __button("Approve and send").click();
+          await __settle();
+          await __open({_card("open")});
+          __answer = () => __json(404, {{}});
+          for (let i = 0; i < 3; i += 1) {{ for (const t of __timers.splice(0)) t(); await __settle(); }}
+          __out.push(appUi.msg.hidden, appUi.progress.hidden, __labels().includes("✕ Skip this role"));
+        """)
+        assert got == [True, True, True]
+
+    def test_a_skip_undone_at_the_status_box_brings_the_card_back(self):
+        got = _application(f"""
+          await __open({_card("open", refused="Skipped.", status="SKIP")});
+          __answer = () => __json(200, {_card("open")});
+          await rereadApplication();
+          __out.push(__labels().includes("✕ Skip this role"), __text().includes("Skipped."));
+        """)
+        assert got == [True, False]
+        js = _js()
+        assert "changeStatus(selectedJob, newStatus).then(rereadApplication);" in js
+        assert "if (job === appUi.job) rereadApplication();" in js
+
+    def test_a_refused_card_asks_for_nothing(self):
+        (text,) = _application(f'await __open({_card(refused="No.", items=[_question("a")])}); __out.push(__text());')
+        assert "Needs your answers" not in text
+
+    def test_skipping_one_that_may_have_been_sent_does_not_say_it_was_not(self):
+        got = _application(f"""
+          await __open({_card("unconfirmed", sent_at="2026-12-29T10:00:00")});
+          await __button("✕ Skip this role").click();
+          __out.push(appUi.msg.textContent);
+          await __open({_card("open")});
+          await __button("✕ Skip this role").click();
+          __out.push(appUi.msg.textContent);
+        """)
+        assert got == ["Skipped.", "Skipped. Nothing is sent for it."]
+
+    def test_the_other_roles_card_is_not_put_under_this_one(self):
+        """They went on to a third role while the other one's report was loading."""
+        got = _application(f"""
+          await __open({_card("", elsewhere="9")});
+          const other = {{ ...__job(), num: "9" }}, third = {{ ...__job(), num: "3" }};
+          JOBS.push(other);
+          openReport = async () => {{ selectedJob = third; }};
+          showApplication({_card("", elsewhere="9")});
+          await __button("Open it").click();
+          __out.push(appUi.job.num);
+        """)
+        assert got == [7]
+
+    def test_what_the_page_shows_is_what_is_sent_not_todays_answer(self):
+        items = [_question("a", "filled", answer="New", shown="Old", changed=True), _question("b", "blank", answer="", shown=""),
+                 _question("g", "blank", label="Gender", self_id=True, required=False, shown="")]
+        (text,) = _application(f"await __open({_card('ready', waiting=False, items=items)}); __out.push(__text());")
+        assert "Old" in text and "New" not in text and "has changed since" in text and "Left blank" in text
+        assert "Gender: left blank" in text and "↻ Fill it in again" in text
+
+    def test_markup_in_a_form_is_text(self):
+        """The stub throws on innerHTML, and a link is only ever to the web or to a file of this application."""
+        bad = "<img src=x onerror=alert(1)>"
+        card = _card("ready", waiting=False, title=bad, url="javascript:alert(1)", asks=[{"text": bad, "why": "agree", "agreed": True}],
+                     items=[_question("a", "filled", label=bad, shown=bad)], pictures={"filled": "https://elsewhere.example/x"},
+                     files=[{"which": "resume", "label": "R", "name": bad, "note": "", "url": "//elsewhere.example/x", "text": bad}])
+        got = _application(f"""
+          await __open({card});
+          __out.push(__flat(appUi.panel).filter((n) => n.tagName === "a" || n.tagName === "img").length, __text());
+        """)
+        assert got[0] == 0 and got[1].count(bad) == 6
+
+    def test_a_board_that_cannot_be_reached_says_so(self):
+        got = _application(f"""
+          await __open({_card("ready", waiting=False)});
+          __answer = () => {{ throw new TypeError("Failed to fetch"); }};
+          await __button("Approve and send").click();
+          __out.push(appUi.msg.className, appUi.msg.textContent, __button("Approve and send").disabled);
+        """)
+        assert got[0] == "kit-msg error" and "reach the server" in got[1] and got[2] is False
+
+    def test_the_list_says_what_waits_and_puts_it_first(self):
+        got = _application("""
+          const row = (over) => Object.assign(__job(), over);
+          __out.push(["ready", "not sent", "open", "approved", "sending", "unconfirmed", "", "whatever"].map(
+            (application) => applicationTag(row({ application })).replace(/<[^>]*>/g, "").trim()));
+          __out.push(applicationOf(row({ application: "ready", status_canonical: "SKIP" })));
+        """)
+        assert got == [["✍ Ready to send", "✍ Not sent", "✍ Not finished", "✍ Being sent", "✍ Being sent",
+                        "✍ May have been sent", "", ""], ""]
+
+    def test_where_there_is_nowhere_to_fill_in_a_form_nothing_is_offered(self):
+        got = _application("""
+          for (const application of [undefined, { available: false, limits: ["no_forms"] }, { available: false, limits: [] }]) {
+            CAPS = { features: { application } };
+            applyApplicationFeature();
+            __out.push([appUi.btn.hidden, appUi.stop.hidden]);
+          }
+        """)
+        assert got == [[True, True], [True, True], [False, False]]
+
+    def test_the_watch_outlasts_the_wait_for_a_turn(self):
+        from pipeline import form_runner
+        js = (STATIC / "application.js").read_text(encoding="utf-8")
+        minutes = int(re.search(r"^const APPLICATION_WATCH_MS = (\d+) \* 60 \* 1000;", js, re.M).group(1))
+        assert minutes * 60 > server._APPLICATION_TURN + form_runner.MAX_SECONDS + 60
+
+    def test_the_page_sends_only_what_the_routes_read(self):
+        for request, body in ((server.ApplicationAnswerRequest, {"id", "question", "answer"}), (server.ApplicationAgreeRequest, {"text"}),
+                              (server.ApplicationSelfIdRequest, {"answers"}), (server.ApplicationSendRequest, {"shown"})):
+            assert set(request.model_fields) == {"num", "company", "role", "url", "req"} | body
+
+    def test_every_element_it_looks_up_is_on_the_page_before_it(self):
+        js, page = (STATIC / "application.js").read_text(encoding="utf-8"), (STATIC / "index.html").read_text(encoding="utf-8")
+        assert set(re.findall(r'getElementById\("([^"]+)"\)', js)) <= _page_ids()
+        assert page.index('src="application.js"') < page.index('src="app.js"') and page.index('id="application-panel"') < page.index("<script")
+
+
 # ── "Open posting", run under node (#256) ────────────────────────────────────
 
 # What openReport touches besides the link, as no-ops.
@@ -3798,7 +4164,7 @@ const els = {
 };
 const STATES = ["Evaluated"];
 let selectedNum = null, selectedJob = null, reportBodyShown = 0;
-const resetSkillPanel = () => {}, resetKit = () => {}, resetPrep = () => {};
+const resetSkillPanel = () => {}, resetKit = () => {}, resetPrep = () => {}, resetApplication = () => {};
 const kitFeature = () => null, kitBlocked = () => false;
 const render = () => {}, loadPrepFor = () => {};
 """

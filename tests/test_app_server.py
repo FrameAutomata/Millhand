@@ -56,7 +56,7 @@ def client(tmp_path, monkeypatch):
     importlib.reload(server)
     # The .ui-cache paths (status-overrides, pushed-overrides, the artifact
     # scratch dir) are isolated by autouse conftest fixtures.
-    return TestClient(server.app)
+    return TestClient(server.app, base_url="http://localhost")
 
 
 def test_health(client):
@@ -2337,10 +2337,11 @@ class TestLocalOnlyReads:
         monkeypatch.setattr(server.gh, "repo_visibility", lambda: "PRIVATE")
         monkeypatch.setattr(server.gh, "list_variables", lambda: {})
         c = owner.client()
-        # The wizard's: the kit's and prep's reads take a row or a kit, and the
-        # task poll a task (TestApplyKit, TestInterviewPrep).
+        # The wizard's: the kit's, prep's and an application's reads take a row or
+        # a file, and the task poll a task (TestApplyKit, TestInterviewPrep,
+        # tests/test_application_card.py).
         for url in sorted(server._OWNER_READS - server._KIT_READS - server._PREP_READS
-                          - server._TASK_READS):
+                          - server._APPLICATION_READS - server._TASK_READS):
             assert c.get(url).status_code == 200, url
 
     @pytest.mark.parametrize("login", [None, "someone-else"], ids=["a-viewer", "another-login"])
@@ -2379,7 +2380,7 @@ class TestLocalOnlyReads:
         for url in self._urls(server):
             assert admin.get(url).status_code not in (401, 403), url
         monkeypatch.setenv(server.UI_LAN_ENV, "")                       # no LAN mode at all
-        local = TestClient(server.app)
+        local = TestClient(server.app, base_url="http://localhost")
         for url in self._urls(server):
             assert local.get(url).status_code not in (401, 403), url
 
@@ -2406,7 +2407,7 @@ class TestLocalOnlyReads:
         assert r.status_code == 403, r.text
         assert "Dallas" not in r.text
         monkeypatch.setenv(server.UI_LAN_ENV, "")                       # the machine itself
-        assert "Dallas" in TestClient(server.app).get("/api/local-search").json()["content"]
+        assert "Dallas" in TestClient(server.app, base_url="http://localhost").get("/api/local-search").json()["content"]
 
     @pytest.mark.parametrize("login", [OWNER_LOGIN, None], ids=["the-owner", "a-viewer"])
     def test_health_names_no_server_path_off_the_machine(self, owner, monkeypatch, login):
@@ -2418,7 +2419,7 @@ class TestLocalOnlyReads:
         assert "career_ops" not in body
         assert str(server._career_ops()) not in json.dumps(body)
         monkeypatch.setenv(server.UI_LAN_ENV, "")                       # the machine itself
-        assert TestClient(server.app).get("/api/health").json()["career_ops"] == str(
+        assert TestClient(server.app, base_url="http://localhost").get("/api/health").json()["career_ops"] == str(
             server._career_ops())
 
     def test_the_board_itself_stays_open(self, owner):
@@ -2478,12 +2479,13 @@ class TestCapabilitiesMode:
         assert mode["kind"] == "lan"
         assert set(mode["hide"]) == set(lan.module._CONTROL_ROUTES) - {"push-btn", "refresh-btn"}
 
-    def test_the_owner_also_keeps_add_job_setup_run_recheck_the_kit_and_prep(self, owner):
+    def test_the_owner_also_keeps_add_job_setup_run_recheck_the_kit_prep_and_applications(self, owner):
         mode = self._mode(owner.client())
         assert mode["kind"] == "owner"
         assert set(mode["hide"]) == (set(owner.module._CONTROL_ROUTES)
                                      - {"add-job-btn", "setup-link", "run-btn", "recheck-btn",
-                                        "kit-btn", "prep-btn", "push-btn", "refresh-btn"})
+                                        "kit-btn", "prep-btn", "application-btn", "stop-btn",
+                                        "push-btn", "refresh-btn"})
 
     def test_the_owner_is_told_the_settings_they_cannot_set(self, owner):
         """The route refuses them (TestOwnerLocalConfig), so the page hides
@@ -2652,7 +2654,7 @@ class TestSecurityHeaders:
         def explode(*a, **k):
             raise RuntimeError("tracker exploded")
         monkeypatch.setattr(data, "load_jobs", explode)
-        r = TestClient(server.app, raise_server_exceptions=False).get("/api/jobs")
+        r = TestClient(server.app, base_url="http://localhost", raise_server_exceptions=False).get("/api/jobs")
         assert r.status_code == 500
         assert r.text == "Internal Server Error"     # nothing of the exception's own
         self._assert_headers(r)
@@ -2667,7 +2669,7 @@ class TestSecurityHeaders:
         mimetypes.add_type("text/plain", ".css")
         try:
             importlib.reload(server)
-            c = TestClient(server.app)
+            c = TestClient(server.app, base_url="http://localhost")
             assert c.get("/app.js").headers["content-type"].startswith("text/javascript")
             assert c.get("/styles.css").headers["content-type"].startswith("text/css")
         finally:
@@ -4794,7 +4796,7 @@ class TestWorkSlot:
 
     def test_every_kind_has_a_sentence(self):
         from pipeline.app import server
-        assert set(server._WORK_BUSY) == {"add_job", "setup", "kit", "prep"}
+        assert set(server._WORK_BUSY) == {"add_job", "setup", "kit", "prep", "application"}
         assert all(s.endswith("try again when it finishes.") for s in server._WORK_BUSY.values())
 
 
@@ -5469,7 +5471,7 @@ class TestKitFileRoute:
         monkeypatch.setenv("RESUME_PATH", str(elsewhere))
         assert owner.client().get(url).status_code == 404
         monkeypatch.setenv(owner.module.UI_LAN_ENV, "")              # the machine itself may
-        assert TestClient(owner.module.app).get(url).status_code == 200
+        assert TestClient(owner.module.app, base_url="http://localhost").get(url).status_code == 200
 
     def test_a_missing_file_says_to_build_again(self, kitting):
         kitting.run()
@@ -6040,3 +6042,19 @@ class TestInterviewPrep:
         assert ("POST", "/api/skills/start") in server._OWNER_MUTABLE
         assert server._CONTROL_ROUTES["prep-btn"] == ("POST", "/api/skills/start")
         assert server.skills.SKILLS["interview-prep"]["api"] is False
+
+
+class TestAnotherNameForThisMachine:
+    """A web page whose name is pointed at 127.0.0.1 (DNS rebinding) is its own origin to
+    the browser, so only the Host header tells it from the board's own page."""
+
+    @pytest.mark.parametrize("host,ok", [
+        ("localhost:8000", True), ("127.0.0.1:8000", True), ("[::1]:8000", True), ("evil.example:8000", False),
+        ("localhost.evil.example", False), ("", False)])
+    def test_it_reads_none_of_what_is_the_persons(self, client, host, ok):
+        for url in ("/api/kit/1", "/api/application/1", "/api/onboard/load-config"):
+            r = client.get(url, headers={"Host": host})
+            assert (r.status_code == 403 and "localhost" in r.json()["detail"]) is not ok, url
+
+    def test_the_board_itself_still_opens(self, client):
+        assert client.get("/api/jobs", headers={"Host": "board.home.example"}).status_code == 200
