@@ -515,8 +515,9 @@ def _no_employer_lookups(monkeypatch, request):
     is the network. A test of that step itself is marked `employer_lookup`."""
     if request.node.get_closest_marker("employer_lookup"):
         return
-    from pipeline import apply_kit
+    from pipeline import apply_kit, packets
     monkeypatch.setattr(apply_kit, "_look_up_employer", lambda *a, **k: None)
+    monkeypatch.setattr(packets, "_look_up", lambda *a, **k: None)
 
 
 @pytest.fixture(autouse=True)
@@ -635,6 +636,10 @@ def _isolate_provider_env(monkeypatch):
                 *daily_digest.SECRET_VARS, *daily_digest.SETTING_VARS,
                 *daily_digest.RUN_VARS):
         monkeypatch.delenv(var, raising=False)
+    # Set to "" rather than removed: a test that reloads server.py loads .env again.
+    from pipeline import notices
+    for var in (notices.WEBHOOK_ENV, notices.BOARD_URL_ENV):
+        monkeypatch.setenv(var, "")
 
 
 def pytest_configure(config):

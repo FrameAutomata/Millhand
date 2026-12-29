@@ -3863,6 +3863,40 @@ class TestTheApplicationCard:
     def test_what_each_state_offers(self, card, offered):
         assert _application(f"await __open({card}); __out.push(__labels());") == [offered]
 
+    def test_a_messages_link_opens_that_role_and_its_card(self):
+        """One of two rows, from the table; a role that has moved on too; and one that is gone."""
+        got = _application("""
+          const said = [];
+          showAction = (text) => said.push(text);
+          selectedNum = null;
+          view = "table";
+          openReport = (job) => { selectedJob = job; resetApplication(); };
+          const go = async (search, tag) => {
+            globalThis.location = { search };
+            JOBS = [{ ...__job(), application_ref: "aaaa" },
+                    { ...__job(), num: "8", report_num: "008", application_ref: "bbbb", application: tag }];
+            selectedJob = null; view = "table"; __asked.length = 0; said.length = 0;
+            openLinkedApplication();
+            await __settle();
+            __out.push([selectedJob && selectedJob.num, view, __asked.map((a) => a.url.split("?")[0]), said.length]);
+          };
+          __answer = () => __json(200, %s);
+          await go("?application=bbbb", "ready");
+          await go("?application=bbbb", "");
+          await go("?application=cccc", "ready");
+          await go("", "ready");
+          appUi.btn.classList.add(MODE_OFF);       // for whom the page has no applications
+          await go("?application=bbbb", "ready");
+        """ % _card("ready", waiting=False))
+        assert got == [["8", "ready", ["/api/application/8"], 0], ["8", "table", ["/api/application/8"], 0],
+                       [None, "table", [], 1], [None, "table", [], 0], [None, "table", [], 0]]
+
+    def test_a_new_resume_is_said_beside_the_old_one(self):
+        def shown(outdated):
+            card = _card("ready", waiting=False, outdated=outdated, files=[{"which": "resume", "name": "R.pdf", "label": "R", "url": "/x"}])
+            return _application(f'await __open({card}); __out.push(__text().includes("has changed since these went in"));')
+        assert shown(True) == [True] and shown(False) == [False]
+
     def test_approve_sends_back_what_was_shown_and_can_be_taken_back(self):
         """Once it is approved the card is read again, since only that one offers the way back."""
         ready, waiting = _card("ready", waiting=False), _card("approved", task={"id": "t1", "doing": "send"})

@@ -18,7 +18,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers
+from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, never_apply
 from pipeline.app import data
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from pipeline.role_select import job_for_row
@@ -48,7 +48,7 @@ def _names() -> list[str]:
     return sorted(applications.names(), key=key)
 
 
-def _records():
+def records():
     """Every record that can be read. One that can't is the sender's to stop at, and must
     not take the board down with it."""
     for name in _names():
@@ -58,12 +58,12 @@ def _records():
 
 
 def by_ref(ref: str) -> dict | None:
-    return next((a for a in _records() if a.get("ref") == ref), None) if _REF.match(ref) else None
+    return next((a for a in records() if a.get("ref") == ref), None) if _REF.match(ref) else None
 
 
 def of_row(career_ops, row: dict) -> dict | None:
     """The application of this row, or of the same job found on another job board."""
-    if own := [a for a in _records() if apply_form.is_for(a, row)]:
+    if own := [a for a in records() if apply_form.is_for(a, row)]:
         return own[-1]
     job = job_for_row(row)
     posting = employer_posting.saved(career_ops, job)
@@ -100,11 +100,13 @@ def card(career_ops, row: dict, *, busy: bool = False) -> dict:
         out.update(per_day=rules.per_day, hidden_check=rules.hidden_check, sent_today=applications.sent_today())
         if not (app and applications.sent_at(app["id"])):
             apply_form._role(rules, row)
+            if app and apply_form.on_never_list(app, rules.never):
+                raise Refused(never_apply.REFUSAL.format(company=app["about"]["company"]))
             if not app and not _may_know(co, job):
                 raise Refused(apply_form.NOT_KNOWN)
     except Refused as exc:
         out["refused"] = str(exc)
-    return {**out, **_application(co, job, app)} if app else out
+    return {**out, **_application(co, row, job, app)} if app else out
 
 
 def _may_know(co: Path, job) -> bool:
@@ -117,7 +119,7 @@ def _may_know(co: Path, job) -> bool:
                for url in (posting.url, job.url))
 
 
-def _application(co: Path, job, app: dict) -> dict:
+def _application(co: Path, row: dict, job, app: dict) -> dict:
     state, sent = app["state"], applications.sent_at(app["id"])
     about = app.get("about") or {}
     out = {"state": state, "why": app.get("why") or "", "url": app["url"], "sent_at": sent,
@@ -128,7 +130,8 @@ def _application(co: Path, job, app: dict) -> dict:
     if app.get("form"):
         items = apply_form.sort_out(co, job, app)
         out["items"] = [_item(app, item) for item in items]
-        out["waiting"] = apply_form.unanswered(app, items)
+        out["waiting"] = bool(apply_form.unanswered(app, items))
+        out["outdated"] = state in (OPEN, READY) and out["kit"] and apply_form.outdated(co, row, job, app)
         which = [a["file"] for a in app["answers"].values() if "file" in a] if state not in (OPEN, BY_HAND) else (
             [i["answer"] for i in items if i["kind"] == "file" and i["answer"]])
         out["files"] = [_file(app, w) for w in which]
@@ -207,7 +210,7 @@ _summaries: dict[Path, tuple] = {}               # the board asks for every reco
 
 
 def _summary(path: Path) -> tuple | None:
-    """(whose row, what the list says of it) for one record."""
+    """(whose row, what the list says of it, its name in a link) for one record."""
     try:
         at = path.stat()
         stamp = (at.st_mtime_ns, at.st_size)
@@ -215,7 +218,7 @@ def _summary(path: Path) -> tuple | None:
             return kept[1]
         app = applications.load(path.parent.name)
         tag = "" if app["state"] in (APPLIED, BY_HAND) else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
-        got = (app["company"], app["role"], posting_key(app["found"])), tag
+        got = (app["company"], app["role"], posting_key(app["found"])), tag, app["ref"]
     except (OSError, Refused, KeyError):
         return None
     _summaries[path] = (stamp, got)
@@ -225,15 +228,19 @@ def _summary(path: Path) -> tuple | None:
 def flag(rows: list[dict], working=lambda row: False) -> None:
     """Set `application` on each row still waiting for one: open, ready, not sent (it was
     approved, and something kept it), approved, sending, unconfirmed, or "". `working`
-    says whether this board is filling in or sending a row's."""
+    says whether this board is filling in or sending a row's. And, whatever the row's
+    status, `application_ref`, by which a message's link finds it."""
     tags = {}
     for name in _names():
         if got := _summary(applications.folder(name) / applications.RECORD):
-            tags[got[0]] = name, got[1]
+            tags[got[0]] = name, *got[1:]
     for row in rows:
-        row["application"] = ""
-        if tags and row.get("status_canonical") == "Evaluated":
-            name, tag = tags.get((row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", ""))
+        row["application"] = row["application_ref"] = ""
+        if not tags:
+            continue
+        name, tag, row["application_ref"] = tags.get(
+            (row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", "", ""))
+        if row.get("status_canonical") == "Evaluated":
             if tag in (APPROVED, SENDING) and not working(row) and not applications.held_elsewhere():
                 tag = _dropped(name)
             row["application"] = tag

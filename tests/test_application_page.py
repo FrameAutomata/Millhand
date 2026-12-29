@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("fastapi")
 import uvicorn  # noqa: E402
 
-from pipeline import form_runner, kit_files  # noqa: E402
+from pipeline import applications, form_runner, kit_files  # noqa: E402
 from tests.test_apply_form import desk, real  # noqa: E402, F401 - fixtures
 from tests.test_form_runner import browser, practice  # noqa: E402, F401 - fixtures
 
@@ -116,6 +116,9 @@ def test_from_the_board_to_the_employer(phone):
     expect(phone.card).to_contain_text("Ready to send")
     _look(phone, "5-ready")
     assert phone.practice.applications(phone.url) == []
+    [name] = applications.names()                # the link of a message, on a page nobody has open
+    phone.page.goto(f"{phone.page.url.split('?')[0]}?application={applications.load(name)['ref']}")
+    expect(phone.card).to_contain_text("Ready to send")
     phone.press("Approve and send")
     expect(phone.card).to_contain_text("Sent ✓")
     _look(phone, "6-sent")

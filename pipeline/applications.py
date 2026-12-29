@@ -42,6 +42,7 @@ from pipeline._batch_common import acquire_process_lock, process_lock_active, re
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "output" / "applications"
 RECORD, SENT, STOP, LOCK, SELF_ID = "application.json", "SENT", "STOP", ".lock", "self-identification.json"
+TOLD = "TOLD"                    # the last thing the person was sent a message about (pipeline/notices.py)
 
 OPEN = "open"                    # waiting for answers only the person has
 READY = "ready"                  # filled in, and waiting for their yes
@@ -56,6 +57,8 @@ CUT_OFF = "It was cut off while it was being sent."
 BUSY = "Another application is being filled in. Try again in a few minutes."
 STOPPED = "Applications are stopped. Nothing is filled in or sent until you switch them back on."
 HELD_BACK = "It wasn't sent: applications were stopped. Approve it again to send it."
+LOST = "It wasn't sent: the board stopped before its turn came. Approve it again to send it."
+LONGEST_WAIT = 3600              # seconds an approved one waits for the ones ahead of it
 _LOCK_AGE = form_runner.MAX_SECONDS + 300
 _threads = threading.Lock()
 changing = threading.RLock()     # held around reading a record, changing it and saving it
@@ -171,6 +174,24 @@ def _now() -> datetime:
     return datetime.now().astimezone()
 
 
+def age(app: dict) -> float:
+    """How many seconds ago the record last moved on."""
+    return (_now() - datetime.fromisoformat(app["history"][-1]["at"])).total_seconds()
+
+
+def told(app_id: str) -> str:
+    try:
+        return (folder(app_id) / TOLD).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+
+
+def keep_told(app_id: str, what: str) -> None:
+    """In a file of its own: a change to the record would undo what someone has open."""
+    with contextlib.suppress(OSError):           # they are told twice, at worst
+        (folder(app_id) / TOLD).write_text(what, encoding="utf-8")
+
+
 # ── the switch and the limit ─────────────────────────────────────────────────
 
 def stopped() -> bool:
@@ -267,6 +288,17 @@ def one_at_a_time(wait: float = 0, still_wanted=lambda: None):
             release_process_lock(DIR / LOCK)
         finally:
             _threads.release()
+
+
+def settle(wait: float = 0) -> None:
+    """Put right what a board or a terminal that was shut down left behind: a send that
+    was cut off (`one_at_a_time` does those), and a yes nobody is acting on any more."""
+    if not names():
+        return
+    with one_at_a_time(wait), changing:
+        for app in everything():
+            if app["state"] == APPROVED and age(app) > LONGEST_WAIT + form_runner.MAX_SECONDS:
+                withdraw(app, LOST)
 
 
 # ── approving and sending ────────────────────────────────────────────────────

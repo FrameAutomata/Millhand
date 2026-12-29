@@ -16,7 +16,7 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from pipeline import application_card, applications, apply_form, form_answers  # noqa: E402
+from pipeline import application_card, applications, apply_form, form_answers, notices  # noqa: E402
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused  # noqa: E402
 from pipeline.app import features  # noqa: E402
 from tests.test_app_server import LAN_PASSWORD, LAN_PEER, OWNER_LOGIN, _basic  # noqa: E402
@@ -400,6 +400,37 @@ def test_a_record_that_cannot_be_read_leaves_the_board_up(board):
     assert board.client.get("/api/jobs").json()["rows"][0]["application"] == ""
     r = board.client.get("/api/application/1", params=ROW)
     assert r.status_code == 409 and "output/applications/greenhouse-77" in r.json()["detail"] and str(board.tmp) not in r.text
+
+
+def test_a_send_that_goes_wrong_is_said_by_a_message_once_its_task_has_ended(board, monkeypatch):
+    """The page may be closed. One that went as it should says nothing."""
+    said = []
+    monkeypatch.setenv(notices.WEBHOOK_ENV, "https://discord.example/x")
+
+    def send(text, **_):
+        said.append((text.split("\n")[0], sum(t["status"] == "pending" for t in board.server._tasks._tasks.values())))
+        return True
+    monkeypatch.setattr(notices, "send", send)
+    card = board.ready()
+    board.filler().form["seen"] = "v2"
+    assert board.ended(board.post("send", shown=card["shown"]))["result"] == {"state": OPEN}
+    for _ in range(200):
+        if said:
+            break
+        time.sleep(0.01)
+    assert said == [(notices.NOT_SENT, 0)]
+    board.ended(board.post("fill"))
+    assert board.ended(board.post("send", shown=board.card()["shown"]))["result"] == {"state": APPLIED}
+    time.sleep(0.1)
+    assert len(said) == 1
+
+
+def test_a_link_finds_the_role_whatever_its_status(board):
+    board.ready()
+    ref = applications.load("greenhouse-77")["ref"]
+    for status in ("Evaluated", "SKIP"):
+        board.board(("Globex", "Data Engineer", FORM, status), ("Acme", "Analyst", "https://careers.example/2", "Evaluated"))
+        assert [r["application_ref"] for r in board.client.get("/api/jobs").json()["rows"]] == [ref, ""]
 
 
 def test_another_record_that_cannot_be_read_stops_sending_but_shows_this_one(board):

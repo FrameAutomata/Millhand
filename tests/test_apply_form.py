@@ -142,6 +142,41 @@ def desk(tmp_path, monkeypatch):
     return desk
 
 
+def _applied_already(desk, other):
+    """The board shows `other` as applied to. What a yes given before that comes to."""
+    desk.filler()
+    app = desk.ready()
+    desk.board(("Globex", "Data Engineer", FORM, "Evaluated"), other)
+    return desk.send(app)
+
+
+@pytest.mark.parametrize("other,asks", [
+    (("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Applied"), True),
+    (("Globex Inc", "Platform Person", FORM + "?gh_src=x", "Interview"), True),              # the same posting
+    (("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Discarded"), False),
+    (("Globex", "Platform Person", "https://www.linkedin.com/jobs/view/4000000001", "Applied"), False)])
+def test_one_applied_to_by_hand_elsewhere_is_asked_about_first(desk, other, asks):
+    app = _applied_already(desk, other)
+    assert (app["state"], desk.filler.sent) == ((OPEN, 0) if asks else (APPLIED, 1))
+    assert ["already applied" in a["text"] for a in app["asks"]] == [True] * asks
+
+
+def test_what_changed_meanwhile_is_not_undone(desk):
+    """The daily run and the board work on the same record. The one that read it first
+    gives up, before it opens the form or replaces a file."""
+    desk.filler()
+    old = desk.ready()
+    applications.save(applications.load(old["id"]))
+    job = apply_form.job_for_row(desk.row())
+    (kit_files.kit_dir(desk.co, job.url, job.role) / kit_files.RESUME_PDF).write_bytes(b"%PDF another")
+    kept, runs = applications.folder(old["id"]) / old["files"]["resume"]["path"], len(desk.filler.runs)
+    before = kept.read_bytes()
+    for again in (lambda: apply_form.with_kit(desk.co, desk.row(), old), lambda: apply_form.fill_in(desk.co, old)):
+        with pytest.raises(Refused):
+            again()
+    assert kept.read_bytes() == before and len(desk.filler.runs) == runs
+
+
 def _items(desk, app):
     job = apply_form.job_for_row(desk.row())
     return {i["label"]: i for i in apply_form.sort_out(desk.co, job, app)}

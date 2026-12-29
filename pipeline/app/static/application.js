@@ -151,6 +151,21 @@ function toggleApplication() {
   else openApplication(selectedJob);
 }
 
+// A message's link, /?application=<ref>, opens that role with its card. It stays in the
+// address, so a phone that loads the page again comes back to it.
+function openLinkedApplication() {
+  const ref = new URLSearchParams(location.search).get("application");
+  if (!ref || appUi.btn.classList.contains(MODE_OFF)) return;
+  const job = JOBS.find((j) => j.application_ref === ref && j.report_num);
+  if (!job) {
+    showAction("That application isn't on your board any more.", "warn");
+    return;
+  }
+  if (applicationOf(job)) view = "ready";
+  openReport(job);
+  if (selectedJob === job && appUi.job !== job) openApplication(job);
+}
+
 function sayApplication(text, kind) {
   if (!appUi.msg) return;
   appUi.msg.textContent = text || "";
@@ -673,6 +688,10 @@ function appAsks(card, panel) {
 function appFiles(card, panel) {
   if (!card.files.length) return;
   const section = kitSection("Files that go with it");
+  if (card.outdated) {
+    section.appendChild(kitEl("p", "kit-warn",
+      "Your résumé, letter or profile has changed since these went in. Start again to use the new ones."));
+  }
   for (const file of card.files) {
     const row = appRow(kitEl("span", "", `${file.label}: ${file.name}`), appLink(file.url, "⬇ Download"));
     section.appendChild(row);
@@ -726,7 +745,10 @@ function drawOpen(card, panel) {
     return;
   }
   if (!card.kit) {                  // the form was read, and the rest was cut short
-    if (!card.why && !card.task) panel.appendChild(kitEl("p", "", "Getting this one ready was cut short. Nothing was sent."));
+    if (!card.why && !card.task) {
+      panel.appendChild(kitEl("p", "", "This one isn't ready yet: the daily run may still be at it, or it was cut short. "
+        + "Nothing was sent. If it looks the same in an hour, carry on from here."));
+    }
     panel.appendChild(appRow(startButton("Carry on", true), skipButton(card)));
     return;
   }

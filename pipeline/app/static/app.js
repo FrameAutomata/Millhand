@@ -2817,7 +2817,7 @@ prepUi.cancel.addEventListener("click", () => { prepUi.panel.hidden = true; });
 // board hides ⬆ Update and the run-local panel by design, and answered first,
 // the check would show the button until they landed, and the read is refused.
 const capsLoaded = loadCaps();
-loadJobs();
+Promise.all([loadJobs(), capsLoaded]).then(openLinkedApplication);
 capsLoaded.finally(checkTemplateUpdate);
 capsLoaded.finally(loadLocalSearchIfShown);
 
