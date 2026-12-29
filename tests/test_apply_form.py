@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import applications, apply_form, apply_kit, apply_mode, employer_posting, form_answers, form_runner, kit_files, search_config
+from pipeline import applications, apply_form, apply_kit, apply_mode, employer_posting, form_answers, form_runner, kit_files, search_config, state_sync
 from pipeline.app import data, reset
 from pipeline.applications import APPLIED, BY_HAND, OPEN, READY, UNCONFIRMED, Refused
 from tests import practice_employer
@@ -88,6 +88,7 @@ def desk(tmp_path, monkeypatch):
     monkeypatch.setattr(search_config, "ROOT", tmp_path)
     monkeypatch.delenv("SEARCH_CONFIG", raising=False)
     monkeypatch.setenv("HANDOFF_OUT_DIR", str(tmp_path / "handoff"))
+    monkeypatch.setenv("CAREER_OPS_PATH", str(co))
     tracker = co / "data" / "applications.md"
 
     def board(*rows):
@@ -97,7 +98,7 @@ def desk(tmp_path, monkeypatch):
             for n, (company, role, url, status) in enumerate(rows, 1)), encoding="utf-8")
 
     def row(num="1"):
-        return next(r for r in data.parse_applications(tracker) if r["num"] == num)
+        return next(r for r in state_sync.board_rows(tracker) if r["num"] == num)
 
     def build(career_ops, root, row, **_):
         desk.built += 1
@@ -345,7 +346,7 @@ def test_the_stop_switch(desk, when, monkeypatch):
         app = desk.ready()
     if when == "at the last moment":
         begin = applications.begin
-        monkeypatch.setattr(applications, "begin", lambda *a: (applications.stop(), begin(*a)))
+        monkeypatch.setattr(applications, "begin", lambda *a: ((applications.DIR / applications.STOP).touch(), begin(*a)))
     else:
         applications.stop()
     with pytest.raises(Refused, match="stopped"):
@@ -450,6 +451,7 @@ def test_two_at_the_same_instant(desk, monkeypatch):
     app = desk.ready()
     applications.approve(app, applications.digest(app))
     monkeypatch.setattr(applications, "refuse_if_sent", lambda app_id: None)
+    monkeypatch.setattr(applications, "refuse_if_changed", lambda app: None)
     applications.begin(dict(app), 5)
     with pytest.raises(FileExistsError):
         applications.begin(dict(app), 5)
@@ -463,7 +465,7 @@ def test_a_role_applied_to_by_hand_in_the_meantime(desk):
         desk.send(app)
     desk.board(("Hooli", "Other", "https://hooli.example/1", "Evaluated"))
     with pytest.raises(Refused, match="no roles"):
-        apply_form.send(desk.co, app["id"])
+        desk.send(applications.load(app["id"]))
     assert filler.sent == 0
 
 
@@ -571,7 +573,7 @@ def test_a_required_one_is_the_persons_unless_they_saved_an_answer(desk, capsys)
     asked = {**GENDER, "required": True}
     filler = desk.filler(NAME, asked)
     app = desk.ready()
-    assert app["state"] == BY_HAND and "Gender" in app["why"] and "self-id 1" in app["why"]
+    assert app["state"] == BY_HAND and "Gender" in app["why"] and app["only_self_id"]
     answers = iter(["what?", "3"])
     assert apply_form.save_self_id(desk.co, "1", lambda _: next(answers)) == 0
     assert "never shown to an AI" in capsys.readouterr().out and desk.built == 1
@@ -658,7 +660,7 @@ def test_a_form_on_the_employers_own_site(desk, monkeypatch):
 
 def test_a_role_found_on_a_job_board_is_looked_up_at_its_employer(desk, monkeypatch):
     found = employer_posting.Posting(employer_posting.CONFIRMED, url=FORM, checked="2026-12-01T00:00:00+00:00")
-    monkeypatch.setattr(employer_posting, "find", lambda co, jobs, areas, fetch: employer_posting._save(co, jobs[0], found))
+    monkeypatch.setattr(employer_posting, "find", lambda co, jobs, areas, **_: employer_posting._save(co, jobs[0], found))
     monkeypatch.setattr(apply_kit, "_look_up_employer", LOOK_UP)
     desk.board(("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4012345678", "Evaluated"))
     desk.filler()
@@ -750,7 +752,7 @@ def test_the_whole_of_it(real, capsys):
     assert sent["answers"]["first_name"] == "Pat" and sent["answers"]["candidate-location"] == ["Springfield, IL, USA"]
     assert sent["answers"]["question_3"] == "Because it moves data." and sent["robot"] is True
     assert real.row()["status"] == "Applied" and "Sent." in capsys.readouterr().out
-    real.board(("Globex", "Data Engineer", url, "Evaluated"))
+    data.save_status_overrides({})               # somebody drags it back to Evaluated
     with pytest.raises(Refused, match="was sent"):
         real.type_in()
     assert len(real.practice.applications(url)) == 1
@@ -776,3 +778,49 @@ def test_a_check_at_the_button_or_a_code_after_it(real, says, arrived):
     [app] = applications.everything()
     assert app["state"] == BY_HAND and real.row()["status"] == "Evaluated"
     assert len(real.practice.applications(url)) == arrived
+
+
+def test_saving_one_self_identification_answer_forgets_no_other(desk):
+    """The one they have doesn't fit this form's choices, so the card showed it as blank."""
+    applications._write(applications.DIR / applications.SELF_ID, {"answers": [{"question": "Gender", "after": "", "answer": "Female"}]})
+    form = q("gender", "Gender", kind="choice", options=["Woman", "Man"], required=False), q(
+        "veteran", "Veteran status", kind="choice", options=["No", "Yes"], required=False)
+    desk.filler(NAME, *form)
+    app = desk.ready()
+    items = apply_form.sort_out(desk.co, apply_form.job_for_row(desk.row()), app)
+    apply_form.keep_self_id(app, items, {"gender": "", "veteran": "No"})
+    assert {a["question"]: a["answer"] for a in apply_form._self_id_answers()} == {"Gender": "Female", "Veteran status": "No"}
+    items = apply_form.sort_out(desk.co, apply_form.job_for_row(desk.row()), app)
+    apply_form.keep_self_id(applications.load(app["id"]), items, {"veteran": ""})      # shown, and cleared
+    assert [a["question"] for a in apply_form._self_id_answers()] == ["Gender"]
+
+
+def test_a_posting_that_has_closed_is_not_said_to_want_only_self_identification(desk):
+    filler = desk.filler(NAME, {**GENDER, "required": True})
+    assert desk.ready()["only_self_id"]
+    filler.on_read = {"outcome": "not_sent", "why": "closed"}
+    app = desk.ready()
+    assert app["state"] == BY_HAND and not app["only_self_id"]
+
+
+def test_a_full_disk_leaves_no_half_copy(desk, monkeypatch):
+    desk.filler()
+    app = desk.ready()
+    before = sorted(p.name for p in applications.folder(app["id"]).iterdir())
+
+    def full(*a):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(applications.os, "fsync", full)
+    with pytest.raises(OSError):
+        applications.save(app)
+    assert sorted(p.name for p in applications.folder(app["id"]).iterdir()) == before
+
+
+def test_a_switch_beside_a_record_that_cannot_be_read(desk):
+    desk.filler()
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+    (applications.DIR / "greenhouse-11").mkdir()
+    (applications.DIR / "greenhouse-11" / applications.RECORD).write_text("{")
+    assert applications.stop() is False
+    assert applications.stopped() and applications.load(app["id"])["state"] == READY

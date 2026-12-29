@@ -492,7 +492,10 @@ def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
         for name, feature in report.items():
             gaps = [_gap_fields(g) for g in feature.get("missing") or []]
             told = feature.get("message") or ""
-            if not feature.get("available"):
+            if not feature.get("available") and feature.get("limits") and not gaps:
+                # A limit that is the whole feature: a board doesn't have it, by design.
+                print(f"{name}: not on a board. {feature.get('fix') or told}")
+            elif not feature.get("available"):
                 why = (_said(str(feature.get("who", "admin")), told,
                              str(feature.get("fix") or ""))
                        or f"missing: {', '.join(c for c, _, _, _ in gaps) or 'unknown'}")

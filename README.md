@@ -412,10 +412,16 @@ kit and not 🤝 Hand off.
 ### Have a form filled in for you (Greenhouse)
 
 This fills in one role's application form in a browser of its own, shows you every
-answer and a picture of the form, and sends it only when you type `send`:
+answer and a picture of the form, and sends it only when you approve it. Install its
+browser part once, in the venv: `pip install -r requirements-forms.txt`.
+
+On the board, open a role and press **✍ Fill in the form**. The card asks you what only
+you can answer, then shows the form as it will be sent. **Approve and send** sends
+exactly that, once, and you can take it back until it is its turn. **⏸ Stop
+applications**, at the top of the board, holds all of them. Applications waiting for you
+are in the board's **📋 Ready** list too. The same from a terminal:
 
 ```bash
-pip install -r requirements-forms.txt       # once, in the venv
 python -m pipeline.apply_form 123           # 123 is the role's number on the board
 python -m pipeline.apply_form list          # what was filled in and sent
 python -m pipeline.apply_form stop          # nothing is filled in or sent until `resume`
@@ -433,13 +439,16 @@ the site's terms turn automation away, nothing twice, and at most 5 a day. If th
 has changed since you approved it, you see it again first. A role counts as applied
 only once the employer's confirmation page appears.
 
+"Nothing twice" is kept in `output/applications/` on the computer that sent it, so use
+the form filler on one computer only. A hosted board can't fill in forms yet.
+
 - **Bot checks.** It never hides what it is and never gets past a check. Most Greenhouse
   forms also check out of sight, and it leaves those to you unless you add
   `hidden_check: send` under `applications:` in `config/search.yml`. If the site then
   stops it, or asks for a code, the role is yours to finish by hand.
 - **Self-identification.** Optional questions about gender, race, disability or veteran
-  status are left blank, and it says so. To have them answered, run
-  `python -m pipeline.apply_form self-id 123` once. Those answers stay in
+  status are left blank, and it says so. To have them answered, press **Answer them
+  instead** on the card, or run `python -m pipeline.apply_form self-id 123`, once. Those answers stay in
   `output/applications/` on your computer and no AI sees them.
 
 ### What happens at the Submit button — your call

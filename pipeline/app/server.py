@@ -45,7 +45,7 @@ _PRESENT_BEFORE_DOTENV = frozenset(n for n in _NOT_FROM_DOTENV if n in os.enviro
 _ENV_BEFORE_DOTENV = frozenset(os.environ)
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Match
@@ -108,7 +108,8 @@ from pipeline.tailoring_guidance import read_guidance
 # routes here are wrappers. Read its paths through the module, never bound
 # here: a copy bound here is one a test could redirect while the core wiped
 # the real .ui-cache.
-from pipeline import apply_kit, form_answers, handoff, hosted, kit_files, packets, recheck, state_sync
+from pipeline import (application_card, applications, apply_form, apply_kit, form_answers, handoff, hosted,
+                      kit_files, packets, recheck, state_sync)
 # The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
 # against: the digest's own figure.
 from pipeline.daily_digest import MONTHLY_MINUTES
@@ -268,7 +269,8 @@ def _is_loopback_origin(origin: str) -> bool:
 #    address (nginx `recommendedProxySettings`, uvicorn `--forwarded-allow-ips
 #    127.0.0.1`) so the rules apply per real client.
 #  - the REMOTE OWNER may also make the requests in _OWNER_MUTABLE (Add-Job,
-#    an apply kit's build, interview prep, the Setup wizard's Save, its two
+#    an apply kit's build, interview prep, an application (filled in, looked
+#    over, sent, stopped), the Setup wizard's Save, its two
 #    upload probes and its local settings, ▶ Run now — a search on GitHub, on
 #    their own copy's minutes — and the liveness re-check, whose every fetch
 #    goes to a host the code builds) and the reads in _OWNER_READS (the
@@ -304,9 +306,9 @@ def _is_loopback_origin(origin: str) -> bool:
 # on the server's credentials), a CLI skill's output (a tailored résumé), an
 # apply kit's state and files (the résumé, the letter and the standing answers:
 # pay, work authorization), interview prep's (the person's stories, pay target
-# and notes about the interview) and the progress of a kit or a prep. Of
-# those, _OWNER_READS are the owner's too: the wizard, the kits and the prep
-# are theirs. The search editor, the skills' output and the hand-off prompt
+# and notes about the interview), an application's (every answer on the form)
+# and the progress of any of the three. Of those, _OWNER_READS are the owner's
+# too: the wizard, the kits, the prep and the applications are theirs. The search editor, the skills' output and the hand-off prompt
 # stay the machine's, as their controls do.
 # Hiding the control hid nothing a URL could not fetch, so they are judged by
 # caller too, by route template, since one carries a path parameter. Every GET route is in exactly one of
@@ -341,6 +343,14 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/kit/build"),
     ("POST", "/api/kit/answer"),
     ("POST", "/api/skills/start"),
+    ("POST", "/api/application/start"),
+    ("POST", "/api/application/answer"),
+    ("POST", "/api/application/agree"),
+    ("POST", "/api/application/self-id"),
+    ("POST", "/api/application/fill"),
+    ("POST", "/api/application/send"),
+    ("POST", "/api/application/withdraw"),
+    ("POST", "/api/application/stop"),
 })
 # The apply kit's reads: its state and its files.
 _KIT_READS = frozenset({
@@ -352,8 +362,13 @@ _PREP_READS = frozenset({
     "/api/skills/prep/{num}",
     "/api/skills/prep/{num}/file",
 })
+# An application's: every answer on the form, and its pictures and files.
+_APPLICATION_READS = frozenset({
+    "/api/application/{num}",
+    "/api/application/file/{ref}/{kind}",
+})
 # A background task's progress (pipeline/app/tasks.py's poll route): a kit
-# build's or a prep's.
+# build's, a prep's or an application's.
 _TASK_READS = frozenset({"/api/tasks/{task_id}"})
 # Route templates, as the router matches them (_route_template).
 _LOCAL_ONLY_READS = frozenset({
@@ -366,16 +381,18 @@ _LOCAL_ONLY_READS = frozenset({
     "/api/skills/output/{filename}",
     *_KIT_READS,
     *_PREP_READS,
+    *_APPLICATION_READS,
     *_TASK_READS,
 })
 # The local-only reads the remote owner may make too: the Setup wizard's, the
-# apply kit's and interview prep's.
+# apply kit's, interview prep's and an application's.
 _OWNER_READS = frozenset({
     "/api/onboard/status",
     "/api/onboard/load-config",
     "/api/onboard/providers",
     *_KIT_READS,
     *_PREP_READS,
+    *_APPLICATION_READS,
     *_TASK_READS,
 })
 # Every other GET route: open to whoever has the password.
@@ -706,6 +723,14 @@ async def _same_origin_guard(request, call_next):
                     status_code=403,
                     content={"detail": "Cross-origin request refused (this UI is localhost-only)."},
                 )
+        elif not _is_loopback_host(_host_port("//" + request.headers.get("host", ""))[0] or ""):
+            # A web page whose name has been pointed at this machine (DNS rebinding) reads
+            # these as its own origin's: the person's answers and résumé.
+            if _route_template(request.scope) in _LOCAL_ONLY_READS:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Open this page at http://localhost or http://127.0.0.1 to see this."},
+                )
         return await call_next(request)
     # LAN mode: password first (a 401 must not leak which routes exist); then a
     # read meets only the peer rule's local-only reads, and anything else the
@@ -803,6 +828,7 @@ def list_jobs() -> JSONResponse:
     payload = data.load_jobs(_career_ops())
     payload["pending"] = len(state_sync.effective_statuses(payload["rows"]))
     packets.flag(_career_ops(), payload["rows"])     # by the status just laid over them
+    application_card.flag(payload["rows"], lambda row: _application_task(_application_key(row)) is not None)
     return JSONResponse(payload)
 
 
@@ -1510,6 +1536,9 @@ _CONTROL_ROUTES = {
     # owner's too.
     "kit-btn": ("POST", "/api/kit/build"),
     "prep-btn": ("POST", "/api/skills/start"),
+    # So are an application's, and the switch in the toolbar that stops them all.
+    "application-btn": ("POST", "/api/application/start"),
+    "stop-btn": ("POST", "/api/application/stop"),
 }
 
 
@@ -1573,6 +1602,7 @@ def capabilities(request: Request) -> JSONResponse:
         # be able to run.
         "features": features.report(_career_ops_local(), hosted=mode["kind"] == "owner",
                                     root=ROOT),
+        "applications_stopped": applications.stopped(),
     })
 
 
@@ -3045,7 +3075,8 @@ _add_job_lock = threading.Lock()   # guards both slots, the sync count and the t
 # The board's one AI WORK slot, in every mode: (kind, id) of the task holding
 # it. The AI tasks a remote owner can start take it — Add-Job (in
 # _claim_add_job, beside the evaluation slot above), the Setup Save, an apply
-# kit's build and interview prep (_claim_task) — and the local-only spenders (the API résumé
+# kit's build, interview prep (_claim_task) and getting an application ready,
+# which builds a kit (_claim_application) — and the local-only spenders (the API résumé
 # tailor, a tailored work-order build, Run local) do not yet. A second holder
 # is refused with a sentence naming the first (_WORK_BUSY) rather than queued,
 # as the evaluation slot refuses. One person on one key, often a free row of 20
@@ -3063,6 +3094,7 @@ _WORK_BUSY = {
     "setup": "Your Setup save is still running — try again when it finishes.",
     "kit": "An apply kit is still being built — try again when it finishes.",
     "prep": "Interview prep is still being written — try again when it finishes.",
+    "application": "An application is still being got ready — try again when it finishes.",
 }
 
 
@@ -3908,6 +3940,287 @@ def kit_file(key: str, kind: str, request: Request) -> FileResponse:
     path, media_type, name = found
     return FileResponse(str(path), media_type=media_type, filename=name,
                         headers={"Cache-Control": "no-store"})
+
+
+# ── Applications ─────────────────────────────────────────────────────────────
+# One role's application: its form filled in on this server, shown to the
+# person, and sent when they approve it (pipeline/apply_form.py decides,
+# pipeline/application_card.py is what the page shows). Every rule that stops
+# one is in apply_form and applications, and each refusal is a sentence for the
+# person (applications.Refused), so the routes only hand them on. Three of them
+# work in the background, one at a time for each application: `start` reads the
+# form and builds the kit, so it takes the board's AI slot; `fill` and `send` use
+# no AI, and wait their turn for the one browser, so several can be approved in
+# a row. Reads are the owner's and the machine's only (_APPLICATION_READS), and
+# nothing here logs a company, a question or an answer: an exception's text can
+# hold a path with a name in it, so only its kind is printed.
+
+_APPLICATION = "application"
+_APPLICATION_AGAIN = "open the application again"
+_APPLICATION_TURN = 3600.0           # how long one waits for the applications ahead of it
+_APPLICATION_DOING = {
+    "start": "This application is still being got ready. Try again when that finishes.",
+    "fill": "This form is still being filled in. Try again when that finishes.",
+    "send": "This application is on its way out. Wait for it to finish.",
+}
+_APPLICATION_CRASHED = ("Something went wrong with this application. Open it again: it says whether "
+                        "anything was sent.")
+
+
+class ApplicationRequest(BaseModel):
+    """The row, by its number and the identity the board showed (StatusChange)."""
+    num: str
+    company: str | None = None
+    role: str | None = None
+    url: str | None = None
+    req: str | None = None
+
+
+class ApplicationAnswerRequest(ApplicationRequest):
+    id: str
+    question: str                    # as the page showed it
+    answer: str                      # blank leaves the question alone
+
+
+class ApplicationAgreeRequest(ApplicationRequest):
+    text: str                        # the whole line they said yes to
+
+
+class ApplicationSelfIdRequest(ApplicationRequest):
+    answers: dict[str, str]          # by question id; blank forgets one
+
+
+class ApplicationSendRequest(ApplicationRequest):
+    shown: str                       # the card's digest of what they approved
+
+
+class ApplicationStopRequest(BaseModel):
+    stopped: bool
+
+
+def _application_row(req) -> tuple[dict, str]:
+    """(the row, its application's name among this board's tasks)."""
+    row = _resolve_row(req.num, req.company, req.role, req.url, req.req,
+                       again=_APPLICATION_AGAIN, overlaid=True)
+    if not (key := _application_key(row)):
+        raise HTTPException(status_code=400, detail="This role has no link to a posting.")
+    return row, key
+
+
+def _application_key(row: dict) -> str:
+    job = job_for_row(row)
+    return kit_files.kit_key(job.url, job.role) if job else ""
+
+
+def _application_task(key: str) -> dict | None:
+    """What this board is doing with an application now: {"id", "doing"}."""
+    return next(({"id": task_id, "doing": doing} for doing in _APPLICATION_DOING
+                 if (task_id := _tasks.pending_for(_APPLICATION, f"{key} {doing}"))), None)
+
+
+def _claim_application(key: str, doing: str) -> tuple[str, bool]:
+    """(task id, whether this call started it), as _claim_task: the same thing
+    asked for twice is one task, and another thing meanwhile is refused. Only
+    `start` spends, so only it needs the work slot."""
+    global _work_running
+    with _add_job_lock:
+        if running := _application_task(key):
+            if running["doing"] == doing:
+                return running["id"], False
+            raise HTTPException(status_code=409, detail=_APPLICATION_DOING[running["doing"]])
+        if doing == "start":
+            _refuse_while_working()
+        task_id = _tasks.create(_APPLICATION, f"{key} {doing}")
+        if doing == "start":
+            _work_running = (_APPLICATION, task_id)
+    return task_id, True
+
+
+def _run_application(task_id: str, work) -> None:
+    outcome: tuple[str, object] = ("error", _APPLICATION_CRASHED)
+    try:
+        outcome = ("done", {"state": work()["state"]})
+    except applications.Refused as exc:
+        outcome = ("error", str(exc))
+    except Exception as exc:
+        print(f"[application] failed ({type(exc).__name__})")
+    finally:
+        _end_task(task_id, outcome)
+
+
+def _application_change(req, change) -> JSONResponse:
+    """Make one change to this row's application as it is on the disk now, and
+    answer the card as it then stands. `change(career_ops, job, app)`."""
+    row, key = _application_row(req)
+    if running := _application_task(key):
+        raise HTTPException(status_code=409, detail=_APPLICATION_DOING[running["doing"]])
+    co = _career_ops_local()
+    try:
+        with applications.changing:
+            change(co, job_for_row(row), _own_application(co, row))
+        return _application_json(co, row, key)
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+def _own_application(co: Path, row: dict) -> dict:
+    app = application_card.of_row(co, row)
+    if app is None or not apply_form.is_for(app, row):
+        raise applications.Refused("This role has no application here yet.")
+    return app
+
+
+def _application_json(co: Path, row: dict, key: str) -> JSONResponse:
+    task = _application_task(key)
+    # Never cached: every answer the person gave, on what may be a shared phone.
+    return JSONResponse({**application_card.card(co, row, busy=task is not None), "task": task},
+                        headers={"Cache-Control": "no-store"})
+
+
+def _refuse_without_forms(co: Path, owner: bool) -> None:
+    blocker = features.first_blocker(features.application_gaps(co, hosted=owner, root=ROOT))
+    if blocker:
+        raise HTTPException(status_code=_GAP_STATUS.get(blocker.code, 503), detail=blocker.message)
+
+
+@app.get("/api/application/{num}")
+def application_view(num: str, company: str | None = None, role: str | None = None,
+                     url: str | None = None, req: str | None = None) -> JSONResponse:
+    """One row's application as it stands (application_card.card), and what this
+    board is doing with it (`task`), so a page reloaded meanwhile finds it."""
+    row, key = _application_row(ApplicationRequest(num=num, company=company, role=role, url=url, req=req))
+    try:
+        return _application_json(_career_ops_local(), row, key)
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.get("/api/application/file/{ref}/{kind}")
+def application_file(ref: str, kind: str, v: str = "") -> Response:
+    """A picture of a form, or a file that went with it, by the link the card
+    gave: 404 once it is not the one the link was made for. Pictures are shown
+    in the page, files are downloads."""
+    found = application_card.file(ref, kind, v)
+    if found is None:
+        raise HTTPException(status_code=404, detail="That file has changed since. Open the application again.")
+    content, media_type, name = found
+    shown = "inline" if kind in application_card.PICTURES else "attachment"
+    return Response(content, media_type=media_type, headers={
+        "Cache-Control": "no-store",
+        "Content-Disposition": f"{shown}; filename*=utf-8''{urllib.parse.quote(name)}"})
+
+
+@app.post("/api/application/start")
+def application_start(req: ApplicationRequest, request: Request) -> JSONResponse:
+    """Read this role's form, bring its kit up to date and fill the form in, as
+    far as it goes without the person. Nothing is sent. Answers {"task_id"}."""
+    owner = _caller_kind(request) == "owner"
+    row, key = _application_row(req)
+    _refuse_never_apply(row)
+    co = _career_ops_local()
+    _refuse_without_forms(co, owner)
+    blocker = features.first_blocker(features.kit_gaps(co, hosted=owner))
+    if blocker and apply_kit.would_spend(co, row):
+        raise HTTPException(status_code=_GAP_STATUS.get(blocker.code, 503), detail=blocker.message)
+    task_id, started = _claim_application(key, "start")
+    if started:
+        def spent(provider: str, model: str, calls: int) -> None:
+            _spend(_APPLICATION, provider, model, calls, owner=owner)
+
+        _start_worker(task_id, _run_application, task_id, lambda: apply_form.prepare(
+            co, row, owner=owner, wait=_APPLICATION_TURN, spend=spent,
+            on_step=lambda label: _tasks.step(task_id, label)))
+    return JSONResponse({"task_id": task_id})
+
+
+@app.post("/api/application/answer")
+def application_answer(req: ApplicationAnswerRequest) -> JSONResponse:
+    """The person's own answer to one question, or their yes to a draft. No AI."""
+    def change(co, job, app) -> None:
+        item = next((i for i in apply_form.sort_out(co, job, app)
+                     if (i["id"], i["label"]) == (req.id, req.question)), None) if app.get("form") else None
+        if item is None:
+            raise applications.Refused("The form has changed since this page loaded. Open the application again.")
+        apply_form.answer(co, job, app, item, req.answer)
+    return _application_change(req, change)
+
+
+@app.post("/api/application/agree")
+def application_agree(req: ApplicationAgreeRequest) -> JSONResponse:
+    """The person's yes to one line that sending the form has them agree to, or
+    to one reason to look twice. One line, one yes."""
+    return _application_change(req, lambda co, job, app: apply_form.agree(app, req.text))
+
+
+@app.post("/api/application/self-id")
+def application_self_id(req: ApplicationSelfIdRequest) -> JSONResponse:
+    """The person's own choice to have self-identification filled in: kept on
+    this server for every form that asks the same, never shown to an AI."""
+    def change(co, job, app) -> None:
+        if not app.get("form"):
+            raise applications.Refused("This form hasn't been read yet.")
+        apply_form.keep_self_id(app, apply_form.sort_out(co, job, app), req.answers)
+    return _application_change(req, change)
+
+
+@app.post("/api/application/withdraw")
+def application_withdraw(req: ApplicationRequest) -> JSONResponse:
+    """Take back an approval that hasn't been sent, one waiting its turn or
+    already in the browser included: the last step checks for it."""
+    row, key = _application_row(req)
+    co = _career_ops_local()
+    try:
+        with applications.changing:
+            applications.withdraw(_own_application(co, row), apply_form.TOOK_BACK)
+        return _application_json(co, row, key)
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+def _application_worker(req, request: Request, doing: str, work, before=None) -> JSONResponse:
+    owner = _caller_kind(request) == "owner"
+    row, key = _application_row(req)
+    co = _career_ops_local()
+    _refuse_without_forms(co, owner)
+    task_id, started = _claim_application(key, doing)
+    if started:
+        try:
+            with applications.changing:
+                app = _own_application(co, row)
+                if before:
+                    before(app)
+        except BaseException as exc:
+            _tasks.discard(task_id)
+            if isinstance(exc, applications.Refused):
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            raise
+        _start_worker(task_id, _run_application, task_id, lambda: work(co, app))
+    return JSONResponse({"task_id": task_id})
+
+
+@app.post("/api/application/fill")
+def application_fill(req: ApplicationRequest, request: Request) -> JSONResponse:
+    """Fill the form in with the answers there are now. Nothing is sent."""
+    return _application_worker(req, request, "fill",
+                               lambda co, app: apply_form.fill_in(co, app, wait=_APPLICATION_TURN))
+
+
+@app.post("/api/application/send")
+def application_send(req: ApplicationSendRequest, request: Request) -> JSONResponse:
+    """Approve exactly what the page showed, and send it, once. Claimed before it
+    is approved, so a second tap watches the first and can't disturb it."""
+    return _application_worker(req, request, "send",
+                               lambda co, app: apply_form.send(co, app["id"], wait=_APPLICATION_TURN),
+                               before=lambda app: applications.approve(app, req.shown))
+
+
+@app.post("/api/application/stop")
+def application_stop(req: ApplicationStopRequest) -> JSONResponse:
+    """The switch: while it is on nothing is filled in or sent, and what was
+    approved and hasn't gone needs a new yes. `on_its_way` says that one had
+    already gone to the employer's site, which nothing can call back."""
+    on_its_way = applications.stop() if req.stopped else applications.resume()
+    return JSONResponse({"stopped": applications.stopped(), "on_its_way": bool(on_its_way)})
 
 
 # ── Interview prep ───────────────────────────────────────────────────────────

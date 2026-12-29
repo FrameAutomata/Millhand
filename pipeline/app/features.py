@@ -4,7 +4,7 @@ missing and who can fix it.
 One answer with three readers: /api/capabilities (the page disables a control,
 or answers its click, with the sentence), a route's pre-flight (Add-Job's, the
 hosted Setup Save's, ▶ Run now's, the re-check's, an apply kit's and interview
-prep's: the route refuses with the same sentence before anything is spent,
+prep's, and an application's: the route refuses with the same sentence before anything is spent,
 started or written)
 and `python -m pipeline.hosted check` (the admin's view of a board).
 Asked separately, the page could offer what the route then refuses, which is
@@ -74,6 +74,8 @@ SETUP_SCRIPT = "setup_script"
 SETUP_DEPS = "setup_deps"
 TAILOR_PROVIDER = "tailor_provider"
 RESUME_PDF = "resume_pdf"
+FORM_FILLER = "form_filler"
+NEVER_APPLY = "never_apply"
 
 YOU = "you"
 ADMIN = "admin"
@@ -81,6 +83,7 @@ ADMIN = "admin"
 # The names `limits` reports a by-design limit under (Gap.limit).
 PASTE_ONLY = "paste_only"
 INDEED = "indeed"
+NO_FORMS = "no_forms"
 
 # Hosted, a gap is the admin's unless the person can close it themselves in the
 # hosted ⚙ Setup: their own profile and their own AI key. Everything else needs
@@ -474,6 +477,32 @@ def interview_prep_gaps(career_ops: Path, *, hosted: bool) -> list[Gap]:
     return provider_gaps(hosted=hosted) + ([gap] if gap else [])
 
 
+def application_gaps(career_ops: Path, *, hosted: bool, root: Path) -> list[Gap]:
+    """Fill in an application form and send it (pipeline/apply_form.py): somewhere to run
+    its browser, the profile, and the person's never-apply list. A hosted board has
+    nowhere yet, by design: its own process holds the board's keys and reaches the home
+    network, and a browser full of strangers' pages may do neither. The kit it builds has
+    gaps of its own (kit_gaps), which stop only a build that would spend."""
+    if hosted:
+        return [Gap(FORM_FILLER, ADMIN, "This board can't fill in application forms yet. " + _ASK + ".",
+                    fix="Filling in forms on a hosted board needs a service of its own, which isn't there yet.",
+                    limit=NO_FORMS)]
+    gaps = []
+    if not _importable("playwright"):
+        gaps.append(Gap(FORM_FILLER, YOU, "Filling in forms needs Playwright, which isn't installed. In this copy's Python "
+                                          "environment, run: pip install -r requirements-forms.txt"))
+    if gap := profile_gap(career_ops, hosted=hosted):
+        gaps.append(gap)
+    from pipeline import apply_form
+    try:
+        apply_form.read_rules(root)
+    except apply_form.Refused as exc:
+        gaps.append(Gap(NEVER_APPLY, YOU, str(exc)))
+    except ImportError:                          # no yaml: nothing here could have been set up
+        pass
+    return gaps
+
+
 def first_blocker(gaps: list[Gap]) -> Gap | None:
     """The gap a person is told about: the first that stops the feature."""
     return next((g for g in gaps if g.blocks), None)
@@ -528,6 +557,8 @@ def report(career_ops: Path, *, hosted: bool, root: Path | None = None,
         "kit": kit_feature(career_ops, hosted=hosted, for_admin=for_admin),
         "interview_prep": summarize(interview_prep_gaps(career_ops, hosted=hosted),
                                     hosted=hosted, for_admin=for_admin),
+        "application": summarize(application_gaps(career_ops, hosted=hosted, root=root),
+                                 hosted=hosted, for_admin=for_admin),
     }
 
 

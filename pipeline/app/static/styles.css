@@ -281,6 +281,7 @@ tbody tr.selected { background: #233047; }
 
 .report-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   padding: 10px 16px;
@@ -343,19 +344,19 @@ tbody tr.selected { background: #233047; }
 /* ── Apply kit (app.js): its button in the report header (interview prep's
    beside it), the line saying why it can't be built, and the panel under the
    header. */
-#kit-btn, #prep-btn {
+#kit-btn, #prep-btn, #application-btn {
   background: var(--panel); border: 1px solid var(--border); color: var(--text);
   border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer; margin-left: 8px;
   white-space: nowrap; flex-shrink: 0;
 }
-#kit-btn:hover:not(:disabled), #prep-btn:hover:not(:disabled) { border-color: var(--accent); }
+#kit-btn:hover:not(:disabled), #prep-btn:hover:not(:disabled), #application-btn:hover:not(:disabled) { border-color: var(--accent); }
 #kit-btn:disabled, #prep-btn:disabled { opacity: 0.5; cursor: default; }
 .kit-unavailable { margin: 8px 16px 0; font-size: 13px; color: var(--warn); }
 .kit-setup-link { color: var(--accent); margin-left: 6px; text-decoration: none; }
 .kit-panel {
   margin: 10px 16px 0; padding: 10px 12px; font-size: 13px;
   border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
-  display: flex; flex-direction: column; gap: 10px;
+  display: flex; flex-direction: column; gap: 10px; overflow-wrap: anywhere;
 }
 .kit-panel p { margin: 0; }
 .kit-head { display: flex; align-items: baseline; gap: 10px; }
@@ -420,6 +421,21 @@ tbody tr.selected { background: #233047; }
 .kit-answer-text { color: var(--text); white-space: pre-wrap; }
 .kit-answer button { flex-shrink: 0; }
 .kit-self-id { color: var(--muted); font-style: italic; }
+
+/* ── One application (application.js), in the kit's own pieces. */
+.application-picture {
+  display: block; width: 100%; max-height: 320px; object-fit: cover; object-position: top;
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.kit-section summary, .kit-panel > details > summary { cursor: pointer; color: var(--muted); font-weight: 600; padding: 4px 0; }
+.kit-panel > details { display: flex; flex-direction: column; gap: 10px; }
+.kit-panel > details > * + * { margin-top: 10px; }
+.application-line { display: flex; gap: 8px; justify-content: space-between; align-items: flex-start; }
+.application-line button { flex-shrink: 0; }
+.application-words { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.application-line .kit-tag { margin-left: 6px; white-space: nowrap; }
+.application-ready { color: var(--good); border-color: var(--good); }
+#stop-btn.stopped { color: var(--warn); border-color: var(--warn); }
 
 /* ── Interview prep (app.js): the bar saying a prep exists, and the form that
    asks for notes and shows a prep being written. Its rows, progress and
@@ -706,7 +722,7 @@ tbody tr.selected { background: #233047; }
   }
   .report-head { flex-wrap: wrap; justify-content: flex-start; gap: 8px; padding: 8px 12px; z-index: 1; }
   .report-head .spacer { display: none; }
-  .report-head #kit-btn, .report-head #prep-btn { margin-left: 0; }
+  .report-head #kit-btn, .report-head #prep-btn, .report-head #application-btn { margin-left: 0; }
   #report-close { font-size: 20px; padding: 6px 10px 6px 0; }
   .kit-panel, .prep-panel, .prep-bar, .kit-unavailable { margin-left: 8px; margin-right: 8px; }
   #report-body { overflow-x: auto; }

@@ -71,7 +71,7 @@ def client(tmp_path, monkeypatch):
                 *daily_digest.SECRET_VARS, *daily_digest.SETTING_VARS):
         monkeypatch.delenv(var, raising=False)
     # The .ui-cache paths are isolated by autouse conftest fixtures.
-    return TestClient(server.app)
+    return TestClient(server.app, base_url="http://localhost")
 
 
 # ── Capabilities ─────────────────────────────────────────────────────────────

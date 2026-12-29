@@ -1,0 +1,599 @@
+"""One application on the board: what its card says (pipeline/application_card.py), and
+the routes the page drives it with. The rules themselves are tests/test_apply_form.py's,
+whose desk and stand-in for the form filler are used here; the page in a real browser is
+tests/test_application_page.py's."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+
+from pipeline import application_card, applications, apply_form, form_answers  # noqa: E402
+from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused  # noqa: E402
+from pipeline.app import features  # noqa: E402
+from tests.test_app_server import LAN_PASSWORD, LAN_PEER, OWNER_LOGIN, _basic  # noqa: E402
+from tests.test_apply_form import FORM, GENDER, NAME, RESUME, SETTINGS, WHY, desk, q  # noqa: E402, F401
+
+ROW = {"num": "1", "company": "Globex", "role": "Data Engineer", "url": FORM}
+POSTS = {"start": {}, "answer": {"id": "x", "question": "x", "answer": "x"}, "agree": {"text": "x"}, "self-id": {"answers": {}},
+         "fill": {}, "send": {"shown": "x"}, "withdraw": {}, "stop": {"stopped": True}}
+
+
+@pytest.fixture
+def board(desk, monkeypatch):  # noqa: F811
+    """The board over that desk. `post` sends one of the card's requests, `ended` waits for
+    the task it started, and `hold` keeps the form filler at its last step."""
+    from pipeline.app import server
+    monkeypatch.setattr(server, "_tasks", type(server._tasks)())
+    monkeypatch.setattr(server, "_work_running", None)
+    monkeypatch.setattr(features, "application_gaps", lambda *a, **k: [])
+    monkeypatch.setattr(features, "kit_gaps", lambda *a, **k: [])
+    client = TestClient(server.app, base_url="http://localhost")
+
+    def post(what, c=None, **body):
+        return (c or client).post(f"/api/application/{what}", json={**(ROW if what != "stop" else {}), **body})
+
+    def ended(r):
+        assert r.status_code == 200, r.text
+        for _ in range(1000):
+            task = client.get(f"/api/tasks/{r.json()['task_id']}").json()
+            if task["status"] != "pending":
+                return task
+            time.sleep(0.01)
+        raise AssertionError("it never finished")
+
+    def card(num="1", **row):
+        r = client.get(f"/api/application/{num}", params={k: v for k, v in {**ROW, **row}.items() if k != "num"})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def ready(*questions, ends_in="done", **how):
+        desk.filler(*questions, **how)
+        assert ended(post("start"))["status"] == ends_in
+        return card()
+
+    def hold():
+        """The next send stops just before it is told to go, until `go` is set."""
+        there, go, run = threading.Event(), threading.Event(), desk.filler
+
+        def held(app, mode, *, ready=None, **job):
+            if mode != "send":
+                return run(app, mode, ready=ready, **job)
+
+            def slow(event):
+                there.set()
+                assert go.wait(10)
+                ready(event)
+            return run(app, mode, ready=slow, **job)
+        monkeypatch.setattr(apply_form, "_run", held)
+        return there, go
+    return SimpleNamespace(**{**vars(desk), "desk": desk, "filler": lambda: desk.filler, "server": server, "client": client, "post": post,
+                              "ended": ended, "card": card, "ready": ready, "hold": hold})
+
+
+def _answers(card):
+    return {i["label"]: i for i in card["items"]}
+
+
+# ── the whole of it ──────────────────────────────────────────────────────────
+
+def test_from_nothing_to_sent(board, capsys):
+    assert board.card()["state"] == "" and board.card()["refused"] == ""
+    card = board.ready(NAME, RESUME, WHY)
+    assert card["state"] == OPEN and card["waiting"] and _answers(card)["Why Globex?"]["state"] == "needed"
+    card = board.post("answer", id="question_1", question="Why Globex?", answer="It moves data.").json()
+    assert card["state"] == OPEN and not card["waiting"]
+    assert board.ended(board.post("fill"))["result"] == {"state": READY}
+    card = board.card()
+    assert {i["label"]: i["shown"] for i in card["items"]} == {
+        "First Name": "Pat", "Resume/CV": "Pat Doe - Resume.pdf", "Why Globex?": "It moves data."}
+    assert board.filler().sent == 0
+    task = board.ended(board.post("send", shown=card["shown"]))
+    assert task["result"] == {"state": APPLIED} and board.filler().sent == 1
+    card = board.card()
+    assert (card["state"], card["status"], card["again"]) == (APPLIED, "Applied", False) and card["pictures"].keys() == {"filled", "sent"}
+    # Nobody reading the server's log learns who, what or which answer.
+    out = "".join(capsys.readouterr())
+    assert not [word for word in ("Globex", "Data Engineer", "globex", "Pat", "moves data") if word in out]
+
+
+def test_a_form_with_nothing_to_ask_is_filled_in_at_once(board):
+    card = board.ready()
+    assert card["state"] == READY and card["shown"] == applications.digest(applications.load("greenhouse-77"))
+    assert board.filler().modes() == ["read", "prepare"]
+
+
+# ── what is shown is what is sent ────────────────────────────────────────────
+
+def test_an_answer_changed_elsewhere_is_said_and_the_old_one_shown(board):
+    board.ready(NAME, WHY)
+    board.post("answer", id="question_1", question="Why Globex?", answer="As shown.")
+    board.ended(board.post("fill"))
+    item = _answers(board.card())["Why Globex?"]
+    form_answers.save(apply_form.job_for_row(board.row()), {**item, "options": []}, "Something newer.")
+    now = _answers(board.card())["Why Globex?"]
+    assert (now["shown"], now["changed"], item["changed"]) == ("As shown.", True, False)
+    board.ended(board.post("send", shown=board.card()["shown"]))
+    assert board.filler().runs[-1][1]["answers"]["question_1"] == {"text": "As shown."}
+
+
+def test_a_yes_to_something_else_sends_nothing(board):
+    card = board.ready(NAME, q("question_1", "Notes", required=False))
+    old = card["shown"]
+    board.post("answer", id="question_1", question="Notes", answer="A thought.")
+    for state in (OPEN, READY):
+        assert board.card()["state"] == state
+        r = board.post("send", shown=old)
+        assert r.status_code == 409 and "changed since you looked" in r.json()["detail"]
+        if state == OPEN:
+            board.ended(board.post("fill"))
+    assert board.filler().sent == 0 and board.card()["task"] is None
+
+
+def test_an_answer_to_a_question_the_form_no_longer_asks(board):
+    board.ready(NAME, WHY)
+    for change in ({"id": "question_9"}, {"question": "Do you agree?"}):
+        r = board.post("answer", **{"id": "question_1", "question": "Why Globex?", "answer": "x", **change})
+        assert r.status_code == 409 and "changed since" in r.json()["detail"]
+
+
+def test_a_line_to_agree_to_is_shown_whole_and_only_once_agreed(board):
+    line = "By applying you agree to the Globex terms."
+    card = board.ready(words=["Apply", "Data Engineer", line])
+    assert card["asks"] == [{"text": line, "why": "agree", "agreed": False}] and card["waiting"]
+    assert board.post("agree", text="By applying you agree to nothing.").status_code == 409
+    card = board.post("agree", text=line).json()
+    assert card["asks"][0]["agreed"] and not card["waiting"]
+
+
+def test_a_long_notice_is_shown_whatever_else_it_mentions(board):
+    """Only its first part is judged, so what it has them agree to may be further on."""
+    notice = "We use AI-assisted screening of your application " + "and we keep our records tidy " * 40 + (
+        "and by submitting this form you agree to binding arbitration")
+    card = board.ready(words=[f"Apply\nData Engineer\n{notice}"])
+    assert [a["text"] for a in card["asks"]] == [notice] and card["state"] == OPEN
+
+
+# ── sending ──────────────────────────────────────────────────────────────────
+
+def test_a_second_tap_watches_the_first(board):
+    shown = board.ready()["shown"]
+    there, go = board.hold()
+    first = board.post("send", shown=shown)
+    assert there.wait(10)
+    second = board.post("send", shown=shown)
+    assert second.json() == first.json() and board.card()["task"] == {"id": first.json()["task_id"], "doing": "send"}
+    for what in ("start", "fill", "answer", "self-id"):
+        r = board.post(what, **POSTS[what])
+        assert r.status_code == 409 and "on its way out" in r.json()["detail"], what
+    go.set()
+    assert board.ended(first)["result"] == {"state": APPLIED} and board.filler().sent == 1
+
+
+def test_taken_back_while_it_is_in_the_browser(board):
+    shown = board.ready()["shown"]
+    there, go = board.hold()
+    sending = board.post("send", shown=shown)
+    assert there.wait(10)
+    card = board.post("withdraw").json()
+    assert (card["state"], card["why"]) == (READY, apply_form.TOOK_BACK)
+    go.set()
+    assert board.ended(sending)["status"] == "error" and board.filler().sent == 0
+    assert board.card()["state"] == READY and applications.sent_at("greenhouse-77") == ""
+
+
+@pytest.mark.parametrize("how,says", [("withdraw", "took it back"), ("stop", "stopped")])
+def test_one_waiting_its_turn_can_still_be_kept_back(board, how, says):
+    shown = board.ready()["shown"]
+    with applications.one_at_a_time():           # another is being sent
+        sending = board.post("send", shown=shown)
+        assert board.card()["state"] == APPROVED
+        board.post(how, **POSTS[how])
+        assert says in board.ended(sending)["error"]
+    card = board.card()
+    assert card["state"] == READY and says in card["why"] and card["stopped"] == (how == "stop")
+    board.post("stop", stopped=False)
+    assert board.filler().sent == 0 and board.card()["state"] == READY     # switched back on, it still wants a yes
+
+
+def test_stopped_and_switched_back_on_still_wants_a_new_yes(board):
+    """However quickly: the form filler never saw the switch."""
+    shown = board.ready()["shown"]
+    there, go = board.hold()
+    sending = board.post("send", shown=shown)
+    assert there.wait(10)
+    for stopped in (True, False):
+        assert board.post("stop", stopped=stopped).json() == {"stopped": stopped, "on_its_way": False}
+    go.set()
+    assert board.ended(sending)["error"] == applications.HELD_BACK and board.filler().sent == 0
+    card = board.card()
+    assert (card["state"], card["why"], card["stopped"]) == (READY, applications.HELD_BACK, False)
+    assert board.ended(board.post("send", shown=card["shown"]))["result"] == {"state": APPLIED}
+
+
+def test_a_form_waiting_to_be_filled_in_is_dropped_as_soon_as_stop_is_pressed(board):
+    board.ready()
+    with applications.one_at_a_time():
+        filling = board.post("fill")
+        board.post("stop", stopped=True)
+        assert board.ended(filling)["error"] == applications.STOPPED
+
+
+def test_stop_says_when_one_has_already_gone(board, monkeypatch):
+    shown = board.ready()["shown"]
+    begin, said = applications.begin, []
+
+    def gone(*a):
+        app = begin(*a)
+        said.append(board.post("stop", stopped=True).json())
+        return app
+    monkeypatch.setattr(applications, "begin", gone)
+    assert board.ended(board.post("send", shown=shown))["result"] == {"state": APPLIED}
+    assert said == [{"stopped": True, "on_its_way": True}]
+
+
+def test_stop_sees_one_that_has_gone_and_is_not_on_record_yet(board, monkeypatch):
+    """A terminal, between making SENT and saving that it is sending."""
+    app = applications.load(board.ready() and "greenhouse-77")
+    applications.approve(app, applications.digest(app))
+    (applications.folder("greenhouse-77") / applications.SENT).write_text("2026-12-29T10:00:00")
+    assert applications.stop() is False          # nobody is sending it: it was cut off
+    monkeypatch.setattr(applications, "held_elsewhere", lambda: True)
+    assert applications.stop() is True and applications.load("greenhouse-77")["state"] == APPROVED
+
+
+def test_the_card_says_when_a_terminal_may_be_sending_it(board, monkeypatch):
+    app = applications.load(board.ready() and "greenhouse-77")
+    applications.approve(app, applications.digest(app))
+    assert board.card()["held"] is False
+    monkeypatch.setattr(applications, "held_elsewhere", lambda: True)
+    assert board.card()["held"] is True
+
+
+def test_a_second_yes_from_another_window_does_not_undo_the_first(board):
+    """Approved at a terminal, and again on the card while the terminal is sending it."""
+    app = applications.load(board.ready() and "greenhouse-77")
+    app = applications.approve(app, shown := applications.digest(app))
+    there, go = board.hold()
+    out = []
+    terminal = threading.Thread(target=lambda: out.append(apply_form.send(board.co, "greenhouse-77")["state"]))
+    terminal.start()
+    assert there.wait(10)
+    second = board.post("send", shown=shown)
+    go.set()
+    terminal.join(10)
+    assert out == [APPLIED] and board.filler().sent == 1 and "isn't sent again" in board.ended(second)["error"]
+
+
+def test_something_they_said_yes_to_that_no_longer_applies(board, monkeypatch):
+    """It is looked at once more, and then it goes: not refused again and again."""
+    line, words = "By applying you agree to the Globex terms.", ["Apply", "Data Engineer"]
+    board.ready(words=[*words, line])
+    board.post("agree", text=line)
+    board.ended(board.post("fill"))
+    monkeypatch.setattr(apply_form, "statements", lambda *a: [])
+    assert "What you said yes to has changed" in board.ended(board.post("send", shown=board.card()["shown"]))["error"]
+    card = board.card()
+    assert card["state"] == READY and card["asks"] == [] and board.filler().sent == 0
+    assert board.ended(board.post("send", shown=card["shown"]))["result"] == {"state": APPLIED}
+
+
+def test_one_made_before_there_was_a_card(board):
+    board.ready()
+    at = applications.folder("greenhouse-77") / applications.RECORD
+    at.write_text(json.dumps({k: v for k, v in json.loads(at.read_text()).items() if k not in ("ref", "rev", "kit")}))
+    card = board.card()
+    assert card["state"] == READY and card["kit"] and board.client.get(card["pictures"]["filled"]).status_code == 200
+    assert board.ended(board.post("send", shown=card["shown"]))["result"] == {"state": APPLIED}
+
+
+def test_what_was_sent_is_never_said_to_need_filling_in_again(board):
+    board.ready(NAME, WHY)
+    board.post("answer", id="question_1", question="Why Globex?", answer="As sent.")
+    board.ended(board.post("fill"))
+    board.ended(board.post("send", shown=board.card()["shown"]))
+    item = _answers(board.card())["Why Globex?"]
+    form_answers.save(apply_form.job_for_row(board.row()), {**item, "options": []}, "Something newer.")
+    now = _answers(board.card())["Why Globex?"]
+    assert (now["shown"], now["changed"]) == ("As sent.", False)
+
+
+def test_an_answer_clears_what_was_said_of_it_before(board):
+    board.ready(NAME, WHY)
+    applications.save(applications.load("greenhouse-77"), OPEN, "It wasn't sent: something needs an answer.")
+    assert board.post("answer", id="question_1", question="Why Globex?", answer="It moves data.").json()["why"] == ""
+
+
+def test_the_switch(board):
+    board.ready()
+    assert board.post("stop", stopped=True).json() == {"stopped": True, "on_its_way": False}
+    assert board.client.get("/api/capabilities").json()["applications_stopped"] is True
+    assert "stopped" in board.ended(board.post("send", shown=board.card()["shown"]))["error"]
+    assert "stopped" in board.ended(board.post("start"))["error"]
+    assert board.post("stop", stopped=False).json() == {"stopped": False, "on_its_way": False} and board.filler().sent == 0
+
+
+def test_an_approval_outlives_a_restart(board):
+    shown = board.ready()["shown"]
+    applications.approve(applications.load("greenhouse-77"), shown)
+    card = board.card()
+    assert card["state"] == APPROVED and card["task"] is None and card["shown"] == shown
+    assert board.ended(board.post("send", shown=shown))["result"] == {"state": APPLIED}
+
+
+def test_one_nobody_is_sending_any_more_is_told_as_it_is(board):
+    board.ready()
+    app = applications.load("greenhouse-77")
+    applications.approve(app, applications.digest(app))
+    applications.begin(app, 5)
+    with applications.one_at_a_time():           # somebody holds it: it may still be going
+        pass
+    applications.save({**applications.load("greenhouse-77"), "state": SENDING})
+    assert board.card()["state"] == UNCONFIRMED and board.client.get("/api/jobs").json()["rows"][0]["application"] == UNCONFIRMED
+
+
+def test_what_went_wrong_is_named_by_its_kind_alone(board, monkeypatch, capsys):
+    board.ready()
+
+    def broken(*a, **k):
+        raise RuntimeError("/home/pat/Globex")
+    monkeypatch.setattr(apply_form, "_send", broken)
+    task = board.ended(board.post("send", shown=board.card()["shown"]))
+    assert task["error"] == board.server._APPLICATION_CRASHED and capsys.readouterr().out.count("RuntimeError") == 1
+    assert board.card()["state"] == READY
+
+
+# ── what the card says ───────────────────────────────────────────────────────
+
+def test_a_never_apply_employer_is_refused_before_anything_is_read(board):
+    board.settings.write_text(SETTINGS.replace("[Initech]", "[Globex]"), encoding="utf-8")
+    board.desk.filler()
+    assert "never-apply" in board.card()["refused"] and "never-apply" in board.ended(board.post("start"))["error"]
+    assert board.filler().runs == []
+
+
+def test_one_job_found_twice_has_one_card(board):
+    other = "https://job-boards.greenhouse.io/globex/jobs/77?gh_src=indeed"
+    board.ready()
+    board.board(("Globex", "Data Engineer", FORM, "Evaluated"), ("Globex Inc", "Data Engineer II", other, "Evaluated"))
+    second = {"num": "2", "company": "Globex Inc", "role": "Data Engineer II", "url": other}
+    card = board.card(**second)
+    assert card["state"] == "" and card["elsewhere"] == "1"
+    assert "is the same job as role 1" in board.ended(board.post("start", **second))["error"]
+    r = board.post("answer", **{**second, "id": "first_name", "question": "First Name", "answer": "x"})
+    assert r.status_code == 409 and board.card()["state"] == READY
+    # Once it was sent, both say so.
+    board.ended(board.post("send", shown=board.card()["shown"]))
+    assert board.card(**second)["state"] == APPLIED
+
+
+def test_only_self_identification_stands_in_the_way(board):
+    card = board.ready(NAME, {**GENDER, "required": True})
+    assert card["state"] == BY_HAND and card["only_self_id"] and card["again"]
+    assert board.post("self-id", answers={"gender": "Purple"}).status_code == 409
+    card = board.post("self-id", answers={"gender": "Male"}).json()
+    assert card["state"] == OPEN and _answers(card)["Gender"]["answer"] == "Male"
+    board.ended(board.post("fill"))
+    assert _answers(board.card())["Gender"]["shown"] == "Male"
+    card = board.post("self-id", answers={"gender": ""}).json()     # and taken back
+    assert _answers(card)["Gender"]["answer"] == ""
+
+
+def test_one_that_was_cut_short_says_to_carry_on(board, monkeypatch):
+    monkeypatch.setattr(apply_form.apply_kit, "build", lambda *a, **k: {"built": False, "notes": ["No profile."]})
+    card = board.ready(ends_in="error")
+    assert card["state"] == OPEN and not card["kit"]
+    assert "cut short" in board.ended(board.post("fill"))["error"]
+
+
+def test_a_record_that_cannot_be_read_leaves_the_board_up(board):
+    board.ready()
+    (applications.folder("greenhouse-77") / applications.RECORD).write_text("{", encoding="utf-8")
+    assert board.client.get("/api/jobs").json()["rows"][0]["application"] == ""
+    r = board.client.get("/api/application/1", params=ROW)
+    assert r.status_code == 409 and "output/applications/greenhouse-77" in r.json()["detail"] and str(board.tmp) not in r.text
+
+
+def test_another_record_that_cannot_be_read_stops_sending_but_shows_this_one(board):
+    card = board.ready()
+    other = applications.folder("greenhouse-11")
+    other.mkdir()
+    (other / applications.RECORD).write_text("{", encoding="utf-8")
+    now = board.card()
+    assert now["state"] == READY and "greenhouse-11" in now["refused"] and _answers(now) == _answers(card)
+    assert board.client.get(card["pictures"]["filled"]).status_code == 200
+    assert "greenhouse-11" in board.ended(board.post("send", shown=card["shown"]))["error"] and board.filler().sent == 0
+
+
+@pytest.mark.parametrize("state,why,tag", [
+    (OPEN, "", "open"), (READY, "", "ready"), (READY, "It was stopped.", "not sent"), (APPROVED, "", "not sent"),
+    (UNCONFIRMED, "", "unconfirmed"), (APPLIED, "", ""), (BY_HAND, "", "")])
+def test_the_list_says_what_is_waiting(board, state, why, tag):
+    board.ready()
+    applications.save(applications.load("greenhouse-77"), state, why)
+    rows = [*board.server.state_sync.board_rows(board.tracker)]
+    application_card.flag(rows)
+    assert [r["application"] for r in rows] == [tag]
+    application_card.flag(rows := [{**rows[0], "status_canonical": "SKIP"}])
+    assert rows[0]["application"] == ""
+
+
+def test_the_list_says_being_sent_only_while_somebody_is(board, monkeypatch):
+    def tag():
+        return board.client.get("/api/jobs").json()["rows"][0]["application"]
+    shown = board.ready()["shown"]
+    there, go = board.hold()
+    sending = board.post("send", shown=shown)
+    assert there.wait(10) and tag() == APPROVED
+    go.set()
+    board.ended(sending)
+    app = applications.load("greenhouse-77")
+    applications.save(app, SENDING)
+    board.server.data.record_row_status(rows := board.server.state_sync.board_rows(board.tracker), rows[0], "Evaluated")
+    assert tag() == UNCONFIRMED                  # the board went down after "go"
+    monkeypatch.setattr(applications, "held_elsewhere", lambda: True)
+    assert tag() == SENDING                      # a terminal has it
+
+
+def test_a_job_the_employer_posted_again(board):
+    """One row, two applications: the card and the list both go by the newer, until one was sent."""
+    board.ready()
+    old = applications.load("greenhouse-77")
+    applications.save(old, BY_HAND, "The posting is closed.")
+    applications.save({**applications.new("greenhouse-88"), **{k: v for k, v in old.items() if k not in ("id", "ref", "rev")}}, READY)
+    (applications.folder("greenhouse-88") / "resume.pdf").write_bytes(b"x")
+
+    def both():
+        rows = board.server.state_sync.board_rows(board.tracker)
+        application_card.flag(rows)
+        return application_card.of_row(board.co, rows[0])["id"], rows[0]["application"]
+    assert both() == ("greenhouse-88", READY)
+    applications.save(applications.load("greenhouse-77"))
+    later = (applications.folder("greenhouse-88") / applications.RECORD).stat().st_mtime + 1
+    os.utime(applications.folder("greenhouse-77") / applications.RECORD, (later, later))     # some clocks are coarse
+    assert both() == ("greenhouse-77", "")
+    (applications.folder("greenhouse-88") / applications.SENT).write_text("2026-12-29T10:00:00")
+    assert both()[0] == "greenhouse-88"
+
+
+# ── pictures and files ───────────────────────────────────────────────────────
+
+def test_a_link_is_to_the_picture_it_was_made_for(board):
+    card = board.ready()
+    r = board.client.get(card["pictures"]["filled"])
+    assert (r.status_code, r.content, r.headers["content-type"]) == (200, b"a picture", "image/jpeg")
+    assert r.headers["cache-control"] == "no-store" and r.headers["content-disposition"].startswith("inline")
+    r = board.client.get(card["files"][0]["url"])
+    assert r.headers["content-disposition"] == "attachment; filename*=utf-8''Pat%20Doe%20-%20Resume.pdf"
+    assert "globex" not in card["pictures"]["filled"] and "77" not in card["pictures"]["filled"].split("?")[0].replace(
+        applications.load("greenhouse-77")["ref"], "")
+    (applications.folder("greenhouse-77") / "filled.jpg").write_bytes(b"another")
+    assert board.client.get(card["pictures"]["filled"]).status_code == 404
+    assert board.card()["pictures"]["filled"] != card["pictures"]["filled"]
+
+
+def test_no_link_leads_anywhere_else(board):
+    card = board.ready()
+    ref, v = card["pictures"]["filled"].split("/")[4], card["pictures"]["filled"].split("?")[1]
+    for path in (f"{ref}/application.json", f"{ref}/SENT", f"{ref}/..%2Fself-identification.json", f"greenhouse-77/filled?{v}",
+                 f"{'0' * 16}/filled", f"{ref}/filled", f"{ref}/cover"):
+        assert board.client.get(f"/api/application/file/{path}").status_code == 404, path
+
+
+# ── who may ──────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def hosted(board, monkeypatch):
+    s = board.server
+    for name, value in {s.UI_LAN_ENV: "1", s.UI_PASSWORD_ENV: LAN_PASSWORD, s.UI_ALLOWED_HOSTS_ENV: "testserver",
+                        s.UI_REMOTE_OWNER_ENV: OWNER_LOGIN}.items():
+        monkeypatch.setenv(name, value)
+    return lambda login: TestClient(s.app, client=LAN_PEER, headers={
+        **_basic(LAN_PASSWORD), **({s.OWNER_LOGIN_HEADER: login} if login else {})})
+
+
+@pytest.mark.parametrize("login", [None, "someone-else"], ids=["a-viewer", "another-login"])
+def test_nobody_else_sees_or_does_anything(board, hosted, login):
+    c = hosted(login)
+    for what, body in POSTS.items():
+        assert board.post(what, c, **body).status_code == 403, what
+    for url in ("/api/application/1", f"/api/application/file/{'0' * 16}/filled"):
+        assert c.get(url).status_code == 403, url
+    assert applications.names() == [] and not applications.stopped()
+
+
+def test_the_owner_may(board, hosted):
+    c = hosted(OWNER_LOGIN)
+    for what, body in POSTS.items():
+        assert board.post(what, c, **body).status_code not in (401, 403, 404), what
+    assert c.get("/api/application/1", params=ROW).status_code == 200
+    assert not {"application-btn", "stop-btn"} & set(c.get("/api/capabilities").json()["mode"]["hide"])
+
+
+def test_the_owner_is_told_a_board_has_nowhere_to_fill_in(board, hosted, monkeypatch):
+    monkeypatch.undo()                           # the real readiness, over the same environment
+    gaps = features.application_gaps(board.co, hosted=True, root=board.tmp)
+    assert [(g.limit, g.blocks) for g in gaps] == [(features.NO_FORMS, True)] and gaps[0].message.endswith("Ask whoever runs this server.")
+
+
+def test_an_owners_browser_is_never_started_in_the_boards_own_process(desk, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("UI_REMOTE_OWNER", OWNER_LOGIN)
+    monkeypatch.setattr(apply_form.subprocess, "Popen", lambda *a, **k: pytest.fail("a browser was started"))
+    with pytest.raises(Refused, match="Ask whoever runs this server"):
+        apply_form._run({"url": FORM}, "read")
+
+
+def test_the_form_filler_is_given_no_keys(desk, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("GEMINI_API_KEY", "a-key")
+    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", "import json, os; print(json.dumps("
+                        "{'event': 'done', 'outcome': 'read', 'names': list(os.environ)}))"))
+    names = apply_form._run({"url": FORM}, "read")["done"]["names"]
+    assert "PATH" in names and "GEMINI_API_KEY" not in names
+
+
+def test_what_a_copy_still_needs(desk, monkeypatch):  # noqa: F811
+    def codes():
+        return [g.code for g in features.application_gaps(desk.co, hosted=False, root=desk.tmp)]
+    (desk.co / "cv.md").write_text("# Pat Doe", encoding="utf-8")
+    monkeypatch.setattr(features, "_importable", lambda module: False)
+    assert codes() == [features.FORM_FILLER]
+    monkeypatch.setattr(features, "_importable", lambda module: True)
+    assert codes() == []
+    desk.settings.write_text("filter: {}\n", encoding="utf-8")
+    assert codes() == [features.NEVER_APPLY]
+
+
+# ── two windows, and the last moment ─────────────────────────────────────────
+
+def test_an_older_window_cannot_undo_a_newer_one(desk):  # noqa: F811
+    desk.filler(NAME, WHY)
+    app = desk.ready()
+    older = json.loads(json.dumps(app))
+    job = apply_form.job_for_row(desk.row())
+    [item] = [i for i in apply_form.sort_out(desk.co, job, app) if i["label"] == "Why Globex?"]
+    apply_form.answer(desk.co, job, app, item, "The newer answer.")
+    with pytest.raises(Refused, match="another window"):
+        apply_form.agree({**older, "asks": [{"text": "x"}]}, "x")
+    assert applications.load(app["id"])["rev"] == app["rev"]
+
+
+@pytest.mark.parametrize("meanwhile,says", [
+    (lambda desk: desk.settings.write_text(SETTINGS.replace("[Initech]", "[Globex]"), encoding="utf-8"), "never-apply"),
+    (lambda desk: desk.board(("Globex", "Data Engineer", FORM, "SKIP")), "SKIP"),
+    (lambda desk: applications.stop(), "stopped"),
+    (lambda desk: applications.withdraw(applications.load("greenhouse-77")), "another window")],
+    ids=["never-apply", "skipped", "stopped", "taken back"])
+def test_what_changes_while_the_form_is_being_filled_in_to_be_sent(desk, monkeypatch, meanwhile, says):  # noqa: F811
+    filler = desk.filler()
+    app = desk.ready()
+
+    def run(app, mode, *, ready=None, **job):
+        meanwhile(desk)
+        return filler(app, mode, ready=ready, **job)
+    monkeypatch.setattr(apply_form, "_run", run)
+    with pytest.raises(Refused, match=says):
+        desk.send(app)
+    assert filler.sent == 0 and applications.sent_at(app["id"]) == "" and applications.load(app["id"])["state"] == READY
+
+
+def test_an_employer_put_on_the_list_by_the_name_its_form_goes_by(desk, monkeypatch):  # noqa: F811
+    filler = desk.filler(company="Hooli")
+    app = desk.ready()
+    apply_form.agree(app, app["asks"][0]["text"])
+    app = apply_form.fill_in(desk.co, app)
+
+    def run(app, mode, *, ready=None, **job):
+        desk.settings.write_text(SETTINGS.replace("[Initech]", "[Hooli]"), encoding="utf-8")
+        return filler(app, mode, ready=ready, **job)
+    monkeypatch.setattr(apply_form, "_run", run)
+    with pytest.raises(Refused, match="Hooli is on your never-apply list"):
+        desk.send(app)
+    assert filler.sent == 0

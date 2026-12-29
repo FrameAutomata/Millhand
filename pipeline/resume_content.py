@@ -309,7 +309,6 @@ def build_resume(career_ops, job, *, profile_dir, caller=None,
         # worse than the default. Fall back, and remove the render: left in
         # the kit it sits beside the product under a near-identical name, the
         # wrong file for a human to pick (#164).
-        print(f"[build] {job.company}: built résumé spills to {result.fit.pages} pages — using default")
         result.discard()
         return None, f"{SPILLED} {result.fit.pages} pages"
     pdf_out.parent.mkdir(parents=True, exist_ok=True)

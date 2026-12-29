@@ -28,7 +28,7 @@ def env(tmp_path, monkeypatch):
     for k in ("TAILOR_PROVIDER", "TAILOR_MODEL"):
         monkeypatch.delenv(k, raising=False)         # ...so clear the real models it pulled in
     snapshot = dict(os.environ)
-    yield TestClient(server.app), tmp_path, server
+    yield TestClient(server.app, base_url="http://localhost"), tmp_path, server
     os.environ.clear()
     os.environ.update(snapshot)
 

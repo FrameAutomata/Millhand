@@ -297,7 +297,7 @@ screen:
   liveness_timeout: 8          # per-request timeout in seconds
 
 
-# ── Filling in application forms (python -m pipeline.apply_form) ─────────────
+# ── Filling in application forms (✍ on the board, or python -m pipeline.apply_form) ──
 # Nothing is sent without your yes. It also needs never_apply under `filter`
 # above: write `never_apply: []` if there is nobody you would leave out.
 # applications:

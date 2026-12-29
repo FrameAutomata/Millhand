@@ -103,8 +103,8 @@ class TestShape:
         monkeypatch.setattr(features, "_importable", lambda module: False)
         monkeypatch.delenv("GH_BIN", raising=False)
         monkeypatch.setattr(features.gh, "_WIN_GH_FALLBACKS", ())
-        for feature in features.report(co, hosted=hosted, root=co).values():
-            assert feature["missing"], feature
+        for name, feature in features.report(co, hosted=hosted, root=co).items():
+            assert feature["missing"] or (hosted and name == "application"), feature
             for gap in feature["missing"]:
                 assert set(gap) == {"code", "who", "message", "blocks"}
                 assert gap["who"] in {features.YOU, features.ADMIN} and gap["message"]
@@ -589,6 +589,8 @@ def test_hosted_check_reads_the_real_report(ready, checkout, monkeypatch, capsys
         "it. [theirs to fix, in ⚙ Setup]",
         "interview_prep: not ready — Your profile isn't on this board yet. Finish ⚙ Setup "
         "to add it. [theirs to fix, in ⚙ Setup]",
+        "application: not on a board. Filling in forms on a hosted board needs a service of its own, which isn't "
+        "there yet.",
     ]
     (checkout / "setup-profile.mjs").unlink()
     assert hosted.check(checkout, strict=True) == 1

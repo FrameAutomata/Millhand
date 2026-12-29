@@ -50,7 +50,7 @@ def client(tmp_path, monkeypatch):
     )
     from pipeline.app import server
     importlib.reload(server)
-    return TestClient(server.app)
+    return TestClient(server.app, base_url="http://localhost")
 
 
 @pytest.fixture
@@ -371,7 +371,7 @@ def held_refresh(client, monkeypatch):
             return {"run_id": 1}
     monkeypatch.setattr(state_sync, "refresh", slow_refresh)
     thread = threading.Thread(
-        target=lambda: out.setdefault("r", TestClient(server.app).post("/api/refresh")))
+        target=lambda: out.setdefault("r", TestClient(server.app, base_url="http://localhost").post("/api/refresh")))
 
     class Held:
         @staticmethod

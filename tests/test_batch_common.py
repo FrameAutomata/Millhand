@@ -3718,19 +3718,20 @@ class TestReadReport:
         text = read_report(co, "reports/271-baylor-scott-&-white-health-2026-09-03.md", label="build")
         assert text == "PROOF"
         out = capsys.readouterr().out
-        assert out.startswith("[build]") and "271-baylor-scott-white-health-2026-09-03.md" in out
+        # By its number: the file's name says which employer it is, and logs are read by others.
+        assert out.startswith("[build]") and "report 271" in out and "baylor" not in out
 
     def test_missing_report_warns_and_returns_empty(self, tmp_path, capsys):
         co = _reports(tmp_path)
         assert read_report(co, "reports/999-gone.md", label="cover") == ""
-        assert "[cover] report reports/999-gone.md not found" in capsys.readouterr().out
+        assert "[cover] report 999 not found" in capsys.readouterr().out
 
     def test_the_rows_number_resolves_a_dead_link_that_lost_its_own(self, tmp_path, capsys):
         # A slug so mangled it lost its numeric prefix: the UI and the merge-time
         # repair resolve it from the row's `[N]`; the readers can too, given it.
         co = _reports(tmp_path, **{"271-acme-2026.md": "PROOF"})
         assert read_report(co, "reports/acme.md", num_text="271") == "PROOF"
-        assert "is dead — using 271-acme-2026.md" in capsys.readouterr().out
+        assert "is dead — using report 271" in capsys.readouterr().out
         assert read_report(co, "reports/acme.md") == ""
 
     def test_two_reports_with_the_number_read_the_companys_or_nothing(self, tmp_path, capsys):

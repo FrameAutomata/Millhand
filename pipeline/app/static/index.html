@@ -30,6 +30,7 @@
       <button id="handoff-btn" title="Build the work-order your browser agent applies from (batch hand-off)">🤝 Hand off</button>
       <button id="recheck-btn" title="Check whether your evaluated roles are still open, and mark closed ones Discarded">🩺 Re-check liveness</button>
       <a id="setup-link" href="/onboard" title="Set up or update your profile and search config">⚙ Setup</a>
+      <button id="stop-btn" title="One switch for every application: while it is off, no form is filled in or sent" hidden>⏸ Stop applications</button>
       <button id="update-btn" title="A newer version of the app is available from the template — merge it in and push" hidden>⬆ Update available</button>
     </div>
     <div id="action-msg" class="action-msg" hidden></div>
@@ -113,6 +114,7 @@
         <button id="report-close" title="Close">✕</button>
         <a id="report-link" href="#" target="_blank" rel="noopener">Open posting ↗</a>
         <select id="report-status" title="Set status for this role"></select>
+        <button id="application-btn" type="button" title="Have the employer's form filled in here, look it over, and approve it" hidden>✍ Fill in the form</button>
         <button id="kit-btn" type="button" title="Everything you need to apply to this role yourself: the posting, a résumé, a cover letter and your standing answers">📋 Apply kit</button>
         <button id="prep-btn" type="button" title="Interview notes for this role, written from its evaluation and your profile (no web research)">🎤 Interview prep</button>
         <span class="spacer"></span>
@@ -131,6 +133,7 @@
         <div id="prep-progress" class="kit-progress" hidden></div>
         <p id="prep-msg" class="kit-msg" hidden></p>
       </div>
+      <div id="application-panel" class="kit-panel" hidden></div>
       <div id="kit-panel" class="kit-panel" hidden></div>
       <div id="skill-panel" class="skill-panel" hidden></div>
       <article id="report-body"></article>
@@ -162,6 +165,7 @@
     </div>
   </div>
 
+  <script src="application.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -1,0 +1,849 @@
+// ── One application ──────────────────────────────────────────────────────────
+// The employer's form for one role, filled in on the server, looked over here and
+// sent when the person approves it (/api/application/…; pipeline/application_card.py
+// says what the card holds). Loaded before app.js, whose helpers (kitEl, kitFetch,
+// watchTask, …) it uses only once something is pressed.
+//
+// The person decides from what is on this card, so: a value is shown as the server
+// says it is sent; Approve is off while a change is still unsaved on the screen; a
+// line that has them agree to something is shown whole, stays where it is once
+// agreed to, and has a button of its own; and everything from the form, a posting
+// or the record is set as text, never as markup.
+
+const appUi = {
+  btn: document.getElementById("application-btn"),
+  panel: document.getElementById("application-panel"),
+  stop: document.getElementById("stop-btn"),
+  job: null,        // the row the card is about
+  card: null,       // the card as the server last described it
+  view: 0,          // bumped when the card is put away, so an older view's watch stops
+  watching: null,   // {id, doing}: what this view is watching
+  sending: false,   // a request is out
+  editing: 0,       // answers being changed and not saved
+  old: false,       // something else changed while an answer was, so the card is to be read again
+  settling: 0,      // how many saves redrew the card a moment ago
+  mine: new Set(),  // the questions that needed the person, which stay in place once answered
+  msg: null,
+  progress: null,
+  buttons: [],      // what is off while something runs or a change is unsaved
+};
+// A send waits for the ones ahead of it (server._APPLICATION_TURN), then runs.
+const APPLICATION_WATCH_MS = 90 * 60 * 1000;
+const APPLICATION_SETTLE_MS = 600;
+const APPLICATION_TAGS = {
+  "ready": "Ready to send", "not sent": "Not sent", "open": "Not finished",
+  "approved": "Being sent", "sending": "Being sent", "unconfirmed": "May have been sent",
+};
+const APPLICATION_RUNS = {
+  start: (t) => `Getting it ready for ${t}. This can take a few minutes, and nothing is sent.`,
+  fill: (t) => `Filling in the form for ${t}. Nothing is sent.`,
+  send: (t) => `On its way for ${t}. It waits its turn if others are ahead of it. You can close this page.`,
+};
+
+// Whether this role has an application waiting for something, and what the list says
+// of it. Nobody else is shown one: a viewer's card would only answer 403.
+function applicationOf(j) {
+  if (j.status_canonical !== "Evaluated" || appUi.btn.classList.contains(MODE_OFF)) return "";
+  return APPLICATION_TAGS[j.application] ? j.application : "";
+}
+
+function applicationTag(j) {
+  const state = applicationOf(j);
+  if (!state) return "";
+  const good = state === "ready" ? " application-ready" : "";
+  return ` <span class="skip-tag application-tag${good}" title="${escapeAttr(
+    "This role's application form. Open the role to see it.")}">✍ ${escapeHtml(APPLICATION_TAGS[state])}</span>`;
+}
+
+// ── the button and the switch ──
+
+function applicationFeature() {
+  const f = CAPS.features && CAPS.features.application;
+  return f && typeof f === "object" ? f : null;
+}
+
+// Hidden where the board has nowhere to fill in a form (a limit, which nobody using it
+// can change) and on a server too old to have the routes. Otherwise it stays, and the
+// card says what is missing.
+function applyApplicationFeature() {
+  const f = applicationFeature();
+  const never = !f || (Array.isArray(f.limits) && f.limits.includes("no_forms"));
+  appUi.btn.hidden = never;
+  appUi.stop.hidden = never;
+  showStopSwitch();
+}
+
+function showStopSwitch() {
+  const stopped = Boolean(CAPS.applications_stopped);
+  appUi.stop.textContent = stopped ? "▶ Applications are stopped: switch back on" : "⏸ Stop applications";
+  appUi.stop.classList.toggle("stopped", stopped);
+}
+
+async function pressStopSwitch() {
+  const want = !CAPS.applications_stopped;
+  appUi.stop.disabled = true;
+  try {
+    const resp = await kitFetch("/api/application/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stopped: want }),
+    });
+    const body = (await resp.json().catch(() => null)) || {};
+    if (!resp.ok) throw new Error(kitRefusal(resp, body));
+    CAPS.applications_stopped = Boolean(body.stopped);
+    if (body.stopped) {              // which takes back every yes that hadn't gone
+      for (const j of JOBS) if (j.application === "approved") j.application = "not sent";
+      render();
+    }
+    showAction(body.stopped
+      ? "Applications are stopped. Nothing is filled in or sent, and one that was waiting to be sent needs a new yes."
+        + (body.on_its_way ? " One was already on its way to the employer and can't be called back." : "")
+      : "Applications are switched back on.", body.stopped ? "warn" : "ok");
+  } catch (e) {
+    showAction(`${want ? "Not stopped" : "Not switched back on"}. ${e.message || e}`, "error");
+  }
+  appUi.stop.disabled = false;
+  showStopSwitch();
+  rereadApplication();
+}
+
+// Something outside the card changed: read it again, once nothing on it is half written.
+// A run that is being watched reads it when it ends.
+async function rereadApplication() {
+  if (!appUi.card || appUi.watching || appUi.sending) return;
+  appUi.old = appUi.editing > 0;
+  if (!appUi.old && await loadApplication(appUi.job, appUi.view)) sayApplication("", "");
+}
+
+// The card or the question was put back as it was before an edit.
+function editCancelled() {
+  applyApplicationButtons();
+  if (appUi.old) rereadApplication();
+}
+
+// ── opening, reading, changing ──
+
+function resetApplication() {
+  appUi.view += 1;
+  Object.assign(appUi, { job: null, card: null, watching: null, sending: false, editing: 0, old: false, mine: new Set(), buttons: [],
+                         msg: null, progress: null });
+  appUi.panel.hidden = true;
+  appUi.panel.textContent = "";
+}
+
+async function openApplication(job) {
+  resetKit();                       // its "Mark Applied" isn't how this one is sent
+  resetApplication();
+  const view = appUi.view;
+  appUi.job = job;
+  appUi.msg = kitEl("p", "kit-msg");
+  appUi.progress = kitEl("div", "kit-progress");
+  appUi.progress.hidden = true;
+  appUi.panel.hidden = false;
+  appUi.panel.appendChild(appUi.msg);
+  sayApplication("Opening the application…", "");
+  if (await loadApplication(job, view)) sayApplication("", "");
+}
+
+function toggleApplication() {
+  if (!selectedJob) return;
+  if (!appUi.panel.hidden && appUi.card) resetApplication();
+  else openApplication(selectedJob);
+}
+
+function sayApplication(text, kind) {
+  if (!appUi.msg) return;
+  appUi.msg.textContent = text || "";
+  appUi.msg.className = "kit-msg" + (kind ? " " + kind : "");
+  appUi.msg.hidden = !text;
+  if (kind === "error") appInView(appUi.msg);
+}
+
+// What was pressed is often a long way below what then changes. Centred, since the
+// report's header stays at the top of the pane.
+function appInView(el) {
+  if (el) el.scrollIntoView({ block: "center" });
+}
+
+async function applicationRefused(resp, body, view) {
+  await followRefusal(resp, body, { current: () => view === appUi.view,
+                                    adopt: (row) => { appUi.job = row; }, say: sayApplication });
+}
+
+// Read the card and draw it, or say why it can't be read. What the server is doing with
+// it is watched, which is how a page opened again finds a run.
+async function loadApplication(job, view) {
+  let resp;
+  let body;
+  try {
+    const query = new URLSearchParams(rowIdentity(job));
+    resp = await kitFetch(`/api/application/${encodeURIComponent(String(job.num))}?${query}`);
+    body = (await resp.json().catch(() => null)) || {};
+  } catch (e) {
+    if (view === appUi.view) sayApplication(String(e.message || e), "error");
+    return false;
+  }
+  if (view !== appUi.view) return false;
+  if (!resp.ok) {
+    await applicationRefused(resp, body, view);
+    return false;
+  }
+  freshApplication(body);
+  return true;
+}
+
+// A card straight from the server, which alone says how things stand now.
+function freshApplication(card) {
+  appUi.old = false;
+  CAPS.applications_stopped = Boolean(card.stopped);
+  showStopSwitch();
+  showApplication(card);
+}
+
+// POST one of the card's requests. The answer's body, or null when it was refused, which
+// `say(sentence)` is told; without `say` the card says it and is read again.
+async function applicationPost(path, extra, say) {
+  const { job, view } = appUi;
+  appUi.sending = true;
+  applyApplicationButtons();
+  let resp = null;
+  let body = null;
+  let failed = "";
+  try {
+    resp = await kitFetch(`/api/application/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ num: String(job.num), ...rowIdentity(job), ...extra }),
+    });
+    body = (await resp.json().catch(() => null)) || {};
+  } catch (e) {
+    failed = String(e.message || e);
+  }
+  if (view !== appUi.view) return null;
+  appUi.sending = false;
+  applyApplicationButtons();
+  if (!failed && resp.ok) return body;
+  if (say) say(failed || kitRefusal(resp, body));
+  else if (failed) sayApplication(failed, "error");
+  else {
+    await applicationRefused(resp, body, view);
+    if (view === appUi.view && appUi.job) await loadApplication(appUi.job, view);
+  }
+  return null;
+}
+
+// start, fill, send: each answers a task, which is watched.
+async function runApplication(doing, extra) {
+  if (appUi.sending || appUi.watching) return;
+  sayApplication("", "");
+  const { job, view } = appUi;
+  const body = await applicationPost(doing, extra || {});
+  if (!body || !body.task_id) return;
+  watchApplication(job, { id: body.task_id, doing }, view);
+  if (doing === "send") await loadApplication(job, view);     // approved now, and can be taken back
+}
+
+async function changeApplication(path, extra, say) {
+  const body = await applicationPost(path, extra, say);
+  if (!body) return false;
+  // Saving one answer moves the next one up, so every button is off for a moment: a
+  // second tap must not say yes to something that has only just come under the thumb.
+  appUi.settling += 1;
+  freshApplication(body);
+  setTimeout(() => {
+    appUi.settling -= 1;
+    applyApplicationButtons();
+  }, APPLICATION_SETTLE_MS);
+  return true;
+}
+
+// Reload the list, whose rows are then new ones, and keep what is open on its row.
+async function reloadRows() {
+  await loadJobs().catch(() => {});
+  const was = selectedJob;
+  const now = was && sameRowNow(was);
+  if (!now) return;
+  selectedJob = now;
+  for (const ui of [appUi, kitUi, prepUi]) if (ui.job === was) ui.job = now;
+  if (STATES.includes(now.status_canonical)) els.reportStatus.value = now.status_canonical;
+}
+
+// A send is followed to its end even once its card is put away: the list says how it went.
+function watchApplication(job, task, view) {
+  const here = () => view === appUi.view;
+  appUi.watching = task;
+  applyApplicationButtons();
+  const show = (t) => {
+    if (here()) showTaskProgress(appUi.progress, t, APPLICATION_RUNS[task.doing]);
+  };
+  show({ steps: [], elapsed: 0 });
+  appInView(appUi.progress);
+  const over = async (text, kind) => {
+    if (here()) {
+      appUi.watching = null;
+      show(null);
+      sayApplication(text, kind);
+    }
+    if (task.doing === "send") await reloadRows();
+    if (!here()) return;
+    appUi.mine.clear();
+    if (!await loadApplication(appUi.job, view)) return applyApplicationButtons();   // which has said why
+    if (text && appUi.card.why === text) sayApplication("", "");       // the card says it
+    appInView(appUi.panel.firstChild);
+  };
+  const goesOn = "It goes on without this page. Open the application again to see how it ended.";
+  watchTask(task.id, {
+    watchMs: APPLICATION_WATCH_MS,
+    current: () => here() || task.doing === "send",
+    progress: show,
+    done: () => over("", ""),
+    failed: (error) => over(error || "Something went wrong. The card says whether anything was sent.", "error"),
+    stop: (text, kind) => {
+      if (!here()) return;
+      appUi.watching = null;
+      show(null);
+      sayApplication(text, kind);
+      applyApplicationButtons();
+    },
+    said: {
+      signedOut: `${SIGNED_OUT} ${goesOn}`,
+      unreachable: `Lost contact with the board. ${goesOn}`,
+      lostTrack: "Lost track of this one: the server may have restarted. Open the application again to see where it stands.",
+      deadline: `This is taking far longer than it should, so the page stopped watching. ${goesOn}`,
+    },
+  });
+}
+
+// ── drawing it ──
+
+function applyApplicationButtons() {
+  const busy = Boolean(appUi.sending || appUi.watching || appUi.settling);
+  for (const { el, whileEditing, whileRunning } of appUi.buttons) {
+    el.disabled = (busy && !(whileRunning && !appUi.sending && !appUi.settling)) || (appUi.editing > 0 && !whileEditing);
+  }
+  if (appUi.unsaved) appUi.unsaved.hidden = appUi.editing === 0;
+}
+
+// A button of the card. Off while a request or a run is out, and while an answer is
+// being changed and isn't saved: what is on the screen would not be what is sent.
+function appButton(label, onClick, opts = {}) {
+  const b = kitEl("button", opts.primary ? "primary" : "", label);
+  b.type = "button";
+  b.addEventListener("click", onClick);
+  appUi.buttons.push({ el: b, whileEditing: opts.whileEditing, whileRunning: opts.whileRunning });
+  return b;
+}
+
+function appRow(...parts) {
+  const row = kitEl("div", "kit-row");
+  for (const part of parts.filter(Boolean)) row.appendChild(part);
+  return row;
+}
+
+const APPLICATION_HEADS = {
+  "": "Not started", "open": "Not finished", "ready": "Ready to send", "approved": "Approved", "sending": "Being sent",
+  "applied": "Sent ✓", "unconfirmed": "May have been sent", "by hand": "Yours to do by hand",
+};
+
+function showApplication(card) {
+  appUi.card = card;
+  appUi.buttons = [];
+  appUi.editing = 0;
+  const panel = appUi.panel;
+  panel.textContent = "";
+  const head = kitEl("div", "kit-head");
+  head.appendChild(kitEl("strong", "", "✍ Application"));
+  head.appendChild(kitEl("span", "hint", card.state === "open" && card.waiting && !card.refused ? "Needs your answers"
+    : APPLICATION_HEADS[card.state] || card.state));
+  panel.appendChild(head);
+  if (card.stopped) {
+    panel.appendChild(kitEl("p", "kit-warn", "Applications are stopped. Switch them back on at the top of the board."));
+  }
+  if (card.why) panel.appendChild(kitEl("p", "kit-warn", card.why));
+  panel.appendChild(appUi.progress);
+  panel.appendChild(appUi.msg);
+  const draw = { "": drawNothingYet, "open": drawOpen, "ready": drawReady, "approved": drawApproved, "sending": drawSending,
+                 "applied": drawApplied, "unconfirmed": drawUnconfirmed, "by hand": drawByHand }[card.state];
+  if (draw) draw(card, panel);
+  applyApplicationButtons();
+  tagApplication(card);
+  if (card.task && !(appUi.watching && appUi.watching.id === card.task.id)) {
+    watchApplication(appUi.job, card.task, appUi.view);
+  }
+}
+
+// The list goes by the row, so it is told what the card has just learned.
+function tagApplication(card) {
+  const held = (card.state === "ready" && card.why) || (card.state === "approved" && !card.task && !card.held);
+  const tag = held ? "not sent" : APPLICATION_TAGS[card.state] ? card.state : "";
+  if ((appUi.job.application || "") === tag) return;
+  appUi.job.application = tag;
+  render();
+}
+
+function appFacts(card, panel) {
+  const job = appUi.job;
+  for (const part of kitFacts({ ...card, role: job.role, company: job.company })) panel.appendChild(part);
+}
+
+// Whose form it is, in the form's own words, with the way to it. The link is to look,
+// since one sent there too would be a second application.
+function appForm(card, panel) {
+  const section = kitSection("The form");
+  section.appendChild(kitEl("p", "", [card.title, card.company, card.place].filter(Boolean).join(" · ")));
+  const href = httpUrl(card.url);
+  if (href) {
+    const a = kitEl("a", "", "See it on the employer's site ↗ (don't send it there)");
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    section.appendChild(a);
+  }
+  panel.appendChild(section);
+}
+
+function startButton(label, primary) {
+  return appButton(label, () => runApplication("start"), { primary });
+}
+
+function kitButton() {
+  return appButton("📋 Open the apply kit", () => openKit(appUi.job), { whileRunning: true });
+}
+
+// The board's own status write, as the kit's: Undo is the status box at the top.
+function statusButton(status, label, said) {
+  return appButton(label, async () => {
+    const { job, view } = appUi;
+    const done = await changeStatus(job, status);
+    if (job === selectedJob && done) els.reportStatus.value = status;
+    if (view !== appUi.view) return;
+    await loadApplication(job, view);
+    sayApplication(done ? said : "Nothing was saved. The message at the top of the page says why.", done ? "ok" : "error");
+  });
+}
+
+function skipButton(card) {
+  return card.status !== "Evaluated" ? null
+    : statusButton("SKIP", "✕ Skip this role", card.sent_at ? "Skipped." : "Skipped. Nothing is sent for it.");
+}
+
+function drawNothingYet(card, panel) {
+  appFacts(card, panel);
+  if (card.elsewhere) {
+    panel.appendChild(kitEl("p", "", `This is the same job as role ${card.elsewhere} on your board, and its application is there.`));
+    const other = JOBS.find((j) => String(j.num) === String(card.elsewhere));
+    if (other) panel.appendChild(appRow(appButton("Open it", async () => {
+      await openReport(other);
+      if (selectedJob === other && appUi.job !== other) openApplication(other);
+    })));
+    return;
+  }
+  const f = applicationFeature();
+  const missing = card.refused || (f && f.available === false ? f.message : "");
+  if (missing) {
+    panel.appendChild(kitEl("p", "kit-warn", missing));
+    panel.appendChild(appRow(kitButton()));
+    return;
+  }
+  panel.appendChild(appRow(startButton("Fill in the form", true)));
+  panel.appendChild(kitEl("p", "hint",
+    "This reads the employer's form, brings the role's apply kit up to date and fills the form in. It takes a few minutes "
+    + "and can use your AI key. Nothing is sent: you look it over here first, and it goes only when you approve it."));
+  if (!card.hidden_check) {
+    panel.appendChild(kitEl("p", "hint",
+      "Many forms check for bots out of sight. Your settings leave those to you: applications: hidden_check: send, in your "
+      + "search settings, lets them be sent from here."));
+  }
+}
+
+// ── questions ──
+
+// One question, and what can be done about it. `card.state` decides what its value is:
+// once the form is filled in, the one that is sent.
+function appQuestion(card, item) {
+  const box = kitEl("div", "kit-question");
+  showAppQuestion(card, box, item);
+  return box;
+}
+
+const APP_NEEDS = ["needed", "draft"];
+
+function showAppQuestion(card, box, item) {
+  box.textContent = "";
+  if (box.editing) {
+    box.editing = false;
+    appUi.editing -= 1;
+  }
+  box.said = kitEl("p", "kit-warn", "");
+  box.said.hidden = true;
+  box.appendChild(box.said);
+  const line = kitEl("div", "application-line");
+  const words = kitEl("div", "application-words");
+  const label = kitEl("strong", "", item.label + (item.required ? " *" : ""));
+  if (item.state === "draft") label.appendChild(kitEl("span", "kit-tag kit-unapproved", "Not approved"));
+  words.appendChild(label);
+  line.appendChild(words);
+  box.appendChild(line);
+  if (item.after) words.appendChild(kitEl("p", "hint", `About: ${item.after}`));
+  if (item.hint) words.appendChild(kitEl("p", "hint", item.hint));
+  const value = item.shown || (item.shown === undefined ? item.answer : "");
+  // A box to tick under a heading of its own: what they would be saying yes to.
+  const [only] = item.options.length === 1 ? item.options : [];
+  if (only && item.state && ![item.label, value].includes(only)) words.appendChild(kitEl("div", "kit-answer-text", only));
+  if (value) words.appendChild(kitEl("div", "kit-answer-text", value));
+  else if (item.state === "blank") words.appendChild(kitEl("div", "hint", "Left blank"));
+  if (item.state === "draft" && item.basis) box.appendChild(kitEl("p", "hint", `From your profile: “${item.basis}”`));
+  if (item.changed) {
+    box.appendChild(kitEl("p", "kit-warn",
+      "Your answer to this has changed since the form was filled in. Fill it in again to use the new one."));
+  }
+  if (APP_NEEDS.includes(item.state) && item.note) box.appendChild(kitEl("p", "hint", item.note));
+  if (item.fixed) box.appendChild(kitEl("p", "hint", item.fixed));
+  if (!appCanChange(card) || item.fixed || item.self_id || item.state === "stops") return;
+  const save = (answer) => saveAppAnswer(card, box, item, answer);
+  const edit = appButton(value ? "✎ Edit" : "✎ Answer", () => editAppQuestion(card, box, item), { whileEditing: true });
+  if (!APP_NEEDS.includes(item.state)) {
+    line.appendChild(edit);
+    return;
+  }
+  // One tap where the form gives them a line to tick, or two or three things to say.
+  const said = item.state === "needed" && item.options.length <= 3 && item.options.every((o) => o.length <= 60)
+    && (item.kind === "choice" || item.options.length === 1) ? item.options : [];
+  const quick = said.map((option) => appButton(said.length === 1 ? "☑ Tick this" : option, () => save(option),
+                                               { whileEditing: true }));
+  if (item.state === "draft") quick.push(appButton("✓ Approve", () => save(item.answer), { whileEditing: true }));
+  if (!said.length) quick.push(edit);
+  if (!item.required) quick.push(appButton("Leave it blank", () => save(""), { whileEditing: true }));
+  box.appendChild(appRow(...quick));
+}
+
+function appCanChange(card) {
+  return card.state === "open" || card.state === "ready";
+}
+
+function editAppQuestion(card, box, item) {
+  showAppQuestion({ ...card, state: "" }, box, { ...item, shown: "", answer: "", state: "", basis: "", changed: false });
+  box.editing = true;
+  appUi.editing += 1;
+  const read = kitField(box, { ...item, answer: item.answer || item.shown || "" });
+  const row = kitEl("div", "kit-row");
+  row.appendChild(appButton("Save", () => {
+    if (read().trim()) return saveAppAnswer(card, box, item, read());
+    box.said.textContent = item.options.length ? "Choose an answer first." : "Write an answer first.";
+    box.said.hidden = false;
+  }, { primary: true, whileEditing: true }));
+  if (!item.required && item.state !== "blank") {
+    row.appendChild(appButton("Leave it blank", () => saveAppAnswer(card, box, item, ""), { whileEditing: true }));
+  }
+  row.appendChild(appButton("Cancel", () => {
+    showAppQuestion(card, box, item);
+    editCancelled();
+  }, { whileEditing: true }));
+  box.appendChild(row);
+  applyApplicationButtons();
+}
+
+async function saveAppAnswer(card, box, item, answer) {
+  if (appUi.editing > (box.editing ? 1 : 0)) {
+    box.said.textContent = "Save or cancel the other answer you are changing first.";
+    box.said.hidden = false;
+    return;
+  }
+  await changeApplication("answer", { id: item.id, question: item.label, answer }, (sentence) => {
+    box.said.textContent = `Not saved. ${sentence}`;
+    box.said.hidden = false;
+  });
+}
+
+// The form's questions, in its order. The ones that are theirs to answer come first, with
+// the rest folded away, and stay where they are once answered: the next one must not
+// slide under a thumb that is still tapping.
+function appQuestions(card, panel) {
+  const items = card.items.filter((item) => !item.self_id);
+  const needed = items.filter((item) => APP_NEEDS.includes(item.state));
+  for (const item of needed) appUi.mine.add(item.id);
+  const mine = card.state === "open" ? items.filter((item) => appUi.mine.has(item.id)) : [];
+  if (mine.length) {
+    const section = kitSection(!needed.length ? "Your answers"
+      : needed.length === 1 ? "One question needs you" : `${needed.length} questions need you`);
+    for (const item of mine) section.appendChild(appQuestion(card, item));
+    panel.appendChild(section);
+  }
+  const rest = items.filter((item) => !mine.includes(item));
+  if (rest.length) {
+    const section = kitSection(card.state === "open" ? "" : card.sent_at ? "What was sent" : "What is sent");
+    let into = section;
+    if (card.state === "open") {
+      into = kitEl("details", "");
+      into.open = !mine.length;
+      into.appendChild(kitEl("summary", "", `The other ${rest.length === 1 ? "question" : `${rest.length} questions`}`));
+      section.appendChild(into);
+    }
+    for (const item of rest) into.appendChild(appQuestion(card, item));
+    panel.appendChild(section);
+  }
+  appSelfId(card, panel);
+}
+
+// Self-identification is left blank unless the person chooses to have it answered. Their
+// answers are kept for every form, so they can be changed or taken back here too.
+function appSelfId(card, panel) {
+  const items = card.items.filter((item) => item.self_id);
+  if (!items.length) return;
+  const section = kitSection("Self-identification");
+  for (const item of items) {
+    const value = item.shown === undefined ? item.answer : item.shown;
+    const line = kitEl("div", "");
+    line.appendChild(kitEl("span", "", `${item.label}${item.required ? " *" : ""}: `));
+    line.appendChild(kitEl("span", value ? "" : "hint", value || (item.required ? "the form insists on an answer" : "left blank")));
+    section.appendChild(line);
+    if (item.changed) section.appendChild(kitEl("p", "kit-warn", "You have changed this since the form was filled in."));
+  }
+  if (appCanChange(card) || card.only_self_id) {
+    const row = appRow(appButton(items.some((i) => i.answer) ? "✎ Change these" : "Answer them instead",
+                                 () => editSelfId(card, section, items), { whileEditing: true }));
+    section.appendChild(row);
+  }
+  panel.appendChild(section);
+}
+
+function editSelfId(card, section, items) {
+  section.textContent = "";
+  section.appendChild(kitEl("h4", "", "Self-identification"));
+  section.appendChild(kitEl("p", "hint",
+    "Your answers are kept with your applications, never shown to an AI, and filled in on every form that asks the same. "
+    + "Declining is an answer too. Leave one empty to have it left blank."));
+  appUi.editing += 1;
+  const said = kitEl("p", "kit-warn", "");
+  said.hidden = true;
+  const reads = items.map((item) => {
+    const box = kitEl("div", "kit-question");
+    box.appendChild(kitEl("strong", "", item.label));
+    if (item.hint) box.appendChild(kitEl("p", "hint", item.hint));
+    const read = kitField(box, item);
+    section.appendChild(box);
+    return [item.id, read];
+  });
+  section.appendChild(said);
+  section.appendChild(appRow(
+    appButton("Save", () => {
+      if (appUi.editing > 1) {
+        said.textContent = "Save or cancel the other answer you are changing first.";
+        said.hidden = false;
+        return;
+      }
+      changeApplication("self-id", { answers: Object.fromEntries(reads.map(([id, read]) => [id, read()])) }, (sentence) => {
+        said.textContent = `Not saved. ${sentence}`;
+        said.hidden = false;
+      });
+    }, { primary: true, whileEditing: true }),
+    appButton("Cancel", () => {
+      if (appUi.editing === 1) {
+        showApplication(card);
+        return editCancelled();
+      }
+      said.textContent = "Save or cancel the other answer you are changing first.";
+      said.hidden = false;
+    }, { whileEditing: true })));
+  applyApplicationButtons();
+}
+
+// ── what they say yes to ──
+
+// Each line whole, with a yes of its own. One already agreed to stays where it is, so
+// the next one's button never moves under a thumb.
+function appAsks(card, panel) {
+  const lines = (why, title, yes) => {
+    const asks = card.asks.filter((ask) => ask.why === why);
+    if (!asks.length) return;
+    const section = kitSection(title);
+    for (const ask of asks) {
+      const box = kitEl("div", "kit-question");
+      box.appendChild(kitEl("div", "kit-answer-text", ask.text));
+      box.appendChild(ask.agreed ? kitEl("div", "kit-good", "✓ You said yes to this")
+        : appRow(appButton(yes, () => changeApplication("agree", { text: ask.text }))));
+      section.appendChild(box);
+    }
+    panel.appendChild(section);
+  };
+  lines("first", "Check this first", "Yes, go on");
+  lines("agree", "Sending the form means you agree to this", "Yes, I agree");
+}
+
+function appFiles(card, panel) {
+  if (!card.files.length) return;
+  const section = kitSection("Files that go with it");
+  for (const file of card.files) {
+    const row = appRow(kitEl("span", "", `${file.label}: ${file.name}`), appLink(file.url, "⬇ Download"));
+    section.appendChild(row);
+    if (file.note) section.appendChild(kitEl("p", "kit-warn", file.note));
+    if (file.text) section.appendChild(kitEl("div", "kit-letter", file.text));
+  }
+  panel.appendChild(section);
+}
+
+function appLink(url, label) {
+  if (typeof url !== "string" || !url.startsWith("/api/application/file/")) return null;
+  const a = kitEl("a", "kit-download", label);
+  a.href = url;
+  a.setAttribute("download", "");
+  return a;
+}
+
+function appPicture(url, title) {
+  if (typeof url !== "string" || !url.startsWith("/api/application/file/")) return null;
+  const section = kitSection(title);
+  const a = kitEl("a", "");
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  const img = kitEl("img", "application-picture");
+  img.src = url;
+  img.alt = title;
+  a.appendChild(img);
+  section.appendChild(a);
+  section.appendChild(kitEl("p", "hint", "Tap it to see all of it."));
+  return section;
+}
+
+// ── each state ──
+
+function appUnsaved(panel) {
+  appUi.unsaved = kitEl("p", "kit-warn", "You are changing an answer. Save or cancel it first.");
+  appUi.unsaved.hidden = true;
+  panel.appendChild(appUi.unsaved);
+}
+
+function startAgain(card) {
+  return card.refused ? null : startButton("↻ Start again with the kit as it is now", false);
+}
+
+function drawOpen(card, panel) {
+  appFacts(card, panel);
+  if (card.refused) {
+    panel.appendChild(kitEl("p", "kit-warn", card.refused));
+    panel.appendChild(appRow(kitButton(), skipButton(card)));
+    return;
+  }
+  if (!card.kit) {                  // the form was read, and the rest was cut short
+    if (!card.why && !card.task) panel.appendChild(kitEl("p", "", "Getting this one ready was cut short. Nothing was sent."));
+    panel.appendChild(appRow(startButton("Carry on", true), skipButton(card)));
+    return;
+  }
+  appForm(card, panel);
+  appAsks(card, panel);
+  appQuestions(card, panel);
+  appFiles(card, panel);
+  const section = kitSection("When that's done");
+  appUnsaved(section);
+  if (card.waiting) section.appendChild(kitEl("p", "hint", "Answer what is waiting for you above, then the form can be filled in."));
+  else section.appendChild(appRow(appButton("Fill in the form", () => runApplication("fill"), { primary: true })));
+  section.appendChild(appRow(startAgain(card), skipButton(card)));
+  section.appendChild(kitEl("p", "hint", "Nothing is sent until you have looked it over and approved it."));
+  panel.appendChild(section);
+}
+
+function drawReady(card, panel) {
+  appFacts(card, panel);
+  appForm(card, panel);
+  appAsks(card, panel);
+  appQuestions(card, panel);
+  appFiles(card, panel);
+  const picture = appPicture(card.pictures.filled, "The form, filled in");
+  if (picture) {
+    if (card.later) picture.appendChild(kitEl("p", "hint", "Your files and city go in as it is sent, so the picture doesn't show them."));
+    panel.appendChild(picture);
+  }
+  const section = kitSection("Send it?");
+  appUnsaved(section);
+  if (card.check) {
+    section.appendChild(kitEl("p", "hint",
+      "This form checks for bots out of sight. If the employer's site stops it, the rest is yours by hand."));
+  }
+  if (card.refused) section.appendChild(kitEl("p", "kit-warn", card.refused));
+  const changed = card.items.some((item) => item.changed);
+  if (changed) section.appendChild(appRow(appButton("↻ Fill it in again", () => runApplication("fill"))));
+  if (!card.refused && !card.stopped) {
+    section.appendChild(appRow(appButton("Approve and send", () => runApplication("send", { shown: card.shown }), { primary: true })));
+    section.appendChild(kitEl("p", "hint", "This sends exactly what is above, once." + appToday(card)));
+  }
+  section.appendChild(appRow(startAgain(card), skipButton(card)));
+  panel.appendChild(section);
+}
+
+function appToday(card) {
+  return typeof card.per_day === "number" ? ` ${card.sent_today} of ${card.per_day} sent today.` : "";
+}
+
+function takeBackButton() {
+  return appButton("Don't send this one", async () => {
+    if (await changeApplication("withdraw", {})) sayApplication("It isn't sent.", "ok");
+  }, { whileRunning: true });
+}
+
+function drawApproved(card, panel) {
+  const waiting = Boolean(card.task);
+  panel.appendChild(kitEl("p", "", waiting ? "You approved it, and it goes as soon as it is its turn."
+    : "You approved it, and the board isn't sending it: it was restarted, say. If you sent it from a terminal just now, leave it be."));
+  panel.appendChild(appRow(waiting || card.refused || card.stopped ? null
+    : appButton("Send it now", () => runApplication("send", { shown: card.shown }), { primary: true }), takeBackButton()));
+  if (card.refused) panel.appendChild(kitEl("p", "kit-warn", card.refused));
+  appForm(card, panel);
+  appAsks(card, panel);
+  appQuestions(card, panel);
+  appFiles(card, panel);
+}
+
+function drawSending(card, panel) {
+  panel.appendChild(kitEl("p", "", "The form is with the employer's site now, so it can't be called back."));
+  appForm(card, panel);
+}
+
+// What went, folded away, and the last page the employer's site showed.
+function appSent(card, panel) {
+  const picture = appPicture(card.pictures.sent, "The employer's site afterwards");
+  if (picture) panel.appendChild(picture);
+  const details = kitEl("details", "");
+  details.appendChild(kitEl("summary", "", "What was sent"));
+  appForm(card, details);
+  appAsks(card, details);
+  appQuestions(card, details);
+  appFiles(card, details);
+  const form = appPicture(card.pictures.filled, "The form, filled in");
+  if (form) details.appendChild(form);
+  panel.appendChild(details);
+}
+
+function appliedButton() {
+  return statusButton("Applied", "✓ Mark Applied", "Marked Applied.");
+}
+
+function drawApplied(card, panel) {
+  panel.appendChild(kitEl("p", "kit-good", `Sent on ${card.sent_at.slice(0, 10)}. The employer's confirmation page came up.`));
+  if (card.status === "Evaluated") {
+    panel.appendChild(kitEl("p", "", "The board still shows this role as Evaluated."));
+    panel.appendChild(appRow(appliedButton()));
+  }
+  appSent(card, panel);
+}
+
+function drawUnconfirmed(card, panel) {
+  panel.appendChild(kitEl("p", "",
+    "The employer's site didn't confirm it. Look for their email before you do anything else. It isn't sent again from here."));
+  panel.appendChild(appRow(card.status === "Evaluated" ? appliedButton() : null, skipButton(card)));
+  appSent(card, panel);
+}
+
+function drawByHand(card, panel) {
+  appFacts(card, panel);
+  if (card.only_self_id) appSelfId(card, panel);
+  if (!card.again) {
+    panel.appendChild(kitEl("p", "", "It isn't sent again from here. Apply by hand, with the role's apply kit."));
+  }
+  panel.appendChild(appRow(kitButton(), card.again && !card.refused ? startButton("Try again", false) : null, skipButton(card)));
+  if (card.refused) panel.appendChild(kitEl("p", "kit-warn", card.refused));
+  if (!card.again) appSent(card, panel);
+}
+
+appUi.btn.addEventListener("click", () => toggleApplication());
+appUi.stop.addEventListener("click", () => pressStopSwitch());

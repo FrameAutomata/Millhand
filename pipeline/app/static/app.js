@@ -95,7 +95,7 @@ function visibleRows() {
   const q = els.filter.value.trim().toLowerCase();
   const status = els.statusFilter.value;
   let rows = JOBS.filter((j) => {
-    if (view === "ready" && !packetOf(j)) return false;
+    if (view === "ready" && !packetOf(j) && !applicationOf(j)) return false;
     if (view === "table" && hideActioned && ACTIONED_STATUSES.has(j.status_canonical)) return false;
     if (status && j.status !== status) return false;
     if (!q) return true;
@@ -113,8 +113,7 @@ function visibleRows() {
     // three surfaces disagreeing about the top of the list is the bug (#180).
     const aa = gated(a) ? 1 : 0, ba = gated(b) ? 1 : 0;
     if (aa !== ba) return aa - ba;
-    // Among today's applications, the ones to decide on come after the ready.
-    if (view === "ready" && packetOf(a) !== packetOf(b)) return packetOf(a) === "ready" ? -1 : 1;
+    if (view === "ready" && readyRank(a) !== readyRank(b)) return readyRank(a) - readyRank(b);
     let av = a[sortKey], bv = b[sortKey];
     // Nulls always sort to the bottom regardless of direction.
     if (av == null && bv == null) return 0;
@@ -135,8 +134,16 @@ function packetOf(j) {
   return j.status_canonical === "Evaluated" ? j.packet || "" : "";
 }
 
+// The day's list: a form that only needs their yes, then the ones that need an answer
+// from them, then those to apply to by hand, and last the ones to decide on.
+function readyRank(j) {
+  const state = applicationOf(j);
+  if (state) return state === "ready" || state === "not sent" ? 0 : 1;
+  return packetOf(j) === "ready" ? 2 : 3;
+}
+
 function render() {
-  const packets = JOBS.filter(packetOf).length;
+  const packets = JOBS.filter((j) => packetOf(j) || applicationOf(j)).length;
   els.viewReady.hidden = !packets && view !== "ready";
   els.viewReady.textContent = `📋 Ready (${packets})`;
   els.viewReady.classList.toggle("active", view === "ready");
@@ -158,7 +165,7 @@ function renderTable() {
     tr.innerHTML = `
       <td class="num"><span class="score-pill ${scoreClass(j.score_value)}">${scoreText}</span></td>
       <td title="${escapeAttr(j.company)}">${escapeHtml(j.company)}</td>
-      <td title="${escapeAttr(j.role)}">${escapeHtml(j.role)}${areaTag(j)}${skipTag(j)}${neverTag(j)}${askTag(j)}</td>
+      <td title="${escapeAttr(j.role)}">${escapeHtml(j.role)}${areaTag(j)}${skipTag(j)}${neverTag(j)}${askTag(j)}${applicationTag(j)}</td>
       <td><span class="status-badge">${escapeHtml(j.status)}</span></td>
       <td>${escapeHtml(j.date)}</td>`;
     tr.addEventListener("click", () => openReport(j));
@@ -276,7 +283,7 @@ function makeCard(j) {
       <span class="card-company">${escapeHtml(j.company)}</span>
       <span class="score-pill ${scoreClass(j.score_value)}">${scoreText}</span>
     </div>
-    <div class="card-role">${escapeHtml(j.role)}</div>${areaTag(j)}${skipTag(j)}${neverTag(j)}`;
+    <div class="card-role">${escapeHtml(j.role)}</div>${areaTag(j)}${skipTag(j)}${neverTag(j)}${applicationTag(j)}`;
   card.addEventListener("click", () => openReport(j));
   card.addEventListener("dragstart", (e) => {
     card.classList.add("dragging");
@@ -299,6 +306,7 @@ function wireColumnDrop(col) {
     // The same column is a no-op, except on a tagged Skip (`skipTagged`).
     if (!job || (job.status_canonical === newStatus && !skipTagged(job))) return;
     await changeStatus(job, newStatus);
+    if (job === appUi.job) rereadApplication();
   });
 }
 
@@ -363,6 +371,7 @@ async function openReport(job) {
   selectedJob = job;
   resetSkillPanel();
   resetKit();
+  resetApplication();
   resetPrep();
   // A kit the server could not build when the page loaded may be buildable
   // now (a key saved in ⚙ Setup since), so a blocked kit asks again.
@@ -375,7 +384,8 @@ async function openReport(job) {
   els.reportPane.hidden = false;
   loadPrepFor(job);
   // From the day's list a role opens on what it is applied to with.
-  if (view === "ready" && !kitUi.btn.hidden && !kitUi.btn.classList.contains(MODE_OFF)) openKit(job);
+  if (view === "ready" && applicationOf(job)) openApplication(job);
+  else if (view === "ready" && !kitUi.btn.hidden && !kitUi.btn.classList.contains(MODE_OFF)) openKit(job);
   await showReportBody(job);
 }
 
@@ -470,6 +480,7 @@ function closeReportPane() {
   els.reportPane.hidden = true;
   selectedNum = null;
   resetKit();
+  resetApplication();
   resetPrep();
   render();
 }
@@ -500,7 +511,7 @@ els.reportStatus.addEventListener("change", () => {
   // already chosen, so from here a tagged Skip is lifted by picking another
   // status and then Evaluated — which the tag's tooltip says.
   if (selectedJob.status_canonical === newStatus && !skipTagged(selectedJob)) return;
-  changeStatus(selectedJob, newStatus);
+  changeStatus(selectedJob, newStatus).then(rereadApplication);
 });
 
 // ── Cloud actions (gh-backed) ────────────────────────────────────────────
@@ -1239,6 +1250,7 @@ async function loadCaps() {
   } catch { /* leave defaults; buttons explain the no-capability case */ }
   applyMode();
   applyKitFeature();
+  applyApplicationFeature();
   applyPrepFeature();
   renderSkillActions();
 }
@@ -1259,7 +1271,7 @@ const MODE_OFF = "mode-off";
 // A panel opened by a hidden toggle goes with it: the resume-polling at boot
 // opens the run-local panel by itself when a run is in flight, and the kit's
 // line saying why it can't be built is shown whenever a report opens.
-const MODE_COMPANIONS = { "run-local-btn": ["local-run-panel"], "handoff-btn": ["handoff-panel"], "kit-btn": ["kit-panel", "kit-unavailable"], "prep-btn": ["prep-bar", "prep-panel"] };
+const MODE_COMPANIONS = { "run-local-btn": ["local-run-panel"], "handoff-btn": ["handoff-panel"], "kit-btn": ["kit-panel", "kit-unavailable"], "prep-btn": ["prep-bar", "prep-panel"], "application-btn": ["application-panel"] };
 
 function applyMode() {
   const mode = CAPS.mode || {};
@@ -1774,6 +1786,7 @@ function resetKit() {
 }
 
 async function openKit(job) {
+  resetApplication();
   resetKit();
   const view = kitUi.view;
   kitUi.job = job;
@@ -2227,6 +2240,7 @@ function showKitQuestion(box, item) {
   if (item.status === "draft") head.appendChild(kitEl("span", "kit-tag kit-unapproved", "Not approved"));
   if (item.status === "approved") head.appendChild(kitEl("span", "kit-tag kit-approved", "✓ Approved"));
   box.appendChild(head);
+  if (item.after) box.appendChild(kitEl("p", "hint", `About: ${item.after}`));
   if (item.hint) box.appendChild(kitEl("p", "hint", item.hint));
   if (item.answer) box.appendChild(kitEl("div", "kit-answer-text", item.answer));
   if (item.basis) box.appendChild(kitEl("p", "hint", `From your profile: “${item.basis}”`));
@@ -2246,12 +2260,10 @@ function showKitQuestion(box, item) {
   if (row.children.length) box.appendChild(row);
 }
 
-// The person's own words for one question, or their choice from the form's. Saved
-// is approved. Nothing here is checked against the profile: they wrote it.
-function editKitQuestion(box, item) {
-  showKitQuestion(box, Object.assign({}, item, { answer: "", basis: "", note: "", status: "" }));
+// Where a person answers a question: a box, the form's own choices, or a tick for each
+// where several may be chosen. Put in `box`; returns how to read what is there.
+function kitField(box, item) {
   const options = Array.isArray(item.options) ? item.options : [];
-  let read;
   if (item.kind === "choices" && options.length) {
     const had = String(item.answer || "").split("\n");
     const ticks = options.map((option) => {
@@ -2264,20 +2276,27 @@ function editKitQuestion(box, item) {
       box.appendChild(label);
       return [tick, option];
     });
-    read = () => ticks.filter(([tick]) => tick.checked).map(([, option]) => option).join("\n");
-  } else {
-    const field = kitEl(options.length ? "select" : "textarea", "kit-field");
-    for (const option of options.length ? ["", ...options] : []) {
-      const o = kitEl("option", "", option || "Choose…");
-      o.value = option;
-      field.appendChild(o);
-    }
-    if (!options.length) field.rows = item.kind === "text" ? 2 : 6;
-    field.value = item.answer || "";
-    field.setAttribute("aria-label", item.label);
-    box.appendChild(field);
-    read = () => field.value;
+    return () => ticks.filter(([tick]) => tick.checked).map(([, option]) => option).join("\n");
   }
+  const field = kitEl(options.length ? "select" : "textarea", "kit-field");
+  for (const option of options.length ? ["", ...options] : []) {
+    const o = kitEl("option", "", option || "Choose…");
+    o.value = option;
+    field.appendChild(o);
+  }
+  if (!options.length) field.rows = item.kind === "text" ? 2 : 6;
+  field.value = item.answer || "";
+  field.setAttribute("aria-label", item.label);
+  box.appendChild(field);
+  return () => field.value;
+}
+
+// The person's own words for one question, or their choice from the form's. Saved
+// is approved. Nothing here is checked against the profile: they wrote it.
+function editKitQuestion(box, item) {
+  showKitQuestion(box, Object.assign({}, item, { answer: "", basis: "", note: "", status: "" }));
+  const options = Array.isArray(item.options) ? item.options : [];
+  const read = kitField(box, item);
   const row = kitEl("div", "kit-row");
   const button = (label, primary, onClick) => {
     const b = kitEl("button", primary ? "primary" : "", label);
