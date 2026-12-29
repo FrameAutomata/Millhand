@@ -47,15 +47,17 @@ MAX_OPTIONS = 300
 
 SELF_ID = "Self-identification is yours to answer, or decline, on the form."
 ATTACH = "Attach this one on the form."
+CONSENT = "Read this one in full on the form and answer it yourself."
+IDENTITY = "Identity details are yours to give, on the form only."
 _YOURS = [(re.compile(p, re.I), why) for p, why in (
     (r"\b(?:gender|sex|race(?! condition)|racial|ethnic\w*|hispanic|latin[oax]|veteran|military|disab\w+|sexual orientation|"
      r"transgender|lgbt\w*|pronouns?|religio\w*|marital|pregnan\w*|national origin|self[- ]?(?:identif|describ)\w*|"
      r"equal (?:employment )?opportunity)\b", SELF_ID),
     (r"\bdo you identify(?=\W*$|\W*\?| as\b)", SELF_ID),
     (r"\b(?:social security|ssn|birth ?(?:date|day|place|year|month)|(?:date|month|year|city|town|state|place|country) of birth|born|dob|"
-     r"age|years? old|(?:18|21) or (?:older|over)|(?:at least|over) (?:18|21)(?=\W*$|\W*\?| and\b)|passport|"
-     r"driver'?s? licen[cs]e|(?:government|state)[- ]issued|(?:your|photo|valid|government|national) id|id number|"
-     r"tax(?:payer)? id\w*)\b", "Identity details are yours to give, on the form only."),
+     r"passport|driver'?s? licen[cs]e|(?:government|state)[- ]issued|(?:your|photo|valid|government|national) id|id number|"
+     r"tax(?:payer)? id\w*)\b", IDENTITY),
+    (r"\b(?:age|years? old|(?:18|21) or (?:older|over)|(?:at least|over) (?:18|21)(?=\W*$|\W*\?| and\b))\b", "Your age is yours to give."),
     (r"\b(?:non-?compete\w*|non-?solicit\w*|restrictive|post-?employment|post-?government|employment agreements?|"
      r"contractual\w*|confidentiality|conflicts? of interest|outside (?:business|employment)|relatives?|"
      r"family members?|related to (?:an?|any\w*|some\w*)\b.*\b(?:employ\w*|works?))\b",
@@ -101,10 +103,10 @@ _YOURS_IN_FULL = [(re.compile(p, re.I), why) for p, why in (
      r"i(?: have|'ve) read|(?:i|you)(?: have)? (?:hereby )?(?:agree|understand|confirm|accept|(?:have )?read (?:and|the|our|this|it|all)|reviewed)|"
      r"by (?:clicking|selecting|checking|agreeing|submitting|applying|typing|signing)|"
      r"true(?: and|,) (?:complete|correct|accurate)|your permission)\b",
-     "Read this one in full on the form and answer it yourself."),
+     CONSENT),
     (r"^(?!\W*(?:how|what|why|which|describe|tell|explain)\b).*\b(?:information|details|everything|statements?|answers?|responses?|application|"
      r"above|provided|submitted)\b.*\b(?:is|are) (?:true|accurate|correct)\b",
-     "Read this one in full on the form and answer it yourself."),
+     CONSENT),
     (rf"(?:{_AI}).*(?:{_WRITTEN})|(?:{_WRITTEN}).*(?:{_AI})", "Answer this one yourself, truthfully."),
 )]
 # What a choice says about its question: "Work authorization" may be asking for a citizenship.
@@ -229,18 +231,35 @@ def _from_greenhouse(job: dict) -> list[dict]:
     return out[:MAX_QUESTIONS]
 
 
+def _published(url: str, company: str):
+    """(the form's address on Greenhouse, the questions it publishes) for each form
+    `url` may mean. Never raises."""
+    for host, board, job_id in _greenhouse(url, company):
+        try:
+            job = _get_json(f"https://{host}/v1/boards/{board}/jobs/{job_id}?questions=true")
+            if str(job.get("id")) != job_id:
+                continue
+            asked = _from_greenhouse(job)
+        except Exception as exc:                 # requests' own errors among them
+            print(f"[kit] the form's questions were not read ({type(exc).__name__})")
+            continue
+        yield f"https://{host.replace('boards-api', 'job-boards')}/{board}/jobs/{job_id}", asked
+
+
 def published(urls, company: str) -> tuple[list[dict], str]:
     """(the form's questions in order, the link they were read for), or ([], "") when
     none of `urls` is a form that publishes them. Never raises."""
     for url in filter(None, urls):
-        for host, board, job_id in _greenhouse(url, company):
-            try:
-                job = _get_json(f"https://{host}/v1/boards/{board}/jobs/{job_id}?questions=true")
-                if str(job.get("id")) == job_id and (found := _from_greenhouse(job)):
-                    return found, url
-            except Exception as exc:             # requests' own errors among them
-                print(f"[kit] the form's questions were not read ({type(exc).__name__})")
+        for _, asked in _published(url, company):
+            if asked:
+                return asked, url
     return [], ""
+
+
+def form_address(urls, company: str) -> str:
+    """Where the form of the first of `urls` that has one on Greenhouse is, for a posting
+    shown on the employer's own site too, or ""."""
+    return next((at for url in filter(None, urls) for at, _ in _published(url, company)), "")
 
 
 # ── what is known without asking anybody ─────────────────────────────────────
@@ -272,7 +291,8 @@ def _contact_only(label: str, hint: str = "") -> bool:
 def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
     """(which question, its answer, whether it must ask for nothing else) for contact
     details and where the job was found."""
-    cand = handoff._dsect(handoff._load_yaml_or_empty(co / "config" / "profile.yml"), "candidate")
+    profile = handoff._load_yaml_or_empty(co / "config" / "profile.yml")
+    cand = handoff._dsect(profile, "candidate")
 
     def get(*keys):
         return next((str(cand[k]).strip() for k in keys if str(cand.get(k) or "").strip()), "")
@@ -288,6 +308,7 @@ def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
         (r"\b(?:website|portfolio)\b", get("portfolio_url", "website", "github")),
         (r"^(?!.*\b(?:prefer\w*|like)\b)(?:(?:current )?(?:location|city)\b|.*\bcity and state\b|.*where (?:are you|do you) (?:currently )?(?:based|live|located))",
          get("location")),
+        (r"^country(?: code)?$|\bcountry of residence\b", str(handoff._dsect(profile, "location").get("country") or "").strip()),
     ]
     said_otherwise = [
         (r"name you(?:'d| would) prefer", name[0] if name else ""),
@@ -638,16 +659,39 @@ def view(career_ops, job, *, profile: str, urls=()) -> dict:
     record = _read(career_ops, job)
     if record is None:
         return {"state": "none", "from": "", "barred": "", "failed": False, "items": []}
-    kit, approved, items = kit_files.kit_key(job.url, job.role), _read_approved(), []
-    for item in _by_todays_rules(career_ops, job, record):
-        shown = {k: item.get(k) for k in ("id", "label", "hint", "kind", "options", "required", "answer", "basis", "note")}
+    return {"state": status(career_ops, job, profile=profile, urls=urls) or "none", "from": record.get("from") or "",
+            "barred": record.get("barred") or "", "failed": bool(record.get("failed")),
+            "items": _shown(job, _by_todays_rules(career_ops, job, record))}
+
+
+def _shown(job, items: list[dict]) -> list[dict]:
+    kit, approved, out = kit_files.kit_key(job.url, job.role), _read_approved(), []
+    for item in items:
+        shown = {k: item.get(k) for k in ("id", "label", "after", "hint", "kind", "options", "required", "answer", "basis", "note")}
         shown.update(status=item.get("by") or "blank", basis=_quoted(item.get("basis")))
         if shown["status"] in ("blank", DRAFT) and (a := _approval(item, approved, kit)):
             shown.update(status="approved", answer=a["answer"], basis="",
                          note=f"Approved {a['on']}" + (" for this role." if a["only"] else ". Used whenever a form asks this."))
-        items.append(shown)
-    return {"state": status(career_ops, job, profile=profile, urls=urls) or "none", "from": record.get("from") or "",
-            "barred": record.get("barred") or "", "failed": bool(record.get("failed")), "items": items}
+        out.append(shown)
+    return out
+
+
+def on_form(career_ops, job, questions: list[dict]) -> list[dict]:
+    """`view`'s items for the questions of a form as a browser read them, each with the
+    kit's draft when it was drafted for the same question."""
+    record = _read(career_ops, job)
+    drafts = [q for q in (_by_todays_rules(career_ops, job, record) if record else []) if q.get("by") == DRAFT]
+    items = _sorted(questions, _known(Path(career_ops), job))
+    for item in items:
+        if item["by"]:
+            continue
+        for q in drafts:
+            asked = {"question": q["label"], "after": q["after"]}
+            answer = _chosen(q["answer"], item) if item["options"] else q["answer"]
+            if _asks(asked, item) and answer:
+                item.update(by=DRAFT, answer=answer, basis=q["basis"])
+                break
+    return _shown(job, items)
 
 
 def _by_todays_rules(career_ops, job, record: dict) -> list[dict]:
@@ -673,8 +717,16 @@ def approve(career_ops, job, *, id: str, label: str, answer: str) -> None:
     item = next((i for i in items if i.get("id") == id and i.get("label") == label), None)
     if item is None:
         raise NotSaved("That question isn't in this kit any more. Open the kit again.")
+    if answer.strip() and item["by"] in (YOURS, PROFILE):
+        raise NotSaved("That one isn't saved here: answer it on the form.")
+    save(job, item, answer)
+
+
+def save(job, item: dict, answer: str) -> None:
+    """Keep the person's answer to `item`, for every form that asks the same or, when it
+    is about this employer, for this role. A blank one forgets it. NotSaved as `approve`."""
     answer = answer.strip()
-    if answer and item["by"] in (YOURS, PROFILE):
+    if answer and (whose(item["label"], item["hint"], item["options"]) or whose(item["after"])):
         raise NotSaved("That one isn't saved here: answer it on the form.")
     if len(answer) > ANSWER_CHARS:
         raise NotSaved(f"That answer is over {ANSWER_CHARS:,} characters.")
@@ -682,7 +734,7 @@ def approve(career_ops, job, *, id: str, label: str, answer: str) -> None:
         raise NotSaved("Choose one of the form's own answers.")
     kit = kit_files.kit_key(job.url, job.role)
     company = _key(job.company)
-    asked = f"{item['after']} {label}"
+    asked = f"{item['after']} {item['label']}"
     only = kit if (_THIS_ONE.search(asked) or (company and company in _key(f"{asked} {answer}"))) else ""
     with _lock:
         try:
@@ -691,6 +743,6 @@ def approve(career_ops, job, *, id: str, label: str, answer: str) -> None:
             raise NotSaved("Your approved answers file can't be read, so nothing was saved over it.") from exc
         kept = [a for a in kept if not (_asks(a, item) and a["only"] in ("", kit))]
         if answer:
-            kept.append({"question": label, "after": item["after"], "answer": answer, "only": only,
+            kept.append({"question": item["label"], "after": item["after"], "answer": answer, "only": only,
                          "on": date.today().isoformat()})
         atomic_write_text(_approved_path(), json.dumps({"answers": kept}, ensure_ascii=False, indent=1) + "\n")

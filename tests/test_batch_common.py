@@ -5451,8 +5451,10 @@ class TestNoUnredactedProfileReads:
         'profile_yml = read_text(career_ops / "config" / "profile.yml")':
             "eval_system_prompt; build_system_prompt redacts both inputs, and "
             "only target_roles' names and fit are parsed out of it",
-        'cand = handoff._dsect(handoff._load_yaml_or_empty(co / "config" / "profile.yml"), "candidate")':
+        'profile = handoff._load_yaml_or_empty(co / "config" / "profile.yml")':
             "form_answers: contact details for the page alone; a question they answer is not sent",
+        'where = handoff._dsect(handoff._load_yaml_or_empty(Path(career_ops) / "config" / "profile.yml"), "location")':
+            "apply_form: the city for an application form's search box; no AI runs there",
         'profile = _load_yaml_or_empty(Path(career_ops) / "config" / "profile.yml")':
             "tailoring_guidance's fallback for an older copy: only the one "
             "tailoring.instructions string leaves the function",

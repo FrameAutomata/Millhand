@@ -79,6 +79,18 @@ def country_name(code: str) -> str:
     return next(line[2] for line in _lines() if line[0] == "C" and line[1] == code)
 
 
+def spellings(region: str, country: str) -> tuple[set[str], set[str]]:
+    """Every way the table writes a region and its country, beside the ones given:
+    ({"TX", "Texas"}, {"USA", "United States", ...})."""
+    code, regions, countries = country_code(country), {region}, {country}
+    for line in _lines():
+        if code and line[0] == "S" and line[1] == code and key(region) in (key(line[3]), key(line[4])):
+            regions.update(line[3:5])
+        elif code and line[0] == "C" and line[1] == code:
+            countries.add(line[2])
+    return regions, countries
+
+
 @dataclass
 class _Country:
     regions: dict = field(default_factory=dict)   # "tx" / "texas" -> region

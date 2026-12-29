@@ -369,18 +369,18 @@ def _ask_first(co: Path, job) -> str:
     return apply_mode.ask_first(job.company, job.role, kit_files.read_jd(co, job.url, job.role), never_apply.listed())
 
 
-def _look_up_employer(co: Path, job, *, public_only: bool) -> None:
+def _look_up_employer(co: Path, job, *, public_only: bool, fetch: bool = False) -> None:
     """Find the employer's own posting and keep the answer in the kit
     (employer_posting.find; a recent one is reused). No AI. Best effort: a kit
     without it still has the posting. With `public_only` the posting's link is
-    checked first, as a description fetch is, and nothing more is fetched for
-    the description: the build has read it already if it can be."""
+    checked first, as a description fetch is. Without `fetch` nothing more is
+    fetched for the description: a build has read it already if it can be."""
     try:
         if public_only:
             net_guard.check_url(job.url)
         passes = [p for p in search_config.load_search_config().get("searches") or []
                   if isinstance(p, dict)]
-        employer_posting.find(co, [job], areas(passes), fetch=False)
+        employer_posting.find(co, [job], areas(passes), fetch=fetch)
     except Exception as exc:
         print(f"[kit] {job.company}: the employer's posting was not looked up "
               f"({type(exc).__name__}: {exc})")

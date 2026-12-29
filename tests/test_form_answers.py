@@ -536,12 +536,26 @@ class TestApproved:
             kit.approve("Are you authorized to work in the US?", "Yes")
         assert kit.file.read_text(encoding="utf-8") == text
 
+    @pytest.mark.parametrize("label,after", [("Which gender do you identify as?", ""), ("Please describe", "Were you ever convicted?")])
+    def test_what_is_the_persons_to_say_is_never_kept(self, kit, label, after):
+        [item] = fa.on_form(kit.co, JOB, [
+            {"id": "a", "label": label, "after": after, "hint": "", "kind": "text", "options": [], "required": True}])
+        with pytest.raises(fa.NotSaved):
+            fa.save(JOB, {**item, "after": after}, "An answer")
+        assert not kit.file.exists()
+
     def test_only_reusable_ones_are_sent_to_the_model(self, kit):
         kit.make()
         kit.approve("Are you authorized to work in the US?", "Yes")
         kit.approve("Why Globex?", "A private reason.")
         (_, user), = kit.make().sent
         assert "APPROVED ANSWERS" in user and "A private reason" not in user
+
+
+@pytest.mark.parametrize("answer", [[], None, {"id": 77, "questions": 3}, {"id": 77, "questions": [7]}, {"id": 78}])
+def test_a_form_published_in_a_way_nobody_expects(monkeypatch, answer):
+    monkeypatch.setattr(fa, "_get_json", lambda url: answer)
+    assert fa.published([FORM], "Globex") == ([], "") and fa.form_address([FORM], "Globex") == ""
 
 
 def test_the_kit_key_is_the_files_folder(kit):
