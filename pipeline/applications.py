@@ -113,12 +113,12 @@ def _named(path: Path) -> str:
 
 
 def _read(path: Path) -> dict | None:
-    if not path.exists():
-        return None
     try:
         got = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(got, dict):
             return got
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
         pass
     raise Refused(f"{_named(path)} can't be read, so nothing is sent until it is put right.")
@@ -129,7 +129,9 @@ def load(app_id: str) -> dict | None:
     if app is not None and (app.get("id") != app_id or not isinstance(app.get("state"), str)):
         raise Refused(f"{_named(folder(app_id) / RECORD)} isn't a record of that application.")
     if app is not None and not app.get("ref"):   # made before the board had a card for it
-        app.update(ref=hashlib.sha256(app_id.encode()).hexdigest()[:16], kit=bool(app.get("files")))
+        # Of all that is in it, since anyone could work out a name made from the posting's id.
+        ref = hashlib.sha256(json.dumps(app, sort_keys=True).encode()).hexdigest()[:16]
+        app.update(ref=ref, kit=bool(app.get("files")))
     return app
 
 
@@ -296,7 +298,7 @@ def _tell_cut_off() -> None:
             if app and app["state"] not in (APPLIED, UNCONFIRMED, BY_HAND) and sent_at(name):
                 app["sent_at"] = app.get("sent_at") or sent_at(name)
                 save(app, UNCONFIRMED, CUT_OFF)
-        except Refused as exc:
+        except (Refused, OSError) as exc:
             unreadable = unreadable or exc
     if unreadable:
         raise unreadable
@@ -314,7 +316,7 @@ def settle(wait: float = 0) -> None:
     finally:
         with changing:
             for name in names():
-                with contextlib.suppress(Refused):
+                with contextlib.suppress(Refused, OSError):
                     app = load(name)
                     if app and app["state"] == APPROVED and age(app) > LONGEST_WAIT + form_runner.MAX_SECONDS:
                         withdraw(app, LOST)

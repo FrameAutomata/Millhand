@@ -828,7 +828,7 @@ def list_jobs() -> JSONResponse:
     payload = data.load_jobs(_career_ops())
     payload["pending"] = len(state_sync.effective_statuses(payload["rows"]))
     packets.flag(_career_ops(), payload["rows"])     # by the status just laid over them
-    application_card.flag(payload["rows"], lambda row: _application_task(_application_key(row)) is not None)
+    application_card.flag(_career_ops(), payload["rows"], lambda row: _application_task(_application_key(row)) is not None)
     return JSONResponse(payload)
 
 

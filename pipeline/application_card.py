@@ -18,7 +18,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, form_runner, never_apply, notices
+from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, form_runner, never_apply, notices, search_config
 from pipeline.app import data
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from pipeline.role_select import job_for_row
@@ -126,7 +126,8 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
            "again": not sent, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
            "asks": [{**a, "agreed": a["text"] in app["agreed"]} for a in app.get("asks") or []],
            "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
-           "listed": bool(_tag(app)), "closed": not sent and bool(apply_kit._employer(co, job).get("closed")),
+           "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(row, app, apply_form.applied_to(co, apply_form._rows(co)))),
+           "closed": not sent and bool(apply_kit._employer(co, job).get("closed")),
            "last": "" if app.get("why") else notices.ended(app).get("why", "")}
     if app.get("form"):
         items = apply_form.sort_out(co, job, app)
@@ -212,10 +213,17 @@ _summaries: dict[Path, tuple] = {}               # the board asks for every reco
 
 def _tag(app: dict) -> str:
     """What the list says of it. One the form filler had to leave to the person stays on it
-    from when its kit was built, until they move the role on."""
+    from when its kit was first built, until they move the role on (or `_still_theirs`)."""
     if app["state"] == BY_HAND:
-        return BY_HAND if app.get("kit") and app.get("why") != form_runner.WHY["closed"] else ""
+        return BY_HAND if (app.get("kit") or app.get("listed")) and app.get("why") != form_runner.WHY["closed"] else ""
     return "" if app["state"] == APPLIED else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
+
+
+def _still_theirs(row: dict, app: dict, applied: list) -> bool:
+    """Is one left to the person still to be done? Not once they have applied to the job
+    from another row, or never apply to the employer whose form it turned out to be."""
+    return not (apply_form.on_never_list(app, never_apply.listed(root=search_config.ROOT))
+                or apply_form.among(applied, job_for_row(row), app))
 
 
 def _summary(path: Path) -> tuple | None:
@@ -233,12 +241,12 @@ def _summary(path: Path) -> tuple | None:
     return got
 
 
-def flag(rows: list[dict], working=lambda row: False) -> None:
+def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
     """Set `application` on each row still waiting for one: open, ready, not sent (it was
     approved, and something kept it), approved, sending, unconfirmed, by hand, or "". `working`
     says whether this board is filling in or sending a row's. And, whatever the row's
     status, `application_ref`, by which a message's link finds it."""
-    tags = {}
+    tags, applied = {}, None
     for name in _names():
         if got := _summary(applications.folder(name) / applications.RECORD):
             tags[got[0]] = name, *got[1:]
@@ -251,6 +259,10 @@ def flag(rows: list[dict], working=lambda row: False) -> None:
         if row.get("status_canonical") == "Evaluated":
             if tag in (APPROVED, SENDING) and not working(row) and not applications.held_elsewhere():
                 tag = _dropped(name)
+            if tag == BY_HAND:
+                applied = apply_form.applied_to(Path(career_ops), rows) if applied is None else applied
+                with contextlib.suppress(Refused):
+                    tag = BY_HAND if _still_theirs(row, applications.load(name), applied) else ""
             row["application"] = tag
 
 

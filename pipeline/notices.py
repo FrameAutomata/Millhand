@@ -61,7 +61,7 @@ def about(app: dict, left: int | None = None) -> tuple[str, str]:
     said = applications.told(app["id"])
     if was := ended(app):
         what = f"{was['state']} {was['at']}"
-        text = CLOSED if was["why"] == form_runner.WHY["closed"] else (
+        text = CLOSED if app.get("why") == form_runner.WHY["closed"] else (
             AFTER_A_YES.get(BY_HAND if app["state"] == BY_HAND else was["state"], ""))
     elif left is not None and not said and waits(app, left):
         what = WAITING
@@ -98,11 +98,11 @@ def tell(app_id: str, what: str, text: str, ref: str, *, urlopen=None) -> bool:
     return sent
 
 
-def _moved_on(career_ops, app: dict) -> bool:
+def moved_on(rows: list[dict], app: dict) -> bool:
     """Has the person skipped its role meanwhile, or marked it Applied?"""
     try:
-        return apply_form._on_board(apply_form._rows(Path(career_ops)), app).get("status_canonical") != "Evaluated"
-    except applications.Refused:                 # no such row now, which is why it wasn't sent
+        return apply_form._on_board(rows, app).get("status_canonical") != "Evaluated"
+    except applications.Refused:                 # no such row now, which may be why it wasn't sent
         return False
 
 
@@ -114,7 +114,7 @@ def after_sending(career_ops, app_id: str) -> None:
     try:
         app = applications.load(app_id)
         what, text = about(app)
-        if text and (app["state"] == UNCONFIRMED or not _moved_on(career_ops, app)):
+        if text and (app["state"] == UNCONFIRMED or not moved_on(apply_form._rows(Path(career_ops)), app)):
             tell(app_id, what, text, app["ref"])
     except Exception as exc:                     # noqa: BLE001 - its text could name the employer
         _log(f"nothing sent ({type(exc).__name__})")

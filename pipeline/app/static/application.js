@@ -161,9 +161,13 @@ function openLinkedApplication() {
     showAction("Applications can only be opened on the computer this board runs on. Open the link there.", "warn");
     return;
   }
-  const job = JOBS.find((j) => j.application_ref === ref && j.report_num);
+  const job = JOBS.find((j) => j.application_ref === ref);
   if (!job) {
     showAction("That application isn't on this board. It is on the computer that filled it in, unless its role is gone.", "warn");
+    return;
+  }
+  if (!job.report_num) {
+    showAction(`This role has no report, so the board can't open it. In a terminal: python -m pipeline.apply_form ${job.num}`, "warn");
     return;
   }
   if (applicationOf(job)) view = "ready";

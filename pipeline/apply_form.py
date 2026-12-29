@@ -181,14 +181,20 @@ def on_never_list(app: dict, names) -> bool:
     return never_apply.matches((app.get("about") or {}).get("company"), names)
 
 
-def _applied_on_the_board(co: Path, job, app: dict) -> bool:
-    """Does the board show this job, or this title at this employer, as applied to? One
-    applied to by hand, from another job board's row, is on record nowhere else."""
+def applied_to(co: Path, rows: list[dict]) -> list:
+    """The roles the board shows as applied to."""
+    from pipeline import handoff
+    return handoff._sent_on_the_board(co, rows)
+
+
+def among(applied: list, job, app: dict) -> bool:
+    """Is this job, or this title at this employer, one of those `applied_to`? One applied
+    to by hand, from another job board's row, is on record nowhere else."""
     from pipeline import handoff
     return any(role.key == handoff.role_key(job.company, job.role)
                or _same_employer(role.company, job.company) and employer_posting.same_title(role.role, job.role)
                or app["id"] in (id_in(role.url, role.company), id_in(role.employer_url, role.company))
-               for role in handoff._sent_on_the_board(co, _rows(co)))
+               for role in applied)
 
 
 def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[dict]]:
@@ -218,7 +224,7 @@ def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[
             first.append(f"You applied, or tried to, for this title there ({at[:10]}).")
             break
     else:
-        if _applied_on_the_board(co, job, app):
+        if among(applied_to(co, _rows(co)), job, app):
             first.append("Your board shows that you already applied for this job, or for one with this title there.")
     return "", [*({"text": t, "why": "first"} for t in dict.fromkeys(filter(None, first))),
                 *({"text": t, "why": "agree"} for t in statements(app["words"], app["form"]))]
@@ -574,7 +580,7 @@ def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0) ->
         if app.get("rev") and (other := started_elsewhere(_rows(co), app, row)):
             raise Refused(f"This is the same job as role {other['num']} on your board, and its application is there.")
         app.update(url=url, num=job.num, company=job.company, role=job.role, found=job.url, answers={}, blank=[],
-                   approved="", kit=False, only_self_id=False)
+                   approved="", listed=bool(app["kit"] or app.get("listed")), kit=False, only_self_id=False)
         events = _run(app, "read")
         if "form" not in events or events["done"]["outcome"] != form_runner.READ:
             return _stopped(app, events["done"])
@@ -651,11 +657,14 @@ def _judged(app: dict, barred: str, why: str = "") -> dict:
 
 def still_by_hand(career_ops, row: dict, app: dict) -> bool:
     """Would today's settings, profile and answers leave this form to the person too?
-    One that its own page, or the employer's site, ruled out stays that way."""
+    One that its own page, or the employer's site, ruled out stays that way. A file it
+    insists on may be in the kit by now."""
     if not app.get("by_rule"):                   # as one is that was ever sent
         return True
     try:
-        return bool(_look(Path(career_ops), read_rules(), job_for_row(row), app)[0])
+        job = job_for_row(row)
+        now = {which: {} for which, *_ in _kit_files(career_ops, row, job, owner=owner_mode())}
+        return bool(_look(Path(career_ops), read_rules(), job, {**app, "files": now})[0])
     except Refused:
         return True
 

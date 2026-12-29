@@ -453,7 +453,7 @@ The best roles whose form it knows are then filled in and wait for your yes, up 
 message of its own, which says whether it needs answers or only your yes and links to
 it on your board. You also get a message when one you approved wasn't sent, or may not
 have been. A role whose form can't be filled in stays in the list to apply to by hand,
-and a form that keeps failing is tried less and less often. If a search config can't be
+and a form that keeps failing is tried again only every few days. If a search config can't be
 read, nothing is prepared that day and the message says so, since your never-apply list
 is in there.
 
@@ -604,7 +604,7 @@ Approved answers are kept in `approved-answers.json`, beside your `PROFILE.md`.
 **A few ready each day.** `python -m pipeline.packets` builds the kits of the best
 few roles (5 unless you set `PACKETS_LIMIT`) and sends one Discord message saying
 how many are ready, with a link to your board's **📋 Ready** list. Opening a role
-from that list opens its kit. The message holds a count and a link: no company,
+from that list opens its kit, or its application if one is under way. The message holds a count and a link: no company,
 role or score. Run it from a timer on the machine your board runs on, after the
 board's own daily refresh. With `applications: prepare: true` it also fills in forms
 ([above](#have-a-form-filled-in-for-you-greenhouse)).

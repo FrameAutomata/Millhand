@@ -3880,7 +3880,7 @@ class TestTheApplicationCard:
         assert _application(f"await __open({card}); __out.push(__labels());") == [offered]
 
     def test_a_messages_link_opens_that_role_and_its_card(self):
-        """One of two rows, from the table; a role that has moved on too; and one that is gone."""
+        """From the table; a role that has moved on too; one that is gone; and one with no report to open."""
         got = _application("""
           const said = [];
           showAction = (text) => said.push(text);
@@ -3889,7 +3889,7 @@ class TestTheApplicationCard:
           openReport = (job) => { selectedJob = job; resetApplication(); };
           const go = async (search, tag) => {
             globalThis.location = { search };
-            JOBS = [{ ...__job(), application_ref: "aaaa" },
+            JOBS = [{ ...__job(), application_ref: "aaaa" }, { ...__job(), report_num: "", application_ref: "dddd" },
                     { ...__job(), num: "8", report_num: "008", application_ref: "bbbb", application: tag }];
             selectedJob = null; view = "table"; __asked.length = 0; said.length = 0;
             openLinkedApplication();
@@ -3901,12 +3901,13 @@ class TestTheApplicationCard:
           await go("?application=bbbb", "");
           await go("?application=cccc", "ready");
           await go("", "ready");
+          await go("?application=dddd", "ready");
           appUi.btn.classList.add(MODE_OFF);       // another device on the home network
           await go("?application=bbbb", "ready");
           await go("", "ready");
         """ % _card("ready", waiting=False))
         assert got == [["8", "ready", ["/api/application/8"], 0], ["8", "table", ["/api/application/8"], 0],
-                       [None, "table", [], 1], [None, "table", [], 0], [None, "table", [], 1], [None, "table", [], 0]]
+                       [None, "table", [], 1], [None, "table", [], 0], [None, "table", [], 1], [None, "table", [], 1], [None, "table", [], 0]]
 
     def test_the_card_says_what_has_changed_around_it(self):
         def shown(state="ready", **card):

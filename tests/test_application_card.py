@@ -4,6 +4,7 @@ whose desk and stand-in for the form filler are used here; the page in a real br
 tests/test_application_page.py's."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -459,9 +460,9 @@ def test_the_list_says_what_is_waiting(board, state, why, tag):
     board.ready()
     applications.save(applications.load("greenhouse-77"), state, why)
     rows = [*board.server.state_sync.board_rows(board.tracker)]
-    application_card.flag(rows)
+    application_card.flag(board.co, rows)
     assert [r["application"] for r in rows] == [tag] and board.card()["listed"] is bool(tag)
-    application_card.flag(rows := [{**rows[0], "status_canonical": "SKIP"}])
+    application_card.flag(board.co, rows := [{**rows[0], "status_canonical": "SKIP"}])
     assert rows[0]["application"] == ""
 
 
@@ -470,8 +471,47 @@ def test_one_ruled_out_before_its_kit_was_built_is_not_on_the_list(board):
     board.ready()
     app = applications.load("greenhouse-77")
     applications.save({**app, "kit": False}, BY_HAND, "It asks for a login.")
-    application_card.flag(rows := board.server.state_sync.board_rows(board.tracker))
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
     assert rows[0]["application"] == "" and board.card()["listed"] is False
+
+
+def test_one_left_to_them_stays_on_the_list_when_the_form_is_read_again(board):
+    board.ready()
+    applications.save(applications.load("greenhouse-77"), BY_HAND, "It asks for a login.")
+    board.filler().on_read = {"outcome": "not_sent", "why": "login"}
+    for _ in range(2):
+        board.ended(board.post("start"))
+    app = applications.load("greenhouse-77")
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    assert app["state"] == BY_HAND and not app["kit"] and rows[0]["application"] == BY_HAND and board.card()["listed"] is True
+
+
+@pytest.mark.parametrize("why", ["title", "posting", "never"])
+def test_one_left_to_them_goes_once_there_is_nothing_to_do(board, why):
+    """They applied from the other job board's row, or never apply to that employer."""
+    board.ready()
+    app = applications.load("greenhouse-77")
+    if why == "never":
+        app["about"]["company"] = "Initech"
+    applications.save(app, BY_HAND, "It asks for a login.")
+    other = {"title": ("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Applied"),
+             "posting": ("Globex", "Platform Lead", "https://careers.globex.example/jobs?gh_jid=77", "Applied"),
+             "never": ("Hooli", "Platform Lead", "https://careers.hooli.example/1", "Applied")}[why]
+    board.board(("Globex", "Data Engineer", FORM, "Evaluated"), other)
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    assert [r["application"] for r in rows] == ["", ""] and board.card()["listed"] is False
+
+
+def test_a_record_from_before_links_had_names(board):
+    """Its stand-in name can't be worked out from the posting's id, which anyone can look up."""
+    board.ready()
+    at = applications.folder("greenhouse-77") / applications.RECORD
+    app = json.loads(at.read_text(encoding="utf-8"))
+    del app["ref"]
+    at.write_text(json.dumps(app), encoding="utf-8")
+    ref = applications.load("greenhouse-77")["ref"]
+    assert ref != hashlib.sha256(b"greenhouse-77").hexdigest()[:16] and application_card.by_ref(ref)["id"] == "greenhouse-77"
+    assert applications.save(applications.load("greenhouse-77"))["ref"] == applications.load("greenhouse-77")["ref"] == ref
 
 
 def test_the_card_says_that_the_posting_has_closed(board, monkeypatch):
@@ -522,7 +562,7 @@ def test_a_job_the_employer_posted_again(board):
 
     def both():
         rows = board.server.state_sync.board_rows(board.tracker)
-        application_card.flag(rows)
+        application_card.flag(board.co, rows)
         return application_card.of_row(board.co, rows[0])["id"], rows[0]["application"]
     assert both() == ("greenhouse-88", READY)
     applications.save(applications.load("greenhouse-77"))
