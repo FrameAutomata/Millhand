@@ -83,3 +83,35 @@ jobs:
         env:
           MILLHAND_REQUIRE_NPM_PACKAGES: '1'
         run: pytest tests/ -v --tb=short
+
+  # The form filler in a real browser, beside the suite rather than inside it: each
+  # of its tests starts Chrome several times, which is minutes the job above need
+  # not wait for. There Playwright is not installed, and these tests skip.
+  forms:
+    if: github.event_name == 'pull_request' || github.repository == 'FrameAutomata/Millhand'
+    name: "form filler / ${{ matrix.os }}"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt -r requirements-ui.txt -r requirements-forms.txt
+
+      # Chrome comes with the runner; on Linux it is named, because the Chromium
+      # beside it may not use its sandbox there. MILLHAND_REQUIRE_BROWSER makes a
+      # browser that does not start a failure, where it is a skip on a person's machine.
+      - name: Run the form filler's tests
+        env:
+          MILLHAND_REQUIRE_BROWSER: '1'
+          PLAYWRIGHT_CHROMIUM_PATH: ${{ runner.os == 'Linux' && '/usr/bin/google-chrome' || '' }}
+        run: pytest tests/test_form_runner.py -v --tb=short
