@@ -528,9 +528,10 @@ role). Nothing is sent anywhere: you copy each answer into the form yourself.
 - A draft is thrown away, with the reason, when it names a tool, an employer or a
   number that isn't in your profile. This catches invented facts, not every
   overstatement, so read each draft before you approve it.
-- Self-identification, ID numbers, consent and certification, agreements with an
-  employer, criminal record, citizenship and other people's details are never
-  drafted or stored. You answer those on the form.
+- Self-identification, ID details, anything to sign or consent to, agreements with
+  an employer, criminal record, citizenship, your current pay, whether they may
+  contact you and other people's details are never drafted or stored. You answer
+  those on the form.
 - If the posting or the form asks applicants not to use AI, nothing is drafted
   and the kit quotes the sentence.
 
