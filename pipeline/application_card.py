@@ -126,7 +126,7 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
            "again": not sent, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
            "asks": [{**a, "agreed": a["text"] in app["agreed"]} for a in app.get("asks") or []],
            "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
-           "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(row, app, apply_form.applied_to(co, apply_form._rows(co)))),
+           "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(co, row, app, apply_form.applied_to(co, apply_form._rows(co)))),
            "closed": not sent and bool(apply_kit._employer(co, job).get("closed")),
            "last": "" if app.get("why") else notices.ended(app).get("why", "")}
     if app.get("form"):
@@ -219,11 +219,13 @@ def _tag(app: dict) -> str:
     return "" if app["state"] == APPLIED else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
 
 
-def _still_theirs(row: dict, app: dict, applied: list) -> bool:
+def _still_theirs(co: Path, row: dict, app: dict, applied: list) -> bool:
     """Is one left to the person still to be done? Not once they have applied to the job
-    from another row, or never apply to the employer whose form it turned out to be."""
+    from another row, the employer has closed it, or they never apply to the employer
+    whose form it turned out to be."""
+    job = job_for_row(row)
     return not (apply_form.on_never_list(app, never_apply.listed(root=search_config.ROOT))
-                or apply_form.among(applied, job_for_row(row), app))
+                or apply_form.among(applied, job, app) or apply_kit._employer(co, job).get("closed"))
 
 
 def _summary(path: Path) -> tuple | None:
@@ -246,7 +248,7 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
     approved, and something kept it), approved, sending, unconfirmed, by hand, or "". `working`
     says whether this board is filling in or sending a row's. And, whatever the row's
     status, `application_ref`, by which a message's link finds it."""
-    tags, applied = {}, None
+    co, tags, applied = Path(career_ops), {}, None
     for name in _names():
         if got := _summary(applications.folder(name) / applications.RECORD):
             tags[got[0]] = name, *got[1:]
@@ -260,9 +262,9 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
             if tag in (APPROVED, SENDING) and not working(row) and not applications.held_elsewhere():
                 tag = _dropped(name)
             if tag == BY_HAND:
-                applied = apply_form.applied_to(Path(career_ops), rows) if applied is None else applied
+                applied = apply_form.applied_to(co, rows) if applied is None else applied
                 with contextlib.suppress(Refused):
-                    tag = BY_HAND if _still_theirs(row, applications.load(name), applied) else ""
+                    tag = BY_HAND if _still_theirs(co, row, applications.load(name), applied) else ""
             row["application"] = tag
 
 

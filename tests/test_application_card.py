@@ -486,6 +486,16 @@ def test_one_left_to_them_stays_on_the_list_when_the_form_is_read_again(board):
     assert app["state"] == BY_HAND and not app["kit"] and rows[0]["application"] == BY_HAND and board.card()["listed"] is True
 
 
+@pytest.mark.parametrize("status", ["Applied", "Rejected"])
+def test_but_not_for_an_application_to_a_job_that_is_only_alike(board, status):
+    board.ready()
+    applications.save(applications.load("greenhouse-77"), BY_HAND, "It asks for a login.")
+    board.board(("Globex", "Data Engineer", FORM, "Evaluated"),
+                ("Globex", "Senior Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", status))
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    assert rows[0]["application"] == BY_HAND and board.card()["listed"] is True
+
+
 @pytest.mark.parametrize("why", ["title", "posting", "never"])
 def test_one_left_to_them_goes_once_there_is_nothing_to_do(board, why):
     """They applied from the other job board's row, or never apply to that employer."""

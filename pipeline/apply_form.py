@@ -187,12 +187,13 @@ def applied_to(co: Path, rows: list[dict]) -> list:
     return handoff._sent_on_the_board(co, rows)
 
 
-def among(applied: list, job, app: dict) -> bool:
+def among(applied: list, job, app: dict, *, alike: bool = False) -> bool:
     """Is this job, or this title at this employer, one of those `applied_to`? One applied
-    to by hand, from another job board's row, is on record nowhere else."""
+    to by hand, from another job board's row, is on record nowhere else. `alike` is for
+    asking them: a "Senior" one may be the same job, and may not."""
     from pipeline import handoff
     return any(role.key == handoff.role_key(job.company, job.role)
-               or _same_employer(role.company, job.company) and employer_posting.same_title(role.role, job.role)
+               or alike and _same_employer(role.company, job.company) and employer_posting.same_title(role.role, job.role)
                or app["id"] in (id_in(role.url, role.company), id_in(role.employer_url, role.company))
                for role in applied)
 
@@ -224,7 +225,7 @@ def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[
             first.append(f"You applied, or tried to, for this title there ({at[:10]}).")
             break
     else:
-        if among(applied_to(co, _rows(co)), job, app):
+        if among(applied_to(co, _rows(co)), job, app, alike=True):
             first.append("Your board shows that you already applied for this job, or for one with this title there.")
     return "", [*({"text": t, "why": "first"} for t in dict.fromkeys(filter(None, first))),
                 *({"text": t, "why": "agree"} for t in statements(app["words"], app["form"]))]

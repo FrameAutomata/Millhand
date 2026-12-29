@@ -282,6 +282,29 @@ def test_a_packet_at_a_known_form_is_asked_about_until_it_closes(daily, monkeypa
     assert asked == [["Co 1"]] and daily.by_hand() == []
 
 
+def test_so_is_one_left_to_them_that_the_packets_had_no_room_for(daily, monkeypatch):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    daily.role(1, url="https://careers.example/1")
+    form = daily.role(2, None, NAME, RESUME, WORKED)
+    daily.run(limit=1)
+    _answer(daily, 2, WORKED["label"], "No")
+    form.on_prepare = {"outcome": "not_sent", "why": "login"}
+    daily.run(limit=1)
+
+    def tag():
+        application_card.flag(daily.co, rows := state_sync.board_rows(daily.desk.tracker))
+        return rows[1]["application"], application_card.card(daily.co, daily.row(2))["listed"]
+    assert tag() == ("by hand", True)
+
+    def look(co, jobs, *, owner):
+        for job in jobs:
+            employer_posting._save(co, job, employer_posting.Posting(
+                employer_posting.CLOSED, checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    monkeypatch.setattr(packets, "_look_up", look)
+    daily.run(limit=1)
+    assert tag() == ("", False)
+
+
 def test_every_role_has_its_turn_at_being_looked_up(daily, monkeypatch):
     """Not the same few best ones for good: never asked first, and an answer that couldn't
     be kept counts as having been asked."""
@@ -425,6 +448,14 @@ def test_a_day_on_which_every_form_sits_out_says_so(daily):
     said = [daily.run()[0] for _ in range(4)]
     assert ["couldn't be filled in today" in text for text in said] == [True, False, True, False]
     assert ["couldn't be filled in lately, so none was tried today" in text for text in said] == [False, True, False, True]
+
+
+def test_unless_its_role_is_done(daily):
+    daily.role(1, None, prepare=NOT_THERE)
+    daily.role(2, url="https://careers.example/2")
+    daily.run()
+    daily.role(1, status="Applied")
+    assert "lately" not in daily.run()[0]
 
 
 def test_a_form_that_keeps_failing_is_never_given_up_for_good(daily):
@@ -1043,6 +1074,67 @@ def test_the_switch_holds_the_daily_run_too(daily):
     assert text.startswith("Applications are stopped, so no forms were filled in.") and form.runs == []
     applications.resume()
     assert len(daily.run()) == 3
+
+
+@pytest.mark.parametrize("dead", ["key", "ai"])
+def test_a_decision_needs_no_ai(daily, monkeypatch, dead):
+    """A recruiter's posting stays on the list, and one whose form is a never-apply employer's stays off it."""
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    daily.role(5, "Globex").form["company"] = "Initech"
+    daily.run()
+    for n in range(1, 5):
+        daily.role(n, url=f"https://careers.example/{n}")
+        daily.broken.add(f"Co {n}")
+    monkeypatch.setattr(apply_kit, "_ask_first", lambda co, job: "Who is it?" if job.company in ("Co 4", "Globex") else "")
+    if dead == "key":
+        monkeypatch.setattr(features, "kit_gaps", lambda co, hosted: [features.Gap("provider", "you", "There is no AI key.")])
+    assert "1 role needs a decision from you first." in daily.run()[0]
+
+
+def test_one_kit_that_failed_is_tried_again_in_its_place(daily):
+    """A passing fault, and with the packets full the walk would never come back to it."""
+    daily.role(1, None, NAME, RESUME, WORKED)
+    daily.role(2, url="https://careers.example/2")
+    daily.broken.add("Co 1")
+    daily.run(limit=1)
+    daily.broken.clear()
+    daily.later("greenhouse-1", packets.CUT_SHORT + 60)
+    assert daily.run(limit=1)[1:] == [f"An application needs an answer from you.\n{_link(daily.app(1))}"]
+
+
+def test_a_form_filled_in_on_the_board_while_its_kit_was_built_is_no_packet(daily, monkeypatch):
+    daily.desk.settings.write_text(ON + "  per_day: 1\n", encoding="utf-8")
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    daily.role(1)
+    daily.run()
+    daily.role(2)
+    build = apply_kit.build
+
+    def meanwhile(co, root, row, **how):
+        monkeypatch.setattr(apply_kit, "build", build)
+        built = build(co, root, row, **how)
+        apply_form.prepare(co, row)
+        return built
+    monkeypatch.setattr(apply_kit, "build", meanwhile)
+    daily.run()
+    assert daily.app(2)["state"] == READY and daily.by_hand() == []
+
+
+def test_a_row_that_changes_meanwhile_costs_only_its_own_message(daily, monkeypatch):
+    """A Refresh gives it another link while the next role's kit is built."""
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    for n in (1, 2, 3):
+        daily.role(n)
+    build = apply_kit.build
+
+    def meanwhile(co, root, row, **how):
+        if row["company"] == "Co 3":
+            daily.role(1, url="https://careers.example/1")
+        return build(co, root, row, **how)
+    monkeypatch.setattr(apply_kit, "build", meanwhile)
+    said = daily.run()
+    assert "couldn't" not in said[0] and daily.code == 0
+    assert sorted(said[1:]) == sorted(f"{notices.FILLED_IN}\n{_link(daily.app(n))}" for n in (2, 3))
 
 
 def test_the_switch_is_said_with_no_new_form_to_open(daily):

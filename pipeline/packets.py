@@ -98,7 +98,8 @@ class Day:
     bad: set[str] = field(default_factory=set)           # the forms it failed on
     resting: set[str] = field(default_factory=set)       # the forms that sit this run out
     unbuilt: set[str] = field(default_factory=set)       # the roles, by kit key, whose kit couldn't be built today
-    last: set[str] = field(default_factory=set)          # and in the last run
+    last: set[str] = field(default_factory=set)          # and in the last run, if they were enough to stop it
+    rested: bool = False     # did a form that would have been opened sit this run out?
 
     @property
     def broke(self) -> bool:
@@ -380,8 +381,8 @@ def _load(co: Path) -> dict:
 
 def _stuck(co: Path, row: dict, key: str, day: Day, *, first: bool = False) -> bool:
     """Does this role need a kit that isn't to be tried now? The AI is down, or it was
-    paid for today already. Or it came to nothing in the last run, which is no reason
-    once the others have had their turn, or for one that goes `first` all the same."""
+    paid for today already. Or it was one of those that stopped the last run, which is no
+    reason once the others have had their turn, or for one that goes `first` all the same."""
     return ((day.broke or key in day.unbuilt or key in day.last and not first)
             and apply_kit.would_spend(co, row))
 
@@ -410,7 +411,8 @@ def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool) -> Day:
     """Get up to `limit` kits and `day.forms` applications ready, and record the kits."""
     last = _load(co)
     was_ready, failed, asked = last.get(READY) or [], last.get(FAILED) or {}, last.get(ASKED) or {}
-    day.last = set(last.get(UNBUILT) or [])
+    unbuilt = last.get(UNBUILT) or []
+    day.last = set(unbuilt if len(unbuilt) >= MAX_FAILURES else [])
     day.resting = {form for form, (_, left) in failed.items() if left > 0}
     rows = state_sync.board_rows(co / "data" / "applications.md")
     pairs = candidates(rows, role_select.select(co, min_score=apply_kit.tailor_line()))
@@ -426,15 +428,17 @@ def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool) -> Day:
     if day.forms:
         keys = {kit_files.kit_key(job.url, job.role): job for _, job in pairs}
         ask = _whom_to_ask(co, [job for _, job in pairs], asked)
-        # A packet at a known form is asked about too: nothing else says that it has closed.
-        listed = [job for key, job in keys.items() if key in was_ready and apply_form.id_in(job.url, job.company)]
+        # What is on the list at a known form is asked about too: nothing else says that it has closed.
+        theirs = {app["id"] for app in application_card.records() if application_card._tag(app) == BY_HAND}
+        listed = [job for key, job in keys.items() if (form := apply_form.id_in(job.url, job.company))
+                  and (key in was_ready or form in theirs)]
         _look_up(co, [*(apply_form.job_for_row(r) for r, _ in hand), *listed, *ask], owner=owner)
         # An answer that couldn't be kept is remembered here, or it would be asked for every day.
         now = _utc()
         asked = {key: now if job in ask else asked[key] for key, job in keys.items() if job in ask or key in asked}
     _finish(co, root, hand, taken, day, owner=owner)
-    # A kit that came to nothing last time waits for the others, or three of them would stop
-    # every run. One on the list keeps its place there, and is tried every other run.
+    # The kits that stopped the last run wait for the others, or they would stop every run.
+    # One on the list keeps its place there, and is tried every other run.
     pairs.sort(key=lambda pair: kit_files.kit_key(pair[1].url, pair[1].role) in day.last - set(was_ready))
     for row, job in pairs:
         full = len(day.ready) >= limit
@@ -463,9 +467,10 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
     and stays so if its kit is out of date and can't be built again."""
     form = apply_form.form_of(co, job)
     stuck = _stuck(co, row, key, day, first=not keep)
-    if taken.has(job.company, job.role, form) or stuck and not keep:
+    if taken.has(job.company, job.role, form):
         return
     leave, app = _on_record(co, row, rows, never)
+    day.rested |= form in day.resting
     try_form = (not stuck and app is None and day.room and day.fills(form)
                 and bool(row.get("report_num")) and bool(apply_form.address(co, job)))       # the board opens it by its report
     if leave or full and not try_form:
@@ -474,6 +479,8 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
     if apply_kit._ask_first(co, job):
         if not full:
             day.ask.append(key)
+        return
+    if stuck and not keep:
         return
     if _closed(co, job):
         day.closed += 1
@@ -508,7 +515,9 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
             day.others += 1
             taken.add(job.company, job.role, app["id"])
             return
-    if not full:
+    if by_hand and _on_record(co, row, rows, never)[0]:      # filled in on the board while its kit was built
+        taken.add(job.company, job.role, form)
+    elif not full:
         day.ready.append(key)
         taken.add(job.company, job.role, form)
 
@@ -551,7 +560,7 @@ def message(day: Day) -> str:
     elif day.barred and day.barred == day.read:
         lines.append("The forms opened today check for bots out of sight, and your settings leave those to you "
                      "(applications: hidden_check).")
-    elif day.forms and day.resting and not (day.read or waiting or day.others):
+    elif day.forms and day.rested and not (day.read or waiting or day.others):
         lines.append("Forms couldn't be filled in lately, so none was tried today. They are tried again within a few days.")
     if ready := len(day.ready):
         fresh = "" if day.new == ready else f", {day.new} of them new" if day.new else ", none of them new"
@@ -571,7 +580,10 @@ def news(co: Path, waiting: list[str]) -> list[tuple[str, str, str, str]]:
     for app in application_card.records():
         if notices.moved_on(rows, app):
             continue
-        left = _left(co, apply_form._on_board(rows, app), app) if app["id"] in waiting else None
+        left = None
+        if app["id"] in waiting:
+            with contextlib.suppress(Refused):   # its row has changed while this ran
+                left = _left(co, apply_form._on_board(rows, app), app)
         what, text = notices.about(app, left)
         if text:
             out.append((app["id"], what, text, app["ref"]))
