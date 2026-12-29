@@ -4282,6 +4282,303 @@ class TestLinkedInAndIndeedAreByHand:
 
 
 @pytest.mark.by_hand
+class TestAFormThatChecksForBotsIsByHand:
+    """An agent can't see a hidden check, so it is sent to none of the sites known to have one."""
+
+    CHECKED = ["https://job-boards.greenhouse.io/acme/jobs/1", "https://jobs.ashbyhq.com/acme/1",
+               "https://jobs.lever.co/acme/1", "https://apply.workable.com/acme/j/1", "https://acme.breezy.hr/p/1",
+               "https://careers.acme.example/open?gh_jid=77"]
+    SEEN = ["https://careers.acme.example/7", "https://acme.wd1.myworkdayjobs.com/x/job/1"]
+    LI = "https://www.linkedin.com/jobs/view/4100000001"
+
+    @pytest.fixture
+    def co(self, tmp_path):
+        (tmp_path / "co" / "data").mkdir(parents=True)
+        return tmp_path / "co"
+
+    rows = staticmethod(lambda co, *rows: TestTheEmployersOwnPosting.rows(co, *rows))
+    build = staticmethod(lambda co, **kw: TestTheEmployersOwnPosting.build(co, **kw))
+
+    @pytest.mark.parametrize("url", CHECKED)
+    @pytest.mark.parametrize("policy", handoff.SUBMIT_POLICIES)
+    def test_no_prompt_is_written_for_one(self, url, policy):
+        with pytest.raises(ValueError, match="bot check.*yours to send"):
+            handoff.role_prompt("Acme", "Analyst", url, policy=policy)
+
+    def test_no_work_order_holds_one(self, co, capsys):
+        self.rows(co, *((n, f"Co {n}", "Analyst", 4.5, url, "good") for n, url in enumerate([*self.CHECKED, *self.SEEN], 1)))
+        assert [r["url"] for r in self.build(co)] == self.SEEN
+        assert f"left out {len(self.CHECKED)} role(s)" in capsys.readouterr().out
+
+    def test_nor_for_a_role_found_on_linkedin(self, co):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.CHECKED[0])
+        assert self.build(co) == []
+
+    @pytest.mark.parametrize("board", ["both", "glassdoor"])
+    def test_a_file_from_before_is_emptied_and_never_offered(self, co, board):
+        out = co.parent / "handoff"
+        out.mkdir()
+        old = handoff.work_order_paths(out, "other")[0]
+        old.write_text(json.dumps({"company": "Acme", "role": "Analyst", "url": self.CHECKED[0], "status": ""}) + "\n",
+                       encoding="utf-8")
+        assert handoff.session_summaries(out) == []
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"))
+        self.build(co, board=board)
+        assert list(handoff._iter_jsonl(old)) == []
+
+    def test_a_form_already_filled_in_is_named_and_kept_for_the_person(self, co, capsys):
+        out = co.parent / "handoff"
+        out.mkdir()
+        handoff.work_order_paths(out, "other")[0].write_text(json.dumps(
+            {"company": "Acme", "role": "Analyst", "url": self.CHECKED[0], "status": READY}) + "\n", encoding="utf-8")
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"))
+        assert self.build(co) == []
+        assert f"already filled in, and yours to check and send: Acme - Analyst: {self.CHECKED[0]}" in capsys.readouterr().out
+
+    def test_every_instruction_says_to_stop_at_a_sign_of_one(self):
+        """And names the sites, since an employer's own page may lead to one."""
+        for policy in handoff.SUBMIT_POLICIES:
+            said = handoff.policy_line(policy)
+            assert "sign of a bot check" in said and "greenhouse.io" in said and "breezy.hr" in said
+            assert "myworkdayjobs.com" not in said
+
+    def older(self, co, *rows):
+        """A work-order for `other` from before the rule: (company, link, status)."""
+        path = handoff.work_order_paths(co.parent / "handoff", "other")[0]
+        path.parent.mkdir(exist_ok=True)
+        items = [handoff.WorkOrderItem(rank=n, num=str(n), score=4.5, company=c, role="Analyst", board="other", url=url,
+                                       status=status, resume_from=status if status == READY else "")
+                 for n, (c, url, status) in enumerate(rows, 1)]
+        path.write_text(handoff.render_work_order_jsonl(items), encoding="utf-8")
+        path.with_suffix(".md").write_text(handoff.render_work_order_md(items, board="other", total_queue=3, touched=0),
+                                           encoding="utf-8")
+        return path
+
+    def test_a_build_for_another_site_leaves_the_rest_of_the_session(self, co):
+        path = self.older(co, ("Umbrella", self.SEEN[0], READY), ("Hooli", self.CHECKED[2], ""), ("Stark", self.SEEN[1], ""))
+        self.rows(co, (1, "Umbrella", "Analyst", 4.5, self.SEEN[0], "good"), (2, "Hooli", "Analyst", 4.5, self.CHECKED[2], "good"),
+                  (3, "Stark", "Analyst", 4.5, self.SEEN[1], "good"))
+        self.build(co, board="glassdoor")
+        assert [(r["company"], r["status"]) for r in handoff._iter_jsonl(path)] == [("Umbrella", READY), ("Stark", "")]
+        md = path.with_suffix(".md").read_text(encoding="utf-8")
+        assert "Stark" in md and "Umbrella" in md and "Hooli" not in md
+        [session] = handoff.session_summaries(path.parent)
+        assert (session["fresh"], session["ready"]) == (1, 1)
+
+    def test_another_opening_is_not_taken_for_the_filled_form(self, co, capsys):
+        self.older(co, ("Acme", self.CHECKED[0], READY))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"), (2, "Acme", "Analyst", 4.4, self.SEEN[0], "good"))
+        for _ in range(2):
+            assert self.build(co) == []
+            said = capsys.readouterr().out
+            assert f"already filled in, and yours to check and send: Acme - Analyst: {self.CHECKED[0]}" in said
+            assert f"(row 2, 4.4/5): {self.SEEN[0]}" in said
+
+    @pytest.mark.parametrize("hours", [1, 20])
+    def test_one_an_agent_had_started_is_named_and_never_said_to_come_back(self, co, capsys, hours):
+        self.older(co, ("Acme", self.CHECKED[0], "claimed"))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"))
+        assert self.build(co, now=datetime.now().astimezone() + timedelta(hours=hours)) == []
+        said = capsys.readouterr().out
+        assert "re-offered" not in said
+        assert f"may have sent it, so look at the site's own list of your applications first: Acme - Analyst: {self.CHECKED[0]}" in said
+
+    @pytest.mark.parametrize("status,said", [("confirmed", "re-offered 1 role(s)"), ("closed", "an agent had started this one")])
+    def test_one_started_at_the_employers_own_site(self, co, capsys, status, said):
+        """It comes back there, unless that posting is no longer certain."""
+        path = self.older(co, ("Acme", self.LI, "claimed"))
+        path.write_text(json.dumps(next(handoff._iter_jsonl(path)) | {
+            "url": self.SEEN[0], "found_as": "linkedin:4100000001"}) + "\n", encoding="utf-8")
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.SEEN[0], status)
+        rows = self.build(co, now=datetime.now().astimezone() + timedelta(hours=20))
+        assert [r["url"] for r in rows] == ([self.SEEN[0]] if status == "confirmed" else [])
+        out = capsys.readouterr().out
+        assert said in out and ("re-offered" in out) != ("had started" in out)
+
+    def test_the_filled_form_named_is_the_right_opening(self, co, capsys):
+        """The other opening of the title is by hand, and nobody filled it in."""
+        self.older(co, ("Acme", self.SEEN[0], READY))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"), (2, "Acme", "Analyst", 4.4, self.SEEN[0], "good"))
+        assert [(r["url"], r["status"]) for r in self.build(co)] == [(self.SEEN[0], READY)]
+        assert "already filled in" not in capsys.readouterr().out
+
+    def test_each_filled_form_of_a_title_is_named(self, co, capsys):
+        """The ledger holds one; the build that empties the file is the last to know the other."""
+        one, two = self.CHECKED[0], self.CHECKED[1]
+        self.older(co, ("Acme", one, READY), ("Acme", two, READY))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, one, "good"), (2, "Acme", "Analyst", 4.4, two, "good"))
+        assert self.build(co) == []
+        said = capsys.readouterr().out
+        assert all(f"yours to check and send: Acme - Analyst: {url}" in said for url in (one, two))
+
+    def mark(self, co, num, status):
+        """Moves card `num` on the board, by hand."""
+        path = co / "data" / "applications.md"
+        lines = [line.replace("| Evaluated |", f"| {status} |") if line.startswith(f"| {num} |") else line
+                 for line in path.read_text(encoding="utf-8").split("\n")]
+        path.write_text("\n".join(lines), encoding="utf-8")
+
+    @pytest.mark.parametrize("filled", [CHECKED[0], SEEN[0]])
+    @pytest.mark.parametrize("status", [READY, "claimed"])
+    def test_another_opening_is_not_called_filled_in_or_started(self, co, capsys, filled, status):
+        """The one that was has been sent, and its card says so."""
+        self.older(co, ("Acme", filled, status))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, filled, "good"), (2, "Acme", "Analyst", 4.4, self.CHECKED[1], "good"))
+        self.mark(co, 1, "Applied")
+        for hours in (1, 20):
+            assert self.build(co, now=datetime.now().astimezone() + timedelta(hours=hours)) == []
+            said = capsys.readouterr().out
+            assert not re.search("already filled in|had started|re-offered|send those yourself", said)
+            assert f"(row 2, 4.4/5): {self.CHECKED[1]}" in said
+
+    def test_one_moved_to_another_link_is_named_where_it_was_filled(self, co, capsys):
+        self.older(co, ("Acme", self.SEEN[0], READY))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"))
+        assert self.build(co) == []
+        assert f"yours to check and send: Acme - Analyst: {self.SEEN[0]}" in capsys.readouterr().out
+
+    def test_the_same_title_by_hand_is_not_a_second_application(self, co, capsys):
+        """The agent has one opening, so the other is named as a likely copy of it."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.SEEN[0], "good"), (2, "Acme", "Analyst", 4.4, self.CHECKED[0], "good"),
+                  (3, "Globex", "Clerk", 4.3, self.CHECKED[1], "good"))
+        for status in ("", "applied"):
+            self.build(co)
+            said = capsys.readouterr().out
+            assert f"(row 2, 4.4/5): {self.CHECKED[0]}" in said
+            assert "left out 1 role(s) on LinkedIn or Indeed, or whose form checks for bots" in said
+            TestTheEmployersOwnPosting.write(co, status or "applied")
+
+    @pytest.mark.parametrize("old", [CHECKED[0], LI])
+    def test_one_an_agent_may_have_sent_keeps_its_title_from_an_agent(self, co, capsys, old):
+        path = self.older(co, ("Acme", old, "claimed"))
+        path.rename(handoff.work_order_paths(path.parent, "linkedin" if "linkedin" in old else "other")[0])
+        self.rows(co, (1, "Acme", "Analyst", 4.5, old, "good"), (2, "Acme", "Analyst", 4.4, self.SEEN[0], "good"))
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", old, self.SEEN[1])
+        for hours in (1, 20, 21):
+            assert self.build(co, now=datetime.now().astimezone() + timedelta(hours=hours)) == []
+            said = capsys.readouterr().out
+            assert f"may have sent it, so look at the site's own list of your applications first: Acme - Analyst: {old}" in said
+            assert f"(row 2, 4.4/5): {self.SEEN[0]}" in said
+
+    def test_a_build_for_another_site_does_not_restart_a_claims_clock(self, co):
+        path = self.older(co, ("Stark", self.SEEN[0], "claimed"), ("Hooli", self.CHECKED[0], ""))
+        old = datetime.now().timestamp() - 20 * 3600
+        os.utime(path, (old, old))
+        self.rows(co, (1, "Stark", "Analyst", 4.5, self.SEEN[0], "good"), (2, "Hooli", "Analyst", 4.4, self.CHECKED[0], "good"))
+        self.build(co, board="glassdoor")
+        assert [(r["company"], r["status"]) for r in self.build(co)] == [("Stark", "")]
+
+    def test_only_what_is_the_persons_to_send_is_counted(self, co, capsys):
+        """Not one an agent has at the employer's site, nor one the evaluation decided to Skip."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"),
+                  (2, "Hooli", "Analyst", 4.4, self.CHECKED[0], "Decision: Skip"))
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.SEEN[0])
+        assert [r["company"] for r in self.build(co)] == ["Acme"]
+        self.build(co, board="glassdoor")
+        TestTheEmployersOwnPosting.write(co, "claimed")
+        self.build(co)
+        assert "send those yourself" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("sent", [CHECKED[0], LI])
+    @pytest.mark.parametrize("status", ["Applied", "Interview", "Rejected"])
+    def test_one_the_person_applied_to_by_hand_is_not_offered_elsewhere(self, co, capsys, sent, status):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, sent, "good"), (2, "Acme, Inc.", "Analyst", 4.4, self.SEEN[0], "good"))
+        self.mark(co, 1, status)
+        assert self.build(co) == []
+        assert f"(row 2, 4.4/5): {self.SEEN[0]}" in capsys.readouterr().out
+        self.rows(co, (1, "Acme", "Analyst", 4.5, sent, "good"), (2, "Acme, Inc.", "Analyst", 4.4, self.SEEN[0], "good"))
+        self.mark(co, 1, "Discarded")                    # a closed posting's twin may be the live one
+        assert [r["url"] for r in self.build(co)] == [self.SEEN[0]]
+
+    @pytest.mark.parametrize("sent, title, twin", [
+        ("no link kept", "Analyst", "Analyst"), (LI, "Analyst", "Analyst (Payments)"), (LI, "Analyst (Remote)", "Analyst")])
+    def test_a_twin_held_back_is_always_named(self, co, capsys, sent, title, twin):
+        self.rows(co, (1, "Acme", title, 4.5, sent, "good"), (2, "Acme", twin, 4.4, self.SEEN[0], "good"),
+                  (3, "Globex", "Clerk", 4.3, self.SEEN[1], "good"))
+        self.mark(co, 1, "Applied")
+        assert [r["company"] for r in self.build(co)] == ["Globex"]
+        assert f"(row 2, 4.4/5): {self.SEEN[0]}" in capsys.readouterr().out
+
+    def test_an_employers_posting_the_person_applied_to_is_not_given_for_another_card(self, co, capsys):
+        """Both cards' kits name it, and only the board says it was sent."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"),
+                  (2, "Acme Widgets", "Analyst", 4.4, TestTheEmployersOwnPosting.IN, "good"))
+        for company, link in (("Acme", self.LI), ("Acme Widgets", TestTheEmployersOwnPosting.IN)):
+            TestTheEmployersOwnPosting.found(co, company, "Analyst", link, self.SEEN[0])
+        self.mark(co, 1, "Applied")
+        assert self.build(co) == [] and "(row 2, 4.4/5)" in capsys.readouterr().out
+
+    def test_a_form_whose_card_moved_is_not_another_cards(self, co, capsys):
+        """Filled in on LinkedIn, its card now has a Greenhouse link."""
+        self.older(co, ("Acme", self.LI, READY))
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.CHECKED[0], "good"), (2, "Acme", "Analyst", 4.4, self.SEEN[0], "good"))
+        assert not [r for r in self.build(co) if r["status"]]
+        assert f"yours to check and send: Acme - Analyst: {self.LI}" in capsys.readouterr().out
+
+    def test_a_filled_form_comes_back_beside_a_twin_that_was_sent(self, co):
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"), (2, "Acme", "Analyst", 4.4, self.CHECKED[0], "good"))
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.SEEN[0])
+        self.build(co)
+        TestTheEmployersOwnPosting.write(co, READY)
+        self.mark(co, 2, "Applied")
+        for _ in range(2):
+            assert [(r["url"], r["status"]) for r in self.build(co)] == [(self.SEEN[0], READY)]
+
+    @pytest.mark.parametrize("status", ["applied", READY])
+    def test_the_employers_posting_is_not_given_again_under_another_name(self, co, capsys, status):
+        rows = [(1, "Acme", "Analyst", 4.5, self.LI, "good")]
+        self.rows(co, *rows)
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.SEEN[0])
+        self.build(co)
+        TestTheEmployersOwnPosting.write(co, status)
+        self.rows(co, *rows, (2, "Acme Widgets", "Analyst", 4.4, self.SEEN[0], "good"))
+        assert [r["status"] for r in self.build(co)] == ([READY] if status == READY else [])
+        assert f"(row 2, 4.4/5): {self.SEEN[0]}" in capsys.readouterr().out
+
+    def test_a_form_filled_after_a_login_comes_back(self, co):
+        """The agent said `handoff` first, and the person logged in."""
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.SEEN[0], "good"))
+        self.build(co)
+        TestTheEmployersOwnPosting.write(co, "handoff")
+        assert self.build(co) == []
+        self.older(co, ("Acme", self.SEEN[0], READY))
+        for _ in range(2):
+            assert [r["status"] for r in self.build(co)] == [READY]
+
+    def test_a_form_filled_at_the_employers_link_is_named_there(self, co, capsys):
+        path = self.older(co, ("Acme", self.LI, READY))
+        path.write_text(json.dumps(next(handoff._iter_jsonl(path)) | {
+            "url": self.CHECKED[0], "found_as": "linkedin:4100000001"}) + "\n", encoding="utf-8")
+        self.rows(co, (1, "Acme", "Analyst", 4.5, self.LI, "good"))
+        TestTheEmployersOwnPosting.found(co, "Acme", "Analyst", self.LI, self.CHECKED[0])
+        for _ in range(2):
+            assert self.build(co) == []
+            assert f"yours to check and send: Acme - Analyst: {self.CHECKED[0]}" in capsys.readouterr().out
+
+    def test_the_lookup_gets_further_down_the_list_each_build(self, co, monkeypatch, capsys):
+        """The best roles' own postings are on sites no agent is given, day after day."""
+        monkeypatch.setattr(handoff, "EMPLOYER_LOOKUPS", 2)
+        asked = []
+
+        def find(at, jobs, areas):
+            asked.append([j.company for j in jobs])
+            for j in jobs:
+                employer_posting._save(at, j, employer_posting.Posting(
+                    "confirmed", url=self.CHECKED[1] if j.company < "Co 3" else f"https://careers.acme.example/{j.company[-1]}",
+                    checked=datetime.now(timezone.utc).isoformat()))
+        monkeypatch.setattr(employer_posting, "find", find)
+        self.rows(co, *((n, f"Co {n}", "Analyst", 5 - n / 10, self.LI + str(n), "good") for n in range(1, 5)))
+        for n in range(1, 5):
+            kit_files.save_jd(co, self.LI + str(n), "Analyst", "Run the reports our support team uses.")
+        assert self.build(co) == []
+        assert "2 more wait for the next build" in capsys.readouterr().out
+        assert [r["company"] for r in self.build(co)] == ["Co 3", "Co 4"]
+        assert asked == [["Co 1", "Co 2"], ["Co 3", "Co 4"]]
+
+
+@pytest.mark.by_hand
 class TestTheEmployersOwnPosting:
     """A role found on LinkedIn or Indeed goes to an agent at the employer's own
     posting, when that is certainly the same job, and otherwise not at all."""

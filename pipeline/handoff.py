@@ -248,9 +248,14 @@ def policy_line(policy: str | None = None) -> str:
     """The one-line statement of the active policy every agent-facing surface
     carries (README, work-order header, kickoff prompt, per-role prompt), so an
     agent reading any one of them knows whether to click Submit."""
+    from pipeline import apply_mode
     policy = _resolve_policy(policy)
+    checked = ", ".join(host for s in apply_mode.SYSTEMS if s.no_agent and s.name not in BY_HAND_NAMES
+                        for host in s.hosts)
     return (f"Submit policy: `{policy}` — {SUBMIT_POLICIES[policy]}. Never open, fill in or submit "
-            f"an application on {BY_HAND_NAMES}, whatever this says.")
+            f"an application on {BY_HAND_NAMES}, whatever this says. If a form shows any sign of a bot "
+            "check (a CAPTCHA, or a notice such as \"protected by reCAPTCHA\"), or Apply leads to one of "
+            f"these sites ({checked}), fill in nothing and record `handoff`.")
 
 
 # A row is actionable ONLY while still "Evaluated" — an allowlist, matching
@@ -539,17 +544,48 @@ def _board_from_text(text: str) -> str:
 # tooling is prohibited."
 BY_HAND_BOARDS = ("linkedin", "indeed")
 BY_HAND_NAMES = "LinkedIn or Indeed"
+_USE_THE_KIT = "yours to send: 📋 Apply kit has the résumé, the letter and your answers to copy."
 BY_HAND = ("LinkedIn and Indeed don't allow an application to be filled in by an agent, so this one "
-           "is yours to send: 📋 Apply kit has the résumé, the letter and your answers to copy.")
-NO_EMPLOYER_LINK = ("An agent can be given the employer's own posting instead, once building this role's "
-                    "kit or a work-order has found it.")
+           f"is {_USE_THE_KIT}")
+NO_EMPLOYER_LINK = ("An agent can be given the employer's own posting instead, if building this role's kit or "
+                    "a work-order finds one whose form is not known to check for bots.")
 EMPLOYER_LOOKUPS = 25                    # how many roles one build looks up, best first
 _FOUND_AS_RE = re.compile(r"(linkedin):([0-9]+)|(indeed):([0-9A-Za-z]+)")
 
 
-def by_hand(url: str) -> bool:
-    """Whether only the person may apply to this posting (BY_HAND_BOARDS)."""
-    return board_of(url) in BY_HAND_BOARDS
+def by_hand(url: str) -> str:
+    """Why only the person may apply to this posting, as a sentence, or "": it is on
+    LinkedIn or Indeed (BY_HAND_BOARDS), or on a hiring system that bans automation or
+    checks for bots (apply_mode's `no_agent`). An agent can't see a hidden check, so it
+    can't be trusted to stop at one."""
+    if board_of(url) in BY_HAND_BOARDS:
+        return BY_HAND
+    from pipeline import apply_mode
+    system = apply_mode.system_of(url)
+    return f"No agent is sent to {system.name}, because {system.why}. This one is {_USE_THE_KIT}" if (
+        system and system.no_agent) else ""
+
+
+def _written_before(path: Path) -> bool:
+    """Whether a work-order still holds a role that only the person may apply to, since
+    it was written before that was the rule."""
+    return _board_from_filename(path.name) in BY_HAND_BOARDS or any(
+        by_hand(str(row.get("url") or "")) for row in _iter_jsonl(path))
+
+
+def _take_out_by_hand(path: Path) -> None:
+    """Such a work-order without those roles, for a build of another site, which leaves
+    the rest of this one as it is. Their statuses are in the ledger by now."""
+    rows, was = list(_iter_jsonl(path)), path.stat()
+    theirs = [url for r in rows if by_hand(url := str(r.get("url") or ""))]
+    atomic_write_text(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows
+                                    if str(r.get("url") or "") not in theirs))
+    os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))        # what a claim in it is dated by
+    md = path.with_suffix(".md")
+    if md.exists():
+        ends = tuple(f"| {url} |" for url in theirs)
+        atomic_write_text(md, "\n".join(line for line in md.read_text(encoding="utf-8").split("\n")
+                                        if not line.endswith(ends)))
 
 
 def _found_as(url: str) -> str:
@@ -1217,11 +1253,77 @@ def reconcile(
     """Fold JOB_LOG.md + any agent writeback into the existing tracker. A
     ready-to-submit entry in `existing` that the writeback moved on (skip,
     claimed, drafted — not just the higher-ranked applied/handoff) is dropped
-    first, since the writeback overwrote the pre-fill (_supersede_ready). Stale claims are run()'s to expire, after this
-    (_expire_stale_claims)."""
+    first, since the writeback overwrote the pre-fill (_supersede_ready). So is
+    the agent's own `handoff` for a posting whose form has been filled since: the
+    person did what it was waiting for, a login say. Stale claims are run()'s to
+    expire, after this (_expire_stale_claims)."""
     parsed = parse_job_log(job_log_text, known_companies=known_companies)
     writeback = writeback or []
+    filled = {_opening(t) for t in writeback if t.status == READY_STATUS}
+    existing = [t for t in existing if not (
+        t.status == "handoff" and t.source == "writeback" and _opening(t) in filled)]
     return merge_tracked(_supersede_ready(existing, writeback), parsed, writeback)
+
+
+# An application was sent, whoever sent it.
+_SENT_STATUSES = frozenset({"Applied", "Responded", "Interview", "Offer", "Rejected", "Hired"})
+
+
+def _sent_on_the_board(co: Path, cards: list[dict]) -> list[TrackedRole]:
+    """The roles the board shows as applied to, as the ledger would hold them, with the
+    employer's posting where a kit has found it. One the person sent by hand is
+    recorded nowhere else, and its twin on another site must not go to an agent. Not
+    Discarded or SKIP: the twin of a closed posting may be the live one."""
+    from pipeline import employer_posting
+    from pipeline.role_select import ApplyJob
+    out = []
+    for r in cards:
+        if r.get("status_canonical") in _SENT_STATUSES:
+            url = _data._row_url(r)
+            kit = employer_posting.saved(co, ApplyJob(r["num"], r["company"], r["role"], url, None)) if url else None
+            out.append(TrackedRole(key=role_key(r["company"], r["role"]), company=r["company"], role=r["role"],
+                                   status="applied", url=url, source="board", employer_url=kit.url if kit else ""))
+    return out
+
+
+def already_given(co: Path, out_dir: Path, row: dict, url: str, *, found_at: str = "") -> str:
+    """Why no agent is sent to `url` for `row`: the role that posting was already sent or
+    worked on for, or, when it is not the row's own link (`found_at` is), any card that
+    has it. "" when there is none. What `run` does for a build, for one role."""
+    posting, own = _data._posting(url), (role_key(row["company"], row["role"]), _data._posting(found_at or url))
+    others = [r for r in state_sync.board_rows(co / "data" / "applications.md") if r["num"] != row["num"]]
+    sent = [t for t in _sent_on_the_board(co, others) if posting in (_data._posting(t.url), _data._posting(t.employer_url))]
+    worked = [t for t in [*load_tracker(out_dir / DEFAULT_TRACKER_NAME), *load_all_writeback(out_dir)]
+              if t.status != "skipped" and _opening(t) != own and _data._posting(t.employer_url or t.url) == posting]
+    same = [(t.company, t.role) for t in [*sent, *worked]] + [
+        (r["company"], r["role"]) for r in others if found_at and _data._posting(_data._row_url(r)) == posting]
+    return "" if not same else (
+        f"An agent would be sent to the same posting as for another role, {same[0][0]} - {same[0][1]}, "
+        "and nobody should apply to one job twice. See that role's card first.")
+
+
+def _left_to_the_person(theirs: list[QueueRole], tracked: list[TrackedRole], stale: list[TrackedRole],
+                        forms: list[TrackedRole], cards: list[dict], queue: list[QueueRole], *,
+                        looked: bool) -> list[tuple[TrackedRole, str]]:
+    """(role, link) for each form filled in, or role started, at a posting no agent is
+    given any more (`theirs`): no work-order brings it back, so `run` names it. One at
+    the employer's own site comes back there, unless the lookup (`looked`) no longer
+    gives it."""
+    postings, titles = {_opening(q): q for q in theirs}, {_opening(q)[0]: q for q in theirs}
+    on_a_card = {(role_key(r["company"], r["role"]), _data._posting(_data._row_url(r))) for r in cards}
+    on_a_card |= {_opening(q) for q in queue}        # a scored export's rows may have no card
+    left: dict[tuple[str, str], tuple[TrackedRole, str]] = {}
+    for t in [*tracked, *stale, *forms]:
+        # Its own card, or the title's once no card holds its posting. Never another
+        # opening's: nobody filled that one in.
+        mine = _opening(t) in postings
+        q = postings.get(_opening(t)) or (None if _opening(t) in on_a_card else titles.get(t.key))
+        if q is None or (t.status != READY_STATUS and (t.status, t.source) != ("claimed", "writeback")):
+            continue
+        at = t.employer_url or t.url or q.url
+        if by_hand(at) or not mine or (looked and any(t is s for s in stale)):
+            left.setdefault(_opening(t), (t, at))
+    return list(left.values())
 
 
 # Agent writeback statuses that surface in career-ops' applications.md (the UI
@@ -1505,29 +1607,39 @@ def other_openings(queue: list[QueueRole], tracker: list[TrackedRole],
     for key, posting in map(_opening, [*offered, *tracker]):
         if posting:
             named.setdefault(key, set()).add(posting)
+    # A card already sent also holds back its title when it has no link, or when only a
+    # bracket tells the two titles apart (build_work_order's _fuzzy_touched).
+    sent: dict[str, list[frozenset[str]]] = {}
+    for t in tracker:
+        if t.source == "board":
+            named.setdefault(t.key, set())
+            sent.setdefault(_stripped_key(t.company, t.role), []).append(_paren_texts(t.role))
     out = []
     for q in queue:
         key, posting = _opening(q)
         status = _data.canonical_status(q.status) or _ACTIONABLE_STATUS
-        if (key in named and posting not in named[key]
+        twin = key in named or any(_one_scope(_paren_texts(q.role), s)
+                                   for s in sent.get(_stripped_key(q.company, q.role), ()))
+        if (twin and posting not in named.get(key, ())
                 and not q.skip_decided and status == _ACTIONABLE_STATUS):
             out.append(q)
     return out
 
 
-def _without_sent_forms(queue: list[QueueRole], tracked: list[TrackedRole],
-                        forms: set[tuple[str, str]], applications_md: Path) -> list[QueueRole]:
+def _without_sent_forms(queue: list[QueueRole], tracked: list[TrackedRole], forms: set[tuple[str, str]],
+                        applications_md: Path, theirs=()) -> list[QueueRole]:
     """`queue` less the openings that would come back as a form nobody filled:
     the ledger's `ready-to-submit` for their title is another posting's, whose
-    own card has left Evaluated (the person clicked Submit and marked it), and
-    which therefore is not in the queue to come back itself. They are
-    `other_openings`'s to name."""
+    own card has left Evaluated (the person clicked Submit and marked it), or
+    which is the person's to finish (`theirs`), and which therefore is not in the
+    queue to come back itself. They are `other_openings`'s to name."""
     cards: dict[tuple[str, str], set[str]] = {}
     for r in state_sync.board_rows(applications_md) if applications_md.exists() else []:
         at = role_key(r["company"], r["role"]), _data._posting(_data._row_url(r))
         cards.setdefault(at, set()).add(r.get("status_canonical", ""))
     sent = {t.key for t in tracked if t.status == READY_STATUS
-            and _ACTIONABLE_STATUS not in cards.get(_opening(t), {_ACTIONABLE_STATUS})}
+            and (_ACTIONABLE_STATUS not in cards.get(_opening(t), {_ACTIONABLE_STATUS})
+                 or _opening(t) in {_opening(q) for q in theirs})}
     return [q for q in queue if _opening(q)[0] not in sent or _opening(q) in forms]
 
 
@@ -1889,7 +2001,7 @@ def render_handoff_readme(*, policy: str | None = None, profile_seeded: bool = T
         f"No work-order links to {BY_HAND_NAMES}: the candidate applies there",
         "themselves. A row with a `found_as` was found on one of them, and its `url` is",
         "the employer's own posting: apply only there, and leave `found_as` as it is. If a",
-        "posting sends you back there to apply, record `handoff`.",
+        "posting sends you back there, or to a site named above, to apply, record `handoff`.",
         "",
         "## Working a session",
         "For each row in a site's `next-roles-<site>.jsonl`: open its `url`, judge fit",
@@ -2764,9 +2876,9 @@ def session_summaries(out_dir, *, career_ops=None) -> list[dict]:
         ready = sum(1 for s in statuses if _STATUS_ALIASES.get(s, s) == READY_STATUS)
         if not fresh and not ready:
             continue
-        board = _board_from_filename(wo.name)
-        if board in BY_HAND_BOARDS:          # written before these were left out
+        if _written_before(wo):
             continue
+        board = _board_from_filename(wo.name)
         out.append({
             "board": board,
             "label": _board_label(board),
@@ -2828,8 +2940,8 @@ def role_prompt(company: str, role: str, url: str, *,
     candidate has not said they can work. It is stated here because this is the
     one path that dispatches an agent at a SINGLE role — the work-order's ranking
     never runs, so the demotion that protects every other surface cannot."""
-    if by_hand(url):
-        raise ValueError(BY_HAND)
+    if why := by_hand(url):
+        raise ValueError(why)
     policy = _resolve_policy(policy)
     # An out-of-area role is never auto-submitted, whatever the policy says:
     # otherwise line 1 reads "apply and record applied" while the paragraph below
@@ -2927,32 +3039,34 @@ def _say_shared(shared: dict[str, list[tuple[str, str]]], tracked: list[TrackedR
 
 
 def _employer_links(co: Path, theirs: list[QueueRole], tracked: list[TrackedRole],
-                    written: list[TrackedRole], *, others: list[QueueRole], never,
-                    limit: int | None) -> dict[tuple[str, str], str]:
+                    written: list[TrackedRole], *, forms: set[tuple[str, str]], others: list[QueueRole],
+                    never, limit: int | None) -> dict[tuple[str, str], str]:
     """{_opening: the employer's own posting} for the roles an agent can be
     given there (apply_mode.agent_link). The best EMPLOYER_LOOKUPS an agent
-    could still apply to are looked up (or `limit`, when that is more), no AI;
-    an answer a kit already has counts for the rest too. A form already filled
-    comes back at the link it was filled at (`tracked`, `written`). One posting
+    could still apply to that no kit has a recent answer for are looked up (or
+    `limit`, when that is more), no AI, so each build gets further down the list.
+    A form already filled comes back at the link it was filled at (`tracked`,
+    `written`), unless no agent is given that one either (by_hand). One posting
     is given once, however many boards it was found on, and never when it is a
     role of its own on the board, in the ledger or in `others`: a second
-    application is the worse mistake."""
+    application is the worse mistake. Its link is then "", so `run` can name it."""
     from pipeline import apply_mode, employer_posting, search_config
     from pipeline.career_ops_map import areas
     from pipeline.role_select import ApplyJob
 
     filled = {_opening(t): t.employer_url for t in [*tracked, *written]
               if t.status == READY_STATUS and t.employer_url}
-    items = build_work_order(theirs, tracked, forms=waiting_forms(tracked, written))
-    links = {_opening(i): filled[_opening(i)] for i in items if _opening(i) in filled}
+    items = build_work_order(theirs, tracked, forms=forms)
+    links = {_opening(i): at for i in items if (at := filled.get(_opening(i))) and not by_hand(at)}
     fresh = [i for i in items if not i.resume_from and not i.area and _found_as(i.url)]
     # Numbered by place, since a scored export's rows may have no number.
     jobs = [ApplyJob(num=str(n), company=i.company, role=i.role, url=i.url, score=i.score,
                      report_path=i.report, report_num=i.report_num) for n, i in enumerate(fresh)]
-    best = jobs[:max(EMPLOYER_LOOKUPS, limit or 0)]
+    unasked = [j for j in jobs if not employer_posting.saved(co, j, days=employer_posting.FRESH_DAYS)]
+    best = unasked[:max(EMPLOYER_LOOKUPS, limit or 0)]
     if best:
-        print(f"[handoff] looking for the employer's own posting of the best {len(best)} of "
-              f"{len(jobs)} role(s) on {BY_HAND_NAMES}")
+        print(f"[handoff] looking for the employer's own posting of {len(best)} role(s) on {BY_HAND_NAMES}, best "
+              f"first" + (f"; {len(unasked) - len(best)} more wait for the next build" if len(unasked) > len(best) else ""))
         try:
             passes = [p for p in search_config.load_search_config().get("searches") or []
                       if isinstance(p, dict)]
@@ -2965,9 +3079,9 @@ def _employer_links(co: Path, theirs: list[QueueRole], tracked: list[TrackedRole
                                          *(t.url for t in tracked), *(t.employer_url for t in tracked)]}
     for item, job in zip(fresh, jobs):
         link = apply_mode.agent_link(co, job, never)
-        if link and not by_hand(link) and _data._posting(link) not in taken:
+        if link and not by_hand(link):
+            links[_opening(item)] = "" if _data._posting(link) in taken else link
             taken.add(_data._posting(link))
-            links[_opening(item)] = link
     return links
 
 
@@ -3075,29 +3189,50 @@ def run(
     # this was found.
     ttl = claim_ttl_hours()
     tracked, stale = _expire_stale_claims(tracked, now=now, ttl_hours=ttl)
-    if stale:
-        names = ", ".join(f"{t.company} - {t.role}" for t in sorted(stale, key=lambda t: t.key))
-        print(f"[handoff] re-offered {len(stale)} role(s) whose claim went stale "
-              f"(>{ttl:g}h; each returns on its site's next build): {names}")
     write_tracker(tracker_path, tracked)
 
-    if theirs:
-        # Only the session employers' own sites are in can gain a role from it.
-        if _is_combined(board) or board == OTHER_BOARD:
-            links = _employer_links(co, theirs, tracked, written_back, others=queue, never=never, limit=limit)
-            theirs = [replace(q, employer_url=links.get(_opening(q), "")) for q in theirs]
+    applications = co / "data" / "applications.md"
+    cards = state_sync.board_rows(applications) if applications.exists() else []
+    acted_on = [*tracked, *_sent_on_the_board(co, cards)]
+    # Only the session employers' own sites are in can gain a role from the lookup.
+    looked = _is_combined(board) or board == OTHER_BOARD
+    held: list[QueueRole] = []                   # the same job as another, so not offered
+    forms = waiting_forms(tracked, written_back)
+    if theirs and looked:
+        # A claim made on the board itself may have been sent there, so it gets no link.
+        links = _employer_links(co, theirs, [*acted_on, *(t for t in stale if not t.employer_url)], written_back,
+                                forms=forms, others=queue, never=never, limit=limit)
+        held = [q for q in theirs if links.get(_opening(q)) == ""]
+        theirs = [replace(q, employer_url=links.get(_opening(q), "")) for q in theirs]
         if given := [q for q in theirs if q.employer_url]:
             print(f"[handoff] {len(given)} role(s) found on {BY_HAND_NAMES} are offered at the employer's own posting")
             queue, theirs = [*queue, *given], [q for q in theirs if not q.employer_url]
-        if theirs:
-            print(f"[handoff] left out {len(theirs)} role(s) on {BY_HAND_NAMES}, which don't allow an agent to "
-                  "apply: send those yourself, with Apply kit on each card")
-    # Filled in there before those sites were left out: no work-order brings it
-    # back, so it is named.
-    filled = {t.key for t in tracked if t.status == READY_STATUS and not t.employer_url}
-    for q in theirs:
-        if role_key(q.company, q.role) in filled:
-            print(f"[handoff]   already filled in, and yours to check and send: {q.company} - {q.role}: {q.url}")
+    left = _left_to_the_person(theirs, tracked, stale, [t for t in written_back if _opening(t) in forms], cards, queue,
+                               looked=looked)
+    # A claim among them stays in the ledger, which keeps the title from an agent, and
+    # is said again until the person marks the card.
+    if kept := [t for t in stale if any(t is x for x, _ in left)]:
+        stale = [t for t in stale if not any(t is k for k in kept)]
+        tracked, acted_on = [*tracked, *kept], [*acted_on, *kept]
+        write_tracker(tracker_path, tracked)
+    # Not one whose card has moved on, or whose twin was applied to: that won't come back.
+    back = {_opening(q)[0] for q in queue} - {t.key for t in acted_on}
+    if again := sorted((t for t in stale if t.key in back), key=lambda t: t.key):
+        names = ", ".join(f"{t.company} - {t.role}" for t in again)
+        print(f"[handoff] re-offered {len(again)} role(s) whose claim went stale "
+              f"(>{ttl:g}h; each returns on its site's next build): {names}")
+    for t, at in left:
+        if t.status == READY_STATUS:
+            print(f"[handoff]   already filled in, and yours to check and send: {t.company} - {t.role}: {at}")
+        else:
+            print("[handoff]   an agent had started this one and may have sent it, so look at the site's own list of "
+                  f"your applications first: {t.company} - {t.role}: {at}")
+    # The employer's posting an agent worked on, now a card of its own under another name.
+    worked = {_data._posting(t.employer_url): t.key for t in acted_on if t.employer_url}
+    twins = [q for q in queue if not q.employer_url
+             and worked.get(_data._posting(q.url), _opening(q)[0]) != _opening(q)[0]]
+    held += twins
+    queue = [q for q in queue if q not in twins]
 
     # #180: a role whose recorded work location is outside every commutable
     # search-pass metro sorts below every reachable one and is labelled. The
@@ -3128,10 +3263,9 @@ def run(
     # One session per site the scraper searches from (ranked + limited within
     # each site). A specific --board narrows the build to that one site.
     skipped: list[QueueRole] = []
-    forms = waiting_forms(tracked, written_back)
     sessions = build_sessions(
-        _without_sent_forms(queue, tracked, forms, co / "data" / "applications.md"),
-        tracked, limit=limit, skipped=skipped, forms=forms)
+        _without_sent_forms(queue, tracked, forms, applications, [*theirs, *(t for t, _ in left)]),
+        acted_on, limit=limit, skipped=skipped, forms=forms)
     # #183: said, because a role that silently stops appearing is the failure
     # this build is careful to name. Counted by the build itself, so a Skip that
     # was tracked already or comes back as a filled form is not in it.
@@ -3199,10 +3333,18 @@ def run(
     # An outcome written just now for one of them is on the board already, and
     # any other status is said, since the ledger may hold only another's.
     settled = [t for t in every if t.status in _TRACKER_STATUS]
-    if held := other_openings(queue, [*tracked, *settled], offered):
+    held += [q for q in other_openings([*queue, *theirs], [*tracked, *acted_on, *settled], offered) if q not in held]
+    said = {_opening(t) for t in [*held, *tracked, *settled]}
+    if not looked:                               # another site's session may still have it
+        said |= {(role_key(str(r.get("company") or ""), str(r.get("role") or "")),
+                  _data._posting(_found_url(r.get("found_as")))) for f in _work_order_jsonls(out_dir) for r in _iter_jsonl(f)}
+    if yours := [q for q in theirs if _opening(q) not in said and not q.skip_decided]:
+        print(f"[handoff] left out {len(yours)} role(s) on {BY_HAND_NAMES}, or whose form checks for bots, "
+              "where no agent applies: send those yourself, with Apply kit on each card")
+    if held:
         status_of = {_opening(t): f", written back as {t.status}" for t in every}
-        print(f"[handoff] not offered: {len(held)} role(s) with the same company and title as one "
-              "already offered or recorded, so that nobody applies to one job twice. If one is a "
+        print(f"[handoff] not offered: {len(held)} role(s) with the same company and title, or the same "
+              "posting, as one already offered or recorded, so that nobody applies to one job twice. If one is a "
               "separate opening, use Hand off or Apply kit on its card:")
         for q in held[:_LOG_LIMIT]:
             print(f"[handoff]   {q.company} - {q.role} (row {q.num}, {q.score:g}/5"
@@ -3235,6 +3377,8 @@ def run(
             continue
         if (not combined and stale.name != WORK_ORDER_JSONL
                 and _board_from_filename(stale.name) not in BY_HAND_BOARDS):
+            if _written_before(stale):
+                _take_out_by_hand(stale)
             continue
         atomic_write_text(stale, render_work_order_jsonl([]))
         atomic_write_text(stale.with_suffix(".md"), render_work_order_md(

@@ -1466,9 +1466,12 @@ def _skill_role(num: str, skill: str) -> tuple[str, str, Path | None]:
     role = _find_role(num)
     if role is None:
         raise HTTPException(status_code=404, detail=f"No triaged role #{num}.")
-    if skill == "apply" and handoff.by_hand(data.extract_url(role.get("notes", "")) or ""):
-        raise HTTPException(status_code=409, detail=handoff.BY_HAND)
     report_file = data.find_report_file(_career_ops() / "reports", role.get("report_num", ""))
+    if skill == "apply":
+        url = data.extract_url(role.get("notes", "")) or (
+            report_header_url(report_file.read_text(encoding="utf-8")) if report_file else "")
+        if why := handoff.by_hand(url):
+            raise HTTPException(status_code=409, detail=why)
     return role.get("company") or "company", role.get("role") or "role", report_file
 
 
@@ -4277,11 +4280,15 @@ def handoff_role_prompt(num: str, request: Request, company: str | None = None,
     company = row.get("company", "")
     career_ops = _career_ops_local()
     found_at = ""
-    if handoff.by_hand(url):
+    if why := handoff.by_hand(url):
+        if handoff.board_of(url) not in handoff.BY_HAND_BOARDS:
+            raise HTTPException(status_code=409, detail=why)
         # The employer's own posting, when a kit or a work-order build has found it.
         found_at, url = url, apply_mode.agent_link(career_ops, job_for_row(row), never_apply.listed())
         if not url or handoff.by_hand(url):
-            raise HTTPException(status_code=409, detail=f"{handoff.BY_HAND} {handoff.NO_EMPLOYER_LINK}")
+            raise HTTPException(status_code=409, detail=f"{why} {handoff.NO_EMPLOYER_LINK}")
+    if why := handoff.already_given(career_ops, handoff.default_out_dir(), row, url, found_at=found_at):
+        raise HTTPException(status_code=409, detail=why)
     # Number-based lookup (not the link target) — tolerant of report renames,
     # same convention as the skills launchpad.
     report = data.find_report_file(career_ops / "reports", row.get("report_num", ""))
