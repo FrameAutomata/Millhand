@@ -295,3 +295,13 @@ filter:
 screen:
   liveness: true
   liveness_timeout: 8          # per-request timeout in seconds
+
+
+# ── Filling in application forms (python -m pipeline.apply_form) ─────────────
+# Nothing is sent without your yes. It also needs never_apply under `filter`
+# above: write `never_apply: []` if there is nobody you would leave out.
+# applications:
+#   per_day: 5                 # the most it sends in one day
+#   hidden_check: stop         # most forms check for bots out of sight. `stop`
+#                              # leaves those to you; `send` sends them after your
+#                              # yes, and stops if the site turns it away

@@ -1,0 +1,778 @@
+"""Filling in and sending an application: every rule that stops one, with a stand-in
+for the form filler, and at the end the whole of it in a real browser against the
+made-up employer of tests/practice_employer.py, who counts what arrives."""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pipeline import applications, apply_form, apply_kit, apply_mode, employer_posting, form_answers, form_runner, kit_files, search_config
+from pipeline.app import data, reset
+from pipeline.applications import APPLIED, BY_HAND, OPEN, READY, UNCONFIRMED, Refused
+from tests import practice_employer
+from tests.test_form_runner import browser, practice  # noqa: F401 - fixtures
+
+LOOK_UP = apply_kit._look_up_employer            # conftest replaces it in every test
+FORM = "https://job-boards.greenhouse.io/globex/jobs/77"
+JD = "Globex moves data between warehouses. You will keep its Python services healthy."
+PICTURE = base64.b64encode(b"a picture").decode()
+SETTINGS = "filter:\n  never_apply: [Initech]\napplications:\n  hidden_check: send\n"
+
+
+def q(key, label="", kind="text", *, required=True, options=None, many=False, hint="", lookup=False, max=0):
+    return {"key": key, "kind": kind, "label": label, "hint": hint, "required": required, "many": many,
+            "max": max, "options": options, "lookup": lookup, "disabled": False}
+
+
+NAME, EMAIL = q("first_name", "First Name"), q("email", "Email")
+RESUME = q("resume", "Resume/CV", "file")
+WHY = q("question_1", "Why Globex?")
+GENDER = q("gender", "Gender", "list", required=False, options=["Female", "Male", "Decline to self-identify"])
+AGREE = q("consent", "", "choice", many=True, options=["I agree to let Globex store my data."])
+
+
+class Filler:
+    """Stands in for `apply_form._run`: a form that asks `questions`, and `more` when it
+    is filled in. `ends` says how a send ends once it was told to go."""
+
+    def __init__(self, *questions, more=(), ends=None, prepare=None, read=None, **form):
+        self.questions, self.more, self.runs = list(questions), list(more), []
+        self.ends = ends or {"outcome": "confirmed", "page": "Thank you", "picture": PICTURE}
+        self.on_prepare, self.on_read = prepare, read
+        self.form = {"company": "Globex", "title": "Data Engineer", "place": "Dallas", "check": "hidden", "seen": "v1",
+                     "words": ["Apply for this job", "Data Engineer", JD], **form}
+        self.sent = 0
+
+    def __call__(self, app, mode, *, ready=None, **job):
+        self.runs.append((mode, job))
+        for a in (job.get("answers") or {}).values():
+            if "file" in a:
+                apply_form._attached(app, a["file"])
+        form = {**self.form, "questions": self.questions}
+        if mode == "read":
+            return {"done": self.on_read} if self.on_read else {"form": form, "done": {"outcome": "read"}}
+        covered = {*job["answers"], *job["blank"]}
+        if open_ := [x for x in self.more if x["key"] not in covered]:
+            return {"form": form, "done": {"outcome": "not_sent", "why": "unanswered", "detail": open_}}
+        filled = {"held": {k: ["…"] for k in job["answers"]}, "added": self.more, "later": [], "picture": PICTURE}
+        if mode == "prepare":
+            return {"form": form, "held": filled, "done": self.on_prepare or {"outcome": "prepared"}}
+        if form["seen"] != job["seen"]:
+            return {"form": form, "done": {"outcome": "not_sent", "why": "changed"}}
+        ready(filled)
+        self.sent += 1
+        return {"form": form, "ready": filled, "done": self.ends}
+
+    def modes(self):
+        return [mode for mode, _ in self.runs]
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    """A person's checkout with one evaluated role on the board, its kit built."""
+    co = tmp_path / "career-ops"
+    for folder in ("config", "data"):
+        (co / folder).mkdir(parents=True)
+    (co / "config" / "profile.yml").write_text(
+        "candidate:\n  full_name: Pat Doe\n  email: pat@example.com\n  phone: 214 555 0100\n  location: Dallas, TX\n"
+        "location: {city: Dallas, state: TX, country: United States}\n", encoding="utf-8")
+    (tmp_path / "config").mkdir()
+    settings = tmp_path / "config" / "search.yml"
+    settings.write_text(SETTINGS, encoding="utf-8")
+    monkeypatch.setattr(search_config, "ROOT", tmp_path)
+    monkeypatch.delenv("SEARCH_CONFIG", raising=False)
+    monkeypatch.setenv("HANDOFF_OUT_DIR", str(tmp_path / "handoff"))
+    tracker = co / "data" / "applications.md"
+
+    def board(*rows):
+        head = "| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n|---|---|---|---|---|---|---|---|---|\n"
+        tracker.write_text(head + "".join(
+            f"| {n} | 2026-12-01 | {company} | {role} | 4.4/5 | {status} | ❌ | - | {url} |\n"
+            for n, (company, role, url, status) in enumerate(rows, 1)), encoding="utf-8")
+
+    def row(num="1"):
+        return next(r for r in data.parse_applications(tracker) if r["num"] == num)
+
+    def build(career_ops, root, row, **_):
+        desk.built += 1
+        job = apply_form.job_for_row(row)
+        folder = kit_files.kit_dir(co, job.url, job.role)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / kit_files.RESUME_PDF).write_bytes(b"%PDF a made-up resume")
+        kit_files.write_marker(folder / kit_files.RESUME_MARKER, job.role)
+        kit_files.save_jd(co, job.url, job.role, desk.jd)
+        kit_files.write_kit_json(folder, {"company": job.company})
+        return {"built": True, "notes": []}
+    monkeypatch.setattr(apply_kit, "build", build)
+
+    def filler(*questions, **how):
+        desk.filler = Filler(*(questions or (NAME, EMAIL, RESUME)), **how)
+        monkeypatch.setattr(apply_form, "_run", desk.filler)
+        return desk.filler
+
+    def ready(num="1"):
+        """Read and filled in, with whatever it asks answered already."""
+        app = apply_form.start(co, row(num))
+        return apply_form.fill_in(co, app) if app["state"] == OPEN else app
+
+    def send(app):
+        applications.approve(app, applications.digest(app))
+        return apply_form.send(co, app["id"])
+
+    def type_in(*said):
+        """Go through it at the keyboard. Every question asked, in order."""
+        asked, answers = [], list(said)
+
+        def ask(prompt):
+            asked.append(prompt)
+            return answers.pop(0)
+        desk.code = apply_form.apply_to(co, "1", ask)
+        assert not answers, f"never asked for {answers}"
+        return asked
+    desk = SimpleNamespace(co=co, tracker=tracker, settings=settings, board=board, row=row, filler=filler, ready=ready,
+                           send=send, type_in=type_in, jd=JD, tmp=tmp_path, built=0)
+    board(("Globex", "Data Engineer", FORM, "Evaluated"))
+    return desk
+
+
+def _items(desk, app):
+    job = apply_form.job_for_row(desk.row())
+    return {i["label"]: i for i in apply_form.sort_out(desk.co, job, app)}
+
+
+def _answer(desk, app, label, said):
+    apply_form.answer(desk.co, apply_form.job_for_row(desk.row()), app, _items(desk, app)[label], said)
+
+
+# ── the plain case ───────────────────────────────────────────────────────────
+
+def test_an_approved_application_is_sent_once_and_marked_applied(desk):
+    filler = desk.filler()
+    app = desk.ready()
+    assert app["state"] == READY and filler.modes() == ["read", "prepare"]
+    assert filler.runs[1][1]["answers"] == {"first_name": {"text": "Pat"}, "email": {"text": "pat@example.com"},
+                                            "resume": {"file": "resume"}}
+    app = desk.send(app)
+    assert app["state"] == APPLIED and app["on_board"] and filler.sent == 1
+    assert desk.row()["status"] == "Applied"
+    folder = applications.folder("greenhouse-77")
+    assert (folder / "filled.jpg").read_bytes() == (folder / "sent.jpg").read_bytes() == b"a picture"
+    assert applications.load("greenhouse-77")["said"] == "Thank you"
+
+
+def test_at_the_keyboard(desk, capsys):
+    filler = desk.filler(NAME, RESUME, WHY)
+    asked = desk.type_in("Because it moves data.", "send")
+    assert desk.code == 0 and filler.sent == 1 and len(asked) == 2
+    shown = capsys.readouterr().out
+    assert "Because it moves data." in shown and "Pat Doe - Resume.pdf" in shown and "Sent." in shown
+
+
+@pytest.mark.parametrize("said", ["", "yes", "Send it"])
+def test_only_the_word_send_sends(desk, said):
+    filler = desk.filler()
+    desk.type_in(*([said] if not said else [said, ""]))
+    assert filler.sent == 0 and applications.load("greenhouse-77")["state"] == READY
+
+
+def test_an_answer_can_be_changed_before_it_is_sent(desk):
+    filler = desk.filler(NAME, WHY)
+    desk.type_in("First thought.", "2", "Second thought.", "send")
+    assert filler.runs[-1][1]["answers"]["question_1"] == {"text": "Second thought."}
+
+
+# ── what stops one ───────────────────────────────────────────────────────────
+
+def test_a_company_on_the_never_apply_list(desk):
+    filler = desk.filler()
+    desk.board(("Initech, Inc.", "Data Engineer", FORM, "Evaluated"))
+    with pytest.raises(Refused, match="never-apply"):
+        desk.ready()
+    assert filler.runs == []
+
+
+def test_a_form_that_turns_out_to_be_theirs(desk):
+    desk.filler(company="Initech")
+    with pytest.raises(Refused, match="never-apply"):
+        desk.ready()
+
+
+def test_a_company_put_on_the_list_after_the_yes(desk):
+    filler = desk.filler()
+    app = desk.ready()
+    desk.settings.write_text(SETTINGS.replace("[Initech]", "[Initech, Globex]"), encoding="utf-8")
+    with pytest.raises(Refused, match="never-apply"):
+        desk.send(app)
+    assert filler.sent == 0
+
+
+@pytest.mark.parametrize("text", ["", "filter: {}\n", "filter: {never_apply: 7}\n", "filter: {never_apply: ['-']}\n",
+                                  "filter: [\n", "- a list\n", "filter: {never_apply: []}\napplications: {per_day: many}\n",
+                                  "filter: {never_apply: []}\napplications: {hidden_check: yes}\n"])
+def test_settings_that_cannot_be_read_stop_everything(desk, text):
+    desk.filler()
+    desk.settings.write_text(text, encoding="utf-8")
+    with pytest.raises(Refused):
+        desk.ready()
+
+
+def test_the_more_cautious_of_two_settings_files_counts(desk):
+    desk.settings.write_text(SETTINGS + "  per_day: 3\n", encoding="utf-8")
+    (desk.tmp / "config" / "search.local.yml").write_text(
+        "filter: {never_apply: Hooli}\napplications: {per_day: 2, hidden_check: stop}\n", encoding="utf-8")
+    assert apply_form.read_rules() == apply_form.Rules(("Initech", "Hooli"), 2, False)
+    desk.settings.write_text("filter: {never_apply: []}\n", encoding="utf-8")
+    assert apply_form.read_rules().never == ("Hooli",)
+
+
+def test_an_unknown_question_waits_for_the_person(desk):
+    filler = desk.filler(NAME, WHY)
+    app = desk.ready()
+    assert app["state"] == OPEN and filler.modes() == ["read"]
+    _answer(desk, app, "Why Globex?", "It moves data.")
+    assert desk.ready()["state"] == READY
+
+
+@pytest.mark.parametrize("why", ["check", "login", "code", "closed", "pages", "not_supported", "moved"])
+def test_what_the_page_shows_can_make_it_the_persons(desk, why):
+    desk.filler(read={"outcome": "not_sent", "why": why})
+    app = desk.ready()
+    assert (app["state"], app["why"]) == (BY_HAND, form_runner.WHY[why])
+
+
+@pytest.mark.parametrize("why", ["check", "code", "refused", "slow"])
+def test_a_no_after_the_go_is_not_tried_again(desk, why):
+    filler = desk.filler(ends={"outcome": "not_sent", "why": why})
+    app = desk.send(desk.ready())
+    assert app["state"] == BY_HAND and desk.row()["status"] == "Evaluated"
+    with pytest.raises(Refused, match="isn't sent again"):
+        desk.ready()
+    assert filler.sent == 1
+
+
+@pytest.mark.parametrize("question", [q("ssn", "Social Security Number"), q("dob", "Date of birth", required=False),
+                                      q("pass", "Password", "secret"), q("box", "Drawn", "unknown"),
+                                      q("work", "Work sample", "file"), q("school--0", "School", "list", lookup=True)])
+def test_what_it_may_not_or_cannot_fill_in(desk, question):
+    filler = desk.filler(NAME, question)
+    app = desk.ready()
+    assert app["state"] == BY_HAND and question["label"] in app["why"] and filler.modes() == ["read"]
+
+
+def test_what_only_the_person_can_say_is_asked_each_time(desk):
+    before = q("question_9", "Have you ever worked for Globex?", "list", options=["Yes", "No"])
+    desk.filler(NAME, before)
+    app = desk.ready()
+    assert app["state"] == OPEN
+    with pytest.raises(Refused, match="own answers"):
+        _answer(desk, app, before["label"], "Never")
+    _answer(desk, app, before["label"], "no")
+    assert desk.ready()["answers"]["question_9"] == {"pick": ["No"]}
+    assert not form_answers._approved_path().exists()
+
+
+def test_a_certification_needs_a_yes_of_its_own(desk, capsys):
+    line = "By submitting this form you certify that all of it is true."
+    posted = "By clicking “Submit Application,” you acknowledge the Globex Privacy Notice."
+    filler = desk.filler(NAME, AGREE, words=[f"First Name* {AGREE['options'][0]} {line} Submit", "Data Engineer", f"{JD} {posted}"])
+    asked = desk.type_in("yes", "")
+    assert filler.modes() == ["read"] and len(asked) == 2
+    shown = capsys.readouterr().out
+    assert line in shown and posted in shown
+    asked = desk.type_in("yes", "1", "send")
+    assert filler.sent == 1 and applications.load("greenhouse-77")["agreed"] == [line, posted]
+
+
+def test_a_new_certification_since_the_yes(desk):
+    filler = desk.filler()
+    app = desk.ready()
+    app["words"][0] += " By applying you agree to be recorded."
+    applications.save(app)
+    assert desk.send(app)["state"] == OPEN and filler.sent == 0
+
+
+def test_a_site_whose_terms_ban_automation(desk, monkeypatch):
+    filler = desk.filler()
+    monkeypatch.setattr(apply_mode, "SYSTEMS", (apply_mode.HiringSystem(
+        "Greenhouse", ("greenhouse.io",), "packet", "its terms ban it", "No robots."),))
+    app = desk.ready()
+    assert app["state"] == BY_HAND and "No robots." in app["why"] and filler.modes() == ["read"]
+    assert desk.built == 0                       # and no AI calls were spent on it
+
+
+@pytest.mark.parametrize("where", ["posting", "form"])
+def test_a_posting_that_turns_automation_away(desk, where):
+    said = "Applications submitted by bots will be rejected."
+    if where == "posting":
+        desk.jd = f"{JD} {said}"
+    desk.filler(words=["Apply", "Data Engineer", f"{JD} {said if where == 'form' else ''}"])
+    app = desk.ready()
+    assert app["state"] == BY_HAND and said in app["why"]
+
+
+def test_a_form_that_changed_is_shown_again(desk):
+    filler = desk.filler()
+    app = desk.ready()
+    filler.form["seen"] = "v2"
+    app = desk.send(app)
+    assert app["state"] == OPEN and app["approved"] == "" and filler.sent == 0
+    assert desk.send(desk.ready())["state"] == APPLIED
+
+
+def test_the_days_limit(desk):
+    desk.settings.write_text(SETTINGS + "  per_day: 1\n", encoding="utf-8")
+    second = FORM.replace("77", "78")
+    desk.board(("Globex", "Data Engineer", FORM, "Evaluated"), ("Hooli", "Data Engineer", second, "Evaluated"))
+    filler = desk.filler()
+    desk.send(desk.ready())
+    filler.form["company"] = "Hooli"
+    app = desk.ready("2")
+    with pytest.raises(Refused, match="limit of 1"):
+        desk.send(app)
+    assert filler.sent == 1 and applications.load("greenhouse-78")["state"] == READY
+
+
+@pytest.mark.parametrize("when", ["before", "after the yes", "at the last moment"])
+def test_the_stop_switch(desk, when, monkeypatch):
+    filler = desk.filler()
+    if when != "before":
+        app = desk.ready()
+    if when == "at the last moment":
+        begin = applications.begin
+        monkeypatch.setattr(applications, "begin", lambda *a: (applications.stop(), begin(*a)))
+    else:
+        applications.stop()
+    with pytest.raises(Refused, match="stopped"):
+        desk.ready() if when == "before" else desk.send(app)
+    assert filler.sent == 0
+    applications.resume()
+    monkeypatch.undo() if when == "at the last moment" else None
+
+
+def test_a_hidden_check_is_only_sent_past_when_the_settings_say_so(desk):
+    desk.settings.write_text("filter: {never_apply: []}\n", encoding="utf-8")
+    filler = desk.filler()
+    app = desk.ready()
+    assert app["state"] == BY_HAND and filler.modes() == ["read"]
+    filler.form["check"] = "off"
+    assert desk.send(desk.ready())["state"] == APPLIED and filler.runs[-1][1]["hidden_check"] == "stop"
+
+
+def test_a_role_that_is_not_waiting_for_an_application(desk):
+    desk.filler()
+    desk.board(("Globex", "Data Engineer", FORM, "Applied"))
+    with pytest.raises(Refused, match="Applied"):
+        desk.ready()
+
+
+@pytest.mark.parametrize("how,why", [
+    ({"company": "Hooli"}, "the form is Hooli's"), ({"title": "Sales Lead"}, "for Sales Lead"),
+    ({"words": ["Apply", "", "Our client is hiring a Data Engineer."]}, "recruiter"),
+    ({"words": ["Apply", "", f"{JD} Customers include Initech."]}, "never-apply list")])
+def test_what_it_asks_about_first(desk, how, why):
+    filler = desk.filler(**how)
+    app = desk.ready()
+    [asked] = app["asks"]
+    assert app["state"] == OPEN and why in asked["text"] and asked["why"] == "first"
+    apply_form.agree(app, asked["text"])
+    assert desk.send(desk.ready())["state"] == APPLIED and filler.sent == 1
+
+
+# ── never twice ──────────────────────────────────────────────────────────────
+
+def test_one_posting_found_on_two_boards_is_one_application(desk):
+    desk.board(("Globex", "Data Engineer", FORM, "Evaluated"), ("Globex Inc.", "Data Engineer", f"{FORM}?gh_src=x", "Evaluated"))
+    filler = desk.filler()
+    desk.send(desk.ready())
+    with pytest.raises(Refused, match="was sent"):
+        desk.ready("2")
+    assert filler.sent == 1
+
+
+def test_the_same_title_there_again_is_asked_about(desk):
+    desk.board(("Globex", "Data Engineer", FORM, "Evaluated"), ("Globex", "Data Engineer", FORM.replace("77", "78"), "Evaluated"))
+    desk.filler()
+    desk.send(desk.ready())
+    assert "for this title there" in desk.ready("2")["asks"][0]["text"]
+
+
+def test_sending_is_on_the_disk_before_the_go(desk):
+    filler = desk.filler()
+    app, seen = desk.ready(), []
+    call = Filler.__call__
+
+    def told(self, app_, mode, *, ready=None, **job):
+        return call(self, app_, mode, ready=ready and (lambda e: (ready(e), seen.append(applications.load(app["id"])["state"]))), **job)
+    filler.__class__ = type("Told", (Filler,), {"__call__": told})
+    desk.send(app)
+    assert seen == ["sending"]
+
+
+def test_one_that_was_cut_off_while_sending_is_never_sent_again(desk):
+    filler = desk.filler()
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+    applications.begin(app, 5)                   # and the machine goes down
+    with pytest.raises(Refused, match="may have been sent"):
+        desk.ready()
+    assert applications.load(app["id"])["state"] == UNCONFIRMED and filler.sent == 0
+
+
+def test_another_window_cannot_send_it_again(desk):
+    filler = desk.filler(NAME, WHY)
+    app = desk.ready()
+    _answer(desk, app, "Why Globex?", "It moves data.")
+    app = desk.ready()
+    other = json.loads(json.dumps(app))          # the same application, open in a second window
+    assert desk.send(app)["state"] == APPLIED
+    desk.board(("Globex", "Data Engineer", FORM, "Evaluated"))
+    for step in (lambda: applications.save(other), lambda: _answer(desk, other, "Why Globex?", "Again."),
+                 lambda: apply_form.fill_in(desk.co, other), lambda: applications.approve(other, applications.digest(other)),
+                 lambda: applications.begin({**other, "state": "approved", "approved": applications.digest(other)}, 5)):
+        with pytest.raises(Refused, match="was sent"):
+            step()
+    # Even with the record itself put back to before it was sent.
+    (applications.folder(app["id"]) / "application.json").write_text(json.dumps(other), encoding="utf-8")
+    with pytest.raises(Refused, match="may have been sent"):
+        apply_form.send(desk.co, app["id"])
+    assert filler.sent == 1 and applications.sent_today() == 1
+
+
+def test_two_at_the_same_instant(desk, monkeypatch):
+    """Neither sees the other's when it looks: only one can make the file."""
+    desk.filler()
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+    monkeypatch.setattr(applications, "refuse_if_sent", lambda app_id: None)
+    applications.begin(dict(app), 5)
+    with pytest.raises(FileExistsError):
+        applications.begin(dict(app), 5)
+
+
+def test_a_role_applied_to_by_hand_in_the_meantime(desk):
+    filler = desk.filler()
+    app = desk.ready()
+    desk.board(("Hooli", "Other", "https://hooli.example/1", "Evaluated"), ("Globex", "Data Engineer", FORM, "Applied"))
+    with pytest.raises(Refused, match="Applied"):
+        desk.send(app)
+    desk.board(("Hooli", "Other", "https://hooli.example/1", "Evaluated"))
+    with pytest.raises(Refused, match="no roles"):
+        apply_form.send(desk.co, app["id"])
+    assert filler.sent == 0
+
+
+def test_ctrl_c_after_the_go(desk):
+    filler = desk.filler()
+    app = desk.ready()
+    filler.ends = property()                     # anything at all goes wrong
+    call = Filler.__call__
+
+    def cut(self, *a, **k):
+        call(self, *a, **k)
+        raise KeyboardInterrupt
+    filler.__class__ = type("Cut", (Filler,), {"__call__": cut})
+    with pytest.raises(KeyboardInterrupt):
+        desk.send(app)
+    assert applications.load(app["id"])["state"] == UNCONFIRMED
+
+
+def test_no_answer_from_the_employer(desk):
+    desk.filler(ends={"outcome": "unconfirmed", "why": "no_answer"})
+    app = desk.send(desk.ready())
+    assert app["state"] == UNCONFIRMED and desk.row()["status"] == "Evaluated"
+
+
+def test_a_record_that_cannot_be_read_stops_all_sending(desk):
+    desk.filler()
+    app = desk.ready()
+    (applications.DIR / "greenhouse-5").mkdir()
+    (applications.DIR / "greenhouse-5" / "application.json").write_text("{", encoding="utf-8")
+    with pytest.raises(Refused, match="can't be read"):
+        desk.send(app)
+
+
+def test_starting_over_keeps_the_record(desk):
+    desk.filler()
+    desk.send(desk.ready())
+    kept = desk.tmp / "output" / "applications"
+    kept.parent.mkdir()
+    applications.DIR.rename(kept)
+    reset.reset_job_search(desk.co, desk.tmp, desk.tmp / ".ui-cache", desk.tmp / "backup")
+    assert (kept / "greenhouse-77" / "application.json").exists()
+
+
+def test_only_one_at_a_time(desk):
+    with applications.one_at_a_time():
+        with pytest.raises(Refused, match="Another application"):
+            with applications.one_at_a_time():
+                pass
+    with applications.one_at_a_time():
+        pass
+
+
+# ── the yes is to what was shown ─────────────────────────────────────────────
+
+def test_the_last_step_checks_the_yes_itself(desk):
+    desk.filler()
+    app = desk.ready()
+    for changed in ({}, {"state": "approved"}, {"state": "approved", "approved": "of something else"}):
+        with pytest.raises(Refused, match="hasn't been approved"):
+            applications.begin({**app, **changed}, 5)
+    assert applications.sent_at(app["id"]) == ""
+
+
+@pytest.mark.parametrize("change", ["answers", "blank", "seen", "agreed", "file"])
+def test_nothing_changes_under_an_approval(desk, change):
+    filler = desk.filler()
+    app = desk.ready()
+    shown = applications.digest(app)
+    applications.approve(app, shown)
+    if change == "file":
+        (applications.folder(app["id"]) / "resume.pdf").write_bytes(b"another")
+    else:
+        app[change] = {"answers": {}, "blank": ["email"], "seen": "v9", "agreed": ["x"]}[change]
+        applications.save(app)
+        with pytest.raises(Refused, match="changed since"):
+            applications.approve(app, shown)
+    with pytest.raises(Refused):
+        apply_form.send(desk.co, app["id"])
+    assert filler.sent == 0
+
+
+def test_what_was_approved_is_what_goes_even_when_the_kit_has_moved_on(desk, capsys):
+    filler = desk.filler(NAME, WHY)
+    app = desk.ready()
+    _answer(desk, app, "Why Globex?", "As approved.")
+    app = desk.ready()
+    form_answers.save(apply_form.job_for_row(desk.row()), _items(desk, app)["Why Globex?"], "Something newer.")
+    apply_form._show(app, list(_items(desk, app).values()))
+    assert "As approved." in capsys.readouterr().out
+    desk.send(app)
+    assert filler.runs[-1][1]["answers"]["question_1"] == {"text": "As approved."}
+
+
+# ── self-identification ──────────────────────────────────────────────────────
+
+def test_an_optional_block_is_left_blank_and_said(desk, capsys):
+    filler = desk.filler(NAME, GENDER)
+    desk.type_in("")
+    assert filler.runs[-1][1]["blank"] == ["gender"]
+    shown = capsys.readouterr().out
+    assert "Left blank: Gender (2)" in shown and "self-id 1" in shown
+
+
+def test_a_required_one_is_the_persons_unless_they_saved_an_answer(desk, capsys):
+    asked = {**GENDER, "required": True}
+    filler = desk.filler(NAME, asked)
+    app = desk.ready()
+    assert app["state"] == BY_HAND and "Gender" in app["why"] and "self-id 1" in app["why"]
+    answers = iter(["what?", "3"])
+    assert apply_form.save_self_id(desk.co, "1", lambda _: next(answers)) == 0
+    assert "never shown to an AI" in capsys.readouterr().out and desk.built == 1
+    assert desk.ready()["answers"]["gender"] == {"pick": ["Decline to self-identify"]}
+    # Another form's choices may not have it.
+    filler.questions = [NAME, {**asked, "options": ["F", "M"]}]
+    assert desk.ready()["state"] == BY_HAND
+
+
+def test_a_saved_answer_can_be_taken_back(desk):
+    desk.filler(NAME, GENDER)
+    apply_form.save_self_id(desk.co, "1", lambda _: "1")
+    assert desk.ready()["answers"]["gender"] == {"pick": ["Female"]}
+    apply_form.save_self_id(desk.co, "1", lambda _: "")
+    assert desk.ready()["blank"] == ["gender"]
+
+
+def test_self_identification_is_read_here_and_nowhere_else():
+    """No prompt can hold what no other module opens."""
+    pipeline = Path(apply_form.__file__).parent
+    named = [p.relative_to(pipeline).as_posix() for p in pipeline.rglob("*.py")
+             if re.search(r"self-identification\.json|applications\.SELF_ID|applications import[^\n]*SELF_ID", p.read_text(encoding="utf-8"))]
+    assert sorted(named) == ["applications.py", "apply_form.py"]
+
+
+# ── the answers ──────────────────────────────────────────────────────────────
+
+def test_a_draft_waits_for_a_yes_and_is_then_kept(desk, monkeypatch):
+    job = apply_form.job_for_row(desk.row())
+    tool = q("question_2", "Which language do you know best?")
+    folder = kit_files.kit_dir(desk.co, job.url, job.role)
+    folder.mkdir(parents=True)
+    (folder / kit_files.QUESTIONS_JSON).write_text(json.dumps({"role": job.role, "questions": [
+        {"id": "x", "label": tool["label"], "hint": "", "kind": "text", "options": [], "required": True, "by": "draft",
+         "answer": "Python.", "basis": "Python for three years"}]}), encoding="utf-8")
+    filler = desk.filler(NAME, tool)
+    app = desk.ready()
+    assert app["state"] == OPEN and _items(desk, app)[tool["label"]]["state"] == apply_form.DRAFT
+    desk.type_in("", "send")                     # Enter takes the draft
+    assert filler.runs[-1][1]["answers"]["question_2"] == {"text": "Python."}
+    assert json.loads(form_answers._approved_path().read_text())["answers"][0]["answer"] == "Python."
+
+
+def test_what_a_form_asks_once_the_rest_is_answered(desk):
+    race = q("race", "Please identify your race", "list", required=False, options=["A", "B"])
+    say = q("question_1-freeform", "Please specify:")
+    filler = desk.filler(NAME, q("question_1", "How do you like to work?", "list", options=["Remote", "Other"]), more=[race, say])
+    app = desk.ready()
+    _answer(desk, app, "How do you like to work?", "Other")
+    app = desk.ready()
+    assert app["state"] == OPEN and _items(desk, app)["Please specify:"]["after"] == "How do you like to work?"
+    _answer(desk, app, "Please specify:", "Near a window.")
+    app = desk.ready()                           # a form read again starts without them
+    assert app["state"] == READY and app["blank"] == ["race"] and app["added"] == [race, say]
+    desk.send(app)
+    assert filler.runs[-1][1]["added"] == [race, say]
+
+
+def test_contact_details_country_and_city_are_known(desk):
+    desk.filler(q("country", "Country", "list", options=["United States +1", "Canada +1"]), q("phone", "Phone"),
+                q("candidate-location", "Location (City)", "list", lookup=True))
+    answers = desk.ready()["answers"]
+    assert answers["country"] == {"pick": ["United States +1"]} and answers["phone"] == {"text": "214 555 0100"}
+    assert answers["candidate-location"]["find"] == "Dallas, TX"
+    assert {"Dallas, Texas, United States", "Dallas, TX, USA"} <= set(answers["candidate-location"]["accept"])
+
+
+def test_an_answer_the_box_is_too_short_for(desk):
+    desk.filler(NAME, {**WHY, "max": 10})
+    app = desk.ready()
+    with pytest.raises(Refused, match="takes 10 characters"):
+        _answer(desk, app, "Why Globex?", "Far too long for that.")
+    form_answers.save(apply_form.job_for_row(desk.row()), _items(desk, app)["Why Globex?"], "Far too long for that.")
+    assert desk.ready()["state"] == OPEN
+
+
+def test_a_form_on_the_employers_own_site(desk, monkeypatch):
+    asked = []
+    monkeypatch.setattr(form_answers, "_get_json", lambda url: asked.append(url) or {"id": 77})
+    desk.board(("Globex", "Data Engineer", "https://www.globex.example/careers?gh_jid=77", "Evaluated"))
+    desk.filler()
+    assert desk.ready()["url"] == FORM and "boards-api.greenhouse.io" in asked[0]
+
+
+def test_a_role_found_on_a_job_board_is_looked_up_at_its_employer(desk, monkeypatch):
+    found = employer_posting.Posting(employer_posting.CONFIRMED, url=FORM, checked="2026-12-01T00:00:00+00:00")
+    monkeypatch.setattr(employer_posting, "find", lambda co, jobs, areas, fetch: employer_posting._save(co, jobs[0], found))
+    monkeypatch.setattr(apply_kit, "_look_up_employer", LOOK_UP)
+    desk.board(("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4012345678", "Evaluated"))
+    desk.filler()
+    assert desk.send(desk.ready())["url"] == FORM and desk.row()["status"] == "Applied"
+
+
+@pytest.mark.parametrize("url", ["https://www.linkedin.com/jobs/view/4012345678", "https://jobs.lever.co/globex/1"])
+def test_a_role_with_no_form_it_knows(desk, url):
+    filler = desk.filler()
+    desk.board(("Globex", "Data Engineer", url, "Evaluated"))
+    with pytest.raises(Refused, match="apply kit"):
+        desk.ready()
+    assert filler.runs == [] and applications.everything() == []
+
+
+@pytest.mark.parametrize("words,said", [
+    (["Name* By submitting you agree to the Globex Inc. Privacy Policy. Submit", "", ""],
+     ["By submitting you agree to the Globex Inc. Privacy Policy."]),
+    (["Name* I agree to the notice. Submit", "", ""], []),                   # a question's own words
+    (["Name Submit", "", "You understand data. Work by applying rigor. We use AI tools."], []),
+    (["Name Submit", "", "Great team.\nBy applying, the candidate consents to checks."], ["By applying, the candidate consents to checks."]),
+])
+def test_what_sending_agrees_to(words, said):
+    assert apply_form.statements(words, [q("n", "Name"), q("a", "", "choice", options=["I agree to the notice."])]) == said
+
+
+# ── talking to the form filler ───────────────────────────────────────────────
+
+STUB = """import sys, json
+job = json.loads(sys.stdin.readline())
+print(json.dumps({"event": "form", "mode": job["mode"]}), flush=True)
+%s
+"""
+
+
+@pytest.mark.parametrize("does,ready,done", [
+    ('print(json.dumps({"event": "done", "outcome": "read"}))', None, ("read", None)),
+    ("", None, ("not_sent", "broke")),
+    ('print("not json")', None, ("not_sent", "broke")),
+    ('print(json.dumps({"event": "ready"}), flush=True); assert sys.stdin.readline() == "go\\n"', lambda e: None, ("unconfirmed", "broke")),
+    ('print(json.dumps({"event": "ready"}), flush=True); print(json.dumps({"event": "done", "outcome": sys.stdin.readline().strip()}))',
+     lambda e: None, ("go", None)),
+])
+def test_what_a_run_says(monkeypatch, does, ready, done):
+    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", STUB % does))
+    events = apply_form._run({"url": FORM}, "send", ready=ready, answers={})
+    assert events["form"] == {"mode": "send"} and (events["done"]["outcome"], events["done"].get("why")) == done
+
+
+def test_a_refusal_at_the_last_moment_never_says_go(monkeypatch, tmp_path):
+    heard = tmp_path / "heard"
+    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", STUB % (
+        'print(json.dumps({"event": "ready"}), flush=True); open(%r, "w").write(repr(sys.stdin.read()))' % str(heard))))
+
+    def ready(event):
+        raise Refused("no")
+    with pytest.raises(Refused):
+        apply_form._run({"url": FORM}, "send", ready=ready, answers={})
+    assert heard.read_text() == "''"
+
+
+# ── all of it, in a browser ──────────────────────────────────────────────────
+
+@pytest.fixture
+def real(desk, practice, monkeypatch):  # noqa: F811
+    """The desk with the made-up employer as the one hiring system there is."""
+    for name, value in practice_employer.BROWSER_ENV.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(form_runner, "SITES", (practice.site,))
+    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, practice_employer.__file__, str(practice.port), "10"))
+    monkeypatch.setattr("pipeline.places.spellings", lambda region, country: ({"IL"}, {"USA"}))
+    profile = desk.co / "config" / "profile.yml"
+    profile.write_text(profile.read_text().replace("Dallas", "Springfield").replace("TX", "IL"), encoding="utf-8")
+
+    def job(**how) -> str:
+        url = practice.job(check="hidden", **how)
+        desk.board(("Globex", "Data Engineer", url, "Evaluated"))
+        return url
+    return SimpleNamespace(**vars(desk), job=job, practice=practice)
+
+
+ANSWERS = ("1", "1")                             # authorized to work here, and the box to tick
+
+
+def test_the_whole_of_it(real, capsys):
+    url = real.job(small_print="By applying you agree to the Globex terms.")
+    real.type_in("yes", *ANSWERS, "9", "Because it moves data.", "send")
+    [sent] = real.practice.applications(url)
+    assert sent["answers"]["first_name"] == "Pat" and sent["answers"]["candidate-location"] == ["Springfield, IL, USA"]
+    assert sent["answers"]["question_3"] == "Because it moves data." and sent["robot"] is True
+    assert real.row()["status"] == "Applied" and "Sent." in capsys.readouterr().out
+    real.board(("Globex", "Data Engineer", url, "Evaluated"))
+    with pytest.raises(Refused, match="was sent"):
+        real.type_in()
+    assert len(real.practice.applications(url)) == 1
+
+
+def test_the_employer_changes_the_form_after_the_yes(real):
+    url = real.job()
+    real.type_in(*ANSWERS, "")
+    assert real.practice.applications(url) == []
+    app = applications.load("practice-1000")
+    applications.approve(app, applications.digest(app))
+    real.practice.jobs["1000"]["posting"] += " Weekend work is required."
+    app = apply_form.send(real.co, app["id"])
+    assert (app["state"], app["why"]) == (OPEN, form_runner.WHY["changed"]) and real.practice.applications(url) == []
+
+
+@pytest.mark.parametrize("says,arrived", [
+    ({"check": "pressed"}, 0), ({"says": (428, {"security_code_recipient": "pat@example.com"})}, 1)])
+def test_a_check_at_the_button_or_a_code_after_it(real, says, arrived):
+    url = real.job()
+    real.practice.jobs["1000"].update(says)
+    real.type_in(*ANSWERS, "send")
+    [app] = applications.everything()
+    assert app["state"] == BY_HAND and real.row()["status"] == "Evaluated"
+    assert len(real.practice.applications(url)) == arrived

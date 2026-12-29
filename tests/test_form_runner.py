@@ -512,7 +512,7 @@ def test_ci_runs_these_with_a_browser_or_fails():
     and the job green."""
     jobs = yaml.safe_load((practice_employer.ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]
     [step] = [step for step in jobs["forms"]["steps"] if "test_form_runner.py" in step.get("run", "")]
-    assert step["env"][REQUIRE_BROWSER_ENV]
+    assert step["env"][REQUIRE_BROWSER_ENV] and "test_apply_form.py" in step["run"]
 
 
 def test_only_what_a_browser_needs_is_kept_of_the_environment():

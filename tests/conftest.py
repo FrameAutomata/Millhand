@@ -502,6 +502,14 @@ def _keep_resume_renders_in_tmp(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_applications(monkeypatch, tmp_path):
+    """The record of real applications, and the switch that stops them, stay out of
+    every test."""
+    from pipeline import applications
+    monkeypatch.setattr(applications, "DIR", tmp_path / "_applications")
+
+
+@pytest.fixture(autouse=True)
 def _no_employer_lookups(monkeypatch, request):
     """An apply kit's build looks the role up on the employer's own site, which
     is the network. A test of that step itself is marked `employer_lookup`."""

@@ -409,6 +409,39 @@ The work-orders are less strict: they give an agent the employers' sites that wa
 login, or that nobody has looked at, too. For a role marked **packet**, use its apply
 kit and not 🤝 Hand off.
 
+### Have a form filled in for you (Greenhouse)
+
+This fills in one role's application form in a browser of its own, shows you every
+answer and a picture of the form, and sends it only when you type `send`:
+
+```bash
+pip install -r requirements-forms.txt       # once, in the venv
+python -m pipeline.apply_form 123           # 123 is the role's number on the board
+python -m pipeline.apply_form list          # what was filled in and sent
+python -m pipeline.apply_form stop          # nothing is filled in or sent until `resume`
+```
+
+So far it knows Greenhouse's forms. It uses your profile, the answers you have
+approved, and the kit's drafts, which wait for your yes. It asks you the rest: anything
+only you can say, such as whether you worked there before, and anything the form has you
+agree to, shown in full. Run it where your board's data and LibreOffice are. Building the
+kit first can use a few AI calls.
+
+It sends nothing to an employer on your never-apply list (the list has to be in
+`config/search.yml`, even if it is empty: `never_apply: []`), nothing when the posting or
+the site's terms turn automation away, nothing twice, and at most 5 a day. If the form
+has changed since you approved it, you see it again first. A role counts as applied
+only once the employer's confirmation page appears.
+
+- **Bot checks.** It never hides what it is and never gets past a check. Most Greenhouse
+  forms also check out of sight, and it leaves those to you unless you add
+  `hidden_check: send` under `applications:` in `config/search.yml`. If the site then
+  stops it, or asks for a code, the role is yours to finish by hand.
+- **Self-identification.** Optional questions about gender, race, disability or veteran
+  status are left blank, and it says so. To have them answered, run
+  `python -m pipeline.apply_form self-id 123` once. Those answers stay in
+  `output/applications/` on your computer and no AI sees them.
+
 ### What happens at the Submit button — your call
 
 By default **the agent does not submit anything.** It opens the posting, fills the
