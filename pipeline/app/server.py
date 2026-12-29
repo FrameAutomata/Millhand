@@ -17,6 +17,7 @@ import datetime
 import functools
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -200,6 +201,19 @@ def _refuse_during_local_run(detail: str | None = None) -> None:
 # background thread, batch_evaluate's retry notices from Add-Job — so
 # without this `./run-ui.sh > ui.log` buffers those lines for 8KB.
 line_buffer_stdout()
+
+
+class _PathOnly(logging.Filter):
+    """The board's own requests name a company and a role after the `?`, so the
+    access log keeps the path alone."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(a.partition("?")[0] if isinstance(a, str) else a for a in record.args)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_PathOnly())
 
 app = FastAPI(title="Millhand UI")
 
