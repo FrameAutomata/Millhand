@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -433,6 +434,103 @@ def test_only_the_confirmation_page_counts(practice):
     assert {name: len(practice.applications(url)) for name, url in urls.items()} == dict.fromkeys(cases, 1)
 
 
+# ── the code it emails ───────────────────────────────────────────────────────
+
+CODE = "AB12cd34"
+
+
+def _coded(practice, *codes, seen, code_seconds=60, **how):
+    """Send to an employer that wants a code first. (how it ended, what each `code` said,
+    what the applications said the code was, how many the employer took)."""
+    url = practice.job(**{"code": CODE, **how})
+    events, _ = practice_employer.run(practice, {"mode": "send", "url": url, "answers": _answers(), "blank": [], "seen": seen, "code": "ask"},
+                                      codes=codes, answer_seconds=6, code_seconds=code_seconds)
+    arrived = practice.applications(url)
+    assert all(a["answers"] == arrived[0]["answers"] for a in arrived)
+    return (_reason(events["done"]), events["codes"], [a.get("security_code") for a in arrived],
+            practice.taken.count(url.rsplit("/", 1)[1]))
+
+
+def test_the_persons_code_sends_the_same_application_once_more(practice):
+    seen = _seen(practice, practice.job())
+    wrong = "XX12cd34"
+    done = _together({name: lambda codes=codes, how=how: _coded(practice, *codes, seen=seen, **how) for name, (codes, how) in {
+        "right": ([CODE], {}), "right at last": ([wrong, CODE], {}), "never right": ([wrong] * 4, {}),
+        "none": ([""], {}), "none in time": ([None], {"code_seconds": 2}), "too short": (["AB12"], {}),
+        "too late": ([wrong], {"dead": "expired-security-code"}), "too often": ([wrong], {"dead": "security-code-error"}),
+        "and then nothing": ([CODE], {"says": "nothing"})}.items()})
+    first = {"to": "a***@example.com", "length": 8, "wrong": False}
+    asked = {name: [{k: v for k, v in each.items() if k != "seconds"} for each in codes] for name, (_, codes, _, _) in done.items()}
+    assert asked.pop("right at last") == [first, {**first, "wrong": True}]
+    assert asked.pop("never right") == [first, {**first, "wrong": True}, {**first, "wrong": True}]
+    assert all(each == [first] for each in asked.values())
+    assert {name: (how, sent, taken) for name, (how, _, sent, taken) in done.items()} == {
+        "right": (("confirmed", None), [None, CODE], 1), "right at last": (("confirmed", None), [None, wrong, CODE], 1),
+        "never right": (("not_sent", "wrong_code"), [None] + [wrong] * 3, 0),
+        "none": (("not_sent", "no_code"), [None], 0), "none in time": (("not_sent", "no_code"), [None], 0),
+        "too short": (("not_sent", "wrong_code"), [None], 0), "too late": (("not_sent", "dead_code"), [None, wrong], 0),
+        "too often": (("not_sent", "dead_code"), [None, wrong], 0),
+        "and then nothing": (("unconfirmed", "no_answer"), [None, CODE], 0)}
+    late = done["right at last"][1]
+    assert late[1]["seconds"] <= late[0]["seconds"] <= 60       # one wait for all of them
+
+
+def test_only_being_asked_for_a_code_is_another_go(practice):
+    """The boxes of the first try are still on the page, whatever the next answer is about."""
+    seen = _seen(practice, practice.job())
+    done = _together({why: lambda says=says: _coded(practice, CODE, CODE, seen=seen, says=says)[::2] for why, says in {
+        "check": (403, {"code": "captcha-failed"}), "refused": (422, {"message": "You have already applied."}),
+        "closed": (410, {})}.items()})
+    assert done == {"check": (("not_sent", "check"), [None, CODE]), "refused": (("not_sent", "refused"), [None, CODE]),
+                    "closed": (("not_sent", "refused"), [None, CODE])}
+
+
+def test_the_wait_for_the_code(monkeypatch):
+    """No page here: only what may go, for how long, and what a picture shows."""
+    now, told, taken = [1000.0], [], {}
+    monkeypatch.setattr(form_runner.time, "monotonic", lambda: now[0])
+    run = form_runner.Run({"mode": "send", "seen": "x", "url": "https://job-boards.greenhouse.io/globex/jobs/12"},
+                          form_runner.SITES, lambda event, **what: told.append(what["seconds"]), None)
+    submit = "https://boards.greenhouse.io/globex/jobs/12"
+
+    def person(end):
+        assert not run._allowed("POST", submit)
+        now[0] += 100
+        return CODE
+    run.js, run._told = lambda call, *_: {"codeLength": 8, "enterCode": True}[call], person
+    run.go = True
+    assert run._allowed("POST", submit)
+    run.give_time(60)
+    for wrong in (False, True):
+        run.refused = True
+        run._enter_code(wrong=wrong)
+        # A page that sends by itself as the last letter goes in is ahead of our checks.
+        assert not run._allowed("POST", submit)
+        run.go = True
+        assert run._allowed("POST", submit) and not run._allowed("POST", submit)
+    run.clock.cancel()
+    assert told == [600, 500] and run.ends == 1060 + form_runner.CODE_SECONDS      # one wait for every try
+    run.page = SimpleNamespace(locator=lambda at: at, screenshot=lambda **how: taken.update(how) or b"x")
+    run.picture()
+    assert taken["mask"] == [run.site.dom["code"]]                                 # the code is kept nowhere
+
+
+def test_nothing_else_goes_while_it_waits_for_the_code(practice):
+    """The page changes, or tries to send by itself, once the code was asked for."""
+    seen = _seen(practice, practice.job())
+    done = _together({name: lambda does=does: _coded(practice, CODE, seen=seen, asked=does)[::2] for name, does in {
+        "posting changed": 'document.querySelector(".job__description").textContent += " Unpaid."',
+        "form changed": 'form.prepend(field({key: "new", type: "text", label: "Shoe size?", required: true}, true))',
+        "answer changed": 'state.first_name = at("first_name").value = "Eve"',
+        "a check": 'challenge()',
+        "went away": 'location.assign("/globex")',
+        "sends by itself": 'fetch(send, {method: "POST", body: "{}"}).catch(() => null)'}.items()})
+    assert done.pop("sends by itself") == (("confirmed", None), [None, CODE])
+    assert {name: how[1] for name, (how, sent) in done.items() if sent == [None] and how[0] == "not_sent"} == {
+        "posting changed": "changed", "form changed": "changed", "answer changed": "not_held", "a check": "check",
+        "went away": done["went away"][0][1]}
+
+
 # ── what it keeps to itself ──────────────────────────────────────────────────
 
 def test_a_link_that_is_no_form_it_knows_is_refused():
@@ -460,6 +558,9 @@ def test_what_a_greenhouse_run_may_reach():
     assert not allowed("POST", "https://boards.greenhouse.io/globex/jobs/13")
     assert allowed("POST", submit) and not allowed("POST", submit)
     assert run.posts == 1
+    run.refused, run.turns = True, 2             # until it was told the code
+    assert allowed("POST", submit) and not allowed("POST", submit)
+    assert run.posts == 2 and run.refused is False
 
 
 @pytest.mark.parametrize("given, held, same", [

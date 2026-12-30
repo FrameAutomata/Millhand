@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ import pytest
 
 from pipeline import applications, apply_form, apply_kit, apply_mode, employer_posting, form_answers, form_runner, kit_files, search_config, state_sync
 from pipeline.app import data, reset
-from pipeline.applications import APPLIED, BY_HAND, OPEN, READY, UNCONFIRMED, Refused
+from pipeline.applications import APPLIED, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from tests import practice_employer
 from tests.test_form_runner import browser, practice  # noqa: F401 - fixtures
 
@@ -46,9 +47,11 @@ AGREE = q("consent", "", "choice", many=True, options=["I agree to let Globex st
 
 class Filler:
     """Stands in for `apply_form._run`: a form that asks `questions`, and `more` when it
-    is filled in. `ends` says how a send ends once it was told to go."""
+    is filled in. `ends` says how a send ends once it was told to go, and `codes` how often
+    the employer's site first wants the code it emailed them."""
 
-    def __init__(self, *questions, more=(), ends=None, prepare=None, read=None, **form):
+    def __init__(self, *questions, more=(), ends=None, prepare=None, read=None, codes=0, **form):
+        self.codes, self.given, self.seconds = codes, [], 60
         self.questions, self.more, self.runs = list(questions), list(more), []
         self.ends = ends or {"outcome": "confirmed", "page": "Thank you", "picture": PICTURE}
         self.on_prepare, self.on_read = prepare, read
@@ -56,7 +59,7 @@ class Filler:
                      "words": ["Apply for this job", "Data Engineer", JD], **form}
         self.sent = 0
 
-    def __call__(self, app, mode, *, ready=None, **job):
+    def __call__(self, app, mode, *, ready=None, code=None, **job):
         self.runs.append((mode, job))
         for a in (job.get("answers") or {}).values():
             if "file" in a:
@@ -74,6 +77,13 @@ class Filler:
             return {"form": form, "done": {"outcome": "not_sent", "why": "changed"}}
         ready(filled)
         self.sent += 1
+        for n in range(self.codes):
+            if not code:
+                return {"form": form, "ready": filled, "done": {"outcome": "not_sent", "why": "code"}}
+            said = code({"to": "p***@example.com", "length": 8, "wrong": n > 0, "seconds": self.seconds})
+            self.given.append((said, applications.load(app["id"])["state"]))
+            if not said:
+                return {"form": form, "ready": filled, "done": {"outcome": "not_sent", "why": "no_code"}}
         return {"form": form, "ready": filled, "done": self.ends}
 
     def modes(self):
@@ -568,6 +578,140 @@ def test_ctrl_c_after_the_go(desk):
     assert applications.load(app["id"])["state"] == UNCONFIRMED
 
 
+# ── the code the employer's site emails them ─────────────────────────────────
+
+def _history(app):
+    return [was["state"] for was in applications.load(app["id"])["history"]]
+
+
+def test_the_code_from_their_email_at_the_keyboard(desk, capsys):
+    desk.filler(codes=2)
+    asked = desk.type_in("send", "AB12", "AB12-CD34", " ab12 cd34 ")
+    [app] = applications.everything()
+    assert app["state"] == APPLIED and _history(app)[-6:] == ["approved", SENDING, CODE, SENDING, CODE, SENDING, APPLIED][-6:]
+    # On record as on its way before it is handed over, since it may arrive from then on.
+    assert desk.filler.given == [("AB12CD34", SENDING), ("ab12cd34", SENDING)] and desk.filler.sent == 1
+    said = capsys.readouterr().out
+    assert "emailed a code to p***@example.com" in said and "8 letters and digits. This has 4" in said and "didn't take that code" in said
+    assert len([a for a in asked if "The code" in a]) == 3
+    kept = b"".join(p.read_bytes() for p in applications.DIR.rglob("*") if p.is_file())
+    assert b"AB12CD34" not in kept and b"ab12cd34" not in kept
+
+
+@pytest.mark.parametrize("why", ["none in time", "rather by hand", "stopped", "skipped", "never apply", "ctrl-c"])
+def test_without_the_code_it_is_certain_that_nothing_was_sent(desk, why):
+    desk.filler(codes=1)
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+
+    def code(app):
+        assert applications.load(app["id"])["state"] == CODE
+        if why == "none in time":
+            return ""
+        if why == "rather by hand":
+            raise Refused(apply_form.RATHER_BY_HAND)
+        if why == "ctrl-c":
+            raise KeyboardInterrupt
+        if why == "stopped":
+            assert applications.stop() is False  # not on its way: it can still be held
+        elif why == "skipped":
+            desk.board(("Globex", "Data Engineer", FORM, "SKIP"))
+        else:
+            desk.settings.write_text(SETTINGS.replace("Initech", "Globex"), encoding="utf-8")
+        return "AB12cd34"
+    with contextlib.suppress(Refused, KeyboardInterrupt):
+        apply_form.send(desk.co, app["id"], code=code)
+    app = applications.load(app["id"])
+    assert app["state"] == BY_HAND and app["why"] and not any(said for said, _ in desk.filler.given)
+    applications.resume()
+    with pytest.raises(Refused):                 # and it isn't tried again by itself
+        apply_form.send(desk.co, app["id"], code=code)
+    assert desk.filler.sent == 1
+
+
+def test_it_waits_no_longer_than_we_say(desk):
+    """Whatever the form filler, which has been showing a stranger's page, says about it."""
+    desk.filler(codes=1).seconds = 10**9
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+    left = []
+
+    def code(app):
+        left.append(datetime.fromisoformat(app["code"]["until"]) - datetime.now().astimezone())
+        return ""
+    apply_form.send(desk.co, app["id"], code=code)
+    assert left[0].total_seconds() <= form_runner.CODE_SECONDS < applications._LOCK_AGE     # which nobody may take from it
+
+
+def test_cut_off_after_the_code_it_may_have_arrived(desk, monkeypatch):
+    run = desk.filler(codes=1)
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+
+    def dies(app, mode, **how):
+        run(app, mode, **how)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(apply_form, "_run", dies)
+    with pytest.raises(KeyboardInterrupt):
+        apply_form.send(desk.co, app["id"], code=lambda app: "AB12cd34")
+    assert applications.load(app["id"])["state"] == UNCONFIRMED
+
+
+def test_a_record_that_is_being_read_can_be_saved(desk, monkeypatch):
+    """The board looks at it all the time while it is sent, and Windows, whose rule this
+    is, won't replace a file that is open."""
+    desk.filler()
+    app, saved, reading = desk.ready(), threading.Event(), []
+    replace, read_text = applications.os.replace, Path.read_text
+
+    def read(path, **how):
+        reading.append(path)
+        try:
+            time.sleep(0.001)
+            return read_text(path, **how)
+        finally:
+            reading.remove(path)
+
+    def refused(new, path):
+        if path in reading:
+            raise PermissionError
+        replace(new, path)
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(applications.os, "replace", refused)
+
+    def look():
+        while not saved.is_set():
+            applications.load(app["id"])
+    readers = [threading.Thread(target=look) for _ in range(3)]
+    for reader in readers:
+        reader.start()
+    try:
+        for n in range(40):
+            app["n"] = n
+            applications.save(app)
+    finally:
+        saved.set()
+        for reader in readers:
+            reader.join()
+    path = applications.folder(app["id"]) / applications.RECORD
+    reading.append(path)                         # by another program, a terminal's say, for a moment
+    threading.Timer(0.1, reading.clear).start()
+    app["n"] = "last"
+    applications.save(app)
+    assert applications.load(app["id"])["n"] == "last"
+
+
+def test_a_board_that_went_down_while_it_waited(desk):
+    desk.filler()
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+    applications.begin(app, 5)
+    applications.save(app, CODE)
+    applications.settle()
+    app = applications.load(app["id"])
+    assert (app["state"], app["why"]) == (BY_HAND, applications.CUT_OFF_WAITING)
+
+
 def test_no_answer_from_the_employer(desk):
     desk.filler(ends={"outcome": "unconfirmed", "why": "no_answer"})
     app = desk.send(desk.ready())
@@ -864,6 +1008,51 @@ def test_no_answers_go_to_one_it_cant_talk_to(runs, monkeypatch, tmp_path, says,
     assert not heard.exists() or heard.read_text() == ""
 
 
+SAY = 'print(json.dumps({"event": "%s", "n": %d}), flush=True); '
+HEAR = 'heard.append(sys.stdin.readline().strip()); '
+
+
+@pytest.mark.parametrize("does,codes,heard,done", [
+    (SAY % ("ready", 0) + HEAR + SAY % ("code", 1) + HEAR + SAY % ("code", 2) + HEAR, ["one", "two"], ["go", "one", "two"], "unconfirmed"),
+    (SAY % ("ready", 0) + HEAR + SAY % ("code", 1) + HEAR, [""], ["go", ""], "not_sent"),       # none, and hung up on
+    (SAY % ("ready", 0) + HEAR + SAY % ("code", 1) + "import time; time.sleep(2); ", ["one"], ["go"], "unconfirmed"),
+    (SAY % ("code", 1) + SAY % ("ready", 0) + HEAR, [], ["go"], "unconfirmed"),       # nothing was refused yet
+])
+def test_a_code_is_given_only_when_it_is_asked_for(runs, tmp_path, does, codes, heard, done):
+    """And until it is, a run that dies has certainly sent nothing."""
+    at, left = tmp_path / "heard", list(codes)
+    runs(sys.executable, "-c", STUB % f"heard = []; {does}open({str(at)!r}, 'w').write(json.dumps(heard))")
+    events = apply_form._run({"url": FORM}, "send", ready=lambda e: None, code=lambda e: left.pop(0), answers={})
+    assert events["done"] == {"outcome": done, "why": "broke"} and left == []
+    assert json.loads(at.read_text()) == heard
+
+
+def test_dying_while_it_waits_for_the_code_is_no_maybe(runs):
+    runs(sys.executable, "-c", STUB % (SAY % ("ready", 0) + "sys.stdin.readline(); " + SAY % ("code", 1)))
+
+    def code(event):
+        time.sleep(0.5)
+        raise Refused("no")
+    with pytest.raises(Refused, match="no"):
+        apply_form._run({"url": FORM}, "send", ready=lambda e: None, code=code, answers={})
+
+
+def test_a_code_nobody_was_there_to_take_sent_nothing(runs):
+    """The form filler had died while the person looked for their email."""
+    runs(sys.executable, "-c", STUB % (SAY % ("ready", 0) + "sys.stdin.readline(); " + SAY % ("code", 1)))
+    events = apply_form._run({"url": FORM}, "send", ready=lambda e: None, code=lambda e: time.sleep(1.5) or "one", answers={})
+    assert events["done"] == {"outcome": "not_sent", "why": "broke"}
+
+
+def test_waiting_for_the_code_is_not_hanging(runs, monkeypatch):
+    monkeypatch.setattr(form_runner, "MAX_SECONDS", -59)
+    monkeypatch.setattr(form_runner, "CODE_SECONDS", 30)
+    runs(sys.executable, "-c", STUB % (SAY % ("ready", 0) + "sys.stdin.readline(); " + SAY % ("code", 1) + "sys.stdin.readline(); "
+                                       'print(json.dumps({"event": "done", "outcome": "confirmed"}))'))
+    assert apply_form._run({"url": FORM}, "send", ready=lambda e: None, code=lambda e: time.sleep(2) or "one",
+                           answers={})["done"]["outcome"] == "confirmed"
+
+
 def test_what_no_reader_can_take_apart_is_no_answer_either(runs):
     runs(sys.executable, "-c", STUB % 'print("[" * 200000)')
     assert apply_form._run({"url": FORM}, "read")["done"]["why"] == "broke"
@@ -990,15 +1179,23 @@ def test_the_employer_changes_the_form_after_the_yes(real):
     assert (app["state"], app["why"]) == (OPEN, form_runner.WHY["changed"]) and real.practice.applications(url) == []
 
 
-@pytest.mark.parametrize("says,arrived", [
-    ({"check": "pressed"}, 0), ({"says": (428, {"security_code_recipient": "pat@example.com"})}, 1)])
-def test_a_check_at_the_button_or_a_code_after_it(real, says, arrived):
+@pytest.mark.parametrize("says,arrived", [({"check": "pressed"}, 0), ({"code": "AB12cd34"}, 1)])
+def test_a_check_at_the_button_or_a_code_they_would_rather_not_enter(real, says, arrived):
     url = real.job()
     real.practice.jobs["1000"].update(says)
-    real.type_in(*ANSWERS, "send")
+    with contextlib.suppress(Refused):
+        real.type_in(*ANSWERS, "send", *[""] * arrived)
     [app] = applications.everything()
     assert app["state"] == BY_HAND and real.row()["status"] == "Evaluated"
     assert len(real.practice.applications(url)) == arrived
+
+
+def test_a_code_by_email_and_all(real):
+    url = real.job()
+    real.practice.jobs["1000"]["code"] = "AB12cd34"
+    real.type_in(*ANSWERS, "send", "XX12cd34", "AB12cd34")
+    assert [a.get("security_code") for a in real.practice.applications(url)] == [None, "XX12cd34", "AB12cd34"]
+    assert real.practice.taken == ["1000"] and real.row()["status"] == "Applied"
 
 
 def test_saving_one_self_identification_answer_forgets_no_other(desk):

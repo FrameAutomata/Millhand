@@ -15,13 +15,15 @@ it. A job is
      "blank": [keys of optional questions to leave alone],
      "seen": the form's fingerprint when the person approved it (send),
      "added": the questions `held` said appeared as others were answered (send),
-     "hidden_check": "send" to send although the page checks for bots}
+     "hidden_check": "send" to send although the page checks for bots,
+     "code": "ask" to wait for the code the employer's site may email the person (send)}
 
 and what happens comes back on stdout, a line of JSON each: `hello` (which PROTOCOL
 this is, said before anything is read, since a service and a board are updated apart),
 `form` (what it asks), `held` (what it holds once filled, with a picture), `ready` (send
-only: it then waits for the line "go") and `done`, always last. It exits 0 once it has
-said how it ended, whatever that was: a form left to the person is no failed service.
+only: it then waits for the line "go"), `code` (it waits for a line with the code) and
+`done`, always last. It exits 0 once it has said how it ended, whatever that was: a form
+left to the person is no failed service.
 
 - **read** opens the form and says what it asks. **prepare** fills it in with the
   network cut off before the first letter is typed, then kills the browser, so the
@@ -36,6 +38,11 @@ said how it ended, whatever that was: a form left to the person is no failed ser
   unconfirmed if it had been told to go. **Never send again after a "go"** whatever
   came back: Chrome itself repeats a request whose connection dropped, as it does for
   a person, so even a no can be the answer to the second of two.
+- **The one exception is the employer's site asking for it**: it refused the application
+  until it is told a code it has just emailed the person, "to confirm you're a human".
+  The page stays open for `CODE_SECONDS`, nothing may be sent meanwhile, and the same
+  application goes once more with each code the person gives, `CODE_TRIES` at most. The
+  code is theirs to read and to give: nothing here or in the caller may read their email.
 
 It stops at any question the job does not cover, any change since `seen`, a form
 that ends up holding something else, a login, and any bot check it can see. It has
@@ -80,7 +87,9 @@ JOB_SECONDS = 30             # connected, and waiting to be told what to do
 JOB_LIMIT = 72 * 2**20       # characters: room for the largest file Playwright takes, 50 MB, which is 70 million
 HOLD_SECONDS = 120           # filled in and waiting for "go"
 ANSWER_SECONDS = 60          # pressed, and waiting to hear
-MAX_SECONDS = 420            # the whole run; the browser is killed then
+CODE_SECONDS = 600           # waiting for the person's code, wrong ones included
+CODE_TRIES = 3
+MAX_SECONDS = 420            # the whole run, and CODE_SECONDS more once a code is asked for; the browser is killed then
 
 READ, PREPARED, CONFIRMED, NOT_SENT, UNCONFIRMED = (
     "read", "prepared", "confirmed", "not_sent", "unconfirmed")
@@ -100,6 +109,11 @@ WHY = {
     "check": "A bot check appeared.",
     "hidden_check": "The form checks for bots, and sending such forms is not switched on.",
     "code": "The employer's site asked for a code it sent by email.",
+    "no_code": "The employer's site asked for a code it sent by email, and it wasn't entered in time.",
+    "wrong_code": "The employer's site didn't take the code from the email. Check that they haven't emailed you "
+                  "a confirmation before you apply by hand.",
+    "dead_code": "The employer's site takes no more codes for this application. Check that they haven't emailed you "
+                 "a confirmation before you apply by hand.",
     "changed": "The form or the posting has changed since it was approved.",
     "unanswered": "The form asks something that has no approved answer.",
     "gone": "The form no longer asks something that was answered.",
@@ -154,6 +168,7 @@ GREENHOUSE = Site(
             "www.gstatic.com/recaptcha/*", "challenges.cloudflare.com/*"),
     dom={"form": "#application-form", "submit": 'button[type="submit"]',
          "posting": ".job__header, .job__description",
+         "code": '[id^="security-input-"]', "codeBlock": ".email-verification",
          "files": '[role="group"][aria-labelledby^="upload-label-"]',
          "fileName": '[class*="upload__filename"]',
          "lookups": '#candidate-location, [id^="school--"], [id^="degree--"], [id^="discipline--"]'},
@@ -247,8 +262,11 @@ class Run:
         self.page = self.pid = None
         self.page_url = self.url                 # where the link led
         self.cut = self.go = self.left = self.slow = False
-        self.posts = 0                           # applications let through: 0 or 1
-        self.refused = False                     # the employer said no to it
+        self.posts = 0                           # applications let through
+        self.turns = 1                           # and how many may be: one more for each code
+        self.refused = False                     # the employer said no to the last one
+        self.code_to, self.code_until = "", 0.0
+        self.clock, self.ends = None, 0.0
         self.reply = self.confirmation = None
         self.known: dict[str, dict] = {}         # every question met, by key
         self.added: list[dict] = []              # those that appeared as others were answered
@@ -269,8 +287,9 @@ class Run:
             return False
         if method in ("GET", "HEAD", "OPTIONS"):
             return True
-        if self.go and not self.posts and method == "POST" and self._sends(url):
+        if self.go and self.posts < self.turns and method == "POST" and self._sends(url):
             self.posts += 1
+            self.refused = False
             return True
         return False
 
@@ -301,7 +320,7 @@ class Run:
             self.confirmation = response
 
     def _moved(self, frame) -> None:
-        if self.known and not self.posts and frame == self.page.main_frame:
+        if self.known and (not self.posts or self.refused) and frame == self.page.main_frame:
             self.left = True
 
     # ── the page ─────────────────────────────────────────────────────────────
@@ -358,7 +377,7 @@ class Run:
         """What stops a run whatever the answers are."""
         signs = self.js("signs")
         for why in ("login", "code", "check"):
-            if signs[why]:
+            if signs[why] and not (why == "code" and self.turns > 1):    # which has been entered
                 raise Stop(why)
         if sending and self.left:
             raise Stop("moved")
@@ -454,25 +473,54 @@ class Run:
 
     def picture(self, selector: str = "") -> str:
         at = self.page.locator(selector).first if selector else self.page
-        return base64.b64encode(at.screenshot(type="jpeg", quality=60, animations="disabled")).decode()
+        # The person's code is kept nowhere, so not in a picture either.
+        code = self.page.locator(self.site.dom["code"])
+        return base64.b64encode(at.screenshot(type="jpeg", quality=60, animations="disabled", mask=[code], mask_color="#999")).decode()
 
     # ── sending it ───────────────────────────────────────────────────────────
 
-    def _await_go(self) -> None:
-        end = time.monotonic() + HOLD_SECONDS
+    def _told(self, end: float) -> str:
+        """The caller's next line, or "" when there is none by `end` or nobody is there."""
         while time.monotonic() < end:
             try:
-                line = self.lines.get_nowait()
+                return (self.lines.get_nowait() or "").strip()
             except queue.Empty:
                 self.page.wait_for_timeout(50)
-                continue
-            if line is not None and line.strip() == "go":
-                return
-            break                                # closed, or something else
-        raise Stop("no_go")
+        return ""
 
     def send(self, words: list) -> dict:
-        self._await_go()
+        if self._told(time.monotonic() + HOLD_SECONDS) != "go":
+            raise Stop("no_go")
+        tries = CODE_TRIES if self.job.get("code") == "ask" else 0
+        while True:
+            self._press(words)
+            try:
+                return self._hear()
+            except Stop as stop:
+                if stop.why not in ("code", "wrong_code") or not self.refused or not tries:
+                    raise
+                tries -= 1
+                self._enter_code(wrong=stop.why == "wrong_code")
+
+    def _enter_code(self, *, wrong: bool) -> None:
+        """Have the person give the code their email holds, type it in, and allow the
+        application once more."""
+        if not (length := self.js("codeLength")):
+            raise Stop("code")                   # asked for in a way this doesn't know
+        if not self.code_until:
+            self.code_until = time.monotonic() + CODE_SECONDS
+            self.give_time(self.ends - time.monotonic() + CODE_SECONDS)
+        self.tell("code", to=self.code_to, length=length, wrong=wrong, seconds=int(self.code_until - time.monotonic()))
+        if not (code := self._told(self.code_until)):
+            raise Stop("no_code")
+        if len(code) != length or not self.js("enterCode", code):
+            raise Stop("wrong_code")
+        # Not before `_press` has checked everything again: some pages send by themselves
+        # once the last letter is in.
+        self.go, self.turns, self.reply = False, self.posts + 1, None
+
+    def _press(self, words: list) -> None:
+        """Check everything again, and press Submit."""
         if self._look(sending=True)["hidden"] and self.job.get("hidden_check") != "send":
             raise Stop("hidden_check")
         if self.js("words") != words:
@@ -487,9 +535,8 @@ class Run:
         try:
             button.click(timeout=5_000, no_wait_after=True)
         except Exception:
-            if not self.posts:
+            if self.posts < self.turns:
                 raise Stop("covered") from None
-        return self._hear()
 
     def _hear(self) -> dict:
         """Wait for the employer's answer. Raises Stop when it certainly said no."""
@@ -501,7 +548,7 @@ class Run:
             if self.reply is not None and self.reply.status >= 400:
                 self._said_no()
                 break
-            if not self.posts and waited > 1:
+            if self.posts < self.turns and waited > 1:
                 signs = self._look()
                 if signs["errors"]:
                     raise Stop("refused", [{"label": e} for e in signs["errors"]])
@@ -535,7 +582,13 @@ class Run:
         code = str(said.get("code") or "")
         self.page.wait_for_timeout(500)          # for the page to say it too
         signs = self.js("signs")
-        if signs["code"] or said.get("security_code_recipient") or code.startswith("security-code"):
+        if code == "invalid-security-code":
+            raise Stop("wrong_code")
+        if code in ("expired-security-code", "security-code-error"):
+            raise Stop("dead_code")
+        # The boxes of an earlier try are still there, whatever this answer is about.
+        if said.get("security_code_recipient") or signs["code"] and self.turns == 1:
+            self.code_to = str(said.get("security_code_recipient") or "")[:200]
             raise Stop("code")
         if signs["check"] or code.startswith("captcha"):
             raise Stop("check")
@@ -559,6 +612,18 @@ class Run:
         words = self.js("words")
         self.tell("ready", **event)
         return self.send(words)
+
+    def give_time(self, seconds: float) -> None:
+        """The browser is killed this long from now."""
+        def late():
+            self.slow = True
+            self.kill()
+        if self.clock:
+            self.clock.cancel()
+        self.ends = time.monotonic() + seconds
+        self.clock = threading.Timer(seconds, late)
+        self.clock.daemon = True
+        self.clock.start()
 
     def kill(self) -> None:
         """End the browser without letting the page know: closing it would run the
@@ -627,16 +692,11 @@ def _browse(run: Run) -> dict:
                 print(f"[form] browser: {line.strip()[:300]}", file=sys.stderr)
             raise Stop("browser") from None
 
-        def late():
-            run.slow = True
-            run.kill()
-        clock = threading.Timer(MAX_SECONDS, late)
-        clock.daemon = True
-        clock.start()
+        run.give_time(MAX_SECONDS)
         try:
             return run.go_through(browser)
         finally:
-            clock.cancel()
+            run.clock.cancel()
             run.kill()
 
 

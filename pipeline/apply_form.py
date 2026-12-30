@@ -19,9 +19,12 @@ approved, and from the kit's drafts, which wait for their yes. Before anything i
   to them whole and got a yes of its own, and so did every reason to ask first;
 - the form is the one they approved, today's limit isn't reached, and the switch is on.
 
-A form that asks for a login, an identity number, a code or a bot check to be solved
-is the person's to fill in. So is one that insists on self-identification, unless they
-saved their answers for it; an optional block of it is left blank."""
+A form that asks for a login, an identity number or a bot check to be solved is the
+person's to fill in. So is one that insists on self-identification, unless they saved
+their answers for it; an optional block of it is left blank. When the employer's site
+wants a code it has emailed them before it takes the application, **they** read it and
+enter it (`enter_code`, or at the terminal) while the form is held open: it is asked for
+to know that a person is there, so nothing here may ever read their email for it."""
 from __future__ import annotations
 
 import argparse
@@ -31,18 +34,21 @@ import hashlib
 import html
 import json
 import os
+import queue
 import re
 import socket
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pipeline import (applications, apply_kit, apply_mode, cover_letters, employer_posting, form_answers,
                       form_runner, kit_files, never_apply, places, search_config, state_sync)
 from pipeline._batch_common import _employer_tokens, companies_match_ignoring_corporate_form, node_env
-from pipeline.applications import (APPLIED, APPROVED, ASK, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused, or_ask)
+from pipeline.applications import (APPLIED, APPROVED, ASK, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused, or_ask)
 from pipeline.app import data
 from pipeline.hosted import load_board_dotenv, owner_mode
 from pipeline.role_select import job_for_row
@@ -66,6 +72,8 @@ _LOOK_AGAIN = ("changed", "unanswered", "gone", "no_option", "two_options")
 NOT_KNOWN = ("The form filler can't fill in this role's form: so far it knows Greenhouse's, reached from "
              "a link that is certainly this job's. Use its apply kit.")
 TOOK_BACK = "You took it back before it was sent."
+RATHER_BY_HAND = "You chose to finish this one by hand."
+STOPPED_WAITING = "You stopped applications while it waited for the code from your email, so it wasn't sent."
 NOT_ON_A_BOARD = "This board can't fill in application forms yet." + ASK
 NO_ANSWER = "The form filler didn't answer"
 _NO_BROWSER = (" It needs Playwright (pip install -r requirements-forms.txt) and a Chromium, "
@@ -467,10 +475,18 @@ def _no_answer() -> Refused:
 
 @contextlib.contextmanager
 def _within(seconds: float, filler):
-    clock = threading.Timer(seconds, filler.give_up)
-    clock.start()
+    """Give up on it after `seconds`, or after as many as `start` is told since."""
+    clock = None
+
+    def start(seconds: float) -> None:
+        nonlocal clock
+        if clock:
+            clock.cancel()
+        clock = threading.Timer(seconds, filler.give_up)
+        clock.start()
+    start(seconds)
     try:
-        yield
+        yield start
     finally:
         clock.cancel()
 
@@ -482,7 +498,7 @@ def _heard(says):
     while left > 0 and (line := says.readline(LINE_LIMIT)):
         left -= len(line)
         event = json.loads(line)
-        if event.get("event") in ("hello", "form", "held", "ready", "done"):
+        if event.get("event") in ("hello", "form", "held", "ready", "code", "done"):
             yield event
 
 
@@ -511,35 +527,48 @@ def filler():
     return _Child()
 
 
-def _run(app: dict, mode: str, *, ready=None, **job) -> dict:
+def _run(app: dict, mode: str, *, ready=None, code=None, **job) -> dict:
     """One run of the form filler. Its events by name, with `done` always there.
     `ready` is called once the form is filled in to be sent, and what it raises stops
-    that: only its return says go."""
+    that: only its return says go. `code` is called each time the employer's site has
+    refused it until it is told the code it emailed the person, and returns that code, or
+    "" for none; without it, being asked for one is the end."""
     answers = {key: {"file": _attached(app, a["file"])} if "file" in a else a for key, a in (job.pop("answers", None) or {}).items()}
     applications.still_here()
+    if code:
+        job["code"] = "ask"
     runner = filler()
-    events, told, problem = {}, False, None
+    # `told`: it may have sent the application since it last said that it hadn't.
+    events, told, problem, awaited = {}, False, None, "ready"
     try:
         greet(runner)
-        with _within(form_runner.MAX_SECONDS + 60, runner), contextlib.suppress(*_ODD):
+        with _within(form_runner.MAX_SECONDS + 60, runner) as again, contextlib.suppress(*_ODD):
             with contextlib.suppress(OSError):   # refused before the end of it, and why is still to be read
                 runner.tell.write(json.dumps({"mode": mode, "url": app["url"], "answers": answers, **job}) + "\n")
                 runner.tell.flush()
             for event in _heard(runner.says):
                 name = event.pop("event")
                 events[name] = event
-                if name != "ready" or told or problem:
+                if name != awaited:
                     continue
+                told = False
                 try:
-                    ready(event)
+                    if name == "ready":
+                        ready(event)
+                        say = "go"
+                    else:
+                        again(form_runner.MAX_SECONDS + form_runner.CODE_SECONDS + 60)
+                        say = code(event)
                 except Exception as exc:         # noqa: BLE001 - raised again below, once the browser is gone
-                    problem = exc
-                else:
-                    told = True
+                    problem, say = exc, ""
+                awaited = "code" if say and code else ""
                 with contextlib.suppress(OSError):       # it had given up, and says so
-                    if told:
-                        runner.tell.write("go\n")
-                    runner.hush()
+                    if say:
+                        runner.tell.write(say + "\n")
+                        runner.tell.flush()
+                        told = True              # what nobody was there to take sends nothing
+                    if not awaited:
+                        runner.hush()
     finally:
         if "done" not in events:
             runner.give_up()
@@ -822,11 +851,14 @@ def fill_in(career_ops, app: dict, *, wait: float = 0) -> dict:
         return applications.save(app, BY_HAND, "The form kept changing as it was filled in.")
 
 
-def send(career_ops, app_id: str, *, wait: float = 0) -> dict:
+def send(career_ops, app_id: str, *, wait: float = 0, code=None) -> dict:
     """Send an approved application, once. The record comes back `applied`,
     `unconfirmed`, `by hand` (the employer's site said no, or stopped it), or `open` when
     the form has changed since it was approved and has to be looked at again. Refused
-    when anything else keeps it from going: the record then says so, and the yes is spent."""
+    when anything else keeps it from going: the record then says so, and the yes is spent.
+    `code(app)` gets the person's code when the employer's site has emailed them one
+    (`app["code"]` says where to, how long it is and until when), "" when none came in
+    time, and may refuse; without it such a form is theirs to finish by hand."""
     def still_wanted() -> None:
         applications.refuse_if_sent(app_id)
         app = applications.load(app_id) or {}
@@ -834,7 +866,7 @@ def send(career_ops, app_id: str, *, wait: float = 0) -> dict:
             raise Refused(app.get("why") or TOOK_BACK)
     try:
         with applications.one_at_a_time(wait, still_wanted):
-            return _send(Path(career_ops), app_id)
+            return _send(Path(career_ops), app_id, code)
     except BaseException as exc:
         said, why = isinstance(exc, Refused), ""
         with contextlib.suppress(Refused, OSError), applications.changing:
@@ -848,7 +880,7 @@ def send(career_ops, app_id: str, *, wait: float = 0) -> dict:
         raise
 
 
-def _send(co: Path, app_id: str) -> dict:
+def _send(co: Path, app_id: str, code=None) -> dict:
     applications.refuse_if_stopped()
     rules, app = read_rules(), applications.load(app_id)
     if app is None:
@@ -865,23 +897,92 @@ def _send(co: Path, app_id: str) -> dict:
         applications.withdraw(app, "What you said yes to has changed since you approved it. Look at it again first.")
         raise Refused(app["why"])
 
-    def ready(event: dict) -> None:
+    def still_right() -> Rules:
         """The last moment: whatever the person changed since is what counts."""
         now = read_rules()
         _role(now, _on_board(_rows(co), app))
         if never_apply.matches(app["about"]["company"], now.never):
             raise Refused(never_apply.REFUSAL.format(company=app["about"]["company"]))
+        return now
+
+    def ready(event: dict) -> None:
+        now = still_right()
         app["held"] = event["held"]
         _picture(app, "filled.jpg", event)
         applications.begin(app, now.per_day)
+
+    def wanted(event: dict) -> str:
+        """Get the person's code. The record says it is waiting for as long as it is certain
+        that the employer's site hasn't taken the application, and not a moment longer."""
+        until = datetime.now().astimezone() + timedelta(seconds=min(event["seconds"], form_runner.CODE_SECONDS))
+        app["code"] = {"to": event["to"], "length": event["length"], "wrong": event["wrong"],
+                       "until": until.isoformat(timespec="seconds")}
+        applications.still_here()
+        applications.save(app, CODE)
+        if said := code(app):
+            still_right()
+            with applications.changing:          # the switch is thrown before this, or finds it on its way
+                if applications.stopped():
+                    raise Refused(STOPPED_WAITING)
+                applications.still_here()
+                applications.save(app, SENDING)
+        return said
     try:
-        done = _run(app, "send", ready=ready, answers=app["answers"], blank=app["blank"], seen=app["seen"],
+        done = _run(app, "send", ready=ready, code=code and wanted, answers=app["answers"], blank=app["blank"], seen=app["seen"],
                     added=app["added"], hidden_check="send" if rules.hidden_check else "stop")["done"]
-    except BaseException:
+    except BaseException as exc:
         if app["state"] == SENDING:              # Ctrl-C, say, after it was told to go
             applications.save(app, UNCONFIRMED, applications.CUT_OFF)
+        elif app["state"] == CODE:
+            applications.save(app, BY_HAND, str(exc) if isinstance(exc, Refused) else applications.CUT_OFF_WAITING)
         raise
     return _ended(co, app, done)
+
+
+# ── the code from their email ────────────────────────────────────────────────
+
+_codes: dict[str, queue.SimpleQueue] = {}        # by application: where this board's sends wait for the person's code
+
+
+def code_from_board(app: dict) -> str:
+    """The code the person enters on the board (`enter_code`), or "" when none came in time."""
+    until = datetime.fromisoformat(app["code"]["until"])
+    mine = _codes[app["id"]] = queue.SimpleQueue()
+    try:
+        while datetime.now().astimezone() < until:
+            if applications.stopped():
+                raise Refused(STOPPED_WAITING)
+            with contextlib.suppress(queue.Empty):
+                if said := mine.get(timeout=0.5):
+                    return said
+                raise Refused(RATHER_BY_HAND)
+        return ""
+    finally:
+        del _codes[app["id"]]
+
+
+def read_code(app: dict, said: str) -> str:
+    """The code in what they typed or pasted. Refused when it can't be one."""
+    code, length = re.sub(r"[\s-]", "", said), app["code"]["length"]
+    if not (code.isascii() and code.isalnum() and len(code) == length):
+        raise Refused(f"The code in the email has {length} letters and digits. This has {len(code)}."
+                      if len(code) != length else "The code in the email has only letters and digits.")
+    return code
+
+
+def enter_code(app: dict, said: str) -> None:
+    """Hand over the person's code, or "" when they would rather finish it by hand. Back
+    once the record says what became of it, which takes a moment. The code is kept nowhere."""
+    waiting = _codes.get(app["id"])
+    if app["state"] != CODE or waiting is None:
+        raise Refused("The form isn't waiting for a code any more. Open the application again.")
+    waiting.put(read_code(app, said) if said.strip() else "")
+    until = time.monotonic() + 5
+    while time.monotonic() < until and (applications.load(app["id"]) or {}).get("state") == CODE:
+        time.sleep(0.05)
+
+
+# ── how it ended ─────────────────────────────────────────────────────────────
 
 
 def _ended(co: Path, app: dict, done: dict) -> dict:
@@ -893,7 +994,7 @@ def _ended(co: Path, app: dict, done: dict) -> dict:
         applications.save(app)
     elif outcome == form_runner.UNCONFIRMED or app["state"] == SENDING and outcome != form_runner.NOT_SENT:
         applications.save(app, UNCONFIRMED, _why(done))      # told to go, and anything but a plain no
-    elif app["state"] == SENDING:                # told to go, and the employer's site said no
+    elif app["state"] in (SENDING, CODE):        # told to go, and the employer's site said no
         applications.save(app, BY_HAND, _why(done))
     elif done["why"] in _LOOK_AGAIN:
         app["approved"] = ""
@@ -1011,7 +1112,8 @@ def _show(app: dict, items: list[dict]) -> None:
     if app["later"]:
         print("Your files and city go in as it is sent, so the picture doesn't show them.")
     if app["check"] != "off":
-        print("This form checks for bots out of sight. If the employer's site stops it, the rest is yours by hand.")
+        print("This form checks for bots out of sight. The employer's site may email you a code first, which you "
+              "enter here. If it stops it in any other way, the rest is yours by hand.")
 
 
 _ENDED = {
@@ -1031,6 +1133,19 @@ def _said(app: dict) -> int:
         print("It is marked Applied on this computer's board. Press Push there to update your other copies."
               if app.get("on_board") else "The board wasn't updated: mark the role Applied there yourself.")
     return 0 if app["state"] == APPLIED else 1
+
+
+def _ask_code(app: dict, ask) -> str:
+    code = app["code"]
+    print("\nThe employer's site didn't take that code. Check it against the email." if code["wrong"] else
+          f"\nThe employer's site wants to know that a person is sending this, and has emailed a code to "
+          f"{code['to'] or 'the address on your application'}.\nThe form stays open until {code['until'][11:16]}.")
+    while said := ask("  The code, or Enter to finish this one by hand: ").strip():
+        try:
+            return read_code(app, said)
+        except Refused as exc:
+            print(f"  {exc}")
+    raise Refused(RATHER_BY_HAND)
 
 
 def apply_to(career_ops, num: str, ask=input) -> int:
@@ -1056,7 +1171,7 @@ def apply_to(career_ops, num: str, ask=input) -> int:
         if said == "send":
             applications.approve(app, shown)
             print("\nSending it.")
-            return _said(send(career_ops, app["id"]))
+            return _said(send(career_ops, app["id"], code=lambda app: _ask_code(app, ask)))
         if not said:
             print("Left for later. Nothing was sent.")
             return 0

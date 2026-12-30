@@ -129,11 +129,26 @@ async function press() {
   for (const q of missing) if (at(`${q.key}-error`)) at(`${q.key}-error`).textContent = `${q.label} is required`;
   if (missing.length) return;
   if (how.check === "pressed") return challenge();
-  const got = await fetch(send, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answers: state, robot: navigator.webdriver }) }).catch(() => null);
+  const code = boxes().map((b) => b.value).join("") || undefined;
+  const got = await fetch(send, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answers: state, robot: navigator.webdriver, security_code: code }) }).catch(() => null);
   if (!got) return;
   if (got.ok) return void (how.confirms !== "never" && location.assign(`${location.pathname}/confirmation`));
   const said = await got.json();
-  if (said.security_code_recipient) form.append(make(`<fieldset><legend>Enter the code we sent to ${said.security_code_recipient}</legend><input id="security-input-0" type="text" maxlength="1"></fieldset>`));
+  if (said.security_code_recipient) wantCode(said.security_code_recipient);
+  if (/^(expired|security)/.test(said.code || "")) button().disabled = true;
+  if (code) form.querySelector(".email-verification").append(make(`<p>${said.message || said.code}</p>`));
+}
+
+// Greenhouse's: a box for each letter, and Submit is off until they are all full.
+const button = () => form.querySelector('button[type="submit"]');
+const boxes = () => [...form.querySelectorAll('[id^="security-input-"]')];
+function wantCode(to) {
+  const block = make(`<div class="email-verification"><fieldset id="email-verification"><legend>A verification code was sent to ${to}. To submit your application, enter the 8-character code to confirm you're a human.</legend>
+    <label aria-hidden="true" for="security-input-0">Security code</label>${Array.from({ length: 8 }, (_, i) => `<input id="security-input-${i}" type="text" maxlength="1" aria-required="true" style="width:20px">`).join("")}</fieldset></div>`);
+  button().before(block);
+  button().disabled = true;
+  block.oninput = () => { button().disabled = boxes().some((b) => !b.value); };
+  if (how.asked) new Function(how.asked)();
 }
 
 function draw(live) {

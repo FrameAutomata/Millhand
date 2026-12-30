@@ -63,6 +63,7 @@ class Practice:
         practice = self
         self.jobs: dict[str, dict] = {}
         self.sent: list[tuple[str, dict]] = []       # (job id, application)
+        self.taken: list[str] = []                   # the job ids of those it accepted
         self.requests: list[tuple[str, str, bytes]] = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -137,10 +138,18 @@ class Practice:
         if at := re.fullmatch(r"/send/jobs/(\d+)", request.path):
             self.sent.append((at[1], json.loads(body)))
             says = self.jobs[at[1]].get("says", (200, {}))
-            if says == "nothing":                # the line goes dead
+            code, given = self.jobs[at[1]].get("code"), json.loads(body).get("security_code")
+            if code and given is None:
+                status, said = 428, {"code": "captcha-failed", "security_code_recipient": "a***@example.com"}
+            elif code and given != code:
+                status, said = 422, {"code": self.jobs[at[1]].get("dead", "invalid-security-code"), "message": "No."}
+            elif says == "nothing":              # the line goes dead
                 request.connection.close()
                 return
-            status, said = says
+            else:
+                status, said = says
+            if status < 300:
+                self.taken.append(at[1])
             if status == 303:
                 request.send_response(status)
                 request.send_header("location", f"http://jobs.localhost:{self.port}" + said.replace("{id}", at[1]))
@@ -154,31 +163,40 @@ class Practice:
         request.wfile.write(data)
 
 
-def start(practice: Practice, *, answer_seconds: int = form_runner.ANSWER_SECONDS, **popen) -> subprocess.Popen:
+def start(practice: Practice, *, answer_seconds: int = form_runner.ANSWER_SECONDS,
+          code_seconds: int = form_runner.CODE_SECONDS, **popen) -> subprocess.Popen:
     """The runner as a process of its own, as it will always be run, knowing only
     the practice site."""
-    return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(practice.port), str(answer_seconds)],
+    return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(practice.port), str(answer_seconds), str(code_seconds)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", cwd=str(ROOT), env={**os.environ, **BROWSER_ENV}, **popen)
 
 
-def run(practice: Practice, job: dict, *, say: str | None = "go", ready=None, **how):
+def run(practice: Practice, job: dict, *, say: str | None = "go", ready=None, codes=(), **how):
     """One job through the runner. Returns (events by name, stderr). `say` answers
-    `ready`; None hangs up instead. `ready` is called first."""
+    `ready`; None hangs up instead. `ready` is called first. Each of `codes` answers one
+    time it asks for one, and then it is hung up on; None says nothing and waits."""
     process = start(practice, **how)
-    events = {}
+    events, codes = {"codes": []}, list(codes)
     try:
         process.stdin.write(json.dumps(job) + "\n")
         process.stdin.flush()
         for line in process.stdout:
             event = json.loads(line)
-            events[event.pop("event")] = event
-            if "ready" in events and "done" not in events:
-                if ready:
-                    ready()
-                if say is not None:
+            name = event.pop("event")
+            events[name] = event
+            if name == "ready" and ready:
+                ready()
+            if name == "code":
+                events["codes"].append(event)
+                say = codes.pop(0) if codes else ""
+            if name in ("ready", "code") and say is not None:
+                if say:
                     process.stdin.write(say + "\n")
                     process.stdin.flush()
+                if not codes:
+                    process.stdin.close()
+            elif name == "ready":
                 process.stdin.close()
         errors = process.stderr.read()
         process.wait(timeout=20)
@@ -191,4 +209,5 @@ def run(practice: Practice, job: dict, *, say: str | None = "go", ready=None, **
 if __name__ == "__main__":
     form_runner.line_buffer_stdout()
     form_runner.ANSWER_SECONDS = int(sys.argv[2])
+    form_runner.CODE_SECONDS = int(sys.argv[3]) if sys.argv[3:] else form_runner.CODE_SECONDS
     sys.exit(form_runner.main(sites=(site(int(sys.argv[1])),)))

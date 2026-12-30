@@ -71,7 +71,9 @@ function showSourceBanner(source) {
 
 function populateStatusFilter() {
   const statuses = [...new Set(JOBS.map((j) => j.status).filter(Boolean))].sort();
+  const there = new Set([...els.statusFilter.children].map((o) => o.value));
   for (const s of statuses) {
+    if (there.has(s)) continue;
     const opt = document.createElement("option");
     opt.value = s;
     opt.textContent = s;
@@ -153,6 +155,7 @@ function render() {
   els.viewBoard.classList.toggle("active", view === "board");
   if (view === "board") renderBoard();
   else renderTable();
+  showCodeWanted();
 }
 
 function renderTable() {
@@ -1246,9 +1249,9 @@ async function loadCaps() {
       STATES = CAPS.states;
       buildStatusOptions();
     }
+    applyMode();                     // before the list is drawn, which goes by it
     render();
   } catch { /* leave defaults; buttons explain the no-capability case */ }
-  applyMode();
   applyKitFeature();
   applyApplicationFeature();
   applyPrepFeature();
@@ -2820,6 +2823,8 @@ const capsLoaded = loadCaps();
 Promise.all([loadJobs(), capsLoaded]).then(openLinkedApplication);
 capsLoaded.finally(checkTemplateUpdate);
 capsLoaded.finally(loadLocalSearchIfShown);
+setInterval(rereadSends, 10 * 1000);
+document.addEventListener("visibilitychange", rereadSends);     // back from their email, say
 
 // ── Add Job modal ────────────────────────────────────────────────────────────
 

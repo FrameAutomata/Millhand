@@ -26,7 +26,7 @@ from tests.test_apply_form import FORM, GENDER, NAME, RESUME, SETTINGS, WHY, des
 
 ROW = {"num": "1", "company": "Globex", "role": "Data Engineer", "url": FORM}
 POSTS = {"start": {}, "answer": {"id": "x", "question": "x", "answer": "x"}, "agree": {"text": "x"}, "self-id": {"answers": {}},
-         "fill": {}, "send": {"shown": "x"}, "withdraw": {}, "stop": {"stopped": True}}
+         "fill": {}, "send": {"shown": "x"}, "code": {"code": "x"}, "withdraw": {}, "stop": {"stopped": True}}
 
 
 @pytest.fixture
@@ -66,7 +66,7 @@ def board(desk, monkeypatch):  # noqa: F811
         """The next send stops just before it is told to go, until `go` is set."""
         there, go, run = threading.Event(), threading.Event(), desk.filler
 
-        def held(app, mode, *, ready=None, **job):
+        def held(app, mode, *, ready=None, code=None, **job):
             if mode != "send":
                 return run(app, mode, ready=ready, **job)
 
@@ -74,11 +74,95 @@ def board(desk, monkeypatch):  # noqa: F811
                 there.set()
                 assert go.wait(10)
                 ready(event)
-            return run(app, mode, ready=slow, **job)
+            return run(app, mode, ready=slow, code=code, **job)
         monkeypatch.setattr(apply_form, "_run", held)
         return there, go
     return SimpleNamespace(**{**vars(desk), "desk": desk, "filler": lambda: desk.filler, "server": server, "client": client, "post": post,
                               "ended": ended, "card": card, "ready": ready, "hold": hold})
+
+
+@pytest.fixture
+def waiting(board, monkeypatch):
+    """One whose employer's site has just emailed them a code. (its card, the send's
+    answer, the messages that went to Discord, the wait for the card to say something else)."""
+    told = []
+    monkeypatch.setenv(notices.WEBHOOK_ENV, "https://discord.example/x")
+    monkeypatch.setenv(notices.BOARD_URL_ENV, "https://board.example")
+    monkeypatch.setattr(notices, "send", lambda text, **_: told.append(text) or True)
+
+    def until(state, wrong=False):
+        for _ in range(1000):
+            # The record says `code` a moment before the board can take one.
+            if (card := board.card())["state"] == state and (
+                    state != "code" or apply_form._codes and card["code"]["wrong"] == wrong):
+                return card
+            time.sleep(0.01)
+        raise AssertionError(f"it is still {card['state']}")
+
+    def ask(codes=1):
+        sent = board.post("send", shown=board.ready(codes=codes)["shown"])
+        return until("code"), sent
+    return SimpleNamespace(ask=ask, until=until, told=told)
+
+
+def test_the_code_from_their_email(board, waiting, capsys):
+    card, sent = waiting.ask(codes=2)
+    assert {k: card["code"][k] for k in ("to", "length", "wrong")} == {"to": "p***@example.com", "length": 8, "wrong": False}
+    assert card["task"]["doing"] == "send" and board.server._tasks.get(card["task"]["id"])["steps"] == ["Waiting for the code from your email"]
+    [row] = [r for r in board.client.get("/api/jobs").json()["rows"] if r["num"] == "1"]
+    assert row["application"] == "code"
+    r = board.post("code", code="AB12")
+    assert r.status_code == 409 and "8 letters and digits. This has 4" in r.json()["detail"] and board.card()["state"] == "code"
+    assert board.post("code", code=" AB12 cd34").status_code == 200
+    waiting.until("code", wrong=True)
+    board.post("code", code="AB12-cd35")
+    assert board.ended(sent)["status"] == "done" and board.card()["state"] == "applied" and board.row()["status"] == "Applied"
+    assert [code for code, _ in board.filler().given] == ["AB12cd34", "AB12cd35"] and board.filler().sent == 1
+    [text] = waiting.told                        # once
+    assert "emailed you a code" in text and "?application=" in text
+    said = text + "".join(capsys.readouterr()) + str(board.server._tasks.get(card["task"]["id"]))
+    assert not [word for word in ("Globex", "example.com", "AB12cd3") if word in said]
+
+
+@pytest.mark.parametrize("how,why", [("by hand", apply_form.RATHER_BY_HAND), ("stop", apply_form.STOPPED_WAITING)])
+def test_a_code_they_do_not_enter(board, waiting, how, why):
+    _, sent = waiting.ask()
+    if how == "by hand":
+        assert board.post("code", code="").json()["state"] == "by hand"
+    else:
+        assert board.post("stop", stopped=True).json() == {"stopped": True, "on_its_way": False}
+    assert board.ended(sent)["error"] == why
+    card = board.card()
+    assert (card["state"], card["why"], card["again"]) == ("by hand", why, False) and board.filler().given == []
+    assert board.post("code", code="AB12cd34").status_code == 409
+    time.sleep(0.05)
+    assert len(waiting.told) == 1                # they know: it was their own doing
+
+
+def test_no_code_in_time_is_said(board, waiting, monkeypatch):
+    monkeypatch.setattr(board.server.apply_form, "code_from_board", lambda app: "")
+    sent = board.post("send", shown=board.ready(codes=1)["shown"])
+    assert board.ended(sent)["status"] == "done"
+    card = board.card()
+    assert (card["state"], card["why"]) == ("by hand", form_runner.WHY["no_code"])
+    for _ in range(200):
+        if len(waiting.told) == 2:
+            break
+        time.sleep(0.01)
+    assert sorted("yours to do by hand" in t for t in waiting.told) == [False, True]
+
+
+def test_a_board_that_restarted_while_it_waited_for_the_code(board):
+    board.ready()
+    [app] = applications.everything()
+    applications.approve(app, applications.digest(app))
+    applications.begin(app, 5)
+    app["code"] = {"to": "", "length": 8, "wrong": False, "until": "2026-12-01T10:00:00+00:00"}
+    applications.save(app, applications.CODE)
+    [row] = [r for r in board.client.get("/api/jobs").json()["rows"] if r["num"] == "1"]
+    assert row["application"] == "by hand"
+    card = board.card()
+    assert (card["state"], card["why"]) == ("by hand", applications.CUT_OFF_WAITING) and card["listed"]
 
 
 def _answers(card):

@@ -106,6 +106,8 @@ header h1 { margin: 0 0 12px; font-size: 18px; }
 .action-msg.ok { color: var(--good); border-color: rgba(63,185,80,0.4); background: rgba(63,185,80,0.10); }
 .action-msg.error { color: var(--bad); border-color: rgba(248,81,73,0.4); background: rgba(248,81,73,0.10); }
 .action-msg.warn { color: var(--warn); border-color: rgba(210,153,34,0.4); background: rgba(210,153,34,0.10); }
+button.action-msg { display: block; width: 100%; text-align: left; cursor: pointer; }
+button.action-msg[hidden] { display: none; }
 #replace-cloud-btn { margin-top: 10px; }
 
 .banner {
@@ -720,6 +722,12 @@ tbody tr.selected { background: #233047; }
     position: fixed; inset: 0; z-index: 5; width: auto; min-width: 0; border-left: 0;
     display: block;
   }
+  /* Over whatever role is open: the form waits only a few minutes for it. */
+  #code-wanted {
+    position: fixed; inset: auto 8px calc(8px + env(safe-area-inset-bottom)); width: auto; z-index: 6;
+    min-height: 44px; font-size: 15px; background: var(--panel);
+  }
+  body:has(#code-wanted:not([hidden])) :is(main, #report-pane) { padding-bottom: 68px; }
   .report-head { flex-wrap: wrap; justify-content: flex-start; gap: 8px; padding: 8px 12px; z-index: 1; }
   .report-head .spacer { display: none; }
   .report-head #kit-btn, .report-head #prep-btn, .report-head #application-btn { margin-left: 0; }

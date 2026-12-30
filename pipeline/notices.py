@@ -12,10 +12,11 @@ said by the next run."""
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 
 from pipeline import applications, apply_form, form_runner
-from pipeline.applications import APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED
+from pipeline.applications import APPROVED, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED
 
 WEBHOOK_ENV = "PACKETS_DISCORD_WEBHOOK"
 BOARD_URL_ENV = "PACKETS_BOARD_URL"
@@ -23,6 +24,8 @@ BOARD_URL_ENV = "PACKETS_BOARD_URL"
 WAITING = "waiting"
 FILLED_IN = "An application is filled in. Look it over, and approve it if it is right."
 NOT_SENT = "An application you approved wasn't sent. Open it to see why."
+CODE_WANTED = ("The employer's site has emailed you a code, and one of your applications waits for it. "
+               "Enter it on your board within {minutes} minutes.")
 CLOSED = "An application you approved couldn't be sent: the posting has closed."
 AFTER_A_YES = {
     READY: NOT_SENT,
@@ -47,9 +50,9 @@ def ended(app: dict) -> dict:
     and `why`), whatever the daily run has done to the form since. {} when it went as it
     should, hasn't ended, or was taken back by the person's own hand."""
     history = app.get("history") or []
-    yes = max((i for i, was in enumerate(history) if was["state"] in (APPROVED, SENDING)), default=len(history))
+    yes = max((i for i, was in enumerate(history) if was["state"] in (APPROVED, SENDING, CODE)), default=len(history))
     was = history[yes + 1] if yes + 1 < len(history) else {}
-    own = was.get("why") in (apply_form.TOOK_BACK, applications.HELD_BACK)
+    own = was.get("why") in (apply_form.TOOK_BACK, applications.HELD_BACK, apply_form.RATHER_BY_HAND, apply_form.STOPPED_WAITING)
     return was if was.get("why") and not own else {}     # one that was sent has no reason
 
 
@@ -104,6 +107,18 @@ def moved_on(rows: list[dict], app: dict) -> bool:
         return apply_form._on_board(rows, app).get("status_canonical") != "Evaluated"
     except applications.Refused:                 # no such row now, which may be why it wasn't sent
         return False
+
+
+def code_wanted(app: dict) -> None:
+    """Say that a form is open for them until they enter the code from their email. Best
+    effort: the board says it too."""
+    if not (os.environ.get(WEBHOOK_ENV) or "").strip():
+        return
+    try:
+        left = datetime.fromisoformat(app["code"]["until"]) - datetime.now().astimezone()
+        tell(app["id"], f"{CODE} {app['code']['until']}", CODE_WANTED.format(minutes=max(1, int(left.total_seconds() // 60))), app["ref"])
+    except Exception as exc:                     # noqa: BLE001 - its text could name the employer
+        _log(f"nothing sent ({type(exc).__name__})")
 
 
 def after_sending(career_ops, app_id: str) -> None:

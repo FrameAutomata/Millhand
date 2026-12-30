@@ -20,7 +20,7 @@ from pathlib import Path
 
 from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, form_runner, never_apply, notices, search_config
 from pipeline.app import data
-from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
+from pipeline.applications import APPLIED, APPROVED, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from pipeline.role_select import job_for_row
 from pipeline.screen import posting_key
 
@@ -137,8 +137,10 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
         which = [a["file"] for a in app["answers"].values() if "file" in a] if state not in (OPEN, BY_HAND) else (
             [i["answer"] for i in items if i["kind"] == "file" and i["answer"]])
         out["files"] = [_file(app, w) for w in which]
-    if state == APPROVED:                        # a terminal may be sending it
+    if state in (APPROVED, CODE):                # a terminal may be sending it
         out["held"] = applications.held_elsewhere()
+    if state == CODE:
+        out["code"] = app["code"]
     if state in (READY, APPROVED):
         out.update(shown=applications.digest(app), later=bool(app.get("later")))
     for kind in ("filled",) if state in (READY, APPROVED) else PICTURES if sent else ():
@@ -245,7 +247,7 @@ def _summary(path: Path) -> tuple | None:
 
 def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
     """Set `application` on each row still waiting for one: open, ready, not sent (it was
-    approved, and something kept it), approved, sending, unconfirmed, by hand, or "". `working`
+    approved, and something kept it), approved, sending, code, unconfirmed, by hand, or "". `working`
     says whether this board is filling in or sending a row's. And, whatever the row's
     status, `application_ref`, by which a message's link finds it."""
     co, tags, applied = Path(career_ops), {}, None
@@ -259,8 +261,8 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
         name, tag, row["application_ref"] = tags.get(
             (row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", "", ""))
         if row.get("status_canonical") == "Evaluated":
-            if tag in (APPROVED, SENDING) and not working(row) and not applications.held_elsewhere():
-                tag = _dropped(name)
+            if tag in (APPROVED, SENDING, CODE) and not working(row) and not applications.held_elsewhere():
+                tag = BY_HAND if tag == CODE else _dropped(name)
             if tag == BY_HAND:
                 applied = apply_form.applied_to(co, rows) if applied is None else applied
                 with contextlib.suppress(Refused):
