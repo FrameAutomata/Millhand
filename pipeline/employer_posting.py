@@ -216,16 +216,18 @@ def keep(career_ops, key: str, path: Path) -> bool:
 # ── looking ──────────────────────────────────────────────────────────────────
 
 def _employer_links(jobs) -> tuple[dict[str, str], str]:
-    """({role link: employer link}, why there are none)."""
+    """({role link: employer link}, why some are missing). A request at a time, so that
+    one Indeed refuses costs its own roles their links and nobody else's."""
     urls = [j.url for j in jobs if screen._indeed_key(j.url)]
-    if not urls:
-        return {}, ""
-    try:
-        return screen.fetch_indeed_employer_links(urls), ""
-    except ImportError:
-        return {}, "this server has no jobspy"
-    except Exception as exc:                     # requests' own errors among them
-        return {}, f"Indeed did not answer ({type(exc).__name__})"
+    links, missing = {}, ""
+    for i in range(0, len(urls), screen._INDEED_BATCH_SIZE):
+        try:
+            links.update(screen.fetch_indeed_employer_links(urls[i:i + screen._INDEED_BATCH_SIZE]))
+        except ImportError:
+            return {}, "this server has no jobspy"
+        except Exception as exc:                 # requests' own errors among them
+            missing = f"Indeed did not answer ({type(exc).__name__})"
+    return links, missing
 
 
 def _ask(career_ops: Path, jobs, links: dict[str, str]) -> dict[int, dict]:
@@ -271,7 +273,7 @@ def find(career_ops, jobs, areas=(), *, force: bool = False, fetch: bool = True,
         return found
     links, no_links = _employer_links(todo)
     if no_links:
-        print(f"[employer] no employer links for the Indeed roles: {no_links}")
+        print(f"[employer] {len(links)} employer link(s) for the Indeed roles: {no_links}")
     answers = _ask(career_ops, todo, links)
     stop = time.monotonic() + READ_SECONDS
     for i, job in enumerate(todo):
@@ -282,7 +284,7 @@ def find(career_ops, jobs, areas=(), *, force: bool = False, fetch: bool = True,
         found[job.num] = posting
         # Not kept when our own side of it is what was missing: the next run asks again.
         missing = (not jd and answer.get("verdict") == "found") or (
-            no_links and screen._indeed_key(job.url) and posting.status != CONFIRMED)
+            no_links and job.url not in links and screen._indeed_key(job.url) and posting.status != CONFIRMED)
         if posting.status != NOT_CHECKED and not missing:
             _save(career_ops, job, posting)
     return found

@@ -104,9 +104,9 @@ class TestStage:
         daily.role(1)
         assert daily.stage() == 0
 
-    def test_the_best_open_roles_go_too(self, daily, monkeypatch):
+    def test_the_best_open_roles_go_too(self, daily, monkeypatch, capsys):
         """A board that never had their descriptions gets them, up to a limit: the
-        artifact must not grow with the tracker."""
+        artifact must not grow with the tracker. What the limit leaves out is said."""
         monkeypatch.setattr(artifact_jds, "OPEN_ROLES", 2)
         for n, score in enumerate(("4.1/5", "4.6/5", "3.9/5", "4.4/5"), 1):
             daily.role(n, score=score, url=LINKEDIN.format(1000 + n))
@@ -114,6 +114,7 @@ class TestStage:
         daily.snapshot()
         assert daily.stage() == 2
         assert set(daily.staged().values()) == {"DESCRIPTION 2", "DESCRIPTION 4"}
+        assert "1 more open role(s) left out" in capsys.readouterr().out
 
     def test_no_artifact_tree_is_not_made(self, daily):
         """A tree holding only descriptions would upload as an artifact with no
