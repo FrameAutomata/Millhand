@@ -745,7 +745,7 @@ def pack(root: Path, out: Path | None = None, stdout=None) -> int:
         print(f"Left out of {SIDECAR_SEED}: {dropped} saved answer(s) the wizard no longer "
               "keeps (self-identification, consent toggles or credentials).", file=sys.stderr)
     if (root / LOCAL_SEARCH_CONFIG).exists():
-        print(f"{LOCAL_SEARCH_CONFIG} stays on this machine. If never_apply or applications settings are in it, "
+        print(f"{LOCAL_SEARCH_CONFIG.as_posix()} stays on this machine. If never_apply or applications settings are in it, "
               "put them in config/search.yml too, or the board won't know them.", file=sys.stderr)
     missing = [rel for rel in REQUIRED_SOURCES if rel not in present]
     if missing:

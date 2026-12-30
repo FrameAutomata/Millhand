@@ -434,9 +434,13 @@ class _Service:
     and can't reach what we can."""
 
     def __init__(self, at: str):
+        if not hasattr(socket, "AF_UNIX"):       # Windows
+            raise _no_answer()
         self.socket = socket.socket(socket.AF_UNIX)
         try:
+            self.socket.settimeout(HELLO_SECONDS)        # a full queue would keep it waiting for good
             self.socket.connect(at)
+            self.socket.settimeout(None)
         except OSError:
             self.socket.close()
             raise _no_answer() from None

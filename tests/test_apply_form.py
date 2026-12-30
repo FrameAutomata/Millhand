@@ -909,6 +909,25 @@ def test_a_service_that_isnt_there(monkeypatch, tmp_path):
         apply_form._run({"url": FORM}, "read")
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="no unix sockets here")
+def test_a_service_whose_queue_is_full(monkeypatch):
+    monkeypatch.setattr(apply_form, "HELLO_SECONDS", 1)
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder, socket.socket(socket.AF_UNIX) as at, socket.socket(socket.AF_UNIX) as other:
+        at.bind(f"{folder}/s")
+        at.listen(0)
+        other.connect(f"{folder}/s")
+        monkeypatch.setenv(form_runner.SOCKET_ENV, f"{folder}/s")
+        with pytest.raises(Refused, match="didn't answer"):
+            apply_form._run({"url": FORM}, "read")
+
+
+def test_no_unix_sockets_here(monkeypatch, tmp_path):
+    monkeypatch.delattr(socket, "AF_UNIX", raising=False)
+    monkeypatch.setenv(form_runner.SOCKET_ENV, str(tmp_path / "s"))
+    with pytest.raises(Refused, match="didn't answer"):
+        apply_form._run({"url": FORM}, "read")
+
+
 def test_a_refusal_at_the_last_moment_never_says_go(runs, tmp_path):
     heard = tmp_path / "heard"
     runs(sys.executable, "-c", STUB % (
