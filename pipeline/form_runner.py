@@ -3,8 +3,10 @@ only when told to.
 
     python -m pipeline.form_runner        (one job on stdin, as a line of JSON)
 
-Nothing calls this yet. It decides nothing: which roles, whose answers and whether
-to send are the caller's, and there is no AI in it. A job is
+pipeline/apply_form.py calls this, as a process of its own or, where FORM_RUNNER_SOCKET
+names one, as a service on a unix socket that systemd starts it on. It decides nothing:
+which roles, whose answers and whether to send are the caller's, and there is no AI in
+it. A job is
 
     {"mode": "read" | "prepare" | "send", "url": the form's address,
      "answers": {question key: {"text": ...} | {"pick": [choices]} |
@@ -15,9 +17,11 @@ to send are the caller's, and there is no AI in it. A job is
      "added": the questions `held` said appeared as others were answered (send),
      "hidden_check": "send" to send although the page checks for bots}
 
-and what happens comes back on stdout, a line of JSON each: `form` (what it asks),
-`held` (what it holds once filled, with a picture), `ready` (send only: it then
-waits for the line "go") and `done`, always last.
+and what happens comes back on stdout, a line of JSON each: `hello` (which PROTOCOL
+this is, said before anything is read, since a service and a board are updated apart),
+`form` (what it asks), `held` (what it holds once filled, with a picture), `ready` (send
+only: it then waits for the line "go") and `done`, always last. It exits 0 once it has
+said how it ended, whatever that was: a form left to the person is no failed service.
 
 - **read** opens the form and says what it asks. **prepare** fills it in with the
   network cut off before the first letter is typed, then kills the browser, so the
@@ -46,6 +50,7 @@ send the application."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -67,6 +72,12 @@ from pipeline.stdio import line_buffer_stdout
 
 ENGINE = Path(__file__).with_name("form_fill.js")
 
+# Where a caller finds this as a service. On a hosted board only the environment of
+# whoever runs it can say so, never the person's .env (hosted.board_dotenv).
+SOCKET_ENV = "FORM_RUNNER_SOCKET"
+PROTOCOL = 1                 # raise it with any change that a caller from before can't live with
+JOB_SECONDS = 30             # connected, and waiting to be told what to do
+JOB_LIMIT = 72 * 2**20       # characters: room for the largest file Playwright takes, 50 MB, which is 70 million
 HOLD_SECONDS = 120           # filled in and waiting for "go"
 ANSWER_SECONDS = 60          # pressed, and waiting to hear
 MAX_SECONDS = 420            # the whole run; the browser is killed then
@@ -611,7 +622,9 @@ def _browse(run: Run) -> dict:
             run.guard(session)
         except Exception as e:
             # Nothing of the application is in the browser yet, so its words are safe to show.
-            print(f"[form] browser: {(str(e).splitlines() or [''])[0][:300]}", file=sys.stderr)
+            said = str(e).splitlines() or [""]
+            for line in [said[0], *(s for s in said[1:] if "sandbox" in s and "--" not in s)][:3]:
+                print(f"[form] browser: {line.strip()[:300]}", file=sys.stderr)
             raise Stop("browser") from None
 
         def late():
@@ -658,11 +671,11 @@ def main(sites=SITES) -> int:
         sys.stdin.reconfigure(encoding="utf-8", errors="strict")
 
         def listen():
-            try:
-                for line in sys.stdin:
+            # Not text, or a connection that was closed on something unread. A line
+            # over the limit comes in pieces, which are no job.
+            with contextlib.suppress(OSError, ValueError):
+                while line := sys.stdin.readline(JOB_LIMIT):
                     lines.put(line)
-            except ValueError:
-                pass                             # not text
             lines.put(None)
         threading.Thread(target=listen, daemon=True).start()
 
@@ -674,9 +687,10 @@ def main(sites=SITES) -> int:
             raise SystemExit(143)
         signal.signal(signal.SIGTERM, stopped)
         try:
+            tell("hello", protocol=PROTOCOL)
             try:
-                job = json.loads(lines.get() or "")
-            except ValueError:
+                job = json.loads(lines.get(timeout=JOB_SECONDS) or "")
+            except (ValueError, queue.Empty):
                 job = None
             if not isinstance(job, dict):
                 raise Stop("bad_job")
@@ -686,9 +700,9 @@ def main(sites=SITES) -> int:
             result = _finish(run, error)
         try:
             tell("done", **result)
-        except OSError:
-            pass                                 # nobody is listening any more
-    return 0 if result["outcome"] in (READ, PREPARED, CONFIRMED) else 1
+        except OSError:                          # nobody is listening any more, which Python would try once more
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return 0
 
 
 if __name__ == "__main__":

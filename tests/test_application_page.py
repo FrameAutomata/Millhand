@@ -15,7 +15,7 @@ pytest.importorskip("fastapi")
 import uvicorn  # noqa: E402
 
 from pipeline import applications, form_runner, kit_files  # noqa: E402
-from tests.test_apply_form import desk, real  # noqa: E402, F401 - fixtures
+from tests.test_apply_form import desk, real, runs  # noqa: E402, F401 - fixtures
 from tests.test_form_runner import browser, practice  # noqa: E402, F401 - fixtures
 
 PHONE = {"width": 390, "height": 844}

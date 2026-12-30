@@ -457,8 +457,10 @@ and a form that keeps failing is tried again only every few days. If a search co
 read, nothing is prepared that day and the message says so, since your never-apply list
 is in there.
 
-"Nothing twice" is kept in `output/applications/` on the computer that sent it, so use
-the form filler on one computer only. A hosted board can't fill in forms yet.
+"Nothing twice" is kept in `output/applications/` on the computer that sent it, so send
+from one place only. If a hosted board is to do it (see "A form filler for a hosted
+board" below), run `python -m pipeline.apply_form stop` in every other copy. If one of
+those has sent any already, mark them Applied and press Push before you switch.
 
 - **Bot checks.** It never hides what it is and never gets past a check. Most Greenhouse
   forms also check out of sight, and it leaves those to you unless you add
@@ -467,7 +469,7 @@ the form filler on one computer only. A hosted board can't fill in forms yet.
 - **Self-identification.** Optional questions about gender, race, disability or veteran
   status are left blank, and it says so. To have them answered, press **Answer them
   instead** on the card, or run `python -m pipeline.apply_form self-id 123`, once. Those answers stay in
-  `output/applications/` on your computer and no AI sees them.
+  `output/applications/` where your board runs, and no AI sees them.
 
 ### What happens at the Submit button — your call
 
@@ -864,6 +866,25 @@ hold those answers under Standing answers: setup wrote any you had given it
 there until mid-September 2026, and until late November 2026 the browser agent
 was told to add them. Delete those lines by hand before you pack, since nothing
 on the board would ever remove them.
+
+**A form filler for a hosted board.** A board's own process holds its keys and can reach
+your home network, so it never starts a browser itself. `packages.<system>.form-filler`
+is the form filler alone (`millhand-form-filler`). Run it as a user of its own, with no
+keys and no way into the home network, started by systemd on a unix socket with one
+process to each connection (`Accept=yes`, `StandardInput=socket`,
+`StandardOutput=socket`, and `StandardError=journal`, or its errors go into the socket
+too). Then set `FORM_RUNNER_SOCKET` to that socket in the board's environment. A board
+ignores the name in its `.env`. `hosted check` says whether it answers and what the
+person's settings leave to them.
+
+The person's settings have to be on the board too: `filter: never_apply`, and under
+`applications:` `hidden_check` and `prepare` if they want those. To send only that file,
+which replaces the board's saved searches as well:
+
+```bash
+tar -czf seed.tgz config/search.yml                  # in their own copy
+python -m pipeline.hosted seed --replace < seed.tgz   # on the board
+```
 
 ### Running career-ops skills from the UI
 

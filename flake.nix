@@ -88,6 +88,12 @@
       # checkout's .env.
       #
       #   nix run .#board -- --host 127.0.0.1 --port 8801
+      #
+      # `form-filler` is pipeline/form_runner.py alone, for a server that runs it
+      # as a user of its own, away from the boards and their keys: one job on
+      # stdin, what happened on stdout, nothing on its command line. Unlike the
+      # others it runs the code in this flake and not a checkout's, so it moves
+      # only when the flake input is bumped. Both systems here have its browser.
       packages = forAllSystems (
         pkgs:
         let
@@ -208,10 +214,69 @@
             ];
             meta.mainProgram = "millhand-board";
           };
+
+          # What pipeline/form_runner.py imports, and the script it puts in the
+          # page. A module missing here would stop the server's form filler and
+          # nothing else, so tests/test_form_filler_package.py follows its imports.
+          formSource = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./pipeline/__init__.py
+              ./pipeline/agent_cli.py
+              ./pipeline/form_fill.js
+              ./pipeline/form_runner.py
+              ./pipeline/stdio.py
+            ];
+          };
+
+          # One name per line of requirements-forms.txt; the same test holds it.
+          formPythonDeps = ps: with ps; [ playwright ];
+          formPy = pkgs.python3.withPackages formPythonDeps;
+
+          # The picture of a filled-in form is what the person says yes to, so a
+          # name in any script has to show in it, and a server has no fonts.
+          # `includes` as for the board's; nothing is looked for in a home or in
+          # /usr/share, so the picture is the same wherever this runs.
+          formFonts = pkgs.makeFontsConf {
+            fontDirectories = [
+              pkgs.liberation_ttf
+              pkgs.noto-fonts
+              pkgs.noto-fonts-cjk-sans
+              pkgs.noto-fonts-color-emoji
+            ];
+            impureFontDirectories = [ ];
+            includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
+          };
+
+          # The form filler's Python, with nothing of the caller's environment:
+          # no key can be in there to leak, and no variable of theirs picks the
+          # browser, the fonts or the code. -P keeps the working directory off
+          # sys.path, where `python -m` would put it first. A program of its own
+          # (`form-filler.python`) so that a test can start form_runner.main at a
+          # made-up employer with everything else as the server has it.
+          formPython = pkgs.writeShellApplication {
+            name = "millhand-form-python";
+            text = ''
+              exec ${pkgs.coreutils}/bin/env -i \
+                LANG=C.UTF-8 \
+                PYTHONPATH=${formSource} \
+                PLAYWRIGHT_CHROMIUM_PATH=${pkgs.chromium}/bin/chromium \
+                FONTCONFIG_FILE=${formFonts} \
+                ${formPy}/bin/python -P -s "$@"
+            '';
+          };
+          formFiller = pkgs.writeShellApplication {
+            name = "millhand-form-filler";
+            text = ''
+              exec ${pkgs.lib.getExe formPython} -m pipeline.form_runner
+            '';
+            passthru.python = formPython;
+          };
         in
         {
           inherit ui board;
           default = ui;
+          form-filler = formFiller;
         }
       );
 

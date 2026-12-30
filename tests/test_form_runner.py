@@ -484,11 +484,77 @@ def test_after_the_go_an_error_is_never_a_no(capsys):
     assert capsys.readouterr().err == "[form] ValueError\n"
 
 
-def test_a_job_that_is_not_text_ends_at_once():
-    ended = subprocess.run([sys.executable, "-m", "pipeline.form_runner"], input=b'{"url": "Jos\xe9"}\n',
+@pytest.mark.parametrize("job", [b'{"url": "Jos\xe9"}\n', b"[]\n", b""])
+def test_what_is_no_job_ends_at_once_and_is_no_failed_service(job):
+    ended = subprocess.run([sys.executable, "-m", "pipeline.form_runner"], input=job,
                            capture_output=True, cwd=practice_employer.ROOT, timeout=30)
-    assert json.loads(ended.stdout) == {"event": "done", "outcome": "not_sent", "why": "bad_job", "detail": []}
-    assert ended.stderr == b""
+    assert [json.loads(line) for line in ended.stdout.splitlines()] == [
+        {"event": "hello", "protocol": form_runner.PROTOCOL},
+        {"event": "done", "outcome": "not_sent", "why": "bad_job", "detail": []}]
+    assert ended.stderr == b"" and ended.returncode == 0
+
+
+def _alone(monkeypatch, capsys, stdin) -> list[dict]:
+    """main() in this process, with nothing to browse."""
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.setattr(form_runner.tempfile, "tempdir", None)
+    monkeypatch.setattr(form_runner, "_browse", lambda run: {"outcome": "read"})
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stdin))
+    was = signal.getsignal(signal.SIGTERM)
+    try:
+        assert form_runner.main() == 0
+    finally:
+        signal.signal(signal.SIGTERM, was)
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def test_it_does_not_wait_for_ever_to_be_told_what_to_do(monkeypatch, capsys):
+    monkeypatch.setattr(form_runner, "JOB_SECONDS", 0.2)
+    says, listens = os.pipe()
+    try:
+        assert _alone(monkeypatch, capsys, open(says, "rb"))[-1]["why"] == "bad_job"
+    finally:
+        os.close(listens)
+
+
+def test_a_job_too_large_to_be_one_is_none(monkeypatch, capsys):
+    job = b'{"mode": "read", "url": "https://job-boards.greenhouse.io/globex/jobs/1", "more": "%s"}\n'
+    assert _alone(monkeypatch, capsys, io.BytesIO(job % (b"x" * 50 * 2**20)))[-1]["outcome"] == "read"
+    monkeypatch.setattr(form_runner, "JOB_LIMIT", 500)
+    assert _alone(monkeypatch, capsys, io.BytesIO(job % (b"x" * 100)))[-1]["outcome"] == "read"
+    assert _alone(monkeypatch, capsys, io.BytesIO(job % (b"x" * 1000)))[-1]["why"] == "bad_job"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a pipe that breaks")
+def test_nobody_listening_is_no_failure_either():
+    process = subprocess.Popen([sys.executable, "-m", "pipeline.form_runner"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, cwd=practice_employer.ROOT)
+    assert b"hello" in process.stdout.readline()
+    process.stdout.close()
+    _, errors = process.communicate(b"[]\n", timeout=30)
+    assert process.returncode == 0 and errors == b""
+
+
+def test_why_the_browser_did_not_start_is_said(monkeypatch, capsys):
+    """Its first line never is the reason. What follows names the whole command, so not all of it."""
+    playwright = pytest.importorskip("playwright.sync_api")
+
+    class None_:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        @property
+        def chromium(self):
+            raise RuntimeError("BrowserType.launch: closed\n<launching> /x --no-sandbox-and-such --user=/home/ada\n"
+                               "[1] Chromium sandboxing failed!\nother")
+    monkeypatch.setattr(playwright, "sync_playwright", None_)
+    with pytest.raises(form_runner.Stop, match="browser"):
+        form_runner._browse(type("Run", (), {"site": form_runner.SITES[0]}))
+    assert capsys.readouterr().err == ("[form] browser: BrowserType.launch: closed\n"
+                                       "[form] browser: [1] Chromium sandboxing failed!\n")
 
 
 def test_the_browser_is_started_without_the_callers_keys(monkeypatch):

@@ -53,6 +53,7 @@ from pathlib import Path, PurePosixPath
 
 from pipeline import _batch_common
 from pipeline._batch_common import atomic_write_text, node_env
+from pipeline.search_config import LOCAL_SEARCH_CONFIG
 from pipeline.stdio import line_buffer_stdout
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -516,6 +517,9 @@ def check(root: Path, *, as_json: bool = False, strict: bool = False) -> int:
                 # without Indeed, and the daily run on GitHub checks those roles.
                 print("  - Indeed roles are not checked here (python-jobspy is not installed, "
                       "as on every board); the daily run on GitHub checks them")
+            if name == "application" and feature.get("available"):
+                for line in importlib.import_module("pipeline.apply_form").leaves_to_them(root):
+                    print(f"  - {line}")
             # Every gap on a line of its own, tagged, but the one the line above
             # already said, or any it already named by code.
             named = not feature.get("available") and not told
@@ -740,6 +744,9 @@ def pack(root: Path, out: Path | None = None, stdout=None) -> int:
     if dropped:
         print(f"Left out of {SIDECAR_SEED}: {dropped} saved answer(s) the wizard no longer "
               "keeps (self-identification, consent toggles or credentials).", file=sys.stderr)
+    if (root / LOCAL_SEARCH_CONFIG).exists():
+        print(f"{LOCAL_SEARCH_CONFIG} stays on this machine. If never_apply or applications settings are in it, "
+              "put them in config/search.yml too, or the board won't know them.", file=sys.stderr)
     missing = [rel for rel in REQUIRED_SOURCES if rel not in present]
     if missing:
         print(f"Not on this machine, so not packed: {', '.join(missing)}", file=sys.stderr)

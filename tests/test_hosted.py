@@ -694,6 +694,14 @@ class TestPack:
             assert not m.name.startswith("/") and ".." not in m.name.split("/")
             assert (m.uid, m.gid, m.uname, m.gname) == (0, 0, "", "")
 
+    def test_says_that_local_search_settings_stay_behind(self, laptop, capsys):
+        """A never-apply list in there would be missed without a word."""
+        _pack(laptop)
+        assert "config/search.local.yml stays on this machine" in capsys.readouterr().err
+        (laptop / "config" / "search.local.yml").unlink()
+        _pack(laptop)
+        assert "search.local.yml" not in capsys.readouterr().err
+
     def test_lists_the_members_on_stderr_and_nothing_on_stdout(self, laptop, capsys):
         _pack(laptop)
         out, err = capsys.readouterr()
