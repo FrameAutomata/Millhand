@@ -84,7 +84,7 @@ First create your profile in the terminal with `node setup-profile.mjs` ([QUICKS
 1. **Actions tab → "I understand my workflows, go ahead and enable them".**
 2. **Actions → Daily Job Pipeline → Run workflow** to do a test run before the scheduled cron fires. It runs every configured search pass (including any easy-apply pass) in one go.
 3. **Read results**: Actions tab → open the run → download the `pipeline-output-*` artifact, or use the local UI's **↻ Refresh** button to pull it without leaving the browser.
-   The artifact holds **that run's** new reports plus the current tracker — not the whole report history, which would grow every artifact without bound and eventually exhaust your account's Actions storage quota (an exhausted quota stops GitHub creating workflow runs at all). Refresh merges each run's reports into your local `career-ops/`, so the accumulated history builds up there; the cloud's own copy lives in the Actions cache. It also holds the job descriptions of that run's roles scored 4.0 or higher and of your 100 best open ones (`jds/`, named by a hash of the posting's link), which Refresh and Push keep in each role's apply kit so a résumé, cover letter or interview prep can read the posting, never replacing one already there. Beside them is where the employer's own site lists each Indeed role. A description is the posting's own public text, but verbatim, so it can name a recruiter. Only the newest successful run is pulled: a day you don't Refresh leaves that day's descriptions behind, and Export Reports does not carry them.
+   The artifact holds **that run's** new reports plus the current tracker — not the whole report history, which would grow every artifact without bound and eventually exhaust your account's Actions storage quota (an exhausted quota stops GitHub creating workflow runs at all). Refresh merges each run's reports into your local `career-ops/`, so the accumulated history builds up there; the cloud's own copy lives in the Actions cache. It also holds the job descriptions of that run's roles scored 4.0 or higher and of your best open ones, up to 300 (`jds/`, named by a hash of the posting's link), which Refresh and Push keep in each role's apply kit so a résumé, cover letter or interview prep can read the posting, never replacing one already there. Beside them is where the employer's own site lists each Indeed role. A description is the posting's own public text, but verbatim, so it can name a recruiter. Only the newest successful run is pulled: a day you don't Refresh leaves that day's descriptions behind, and Export Reports does not carry them.
 
 ### Pulling updates from the template later
 
@@ -460,7 +460,8 @@ is in there.
 "Nothing twice" is kept in `output/applications/` on the computer that sent it, so send
 from one place only. If a hosted board is to do it (see "A form filler for a hosted
 board" below), run `python -m pipeline.apply_form stop` in every other copy. If one of
-those has sent any already, mark them Applied and press Push before you switch.
+those has sent any already, mark them Applied on the board itself before you switch: a
+Push from another copy reaches a board only with the next daily run on GitHub.
 
 - **Bot checks.** It never hides what it is and never gets past a check. Most Greenhouse
   forms also check out of sight, and it leaves those to you unless you add

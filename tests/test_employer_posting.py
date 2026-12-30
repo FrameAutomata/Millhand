@@ -179,6 +179,21 @@ class TestFind:
         assert ep.find(world.co, [indeed], AREAS)["1"].status == ep.NOT_FOUND
         assert ep.saved(world.co, indeed) is None and says in capsys.readouterr().out
 
+    def test_a_request_indeed_refuses_costs_only_its_own_roles(self, world, monkeypatch):
+        """Dropping them all left a whole day with no links (the daily asks for hundreds)."""
+        jobs = [job(n, f"https://www.indeed.com/viewjob?jk={n:016x}") for n in (1, 2, 3)]
+        monkeypatch.setattr(screen, "_INDEED_BATCH_SIZE", 1)
+
+        def fetch(urls):
+            if urls == [jobs[1].url]:
+                raise RuntimeError("429")
+            return {u: LINK for u in urls}
+        monkeypatch.setattr(screen, "fetch_indeed_employer_links", fetch)
+        world.answer = lambda j: {"verdict": "no_board"}
+        ep.find(world.co, jobs, AREAS)
+        assert world.links == {jobs[0].url: LINK, jobs[2].url: LINK}
+        assert [ep.saved(world.co, j) is not None for j in jobs] == [True, False, True]
+
 
 class TestKeepingWhatTheDailyFound:
     KEY = "0123456789abcdef"

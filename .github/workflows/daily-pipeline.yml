@@ -495,7 +495,7 @@ jobs:
       # ones, and where the employer lists the Indeed ones (#299; why, and what
       # they hold, is in pipeline/artifact_jds.py). Picked out of batch/jds,
       # which accumulates and is never uploaded as a directory, up to a limit.
-      # The lookups use no AI and take about half a minute. --root and --manifest
+      # The lookups use no AI and took 36 seconds for 179 roles. --root and --manifest
       # must match the snapshot step's, and --into the stage step's. It exits 0
       # whatever happens.
       - name: Stage this run's job descriptions

@@ -48,8 +48,10 @@ JDS_DIR = "jds"
 # posting; it bounds what one odd row can add to the artifact.
 MAX_CHARS = 30_000
 # How many open roles' files go along each day, best first. A cap, because every
-# artifact is kept for a week and the list of open roles only grows.
-OPEN_ROLES = 100
+# artifact is kept for a week and the list of open roles only grows. 179 of them
+# took 36 seconds and 0.4 MB, zipped (2026-12-30). A hosted board can't fill in the
+# form of an Indeed role past it, having nowhere else to learn where the form is.
+OPEN_ROLES = 300
 
 
 def _log(msg: str) -> None:
@@ -112,7 +114,10 @@ def _open_roles(root: Path) -> list:
 
     rows = state_sync.board_rows(root / "data" / "applications.md")
     found = packets.candidates(rows, role_select.select(root, min_score=APPLY_MIN_SCORE))
-    return [job for _row, job in found if board_posting_key(job.url)][:OPEN_ROLES]
+    jobs = [job for _row, job in found if board_posting_key(job.url)]
+    if len(jobs) > OPEN_ROLES:
+        _log(f"{len(jobs) - OPEN_ROLES} more open role(s) left out: only the best {OPEN_ROLES} go along")
+    return jobs[:OPEN_ROLES]
 
 
 def _look_up(root: Path, into: Path, jobs: list) -> int:

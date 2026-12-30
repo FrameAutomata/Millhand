@@ -18,6 +18,7 @@ Liveness logic is a Python port of career-ops/liveness-core.mjs. When
 disabled (or `screen:` is absent) the stage is a no-op.
 """
 
+import functools
 import html
 import importlib.util
 import itertools
@@ -447,6 +448,7 @@ _POSTING_FRAGMENT_RE = re.compile(r"[/=\d]")
 _TEXT_DIRECTIVE = ":~:"
 
 
+@functools.lru_cache(maxsize=1 << 15)      # a description is found by the key of every queued link
 def posting_key(url: str | None) -> str:
     """One key per posting however its link is spelled: its board's key
     (board_posting_key), else the URL without case in its host, a trailing
