@@ -466,7 +466,7 @@ def test_a_form_that_keeps_failing_is_never_given_up_for_good(daily):
     assert tries[-1] - tries[-1 - 2 * (packets.LONGEST_REST + 1)] == 2
 
 
-@pytest.mark.parametrize("fault", ["browser", "busy"])
+@pytest.mark.parametrize("fault", [applications.BUSY, form_runner.WHY["browser"] + apply_form._NO_BROWSER, "no answer"])
 def test_a_fault_of_the_computer_is_not_held_against_the_forms(daily, monkeypatch, fault):
     """It is said every day, no more forms are tried that day, and all of them the day it is put right."""
     forms = [daily.role(n) for n in range(1, 4)]
@@ -474,10 +474,10 @@ def test_a_fault_of_the_computer_is_not_held_against_the_forms(daily, monkeypatc
 
     def no(app, mode, **job):
         tried.append(app["id"])
-        raise Refused(applications.BUSY if fault == "busy" else form_runner.WHY["browser"] + apply_form._NO_BROWSER)
+        raise apply_form._no_answer() if fault == "no answer" else Refused(fault)
     monkeypatch.setattr(apply_form, "_run", no)
     for day in range(1, 4):
-        assert "Forms couldn't be filled in today." in daily.run()[0] and len(tried) == day
+        assert "Forms couldn't be filled in today." in daily.run()[0] and len(tried) == day and daily.code == 1
     monkeypatch.setattr(apply_form, "_run", run)
     daily.run()
     assert [form.modes() for form in forms] == [["read", "prepare"]] * 3
@@ -718,12 +718,16 @@ def test_one_changed_on_the_board_meanwhile_is_left_as_they_have_it(daily, monke
 
 # ── the person's to do by hand ───────────────────────────────────────────────
 
-def test_a_setting_changed_since_brings_the_form_back(daily):
+def test_a_setting_changed_since_brings_the_form_back(daily, monkeypatch):
     daily.desk.settings.write_text(ON.replace("hidden_check: send", "hidden_check: stop"), encoding="utf-8")
     form = daily.role(1)
     said = daily.run()
     assert daily.app(1)["state"] == BY_HAND and daily.by_hand() == ["Co 1"]
     assert "The forms opened today check for bots out of sight" in said[0] and "hidden_check" in said[0]
+    monkeypatch.setenv("UI_REMOTE_OWNER", "pat")
+    theirs = packets.message(packets.Day(forms=5, read=2, barred=2))
+    assert "out of sight" in theirs and "ask whoever runs this server" in theirs and "hidden_check" not in theirs
+    monkeypatch.delenv("UI_REMOTE_OWNER")
     said = daily.run()
     assert form.modes() == ["read"] and "out of sight" not in said[0]
     daily.desk.settings.write_text(ON, encoding="utf-8")
@@ -956,7 +960,7 @@ def test_a_form_filler_that_fails_costs_nobody_their_packet(daily):
     said = daily.run()
     assert sum(len(form.runs) for form in daily.forms.values()) == packets.MAX_FAILURES
     assert len(daily.by_hand()) == 5 and "Forms couldn't be filled in today. The log says why." in said[0]
-    assert applications.names() == [] and daily.code == 0
+    assert applications.names() == [] and daily.code == 1       # so whoever runs the timer hears of it
 
 
 def test_a_record_nobody_can_read_stops_the_forms_and_not_the_day(daily):
@@ -966,7 +970,7 @@ def test_a_record_nobody_can_read_stops_the_forms_and_not_the_day(daily):
     form = daily.role(2)
     said = daily.run()
     assert form.runs == [] and daily.by_hand() == ["Co 2"]        # and nothing for the one that may have been sent
-    assert "Forms couldn't be filled in today." in said[0]
+    assert "Forms couldn't be filled in today." in said[0] and daily.code == 1
 
 
 def test_a_record_that_cannot_be_opened_is_no_reason_for_no_packets(daily):
@@ -1654,3 +1658,10 @@ def test_a_wait_for_the_board_that_is_too_long(daily, monkeypatch):
     monkeypatch.setattr(applications, "one_at_a_time", busy)
     daily.role(2)
     assert "Forms couldn't be filled in today." in daily.run()[0] and daily.by_hand() == ["Co 2"]
+
+
+def test_an_owner_is_told_whom_to_ask_and_not_to_read_a_log(monkeypatch):
+    monkeypatch.setenv("UI_REMOTE_OWNER", "pat")
+    for day in (packets.Day(trouble=packets.UNREADABLE), packets.Day(trouble=packets.BLOCKED, in_a_row=packets.MAX_FAILURES)):
+        text = packets.message(day)
+        assert "today. Ask whoever runs this server." in text and "log" not in text

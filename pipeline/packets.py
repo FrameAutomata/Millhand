@@ -119,7 +119,7 @@ class Day:
         forms for today, and is nothing for it to sit out."""
         if applications.stopped():               # by the person, while this ran
             self.forms, self.trouble = 0, STOPPED
-        elif why == applications.BUSY or why.startswith(form_runner.WHY["browser"]):
+        elif why == applications.BUSY or why.startswith((form_runner.WHY["browser"], apply_form.NO_ANSWER)):
             self.missed = MAX_FAILURES
         else:
             self.missed += 1
@@ -543,11 +543,15 @@ def _are(n: int, what: str, many: str) -> str:
     return f"{n} {what} is" if n == 1 else f"{n} {many} are"
 
 
+def _why() -> str:
+    return apply_form.or_ask(" The log says why.")
+
+
 def message(day: Day) -> str:
     """The day's one message, or "" when there is nothing to say. Counts and a link, no names."""
     lines, waiting = [], len(day.waiting)
     if day.trouble == UNREADABLE:
-        return "\n".join(filter(None, ("Your search settings can't be read, so nothing was got ready today. The log says why.",
+        return "\n".join(filter(None, ("Your search settings can't be read, so nothing was got ready today." + _why(),
                                        notices.link("#ready"))))
     if day.trouble == STOPPED:
         lines.append(f"Applications are stopped, so no {'more ' if day.made else ''}forms were filled in.")
@@ -556,17 +560,18 @@ def message(day: Day) -> str:
         lines.append(_are(waiting, "application", "applications") + " waiting for you"
                      + (", so no new ones were filled in." if full else "."))
     if day.trouble == BLOCKED or day.missed >= MAX_FAILURES or day.missed and not waiting:
-        lines.append(f"{'Some forms' if day.made else 'Forms'} couldn't be filled in today. The log says why.")
+        lines.append(f"{'Some forms' if day.made else 'Forms'} couldn't be filled in today." + _why())
     elif day.barred and day.barred == day.read:
-        lines.append("The forms opened today check for bots out of sight, and your settings leave those to you "
-                     "(applications: hidden_check).")
+        lines.append("The forms opened today check for bots out of sight, and your settings leave those to you."
+                     + (" To have them sent from the board, ask whoever runs this server." if hosted.owner_mode()
+                        else " The setting is hidden_check, under applications."))
     elif day.forms and day.rested and not (day.read or waiting or day.others):
         lines.append("Forms couldn't be filled in lately, so none was tried today. They are tried again within a few days.")
     if ready := len(day.ready):
         fresh = "" if day.new == ready else f", {day.new} of them new" if day.new else ", none of them new"
         lines.append(_are(ready, "role", "roles") + f" ready to apply to by hand{fresh}.")
     if day.nothing_new:
-        lines.append("New ones couldn't be prepared today. The log says why.")
+        lines.append("New ones couldn't be prepared today." + _why())
     if ask := len(day.ask):
         lines.append(f"{ask} role{'s need' if ask != 1 else ' needs'} a decision from you first.")
     return "\n".join(filter(None, (*lines, notices.link("#ready")))) if lines else ""
@@ -619,7 +624,8 @@ def run(co: Path, root: Path, *, limit: int, owner: bool, notify: bool = True, u
         for each in say:
             time.sleep(1)                        # Discord takes a few at a time
             notices.tell(*each, urlopen=urlopen)
-    return 1 if day.nothing_new else 0
+    # A form filler that is down is for whoever runs the timer to hear of too.
+    return 1 if day.nothing_new or day.trouble == BLOCKED or day.missed >= MAX_FAILURES else 0
 
 
 def main(argv=None) -> int:

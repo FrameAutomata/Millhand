@@ -589,8 +589,8 @@ def test_hosted_check_reads_the_real_report(ready, checkout, monkeypatch, capsys
         "it. [theirs to fix, in ⚙ Setup]",
         "interview_prep: not ready — Your profile isn't on this board yet. Finish ⚙ Setup "
         "to add it. [theirs to fix, in ⚙ Setup]",
-        "application: not on a board. Filling in forms on a hosted board needs a service of its own, which isn't "
-        "there yet.",
+        "application: not on a board. Filling in forms on a hosted board needs the form filler as a service of its "
+        'own (README, "A form filler for a hosted board").',
     ]
     (checkout / "setup-profile.mjs").unlink()
     assert hosted.check(checkout, strict=True) == 1

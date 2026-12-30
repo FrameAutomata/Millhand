@@ -38,6 +38,7 @@ from pathlib import Path
 
 from pipeline import form_runner
 from pipeline._batch_common import acquire_process_lock, process_lock_active, refresh_process_lock, release_process_lock
+from pipeline.hosted import owner_mode
 
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "output" / "applications"
@@ -58,6 +59,7 @@ BUSY = "Another application is being filled in. Try again in a few minutes."
 STOPPED = "Applications are stopped. Nothing is filled in or sent until you switch them back on."
 HELD_BACK = "It wasn't sent: applications were stopped. Approve it again to send it."
 LOST = "It wasn't sent: the board stopped before its turn came. Approve it again to send it."
+ASK = " Ask whoever runs this server."
 LONGEST_WAIT = 3600              # seconds an approved one waits for the ones ahead of it
 _LOCK_AGE = form_runner.MAX_SECONDS + 300
 _threads = threading.Lock()
@@ -112,6 +114,15 @@ def _named(path: Path) -> str:
     return "output/applications/" + path.relative_to(DIR).as_posix()
 
 
+def or_ask(here: str) -> str:
+    """`here`, or whom to ask where the person has only the web page."""
+    return ASK if owner_mode() else here
+
+
+def _unreadable(path: Path) -> Refused:
+    return Refused(f"{_named(path)} can't be read, so nothing is sent until it is put right." + or_ask(""))
+
+
 def _read(path: Path) -> dict | None:
     try:
         got = json.loads(path.read_text(encoding="utf-8"))
@@ -121,13 +132,13 @@ def _read(path: Path) -> dict | None:
         return None
     except (OSError, ValueError):
         pass
-    raise Refused(f"{_named(path)} can't be read, so nothing is sent until it is put right.")
+    raise _unreadable(path)
 
 
 def load(app_id: str) -> dict | None:
     app = _read(folder(app_id) / RECORD)
     if app is not None and (app.get("id") != app_id or not isinstance(app.get("state"), str)):
-        raise Refused(f"{_named(folder(app_id) / RECORD)} isn't a record of that application.")
+        raise Refused(f"{_named(folder(app_id) / RECORD)} isn't a record of that application." + or_ask(""))
     if app is not None and not app.get("ref"):   # made before the board had a card for it
         # Of all that is in it, since anyone could work out a name made from the posting's id.
         ref = hashlib.sha256(json.dumps(app, sort_keys=True).encode()).hexdigest()[:16]
@@ -213,7 +224,9 @@ def stop() -> bool:
                 if app and app["state"] == APPROVED and not sent_at(name):
                     withdraw(app, HELD_BACK)
                 elif app and app["state"] in (APPROVED, SENDING):
-                    on_its_way |= _threads.locked() or held_elsewhere()
+                    # A service carries on without the board that asked, but not past its own clock.
+                    on_its_way |= (_threads.locked() or held_elsewhere()
+                                   or app["state"] == SENDING and age(app) < form_runner.MAX_SECONDS + 60)
     return on_its_way
 
 
@@ -234,7 +247,7 @@ def sent_at(app_id: str) -> str:
     except FileNotFoundError:
         return ""
     except (OSError, ValueError):
-        raise Refused(f"{_named(path)} can't be read, so nothing is sent until it is put right.") from None
+        raise _unreadable(path) from None
 
 
 def sent_today() -> int:

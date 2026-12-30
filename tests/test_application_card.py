@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -247,6 +248,13 @@ def test_stop_sees_one_that_has_gone_and_is_not_on_record_yet(board, monkeypatch
     applications.approve(app, applications.digest(app))
     (applications.folder("greenhouse-77") / applications.SENT).write_text("2026-12-29T10:00:00")
     assert applications.stop() is False          # nobody is sending it: it was cut off
+    app = applications.load("greenhouse-77")
+    for minutes, gone in ((1, True), (60, False)):       # a form filler that is a service may still be at it
+        at = (applications._now() - timedelta(minutes=minutes)).isoformat()
+        applications._write(applications.folder("greenhouse-77") / applications.RECORD,
+                            {**app, "state": SENDING, "history": [*app["history"], {"at": at, "state": SENDING}]})
+        assert applications.stop() is gone
+    applications._write(applications.folder("greenhouse-77") / applications.RECORD, app)
     monkeypatch.setattr(applications, "held_elsewhere", lambda: True)
     assert applications.stop() is True and applications.load("greenhouse-77")["state"] == APPROVED
 
@@ -643,6 +651,56 @@ def test_the_owner_is_told_a_board_has_nowhere_to_fill_in(board, hosted, monkeyp
     assert [(g.limit, g.blocks) for g in gaps] == [(features.NO_FORMS, True)] and gaps[0].message.endswith("Ask whoever runs this server.")
 
 
+def test_a_board_whose_form_filler_is_a_service(board, hosted, monkeypatch, tmp_path):
+    monkeypatch.undo()
+    monkeypatch.setenv("UI_REMOTE_OWNER", OWNER_LOGIN)
+    (board.co / "cv.md").write_text("# Pat Doe", encoding="utf-8")
+    at = tmp_path / "socket"
+    monkeypatch.setenv(form_runner.SOCKET_ENV, str(at))
+
+    def gaps(**how):
+        return [(g.code, g.who, g.limit) for g in features.application_gaps(board.co, hosted=True, root=board.tmp, **how)]
+    missing = [(features.FORM_FILLER, features.ADMIN, "")]
+    assert gaps() == missing
+    at.write_text("")                            # there, and nobody behind it, which only `hosted check` finds out
+    assert gaps() == [] and gaps(ask=True) == missing
+    if os.name == "posix" and os.getuid():
+        at.chmod(0o400)
+        assert gaps() == missing
+        at.chmod(0o600)
+    search = board.tmp / "config" / "search.yml"
+    was = search.read_text(encoding="utf-8")
+    search.write_text("searches: []\n", encoding="utf-8")
+    [gap] = features.application_gaps(board.co, hosted=True, root=board.tmp)
+    assert (gap.code, gap.who) == (features.NEVER_APPLY, features.ADMIN) and "never_apply" in gap.fix
+    assert gap.message.endswith("Ask whoever runs this server.") and "search.yml" not in gap.message
+    search.write_text("filter: [", encoding="utf-8")
+    [gap] = features.application_gaps(board.co, hosted=True, root=board.tmp)
+    assert gap.message.endswith("Ask whoever runs this server.")
+    search.write_text(was, encoding="utf-8")
+    report = features.report(board.co, hosted=True, root=board.tmp)["application"]
+    assert report["available"] and report["missing"] == []
+    [gap] = features.report(board.co, hosted=True, root=board.tmp, for_admin=True)["application"]["missing"]
+    assert gap["code"] == features.FORM_FILLER and "didn't answer" in gap["fix"]
+    assert str(at) in gap["fix"] and "whoever" not in gap["fix"]      # it is read by whoever runs the server
+    monkeypatch.setitem(sys.modules, "pipeline.apply_form", None)     # no yaml, say
+    monkeypatch.delattr("pipeline.apply_form")
+    assert gaps() == [] and gaps(ask=True) == missing
+
+
+def test_the_check_says_what_the_settings_leave_to_the_person(desk, monkeypatch, capsys, tmp_path):  # noqa: F811
+    from pipeline import hosted as command
+    monkeypatch.setattr(features, "application_gaps", lambda *a, **k: [])
+    monkeypatch.setenv("CAREER_OPS_PATH", str(desk.co))
+    said = []
+    for more in ("", "  prepare: true\n"):
+        (desk.tmp / "config" / "search.yml").write_text(
+            "filter:\n  never_apply: []\napplications:\n  per_day: 5\n" + (more and "  hidden_check: send\n" + more), encoding="utf-8")
+        command.check(desk.tmp)
+        said.append([line for line in capsys.readouterr().out.splitlines() if "(applications: " in line])
+    assert [len(each) for each in said] == [2, 0]
+
+
 def test_an_owners_browser_is_never_started_in_the_boards_own_process(desk, monkeypatch):  # noqa: F811
     monkeypatch.setenv("UI_REMOTE_OWNER", OWNER_LOGIN)
     monkeypatch.setattr(apply_form.subprocess, "Popen", lambda *a, **k: pytest.fail("a browser was started"))
@@ -653,7 +711,7 @@ def test_an_owners_browser_is_never_started_in_the_boards_own_process(desk, monk
 def test_the_form_filler_is_given_no_keys(desk, monkeypatch):  # noqa: F811
     monkeypatch.setenv("GEMINI_API_KEY", "a-key")
     monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", "import json, os; print(json.dumps("
-                        "{'event': 'done', 'outcome': 'read', 'names': list(os.environ)}))"))
+                        "{'event': 'hello', 'protocol': 1})); print(json.dumps({'event': 'done', 'outcome': 'read', 'names': list(os.environ)}))"))
     names = apply_form._run({"url": FORM}, "read")["done"]["names"]
     assert "PATH" in names and "GEMINI_API_KEY" not in names
 

@@ -30,7 +30,9 @@ import contextlib
 import hashlib
 import html
 import json
+import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -40,9 +42,9 @@ from pathlib import Path
 from pipeline import (applications, apply_kit, apply_mode, cover_letters, employer_posting, form_answers,
                       form_runner, kit_files, never_apply, places, search_config, state_sync)
 from pipeline._batch_common import _employer_tokens, companies_match_ignoring_corporate_form, node_env
-from pipeline.applications import (APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused)
+from pipeline.applications import (APPLIED, APPROVED, ASK, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused, or_ask)
 from pipeline.app import data
-from pipeline.hosted import owner_mode
+from pipeline.hosted import load_board_dotenv, owner_mode
 from pipeline.role_select import job_for_row
 from pipeline.screen import posting_key
 from pipeline.stdio import line_buffer_stdout
@@ -50,6 +52,10 @@ from pipeline.tracker_layout import career_ops_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNNER = (sys.executable, "-m", "pipeline.form_runner")
+HELLO_SECONDS = 60           # until it says which version it is, on a machine that is busy
+# What is read of one run, in characters. It has shown strangers' pages, and JSON grows
+# twentyfold in memory. The picture of a long form is half a million.
+LINE_LIMIT, RUN_LIMIT = 8 * 2**20, 24 * 2**20
 PER_DAY = 5
 ROUNDS = 6                       # a form that asks more as it is filled in is filled in again
 
@@ -60,9 +66,13 @@ _LOOK_AGAIN = ("changed", "unanswered", "gone", "no_option", "two_options")
 NOT_KNOWN = ("The form filler can't fill in this role's form: so far it knows Greenhouse's, reached from "
              "a link that is certainly this job's. Use its apply kit.")
 TOOK_BACK = "You took it back before it was sent."
-NOT_ON_A_BOARD = "This board can't fill in application forms yet. Ask whoever runs this server."
+NOT_ON_A_BOARD = "This board can't fill in application forms yet." + ASK
+NO_ANSWER = "The form filler didn't answer"
 _NO_BROWSER = (" It needs Playwright (pip install -r requirements-forms.txt) and a Chromium, "
                "which setup.sh installs, or Chrome.")
+_NO_LIST = ("Say which employers you never want to apply to first: add never_apply under filter "
+            "in config/search.yml, one name to a line, or never_apply: [] for none.")
+_NO_LIST_HOSTED = "This board hasn't been told which employers you never want to apply to, so it fills in no forms." + ASK
 
 
 # ── the person's rules ───────────────────────────────────────────────────────
@@ -82,7 +92,7 @@ def _settings(root: Path | None) -> list[Path]:
 
 
 def _cant_be_read(what: str, path: Path) -> Refused:
-    return Refused(f"{what} in {path.name} can't be read, so nothing is filled in until it is put right.")
+    return Refused(f"{what} in {path.name} can't be read, so nothing is filled in until it is put right." + or_ask(""))
 
 
 def settings(root: Path | None = None) -> list[tuple[Path, list[str] | None, dict]]:
@@ -130,9 +140,15 @@ def read_rules(root: Path | None = None) -> Rules:
                 raise _cant_be_read("applications: hidden_check (send or stop)", path)
             hidden.append(check == "send")
     if never is None:
-        raise Refused("Say which employers you never want to apply to first: add never_apply under filter "
-                      "in config/search.yml, one name to a line, or never_apply: [] for none.")
+        raise Refused(_NO_LIST_HOSTED if owner_mode() else _NO_LIST)
     return Rules(tuple(dict.fromkeys(never)), min(days, default=PER_DAY), bool(hidden) and all(hidden))
+
+
+def leaves_to_them(root: Path | None = None) -> list[str]:
+    """What the settings switch off, for whoever set a board up and wonders."""
+    return [*([] if read_rules(root).hidden_check else
+              ["forms that check for bots out of sight, most of them, are left to the person (applications: hidden_check)"]),
+            *([] if prepares(root) else ["the daily run fills in none (applications: prepare)"])]
 
 
 def _role(rules: Rules, row: dict):
@@ -391,46 +407,143 @@ def _errors():
         return None
 
 
+class _Child:
+    """The form filler as a process of our own."""
+
+    def __init__(self):
+        self.process = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                        cwd=ROOT, env=node_env(), start_new_session=True, stderr=_errors())
+        self.tell, self.says = self.process.stdin, self.process.stdout
+
+    def hush(self) -> None:
+        self.tell.close()
+
+    def give_up(self) -> None:
+        self.process.terminate()                 # it ends its browser first
+
+    def end(self) -> None:
+        try:
+            self.process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
+class _Service:
+    """The form filler as a service, one connection to each run. It has none of our keys
+    and can't reach what we can."""
+
+    def __init__(self, at: str):
+        if not hasattr(socket, "AF_UNIX"):       # Windows
+            raise _no_answer()
+        self.socket = socket.socket(socket.AF_UNIX)
+        try:
+            self.socket.settimeout(HELLO_SECONDS)        # a full queue would keep it waiting for good
+            self.socket.connect(at)
+            self.socket.settimeout(None)
+        except OSError:
+            self.socket.close()
+            raise _no_answer() from None
+        self.tell, self.says = (self.socket.makefile(how, encoding="utf-8") for how in "wr")
+
+    def hush(self) -> None:
+        self.tell.flush()
+        self.socket.shutdown(socket.SHUT_WR)
+
+    def give_up(self) -> None:
+        with contextlib.suppress(OSError):
+            self.socket.shutdown(socket.SHUT_RDWR)       # closing it would not wake a read that is waiting
+
+    def end(self) -> None:
+        for each in (self.tell, self.says, self.socket):
+            with contextlib.suppress(OSError):
+                each.close()
+
+
+def _no_answer() -> Refused:
+    return Refused(f"{NO_ANSWER}, so nothing was filled in or sent. Try again in a few minutes."
+                   + (" If it goes on, ask whoever runs this server." if owner_mode() else ""))
+
+
+@contextlib.contextmanager
+def _within(seconds: float, filler):
+    clock = threading.Timer(seconds, filler.give_up)
+    clock.start()
+    try:
+        yield
+    finally:
+        clock.cancel()
+
+
+def _heard(says):
+    """The events it tells, to the very end and not only to `done`: a service has no room
+    for the next run until this one is gone."""
+    left = RUN_LIMIT
+    while left > 0 and (line := says.readline(LINE_LIMIT)):
+        left -= len(line)
+        event = json.loads(line)
+        if event.get("event") in ("hello", "form", "held", "ready", "done"):
+            yield event
+
+
+def greet(filler) -> None:
+    """Hear which version it is before it is told anything."""
+    said = {}
+    with _within(HELLO_SECONDS, filler), contextlib.suppress(*_ODD):
+        said = next(_heard(filler.says), {})
+    if said.get("event") != "hello":
+        raise _no_answer()
+    if said.get("protocol") != form_runner.PROTOCOL:
+        raise Refused(f"{NO_ANSWER} as this board expects: one of the two needs an update. Nothing was filled in or sent." + or_ask(""))
+
+
+# It died, or said something odd: `done` is missing, and that is what counts.
+_ODD = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
+
+
+def filler():
+    """The form filler, started or connected to. Refused where a board has none: its own
+    process holds its keys and reaches the home network, which no browser of ours may."""
+    if at := os.environ.get(form_runner.SOCKET_ENV, "").strip():
+        return _Service(at)
+    if owner_mode():
+        raise Refused(NOT_ON_A_BOARD)
+    return _Child()
+
+
 def _run(app: dict, mode: str, *, ready=None, **job) -> dict:
     """One run of the form filler. Its events by name, with `done` always there.
     `ready` is called once the form is filled in to be sent, and what it raises stops
     that: only its return says go."""
-    if owner_mode():
-        raise Refused(NOT_ON_A_BOARD)            # its browser would hold the board's keys and its home network
     answers = {key: {"file": _attached(app, a["file"])} if "file" in a else a for key, a in (job.pop("answers", None) or {}).items()}
     applications.still_here()
-    process = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                               cwd=ROOT, env=node_env(), start_new_session=True, stderr=_errors())
-    clock = threading.Timer(form_runner.MAX_SECONDS + 60, process.terminate)
-    clock.start()
+    runner = filler()
     events, told, problem = {}, False, None
     try:
-        process.stdin.write(json.dumps({"mode": mode, "url": app["url"], "answers": answers, **job}) + "\n")
-        process.stdin.flush()
-        for line in process.stdout:
-            event = json.loads(line)
-            name = event.pop("event")
-            events[name] = event
-            if name == "ready" and not (told or problem):
+        greet(runner)
+        with _within(form_runner.MAX_SECONDS + 60, runner), contextlib.suppress(*_ODD):
+            with contextlib.suppress(OSError):   # refused before the end of it, and why is still to be read
+                runner.tell.write(json.dumps({"mode": mode, "url": app["url"], "answers": answers, **job}) + "\n")
+                runner.tell.flush()
+            for event in _heard(runner.says):
+                name = event.pop("event")
+                events[name] = event
+                if name != "ready" or told or problem:
+                    continue
                 try:
                     ready(event)
                 except Exception as exc:         # noqa: BLE001 - raised again below, once the browser is gone
                     problem = exc
                 else:
                     told = True
-                    process.stdin.write("go\n")
-                process.stdin.close()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass                                     # it died, or said something odd: `done` is missing
+                with contextlib.suppress(OSError):       # it had given up, and says so
+                    if told:
+                        runner.tell.write("go\n")
+                    runner.hush()
     finally:
-        clock.cancel()
         if "done" not in events:
-            process.terminate()                  # it ends its browser first
-        try:
-            process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+            runner.give_up()
+        runner.end()
     if problem:
         raise problem
     events.setdefault("done", {"outcome": form_runner.UNCONFIRMED if told else form_runner.NOT_SENT, "why": "broke"})
@@ -455,8 +568,8 @@ def _why(done: dict) -> str:
 def _stopped(app: dict, done: dict) -> dict:
     """Keep why a run ended before anything was sent."""
     app["by_rule"] = False
-    if done["why"] in _TRY_AGAIN:
-        raise Refused(_why(done) + (_NO_BROWSER if done["why"] == "browser" else " Nothing was sent. Try again."))
+    if done["why"] in _TRY_AGAIN or done["why"] not in form_runner.WHY:      # a newer one's reason isn't the form's fault
+        raise Refused(_why(done) + (or_ask(_NO_BROWSER) if done["why"] == "browser" else " Nothing was sent. Try again."))
     return applications.save(app, BY_HAND, _why(done))
 
 
@@ -773,12 +886,13 @@ def _send(co: Path, app_id: str) -> dict:
 
 def _ended(co: Path, app: dict, done: dict) -> dict:
     app["said"] = done.get("page") or ""
-    if done["outcome"] == form_runner.CONFIRMED:
+    outcome = done.get("outcome")
+    if outcome == form_runner.CONFIRMED:
         applications.save(app, APPLIED)
         app["on_board"] = _mark_applied(co, app)
         applications.save(app)
-    elif done["outcome"] == form_runner.UNCONFIRMED:
-        applications.save(app, UNCONFIRMED, _why(done))
+    elif outcome == form_runner.UNCONFIRMED or app["state"] == SENDING and outcome != form_runner.NOT_SENT:
+        applications.save(app, UNCONFIRMED, _why(done))      # told to go, and anything but a plain no
     elif app["state"] == SENDING:                # told to go, and the employer's site said no
         applications.save(app, BY_HAND, _why(done))
     elif done["why"] in _LOOK_AGAIN:
@@ -1018,6 +1132,5 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     line_buffer_stdout()
 
-    from dotenv import load_dotenv
-    load_dotenv(ROOT / ".env")
+    load_board_dotenv(ROOT)
     sys.exit(main())

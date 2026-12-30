@@ -477,8 +477,9 @@ function drawNothingYet(card, panel) {
     + "and can use your AI key. Nothing is sent: you look it over here first, and it goes only when you approve it."));
   if (!card.hidden_check) {
     panel.appendChild(kitEl("p", "hint",
-      "Many forms check for bots out of sight. Your settings leave those to you: applications: hidden_check: send, in your "
-      + "search settings, lets them be sent from here."));
+      "Many forms check for bots out of sight. Your settings leave those to you. " + (hostedMode()
+        ? "To have them sent from here, ask whoever runs this server."
+        : "applications: hidden_check: send, in your search settings, lets them be sent from here.")));
   }
 }
 
@@ -638,6 +639,7 @@ function editSelfId(card, section, items) {
   section.appendChild(kitEl("h4", "", "Self-identification"));
   section.appendChild(kitEl("p", "hint",
     "Your answers are kept with your applications, never shown to an AI, and filled in on every form that asks the same. "
+    + (hostedMode() ? "They stay on this server and in its backups, where whoever runs it could read them. " : "")
     + "Declining is an answer too. Leave one empty to have it left blank."));
   appUi.editing += 1;
   const said = kitEl("p", "kit-warn", "");

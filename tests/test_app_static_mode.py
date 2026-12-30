@@ -3909,6 +3909,20 @@ class TestTheApplicationCard:
         assert got == [["8", "ready", ["/api/application/8"], 0], ["8", "table", ["/api/application/8"], 0],
                        [None, "table", [], 1], [None, "table", [], 0], [None, "table", [], 1], [None, "table", [], 1], [None, "table", [], 0]]
 
+    def test_a_hosted_card_names_no_file_and_says_who_could_read_the_answers(self):
+        def said(kind):
+            return _application(f"""
+              CAPS = {{mode: {{kind: "{kind}"}}}};
+              await __open({_card("", hidden_check=False)});
+              __out.push(__text());
+              const section = document.createElement("div");
+              editSelfId({_card("open")}, section, []);
+              __out.push(section.textContent);""")
+        card, answers = said("owner")
+        assert "ask whoever runs this server" in card and "hidden_check" not in card and "in its backups" in answers
+        card, answers = said("local")
+        assert "hidden_check: send" in card and "whoever runs" not in card + answers
+
     def test_the_card_says_what_has_changed_around_it(self):
         def shown(state="ready", **card):
             return _application(f'await __open({_card(state, waiting=False, **card)}); __out.push(__text());')[0]

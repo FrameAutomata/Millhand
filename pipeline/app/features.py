@@ -55,7 +55,7 @@ from typing import NamedTuple
 
 from pipeline import agent_cli
 from pipeline import batch_evaluate as be
-from pipeline import screen, soffice
+from pipeline import form_runner, screen, soffice
 from pipeline._batch_common import read_text
 from pipeline.app import gh
 
@@ -477,30 +477,63 @@ def interview_prep_gaps(career_ops: Path, *, hosted: bool) -> list[Gap]:
     return provider_gaps(hosted=hosted) + ([gap] if gap else [])
 
 
-def application_gaps(career_ops: Path, *, hosted: bool, root: Path) -> list[Gap]:
+def application_gaps(career_ops: Path, *, hosted: bool, root: Path, ask: bool = False) -> list[Gap]:
     """Fill in an application form and send it (pipeline/apply_form.py): somewhere to run
-    its browser, the profile, and the person's never-apply list. A hosted board has
-    nowhere yet, by design: its own process holds the board's keys and reaches the home
-    network, and a browser full of strangers' pages may do neither. The kit it builds has
-    gaps of its own (kit_gaps), which stop only a build that would spend."""
-    if hosted:
+    its browser, the profile, and the person's never-apply list. A hosted board's own
+    process holds its keys and reaches the home network, and a browser full of strangers'
+    pages may do neither, so there it takes a form filler that runs as a service
+    (FORM_RUNNER_SOCKET); without one it is a limit. `ask` has that service answer, which
+    is more than a page load should cost. The kit it builds has gaps of its own
+    (kit_gaps), which stop only a build that would spend."""
+    gaps, at = [], os.environ.get(form_runner.SOCKET_ENV, "").strip()
+    if hosted and not at:
         return [Gap(FORM_FILLER, ADMIN, "This board can't fill in application forms yet. " + _ASK + ".",
-                    fix="Filling in forms on a hosted board needs a service of its own, which isn't there yet.",
-                    limit=NO_FORMS)]
-    gaps = []
-    if not _importable("playwright"):
+                    fix="Filling in forms on a hosted board needs the form filler as a service of its own "
+                        "(README, \"A form filler for a hosted board\").", limit=NO_FORMS)]
+    if at:
+        if problem := _service_problem(at, ask=ask):
+            gaps.append(Gap(FORM_FILLER, ADMIN if hosted else YOU,
+                            "The form filler isn't running." + (f" {_ASK}." if hosted else f" {problem}"), fix=problem))
+    elif not _importable("playwright"):
         gaps.append(Gap(FORM_FILLER, YOU, "Filling in forms needs Playwright, which isn't installed. In this copy's Python "
                                           "environment, run: pip install -r requirements-forms.txt"))
     if gap := profile_gap(career_ops, hosted=hosted):
         gaps.append(gap)
-    from pipeline import apply_form
+    from pipeline.applications import Refused
     try:
+        from pipeline import apply_form
         apply_form.read_rules(root)
-    except apply_form.Refused as exc:
-        gaps.append(Gap(NEVER_APPLY, YOU, str(exc)))
+    except Refused as exc:
+        gaps.append(Gap(NEVER_APPLY, ADMIN if hosted else YOU, str(exc), fix=_RULES_FIX if hosted else ""))
     except ImportError:                          # no yaml: nothing here could have been set up
         pass
     return gaps
+
+
+_RULES_FIX = ("The board's config/search.yml has no `never_apply` list under `filter` (`never_apply: []` for nobody), or "
+              "a setting in it can't be read. Put it right in the person's own copy and seed that file again "
+              "(README, \"A form filler for a hosted board\").")
+
+
+def _service_problem(at: str, *, ask: bool) -> str:
+    """What is wrong with the form filler's service, for whoever runs it."""
+    if not os.access(at, os.W_OK):
+        return f"{form_runner.SOCKET_ENV} names {at}, which isn't there or isn't this user's to connect to."
+    if ask:
+        from pipeline.applications import Refused
+        try:
+            from pipeline import apply_form
+            runner = apply_form.filler()
+            try:
+                apply_form.greet(runner)
+            finally:
+                runner.give_up()
+                runner.end()
+        except ImportError as exc:
+            return f"The form filler can't be asked: {exc}."
+        except Refused as exc:                   # its first sentence: the rest is for the person
+            return f"{str(exc).split('.')[0]}. Look at the service behind {at}, and its log."
+    return ""
 
 
 def first_blocker(gaps: list[Gap]) -> Gap | None:
@@ -557,7 +590,7 @@ def report(career_ops: Path, *, hosted: bool, root: Path | None = None,
         "kit": kit_feature(career_ops, hosted=hosted, for_admin=for_admin),
         "interview_prep": summarize(interview_prep_gaps(career_ops, hosted=hosted),
                                     hosted=hosted, for_admin=for_admin),
-        "application": summarize(application_gaps(career_ops, hosted=hosted, root=root),
+        "application": summarize(application_gaps(career_ops, hosted=hosted, root=root, ask=for_admin),
                                  hosted=hosted, for_admin=for_admin),
     }
 

@@ -7,7 +7,13 @@ import base64
 import contextlib
 import json
 import re
+import runpy
+import socket
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -198,7 +204,8 @@ def test_a_fault_on_this_computer_is_no_verdict_on_the_form(desk):
 def test_the_form_fillers_errors_go_where_ours_do(desk, monkeypatch, tmp_path, capfd):
     """The daily run keeps its own in a log: they can hold a home folder's name."""
     monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", "import sys; sys.stderr.write('[form] /home/pat')"))
-    with open(tmp_path / "log", "w", encoding="utf-8") as log, contextlib.redirect_stderr(log):
+    with open(tmp_path / "log", "w", encoding="utf-8") as log, contextlib.redirect_stderr(log), \
+            pytest.raises(Refused, match="didn't answer, so nothing was filled in or sent. Try again in a few minutes.$"):
         apply_form._run({"url": FORM}, "read")
     assert (tmp_path / "log").read_text(encoding="utf-8") == "[form] /home/pat" and "pat" not in capfd.readouterr().err
 
@@ -567,13 +574,25 @@ def test_no_answer_from_the_employer(desk):
     assert app["state"] == UNCONFIRMED and desk.row()["status"] == "Evaluated"
 
 
-def test_a_record_that_cannot_be_read_stops_all_sending(desk):
+@pytest.mark.parametrize("does", [{"page": "Hm"}, {"outcome": "queued"}])
+def test_how_it_ended_in_words_nobody_knows_is_no_proof_it_was_not_sent(desk, does):
+    desk.filler(ends=does)
+    app = desk.send(desk.ready())
+    assert app["state"] == UNCONFIRMED and desk.row()["status"] == "Evaluated"
+
+
+@pytest.mark.parametrize("damage", ["{", '{"id": "greenhouse-6", "state": "ready"}'])
+def test_a_record_that_cannot_be_read_stops_all_sending(desk, monkeypatch, damage):
     desk.filler()
     app = desk.ready()
     (applications.DIR / "greenhouse-5").mkdir()
-    (applications.DIR / "greenhouse-5" / "application.json").write_text("{", encoding="utf-8")
-    with pytest.raises(Refused, match="can't be read"):
+    (applications.DIR / "greenhouse-5" / "application.json").write_text(damage, encoding="utf-8")
+    with pytest.raises(Refused, match="greenhouse-5") as said:
         desk.send(app)
+    assert "Ask whoever" not in str(said.value)
+    monkeypatch.setenv("UI_REMOTE_OWNER", "pat")
+    with pytest.raises(Refused, match="Ask whoever runs this server"):
+        applications.everything()
 
 
 def test_starting_over_keeps_the_record(desk):
@@ -766,7 +785,40 @@ def test_what_sending_agrees_to(words, said):
 
 # ── talking to the form filler ───────────────────────────────────────────────
 
+@pytest.fixture(params=["our own process", "a service"])
+def runs(request, monkeypatch):
+    """Has the form filler be this command: started by us, or the way systemd starts it,
+    on a socket, with each connection as its input and output."""
+    if request.param == "our own process":
+        yield lambda *command: monkeypatch.setattr(apply_form, "RUNNER", command)
+        return
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("no unix sockets here")
+    monkeypatch.setattr(apply_form, "_Child", lambda: pytest.fail("one of our own was started"))
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder, socket.socket(socket.AF_UNIX) as at:
+        at.bind(f"{folder}/s")
+        at.listen()
+        started, command = [], []
+
+        def serve():
+            with contextlib.suppress(OSError):
+                while True:
+                    each, _ = at.accept()
+                    started.append(subprocess.Popen(command, stdin=each, stdout=each, cwd=practice_employer.ROOT))
+                    each.close()
+        threading.Thread(target=serve, daemon=True).start()
+
+        def use(*given):
+            command[:] = given
+            monkeypatch.setenv(form_runner.SOCKET_ENV, f"{folder}/s")
+        yield use
+        for process in started:
+            process.kill()
+            process.wait()
+
+
 STUB = """import sys, json
+print(json.dumps({"event": "hello", "protocol": 1}), flush=True)
 job = json.loads(sys.stdin.readline())
 print(json.dumps({"event": "form", "mode": job["mode"]}), flush=True)
 %s
@@ -780,34 +832,126 @@ print(json.dumps({"event": "form", "mode": job["mode"]}), flush=True)
     ('print(json.dumps({"event": "ready"}), flush=True); assert sys.stdin.readline() == "go\\n"', lambda e: None, ("unconfirmed", "broke")),
     ('print(json.dumps({"event": "ready"}), flush=True); print(json.dumps({"event": "done", "outcome": sys.stdin.readline().strip()}))',
      lambda e: None, ("go", None)),
+    # It gave up while the yes was being checked, so it is certain that nothing was sent.
+    ('print(json.dumps({"event": "ready"})); print(json.dumps({"event": "done", "outcome": "not_sent", "why": "no_go"}), flush=True)',
+     lambda e: time.sleep(0.5), ("not_sent", "no_go")),
+    ('print("[" * 200)', None, ("not_sent", "broke")),
+    ('print(json.dumps({"event": "form", "x": "x" * 5000})); print(json.dumps({"event": "done", "outcome": "read"}))', None, ("not_sent", "broke")),
+    ('[print(json.dumps({"event": "held", "x": "x" * 1500})) for _ in range(9)]; print(json.dumps({"event": "done", "outcome": "read"}))',
+     None, ("not_sent", "broke")),
+    ('print(json.dumps({"event": "noise"})); print(json.dumps({"event": "done", "outcome": "read"}))', None, ("read", None)),
 ])
-def test_what_a_run_says(monkeypatch, does, ready, done):
-    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", STUB % does))
+def test_what_a_run_says(runs, monkeypatch, does, ready, done):
+    monkeypatch.setattr(apply_form, "LINE_LIMIT", 2000)
+    monkeypatch.setattr(apply_form, "RUN_LIMIT", 9000)
+    runs(sys.executable, "-c", STUB % does)
     events = apply_form._run({"url": FORM}, "send", ready=ready, answers={})
-    assert events["form"] == {"mode": "send"} and (events["done"]["outcome"], events["done"].get("why")) == done
+    assert "noise" not in events and (events["done"]["outcome"], events["done"].get("why")) == done
 
 
-def test_a_refusal_at_the_last_moment_never_says_go(monkeypatch, tmp_path):
+@pytest.mark.parametrize("says,refused", [
+    ("", "didn't answer, so nothing"),
+    ('print(json.dumps({"event": "hello", "protocol": 2}))', "one of the two needs an update"),
+    ('print(json.dumps({"event": "done", "outcome": "confirmed"}))', "didn't answer, so nothing"),
+    ("time.sleep(60)", "didn't answer, so nothing")])
+def test_no_answers_go_to_one_it_cant_talk_to(runs, monkeypatch, tmp_path, says, refused):
     heard = tmp_path / "heard"
-    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, "-c", STUB % (
-        'print(json.dumps({"event": "ready"}), flush=True); open(%r, "w").write(repr(sys.stdin.read()))' % str(heard))))
+    monkeypatch.setattr(apply_form, "HELLO_SECONDS", 3)
+    runs(sys.executable, "-c", f"import json, sys, time\n{says}\nsys.stdout.flush()\nopen({str(heard)!r}, 'w').write(sys.stdin.read())")
+    with pytest.raises(Refused, match=refused):
+        apply_form._run({"url": FORM}, "read")
+    time.sleep(0.3)
+    assert not heard.exists() or heard.read_text() == ""
+
+
+def test_what_no_reader_can_take_apart_is_no_answer_either(runs):
+    runs(sys.executable, "-c", STUB % 'print("[" * 200000)')
+    assert apply_form._run({"url": FORM}, "read")["done"]["why"] == "broke"
+
+
+def test_go_is_said_once(runs, tmp_path):
+    asked, heard = [], tmp_path / "heard"
+    runs(sys.executable, "-c", STUB % ('[print(json.dumps({"event": "ready"}), flush=True) for _ in range(2)]; open(%r, "w").write(sys.stdin.read())\n'
+                                       'print(json.dumps({"event": "done", "outcome": "confirmed"}))' % str(heard)))
+    assert apply_form._run({"url": FORM}, "send", ready=asked.append)["done"]["outcome"] == "confirmed"
+    assert len(asked) == 1 and heard.read_text() == "go\n"
+
+
+def test_a_run_that_hangs_is_given_up(runs, monkeypatch):
+    monkeypatch.setattr(form_runner, "MAX_SECONDS", -59)
+    runs(sys.executable, "-c", STUB % "import time; time.sleep(60)")
+    began = time.monotonic()
+    assert apply_form._run({"url": FORM}, "read")["done"]["why"] == "broke" and time.monotonic() - began < 20
+
+
+def test_a_job_it_refuses_unread_still_says_why(runs):
+    """A résumé too large for it, say."""
+    runs(sys.executable, "-c", "import json; print(json.dumps({'event': 'hello', 'protocol': 1}));"
+                               "print(json.dumps({'event': 'done', 'outcome': 'not_sent', 'why': 'bad_job'}), flush=True)")
+    assert apply_form._run({"url": FORM}, "send", answers={"q": {"text": "x" * 3_000_000}})["done"]["why"] == "bad_job"
+
+
+@pytest.mark.filterwarnings("ignore:.*found in sys.modules")
+def test_the_command_reads_a_boards_env_file_as_the_board_does(desk, monkeypatch, capsys):
+    """Which on an owner's board leaves out where the form filler is: that file is the person's."""
+    read = []
+    monkeypatch.setattr("pipeline.hosted.load_board_dotenv", read.append)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: pytest.fail("the whole file was read"))
+    monkeypatch.setattr(sys, "argv", ["apply_form", "list"])
+    with pytest.raises(SystemExit) as ended:
+        runpy.run_module("pipeline.apply_form", run_name="__main__")
+    assert not ended.value.code and read == [apply_form.ROOT]
+
+
+def test_a_service_that_isnt_there(monkeypatch, tmp_path):
+    monkeypatch.setenv(form_runner.SOCKET_ENV, str(tmp_path / "gone"))
+    with pytest.raises(Refused, match="didn't answer, so nothing was filled in or sent"):
+        apply_form._run({"url": FORM}, "read")
+
+
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="no unix sockets here")
+def test_a_service_whose_queue_is_full(monkeypatch):
+    monkeypatch.setattr(apply_form, "HELLO_SECONDS", 1)
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder, socket.socket(socket.AF_UNIX) as at, socket.socket(socket.AF_UNIX) as other:
+        at.bind(f"{folder}/s")
+        at.listen(0)
+        other.connect(f"{folder}/s")
+        monkeypatch.setenv(form_runner.SOCKET_ENV, f"{folder}/s")
+        with pytest.raises(Refused, match="didn't answer"):
+            apply_form._run({"url": FORM}, "read")
+
+
+def test_no_unix_sockets_here(monkeypatch, tmp_path):
+    monkeypatch.delattr(socket, "AF_UNIX", raising=False)
+    monkeypatch.setenv(form_runner.SOCKET_ENV, str(tmp_path / "s"))
+    with pytest.raises(Refused, match="didn't answer"):
+        apply_form._run({"url": FORM}, "read")
+
+
+def test_a_refusal_at_the_last_moment_never_says_go(runs, tmp_path):
+    heard = tmp_path / "heard"
+    runs(sys.executable, "-c", STUB % (
+        'print(json.dumps({"event": "ready"}), flush=True); open(%r, "w").write(repr(sys.stdin.read()))' % str(heard)))
 
     def ready(event):
         raise Refused("no")
     with pytest.raises(Refused):
         apply_form._run({"url": FORM}, "send", ready=ready, answers={})
+    until = time.monotonic() + 10
+    while not (heard.exists() and heard.read_text()) and time.monotonic() < until:
+        time.sleep(0.05)
     assert heard.read_text() == "''"
 
 
 # ── all of it, in a browser ──────────────────────────────────────────────────
 
 @pytest.fixture
-def real(desk, practice, monkeypatch):  # noqa: F811
+def real(desk, practice, runs, monkeypatch):  # noqa: F811
     """The desk with the made-up employer as the one hiring system there is."""
     for name, value in practice_employer.BROWSER_ENV.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(form_runner, "SITES", (practice.site,))
-    monkeypatch.setattr(apply_form, "RUNNER", (sys.executable, practice_employer.__file__, str(practice.port), "10"))
+    runs(sys.executable, practice_employer.__file__, str(practice.port), "10")
     monkeypatch.setattr("pipeline.places.spellings", lambda region, country: ({"IL"}, {"USA"}))
     profile = desk.co / "config" / "profile.yml"
     profile.write_text(profile.read_text().replace("Dallas", "Springfield").replace("TX", "IL"), encoding="utf-8")
@@ -901,3 +1045,9 @@ def test_a_switch_beside_a_record_that_cannot_be_read(desk):
     (applications.DIR / "greenhouse-11" / applications.RECORD).write_text("{")
     assert applications.stop() is False
     assert applications.stopped() and applications.load(app["id"])["state"] == READY
+
+
+def test_a_reason_from_a_newer_form_filler_is_not_held_against_the_form(desk):
+    desk.filler(read={"outcome": "not_sent", "why": "something_new"})
+    with pytest.raises(Refused, match="Nothing was sent. Try again."):
+        apply_form.read_form(desk.co, desk.row())
