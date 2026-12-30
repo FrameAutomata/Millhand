@@ -4,6 +4,7 @@ whose desk and stand-in for the form filler are used here; the page in a real br
 tests/test_application_page.py's."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from pipeline import application_card, applications, apply_form, form_answers  # noqa: E402
+from pipeline import application_card, applications, apply_form, form_answers, form_runner, notices  # noqa: E402
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused  # noqa: E402
 from pipeline.app import features  # noqa: E402
 from tests.test_app_server import LAN_PASSWORD, LAN_PEER, OWNER_LOGIN, _basic  # noqa: E402
@@ -360,6 +361,13 @@ def test_a_never_apply_employer_is_refused_before_anything_is_read(board):
     assert board.filler().runs == []
 
 
+def test_also_when_the_other_link_is_on_the_employers_own_site(board):
+    board.ready()
+    other = "https://careers.globex.example/jobs?gh_jid=77"
+    board.board(("Globex", "Data Engineer", FORM, "Evaluated"), ("Globex", "Data Engineer, Platform", other, "Evaluated"))
+    assert board.card(num="2", company="Globex", role="Data Engineer, Platform", url=other)["elsewhere"] == "1"
+
+
 def test_one_job_found_twice_has_one_card(board):
     other = "https://job-boards.greenhouse.io/globex/jobs/77?gh_src=indeed"
     board.ready()
@@ -402,6 +410,37 @@ def test_a_record_that_cannot_be_read_leaves_the_board_up(board):
     assert r.status_code == 409 and "output/applications/greenhouse-77" in r.json()["detail"] and str(board.tmp) not in r.text
 
 
+def test_a_send_that_goes_wrong_is_said_by_a_message_once_its_task_has_ended(board, monkeypatch):
+    """The page may be closed. One that went as it should says nothing."""
+    said = []
+    monkeypatch.setenv(notices.WEBHOOK_ENV, "https://discord.example/x")
+
+    def send(text, **_):
+        said.append((text.split("\n")[0], sum(t["status"] == "pending" for t in board.server._tasks._tasks.values())))
+        return True
+    monkeypatch.setattr(notices, "send", send)
+    card = board.ready()
+    board.filler().form["seen"] = "v2"
+    assert board.ended(board.post("send", shown=card["shown"]))["result"] == {"state": OPEN}
+    for _ in range(200):
+        if said:
+            break
+        time.sleep(0.01)
+    assert said == [(notices.NOT_SENT, 0)]
+    board.ended(board.post("fill"))
+    assert board.ended(board.post("send", shown=board.card()["shown"]))["result"] == {"state": APPLIED}
+    time.sleep(0.1)
+    assert len(said) == 1
+
+
+def test_a_link_finds_the_role_whatever_its_status(board):
+    board.ready()
+    ref = applications.load("greenhouse-77")["ref"]
+    for status in ("Evaluated", "SKIP"):
+        board.board(("Globex", "Data Engineer", FORM, status), ("Acme", "Analyst", "https://careers.example/2", "Evaluated"))
+        assert [r["application_ref"] for r in board.client.get("/api/jobs").json()["rows"]] == [ref, ""]
+
+
 def test_another_record_that_cannot_be_read_stops_sending_but_shows_this_one(board):
     card = board.ready()
     other = applications.folder("greenhouse-11")
@@ -415,15 +454,95 @@ def test_another_record_that_cannot_be_read_stops_sending_but_shows_this_one(boa
 
 @pytest.mark.parametrize("state,why,tag", [
     (OPEN, "", "open"), (READY, "", "ready"), (READY, "It was stopped.", "not sent"), (APPROVED, "", "not sent"),
-    (UNCONFIRMED, "", "unconfirmed"), (APPLIED, "", ""), (BY_HAND, "", "")])
+    (UNCONFIRMED, "", "unconfirmed"), (APPLIED, "", ""), (BY_HAND, "It asks for a login.", "by hand"),
+    (BY_HAND, form_runner.WHY["closed"], "")])
 def test_the_list_says_what_is_waiting(board, state, why, tag):
     board.ready()
     applications.save(applications.load("greenhouse-77"), state, why)
     rows = [*board.server.state_sync.board_rows(board.tracker)]
-    application_card.flag(rows)
-    assert [r["application"] for r in rows] == [tag]
-    application_card.flag(rows := [{**rows[0], "status_canonical": "SKIP"}])
+    application_card.flag(board.co, rows)
+    assert [r["application"] for r in rows] == [tag] and board.card()["listed"] is bool(tag)
+    application_card.flag(board.co, rows := [{**rows[0], "status_canonical": "SKIP"}])
     assert rows[0]["application"] == ""
+
+
+def test_one_ruled_out_before_its_kit_was_built_is_not_on_the_list(board):
+    """It would be there for every form that asks for a login."""
+    board.ready()
+    app = applications.load("greenhouse-77")
+    applications.save({**app, "kit": False}, BY_HAND, "It asks for a login.")
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    assert rows[0]["application"] == "" and board.card()["listed"] is False
+
+
+def test_one_left_to_them_stays_on_the_list_when_the_form_is_read_again(board):
+    board.ready()
+    applications.save(applications.load("greenhouse-77"), BY_HAND, "It asks for a login.")
+    board.filler().on_read = {"outcome": "not_sent", "why": "login"}
+    for _ in range(2):
+        board.ended(board.post("start"))
+    app = applications.load("greenhouse-77")
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    assert app["state"] == BY_HAND and not app["kit"] and rows[0]["application"] == BY_HAND and board.card()["listed"] is True
+
+
+@pytest.mark.parametrize("status", ["Applied", "Rejected"])
+def test_but_not_for_an_application_to_a_job_that_is_only_alike(board, status):
+    board.ready()
+    applications.save(applications.load("greenhouse-77"), BY_HAND, "It asks for a login.")
+    board.board(("Globex", "Data Engineer", FORM, "Evaluated"),
+                ("Globex", "Senior Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", status))
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    assert rows[0]["application"] == BY_HAND and board.card()["listed"] is True
+
+
+@pytest.mark.parametrize("why", ["title", "posting", "never"])
+def test_one_left_to_them_goes_once_there_is_nothing_to_do(board, why):
+    """They applied from the other job board's row, or never apply to that employer."""
+    board.ready()
+    app = applications.load("greenhouse-77")
+    if why == "never":
+        app["about"]["company"] = "Initech"
+    applications.save(app, BY_HAND, "It asks for a login.")
+    other = {"title": ("Globex", "Data Engineer", "https://www.linkedin.com/jobs/view/4000000001", "Applied"),
+             "posting": ("Globex", "Platform Lead", "https://careers.globex.example/jobs?gh_jid=77", "Applied"),
+             "never": ("Hooli", "Platform Lead", "https://careers.hooli.example/1", "Applied")}[why]
+    board.board(("Globex", "Data Engineer", FORM, "Evaluated"), other)
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    assert [r["application"] for r in rows] == ["", ""] and board.card()["listed"] is False
+
+
+def test_a_record_from_before_links_had_names(board):
+    """Its stand-in name can't be worked out from the posting's id, which anyone can look up."""
+    board.ready()
+    at = applications.folder("greenhouse-77") / applications.RECORD
+    app = json.loads(at.read_text(encoding="utf-8"))
+    del app["ref"]
+    at.write_text(json.dumps(app), encoding="utf-8")
+    ref = applications.load("greenhouse-77")["ref"]
+    assert ref != hashlib.sha256(b"greenhouse-77").hexdigest()[:16] and application_card.by_ref(ref)["id"] == "greenhouse-77"
+    assert applications.save(applications.load("greenhouse-77"))["ref"] == applications.load("greenhouse-77")["ref"] == ref
+
+
+def test_the_card_says_that_the_posting_has_closed(board, monkeypatch):
+    board.ready()
+    assert board.card()["closed"] is False
+    monkeypatch.setattr(application_card.apply_kit, "_employer", lambda co, job: {"closed": True})
+    assert board.card()["closed"] is True
+    applications.begin(applications.approve(app := applications.load("greenhouse-77"), applications.digest(app)), 5)
+    applications.save(applications.load("greenhouse-77"), APPLIED)
+    assert board.card()["closed"] is False       # it went before that
+
+
+def test_the_card_keeps_what_became_of_the_last_yes(board):
+    """The daily run fills the form in again, and the reason would be gone with it."""
+    board.ready()
+    app = applications.load("greenhouse-77")
+    applications.approve(app, applications.digest(app))
+    applications.withdraw(app, "It has changed.")
+    assert (board.card()["why"], board.card()["last"]) == ("It has changed.", "")
+    applications.save(applications.save(app, OPEN), READY)
+    assert (board.card()["why"], board.card()["last"]) == ("", "It has changed.")
 
 
 def test_the_list_says_being_sent_only_while_somebody_is(board, monkeypatch):
@@ -453,7 +572,7 @@ def test_a_job_the_employer_posted_again(board):
 
     def both():
         rows = board.server.state_sync.board_rows(board.tracker)
-        application_card.flag(rows)
+        application_card.flag(board.co, rows)
         return application_card.of_row(board.co, rows[0])["id"], rows[0]["application"]
     assert both() == ("greenhouse-88", READY)
     applications.save(applications.load("greenhouse-77"))

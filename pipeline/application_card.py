@@ -18,7 +18,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers
+from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, form_runner, never_apply, notices, search_config
 from pipeline.app import data
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from pipeline.role_select import job_for_row
@@ -48,7 +48,7 @@ def _names() -> list[str]:
     return sorted(applications.names(), key=key)
 
 
-def _records():
+def records():
     """Every record that can be read. One that can't is the sender's to stop at, and must
     not take the board down with it."""
     for name in _names():
@@ -58,17 +58,17 @@ def _records():
 
 
 def by_ref(ref: str) -> dict | None:
-    return next((a for a in _records() if a.get("ref") == ref), None) if _REF.match(ref) else None
+    return next((a for a in records() if a.get("ref") == ref), None) if _REF.match(ref) else None
 
 
 def of_row(career_ops, row: dict) -> dict | None:
     """The application of this row, or of the same job found on another job board."""
-    if own := [a for a in _records() if apply_form.is_for(a, row)]:
+    if own := [a for a in records() if apply_form.is_for(a, row)]:
         return own[-1]
     job = job_for_row(row)
     posting = employer_posting.saved(career_ops, job)
     links = [job.url, posting.url if posting and posting.status == employer_posting.CONFIRMED else ""]
-    return next((a for link in links if (app_id := applications.id_of(link)) and (a := applications.load(app_id))), None)
+    return next((a for link in links if (app_id := apply_form.id_in(link, job.company)) and (a := applications.load(app_id))), None)
 
 
 def _settled(app: dict) -> dict:
@@ -100,11 +100,13 @@ def card(career_ops, row: dict, *, busy: bool = False) -> dict:
         out.update(per_day=rules.per_day, hidden_check=rules.hidden_check, sent_today=applications.sent_today())
         if not (app and applications.sent_at(app["id"])):
             apply_form._role(rules, row)
+            if app and apply_form.on_never_list(app, rules.never):
+                raise Refused(never_apply.REFUSAL.format(company=app["about"]["company"]))
             if not app and not _may_know(co, job):
                 raise Refused(apply_form.NOT_KNOWN)
     except Refused as exc:
         out["refused"] = str(exc)
-    return {**out, **_application(co, job, app)} if app else out
+    return {**out, **_application(co, row, job, app)} if app else out
 
 
 def _may_know(co: Path, job) -> bool:
@@ -113,22 +115,25 @@ def _may_know(co: Path, job) -> bool:
     posting = employer_posting.saved(co, job)
     if not posting or posting.status != employer_posting.CONFIRMED:
         return True
-    return any(applications.id_of(url) or next(iter(form_answers._greenhouse(url, job.company)), None)
-               for url in (posting.url, job.url))
+    return bool(apply_form.form_of(co, job))
 
 
-def _application(co: Path, job, app: dict) -> dict:
+def _application(co: Path, row: dict, job, app: dict) -> dict:
     state, sent = app["state"], applications.sent_at(app["id"])
     about = app.get("about") or {}
     out = {"state": state, "why": app.get("why") or "", "url": app["url"], "sent_at": sent,
            **{k: about.get(k) or "" for k in ("company", "title", "place")},
            "again": not sent, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
            "asks": [{**a, "agreed": a["text"] in app["agreed"]} for a in app.get("asks") or []],
-           "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False}
+           "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
+           "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(co, row, app, apply_form.applied_to(co, apply_form._rows(co)))),
+           "closed": not sent and bool(apply_kit._employer(co, job).get("closed")),
+           "last": "" if app.get("why") else notices.ended(app).get("why", "")}
     if app.get("form"):
         items = apply_form.sort_out(co, job, app)
         out["items"] = [_item(app, item) for item in items]
-        out["waiting"] = apply_form.unanswered(app, items)
+        out["waiting"] = bool(apply_form.unanswered(app, items))
+        out["outdated"] = state in (OPEN, READY) and out["kit"] and apply_form.outdated(co, row, job, app)
         which = [a["file"] for a in app["answers"].values() if "file" in a] if state not in (OPEN, BY_HAND) else (
             [i["answer"] for i in items if i["kind"] == "file" and i["answer"]])
         out["files"] = [_file(app, w) for w in which]
@@ -206,36 +211,60 @@ NOT_SENT = "not sent"
 _summaries: dict[Path, tuple] = {}               # the board asks for every record on every load
 
 
+def _tag(app: dict) -> str:
+    """What the list says of it. One the form filler had to leave to the person stays on it
+    from when its kit was first built, until they move the role on (or `_still_theirs`)."""
+    if app["state"] == BY_HAND:
+        return BY_HAND if (app.get("kit") or app.get("listed")) and app.get("why") != form_runner.WHY["closed"] else ""
+    return "" if app["state"] == APPLIED else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
+
+
+def _still_theirs(co: Path, row: dict, app: dict, applied: list) -> bool:
+    """Is one left to the person still to be done? Not once they have applied to the job
+    from another row, the employer has closed it, or they never apply to the employer
+    whose form it turned out to be."""
+    job = job_for_row(row)
+    return not (apply_form.on_never_list(app, never_apply.listed(root=search_config.ROOT))
+                or apply_form.among(applied, job, app) or apply_kit._employer(co, job).get("closed"))
+
+
 def _summary(path: Path) -> tuple | None:
-    """(whose row, what the list says of it) for one record."""
+    """(whose row, what the list says of it, its name in a link) for one record."""
     try:
         at = path.stat()
         stamp = (at.st_mtime_ns, at.st_size)
         if (kept := _summaries.get(path)) and kept[0] == stamp:
             return kept[1]
         app = applications.load(path.parent.name)
-        tag = "" if app["state"] in (APPLIED, BY_HAND) else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
-        got = (app["company"], app["role"], posting_key(app["found"])), tag
+        got = (app["company"], app["role"], posting_key(app["found"])), _tag(app), app["ref"]
     except (OSError, Refused, KeyError):
         return None
     _summaries[path] = (stamp, got)
     return got
 
 
-def flag(rows: list[dict], working=lambda row: False) -> None:
+def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
     """Set `application` on each row still waiting for one: open, ready, not sent (it was
-    approved, and something kept it), approved, sending, unconfirmed, or "". `working`
-    says whether this board is filling in or sending a row's."""
-    tags = {}
+    approved, and something kept it), approved, sending, unconfirmed, by hand, or "". `working`
+    says whether this board is filling in or sending a row's. And, whatever the row's
+    status, `application_ref`, by which a message's link finds it."""
+    co, tags, applied = Path(career_ops), {}, None
     for name in _names():
         if got := _summary(applications.folder(name) / applications.RECORD):
-            tags[got[0]] = name, got[1]
+            tags[got[0]] = name, *got[1:]
     for row in rows:
-        row["application"] = ""
-        if tags and row.get("status_canonical") == "Evaluated":
-            name, tag = tags.get((row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", ""))
+        row["application"] = row["application_ref"] = ""
+        if not tags:
+            continue
+        name, tag, row["application_ref"] = tags.get(
+            (row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", "", ""))
+        if row.get("status_canonical") == "Evaluated":
             if tag in (APPROVED, SENDING) and not working(row) and not applications.held_elsewhere():
                 tag = _dropped(name)
+            if tag == BY_HAND:
+                applied = apply_form.applied_to(co, rows) if applied is None else applied
+                with contextlib.suppress(Refused):
+                    tag = BY_HAND if _still_theirs(co, row, applications.load(name), applied) else ""
             row["application"] = tag
 
 

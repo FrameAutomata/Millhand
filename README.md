@@ -439,6 +439,24 @@ the site's terms turn automation away, nothing twice, and at most 5 a day. If th
 has changed since you approved it, you see it again first. A role counts as applied
 only once the employer's confirmation page appears.
 
+**Have them filled in every day.** Put this in `config/search.yml`, and run
+`python -m pipeline.packets` from a timer (see "A few ready each day" below):
+
+```yaml
+applications:
+  prepare: true
+  hidden_check: send      # most of these forms check for bots out of sight
+```
+
+The best roles whose form it knows are then filled in and wait for your yes, up to
+`per_day` (5) at a time. It still sends nothing by itself. Each one gets a Discord
+message of its own, which says whether it needs answers or only your yes and links to
+it on your board. You also get a message when one you approved wasn't sent, or may not
+have been. A role whose form can't be filled in stays in the list to apply to by hand,
+and a form that keeps failing is tried again only every few days. If a search config can't be
+read, nothing is prepared that day and the message says so, since your never-apply list
+is in there.
+
 "Nothing twice" is kept in `output/applications/` on the computer that sent it, so use
 the form filler on one computer only. A hosted board can't fill in forms yet.
 
@@ -586,9 +604,10 @@ Approved answers are kept in `approved-answers.json`, beside your `PROFILE.md`.
 **A few ready each day.** `python -m pipeline.packets` builds the kits of the best
 few roles (5 unless you set `PACKETS_LIMIT`) and sends one Discord message saying
 how many are ready, with a link to your board's **📋 Ready** list. Opening a role
-from that list opens its kit. The message holds a count and a link: no company,
+from that list opens its kit, or its application if one is under way. The message holds a count and a link: no company,
 role or score. Run it from a timer on the machine your board runs on, after the
-board's own daily refresh.
+board's own daily refresh. With `applications: prepare: true` it also fills in forms
+([above](#have-a-form-filled-in-for-you-greenhouse)).
 
 - It takes roles still marked Evaluated, above the tailoring line and within
   reach, best first: no more than two at one employer, and a job posted twice
@@ -598,7 +617,9 @@ board's own daily refresh.
 - A recruiter's posting that doesn't name the employer is listed for you to decide
   on, and nothing is built for it once that is known.
 - Set `PACKETS_DISCORD_WEBHOOK` and `PACKETS_BOARD_URL` where it runs (`--no-send`
-  sends nothing). What each build did, names included, is in
+  sends nothing). If it fills in forms, that has to be the board on that same computer:
+  the applications are kept there, and can only be opened there. What each build did,
+  names included, is in
   `career-ops/output/packets.log` on that machine only.
 
 Tailored résumés and cover letters now live in one folder per posting,

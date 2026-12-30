@@ -138,8 +138,8 @@ function packetOf(j) {
 // from them, then those to apply to by hand, and last the ones to decide on.
 function readyRank(j) {
   const state = applicationOf(j);
-  if (state) return state === "ready" || state === "not sent" ? 0 : 1;
-  return packetOf(j) === "ready" ? 2 : 3;
+  if (state && state !== "by hand") return state === "ready" || state === "not sent" ? 0 : 1;
+  return state || packetOf(j) === "ready" ? 2 : 3;
 }
 
 function render() {
@@ -384,7 +384,7 @@ async function openReport(job) {
   els.reportPane.hidden = false;
   loadPrepFor(job);
   // From the day's list a role opens on what it is applied to with.
-  if (view === "ready" && applicationOf(job)) openApplication(job);
+  if (view === "ready" && !["", "by hand"].includes(applicationOf(job))) openApplication(job);
   else if (view === "ready" && !kitUi.btn.hidden && !kitUi.btn.classList.contains(MODE_OFF)) openKit(job);
   await showReportBody(job);
 }
@@ -2817,7 +2817,7 @@ prepUi.cancel.addEventListener("click", () => { prepUi.panel.hidden = true; });
 // board hides ⬆ Update and the run-local panel by design, and answered first,
 // the check would show the button until they landed, and the read is refused.
 const capsLoaded = loadCaps();
-loadJobs();
+Promise.all([loadJobs(), capsLoaded]).then(openLinkedApplication);
 capsLoaded.finally(checkTemplateUpdate);
 capsLoaded.finally(loadLocalSearchIfShown);
 

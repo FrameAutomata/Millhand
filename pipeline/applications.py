@@ -42,6 +42,7 @@ from pipeline._batch_common import acquire_process_lock, process_lock_active, re
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "output" / "applications"
 RECORD, SENT, STOP, LOCK, SELF_ID = "application.json", "SENT", "STOP", ".lock", "self-identification.json"
+TOLD = "TOLD"                    # the last thing the person was sent a message about (pipeline/notices.py)
 
 OPEN = "open"                    # waiting for answers only the person has
 READY = "ready"                  # filled in, and waiting for their yes
@@ -56,6 +57,8 @@ CUT_OFF = "It was cut off while it was being sent."
 BUSY = "Another application is being filled in. Try again in a few minutes."
 STOPPED = "Applications are stopped. Nothing is filled in or sent until you switch them back on."
 HELD_BACK = "It wasn't sent: applications were stopped. Approve it again to send it."
+LOST = "It wasn't sent: the board stopped before its turn came. Approve it again to send it."
+LONGEST_WAIT = 3600              # seconds an approved one waits for the ones ahead of it
 _LOCK_AGE = form_runner.MAX_SECONDS + 300
 _threads = threading.Lock()
 changing = threading.RLock()     # held around reading a record, changing it and saving it
@@ -110,12 +113,12 @@ def _named(path: Path) -> str:
 
 
 def _read(path: Path) -> dict | None:
-    if not path.exists():
-        return None
     try:
         got = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(got, dict):
             return got
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError):
         pass
     raise Refused(f"{_named(path)} can't be read, so nothing is sent until it is put right.")
@@ -126,7 +129,9 @@ def load(app_id: str) -> dict | None:
     if app is not None and (app.get("id") != app_id or not isinstance(app.get("state"), str)):
         raise Refused(f"{_named(folder(app_id) / RECORD)} isn't a record of that application.")
     if app is not None and not app.get("ref"):   # made before the board had a card for it
-        app.update(ref=hashlib.sha256(app_id.encode()).hexdigest()[:16], kit=bool(app.get("files")))
+        # Of all that is in it, since anyone could work out a name made from the posting's id.
+        ref = hashlib.sha256(json.dumps(app, sort_keys=True).encode()).hexdigest()[:16]
+        app.update(ref=ref, kit=bool(app.get("files")))
     return app
 
 
@@ -169,6 +174,24 @@ def everything() -> list[dict]:
 
 def _now() -> datetime:
     return datetime.now().astimezone()
+
+
+def age(app: dict) -> float:
+    """How many seconds ago the record last moved on."""
+    return (_now() - datetime.fromisoformat(app["history"][-1]["at"])).total_seconds()
+
+
+def told(app_id: str) -> str:
+    try:
+        return (folder(app_id) / TOLD).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+
+
+def keep_told(app_id: str, what: str) -> None:
+    """In a file of its own: a change to the record would undo what someone has open."""
+    with contextlib.suppress(OSError):           # they are told twice, at worst
+        (folder(app_id) / TOLD).write_text(what, encoding="utf-8")
 
 
 # ── the switch and the limit ─────────────────────────────────────────────────
@@ -257,16 +280,46 @@ def one_at_a_time(wait: float = 0, still_wanted=lambda: None):
     DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     _take_turn(wait, still_wanted)
     try:
-        for app in everything():
-            if app["state"] not in (APPLIED, UNCONFIRMED, BY_HAND) and sent_at(app["id"]):
-                app["sent_at"] = app.get("sent_at") or sent_at(app["id"])
-                save(app, UNCONFIRMED, CUT_OFF)
+        _tell_cut_off()
         yield
     finally:
         try:
             release_process_lock(DIR / LOCK)
         finally:
             _threads.release()
+
+
+def _tell_cut_off() -> None:
+    """Every record that can be read is put right before one that can't stops the rest."""
+    unreadable = None
+    for name in names():
+        try:
+            app = load(name)
+            if app and app["state"] not in (APPLIED, UNCONFIRMED, BY_HAND) and sent_at(name):
+                app["sent_at"] = app.get("sent_at") or sent_at(name)
+                save(app, UNCONFIRMED, CUT_OFF)
+        except (Refused, OSError) as exc:
+            unreadable = unreadable or exc
+    if unreadable:
+        raise unreadable
+
+
+def settle(wait: float = 0) -> None:
+    """Put right what a board or a terminal that was shut down left behind: a send that
+    was cut off (`one_at_a_time` does those), and a yes nobody is acting on any more,
+    older than anyone waits for a turn."""
+    if not names():
+        return
+    try:
+        with one_at_a_time(wait):
+            pass
+    finally:
+        with changing:
+            for name in names():
+                with contextlib.suppress(Refused, OSError):
+                    app = load(name)
+                    if app and app["state"] == APPROVED and age(app) > LONGEST_WAIT + form_runner.MAX_SECONDS:
+                        withdraw(app, LOST)
 
 
 # ── approving and sending ────────────────────────────────────────────────────

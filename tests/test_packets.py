@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import apply_kit, kit_files, packets, role_select
+from pipeline import apply_kit, kit_files, notices, packets, role_select, search_config
 from pipeline.app import data, features
 
 OWNER = "https://board.example/"
@@ -50,8 +50,10 @@ def day(tmp_path, monkeypatch):
             h.checked.append(job.company)
             yield job, "expired" if job.company in h.gone else "uncertain", "", ""
     monkeypatch.setattr(packets.screen, "classify_liveness_each", classify)
-    monkeypatch.setenv(packets.WEBHOOK_ENV, HOOK)
-    monkeypatch.setenv(packets.BOARD_URL_ENV, OWNER)
+    monkeypatch.setenv(notices.WEBHOOK_ENV, HOOK)
+    monkeypatch.setenv(notices.BOARD_URL_ENV, OWNER)
+    monkeypatch.setattr(search_config, "ROOT", tmp_path)
+    monkeypatch.setattr(packets.time, "sleep", lambda s: None)
 
     class Reply:
         def __enter__(self):
@@ -146,7 +148,7 @@ class TestWhatItCosts:
         day.run(limit=1)
         assert len(day.built) == 1
         assert [m["content"].splitlines()[0] for _, m in day.sent] == [
-            "1 application is ready to send.", "1 application is ready to send, none of them new."]
+            "1 role is ready to apply to by hand.", "1 role is ready to apply to by hand, none of them new."]
 
     def test_a_role_applied_to_makes_room_for_the_next(self, day):
         day.row(1, "Acme", 4.5)
@@ -162,7 +164,7 @@ class TestWhatItCosts:
             day.broken.add(f"Co {n}")
         assert day.run() == 1
         assert len(day.built) == packets.MAX_FAILURES
-        assert day.sent[0][1]["content"].startswith("Today's applications couldn't be prepared.")
+        assert day.sent[0][1]["content"].startswith("New ones couldn't be prepared today.")
 
     def test_one_failure_is_not_all(self, day):
         day.row(1, "Bad", 4.5)
@@ -187,18 +189,18 @@ class TestNoNames:
         said = json.dumps(body) + "".join(capfd.readouterr())
         for private in ("Acme", "Globex", "Analyst", "4.7", "4.2", "linkedin"):
             assert private not in said
-        assert url == HOOK and body["content"] == "1 application is ready to send.\nhttps://board.example/#ready"
+        assert url == HOOK and body["content"] == "1 role is ready to apply to by hand.\nhttps://board.example/#ready"
         assert body["allowed_mentions"] == {"parse": []}
         kept = (day.co / packets.PACKETS_LOG).read_text(encoding="utf-8")
         assert "Acme" in kept and "the AI refused Globex" in kept        # for the person, on this machine
 
     @pytest.mark.parametrize("hook", ["", "discord.example/x", "http://discord.example/x"])
     def test_an_unusable_link_sends_nothing_and_is_not_shown(self, day, monkeypatch, capfd, hook):
-        monkeypatch.setenv(packets.WEBHOOK_ENV, hook)
+        monkeypatch.setenv(notices.WEBHOOK_ENV, hook)
         day.row(1, "Acme")
         assert day.run() == 0 and day.sent == []
         said = "".join(capfd.readouterr())
-        assert packets.WEBHOOK_ENV in said and "discord.example" not in said
+        assert notices.WEBHOOK_ENV in said and "discord.example" not in said
 
     def test_nothing_to_say_says_nothing(self, day):
         assert day.run() == 0 and day.sent == []

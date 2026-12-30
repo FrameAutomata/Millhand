@@ -109,7 +109,7 @@ from pipeline.tailoring_guidance import read_guidance
 # here: a copy bound here is one a test could redirect while the core wiped
 # the real .ui-cache.
 from pipeline import (application_card, applications, apply_form, apply_kit, form_answers, handoff, hosted,
-                      kit_files, packets, recheck, state_sync)
+                      kit_files, notices, packets, recheck, state_sync)
 # The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
 # against: the digest's own figure.
 from pipeline.daily_digest import MONTHLY_MINUTES
@@ -828,7 +828,7 @@ def list_jobs() -> JSONResponse:
     payload = data.load_jobs(_career_ops())
     payload["pending"] = len(state_sync.effective_statuses(payload["rows"]))
     packets.flag(_career_ops(), payload["rows"])     # by the status just laid over them
-    application_card.flag(payload["rows"], lambda row: _application_task(_application_key(row)) is not None)
+    application_card.flag(_career_ops(), payload["rows"], lambda row: _application_task(_application_key(row)) is not None)
     return JSONResponse(payload)
 
 
@@ -3957,7 +3957,7 @@ def kit_file(key: str, kind: str, request: Request) -> FileResponse:
 
 _APPLICATION = "application"
 _APPLICATION_AGAIN = "open the application again"
-_APPLICATION_TURN = 3600.0           # how long one waits for the applications ahead of it
+_APPLICATION_TURN = float(applications.LONGEST_WAIT)
 _APPLICATION_DOING = {
     "start": "This application is still being got ready. Try again when that finishes.",
     "fill": "This form is still being filled in. Try again when that finishes.",
@@ -4036,7 +4036,8 @@ def _claim_application(key: str, doing: str) -> tuple[str, bool]:
     return task_id, True
 
 
-def _run_application(task_id: str, work) -> None:
+def _run_application(task_id: str, work, after=None) -> None:
+    """`after` runs once the task has its outcome, so nobody waits for it."""
     outcome: tuple[str, object] = ("error", _APPLICATION_CRASHED)
     try:
         outcome = ("done", {"state": work()["state"]})
@@ -4046,6 +4047,8 @@ def _run_application(task_id: str, work) -> None:
         print(f"[application] failed ({type(exc).__name__})")
     finally:
         _end_task(task_id, outcome)
+        if after:
+            after()
 
 
 def _application_change(req, change) -> JSONResponse:
@@ -4177,7 +4180,7 @@ def application_withdraw(req: ApplicationRequest) -> JSONResponse:
         raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
-def _application_worker(req, request: Request, doing: str, work, before=None) -> JSONResponse:
+def _application_worker(req, request: Request, doing: str, work, before=None, after=None) -> JSONResponse:
     owner = _caller_kind(request) == "owner"
     row, key = _application_row(req)
     co = _career_ops_local()
@@ -4194,7 +4197,7 @@ def _application_worker(req, request: Request, doing: str, work, before=None) ->
             if isinstance(exc, applications.Refused):
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             raise
-        _start_worker(task_id, _run_application, task_id, lambda: work(co, app))
+        _start_worker(task_id, _run_application, task_id, lambda: work(co, app), after and (lambda: after(co, app["id"])))
     return JSONResponse({"task_id": task_id})
 
 
@@ -4208,10 +4211,11 @@ def application_fill(req: ApplicationRequest, request: Request) -> JSONResponse:
 @app.post("/api/application/send")
 def application_send(req: ApplicationSendRequest, request: Request) -> JSONResponse:
     """Approve exactly what the page showed, and send it, once. Claimed before it
-    is approved, so a second tap watches the first and can't disturb it."""
+    is approved, so a second tap watches the first and can't disturb it. One that
+    doesn't end as it should is said by a message too: the page may be closed."""
     return _application_worker(req, request, "send",
                                lambda co, app: apply_form.send(co, app["id"], wait=_APPLICATION_TURN),
-                               before=lambda app: applications.approve(app, req.shown))
+                               before=lambda app: applications.approve(app, req.shown), after=notices.after_sending)
 
 
 @app.post("/api/application/stop")
