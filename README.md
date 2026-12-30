@@ -466,7 +466,12 @@ Push from another copy reaches a board only with the next daily run on GitHub.
 - **Bot checks.** It never hides what it is and never gets past a check. Most Greenhouse
   forms also check out of sight, and it leaves those to you unless you add
   `hidden_check: send` under `applications:` in `config/search.yml`. If the site then
-  stops it, or asks for a code, the role is yours to finish by hand.
+  stops it, the role is yours to finish by hand.
+- **A code by email.** Greenhouse may first email you a code, to know that a person is
+  sending the application. The form is then held open for up to 10 minutes, and you
+  enter the code on the card (or in the terminal), which sends the application you
+  approved. The board says so when one is waiting, and with Discord set up you get a
+  message too. Millhand never reads your email for the code, and never stores it.
 - **Self-identification.** Optional questions about gender, race, disability or veteran
   status are left blank, and it says so. To have them answered, press **Answer them
   instead** on the card, or run `python -m pipeline.apply_form self-id 123`, once. Those answers stay in

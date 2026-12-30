@@ -3292,6 +3292,8 @@ class TestThePrepButtonIsTheOwners:
             assert "resetPrep();" in _js_function(fn, js), fn
         assert "loadPrepFor(job);" in _js_function("openReport", js)
         assert "applyPrepFeature();" in _js_function("loadCaps", js)
+        # What a viewer may not use is hidden before the list is drawn, which goes by it.
+        assert _js_function("loadCaps", js).index("applyMode();") < _js_function("loadCaps", js).index("render();")
 
 
 _PREP_FUNCTIONS = (
@@ -4114,6 +4116,116 @@ class TestTheApplicationCard:
         """)
         assert got == [1, True, "Applied", True, 0]
 
+    CODE = {"to": "p***@example.com", "length": 8, "wrong": False, "until": "2026-12-30T10:00:00+00:00"}
+    SENDING = {"id": "t1", "doing": "send"}
+
+    def test_the_code_is_asked_for_again_after_a_lost_request(self):
+        """The one that would have shown the box. And what they type there stays."""
+        got = _application(f"""
+          await __open({_card("ready", waiting=False, check=True)});
+          let lost = true, steps = [];
+          __answer = (url, o) => (o ? __json(200, {{ task_id: "t1" }}) : url.includes("/tasks/")
+            ? __json(200, {{ status: "pending", steps, elapsed: 1 }})
+            : !steps.length ? __json(200, {_card("approved", task=self.SENDING, check=True)})
+            : lost ? Promise.reject(new TypeError("x")) : __json(200, {_card("code", task=self.SENDING, code=self.CODE)}));
+          const look = async () => {{ for (const t of __timers.splice(0)) t(); await __settle(); }};
+          const box = () => __flat(appUi.panel).find((n) => n.tagName === "input");
+          await __button("Approve and send").click();
+          await __settle();
+          __out.push(__text().includes("Keep this page open"));
+          steps = ["Waiting for the code from your email"];
+          await look();
+          __out.push(Boolean(box()), appUi.msg.hidden);
+          lost = false;
+          await look();
+          __out.push(Boolean(box()), appUi.msg.hidden, __text().includes("Nothing more is sent"));
+          box().value = "AB";
+          await look();
+          __out.push(box().value);
+          await __open({_card("code", task=self.SENDING, code=self.CODE)});       // by the message's link, after a wrong one
+          steps = ["a", "b", "c"];
+          __answer = (url) => url.includes("/tasks/") ? __json(200, {{ status: "pending", steps, elapsed: 1 }}) : __json(200, {_card("code", task=self.SENDING, code=self.CODE)});
+          box().value = "AB12";
+          await look();
+          __out.push(box().value);
+        """)
+        assert got == [True, False, False, True, True, True, "AB", "AB12"]
+
+    @pytest.mark.parametrize("held,where", [(True, "in the terminal"), (False, "other row")])
+    def test_a_code_that_is_asked_for_elsewhere(self, held, where):
+        got = _application(f"""
+          await __open({_card("code", held=held, code=self.CODE)});
+          __out.push(__text().includes({json.dumps(where)}), __flat(appUi.panel).some((n) => n.tagName === "input"), JOBS[0].application || "");
+        """)
+        assert got == [True, False, "code" if held else ""]      # the notice opens the row that can take it
+
+    def test_a_list_read_again_and_again_does_not_grow_its_filter(self):
+        assert _run_node("""
+          const option = () => ({});
+          const document = { createElement: option };
+          const els = { statusFilter: { children: [{ value: "" }], appendChild(o) { this.children.push(o); } } };
+          let JOBS = [{ status: "Evaluated" }];
+        """ + _js_function("populateStatusFilter", _js()), """
+          populateStatusFilter();
+          JOBS.push({ status: "Applied" });
+          populateStatusFilter();
+          __out.push(...els.statusFilter.children.map((o) => o.value));
+        """) == ["", "Evaluated", "Applied"]
+
+    def test_one_that_is_being_sent_is_looked_at_again(self):
+        """The page was loaded again meanwhile, or another device has it. Not the one whose
+        card is watched, nor while a card is being dragged or nobody is looking."""
+        got = _application(f"""
+          document.querySelector = () => dragged;
+          let dragged = null;
+          const look = async () => {{ const before = __reloads; await rereadSends(); return __reloads - before; }};
+          JOBS = __nextJobs = [__job()];
+          for (const tag of ["", "ready", "approved", "sending", "code", "by hand"]) {{ JOBS[0].application = tag; __out.push(await look()); }}
+          JOBS[0].application = "code";
+          dragged = {{}};
+          __out.push(await look());
+          dragged = null;
+          document.hidden = true;
+          __out.push(await look());
+          document.hidden = false;
+          await __open({_card("code", task=self.SENDING, code=self.CODE)});
+          __out.push(await look());
+          resetApplication();
+          __out.push(await look());
+        """)
+        assert got == [0, 0, 1, 1, 1, 0, 0, 0, 0, 1]
+
+    def test_the_board_says_a_code_is_wanted_while_its_card_is_not_open(self):
+        got = _application(f"""
+          const wanted = () => {{ showCodeWanted(); return !appUi.codeWanted.hidden; }};
+          openReport = (job) => {{ selectedJob = job; resetApplication(); }};
+          await __open({_card("code", task=self.SENDING, code=self.CODE)});
+          __out.push(wanted());
+          resetApplication();
+          __out.push(wanted());
+          JOBS = [{{ ...__job(), num: "8" }}, JOBS[0]];      // another role's card is open
+          __answer = (url) => __json(200, url.includes("/8?") ? {_card("open")} : {_card("code", task=self.SENDING, code=self.CODE)});
+          await openApplication(JOBS[0]);
+          JOBS[1].application = "code";
+          __out.push(wanted());
+          appUi.codeWanted.onclick();
+          await __settle();
+          __out.push(appUi.job === JOBS[1], wanted());
+          resetApplication();
+          JOBS[1].application = "";
+          __out.push(wanted());
+        """)
+        assert got == [False, True, True, True, False, False]
+
+    def test_the_switch_ends_the_wait_for_a_code(self):
+        got = _application(f"""
+          await __open({_card("code", task=self.SENDING, code=self.CODE)});
+          __answer = () => __json(200, {{ stopped: true, on_its_way: false }});
+          await pressStopSwitch();
+          __out.push(JOBS[0].application, __action.text.includes("yours to finish by hand"));
+        """)
+        assert got == ["by hand", True]
+
     def test_a_send_nobody_can_follow_says_nothing_on_another_card(self):
         got = _application(f"""
           await __open({_card("ready", waiting=False)});
@@ -4220,7 +4332,7 @@ class TestTheApplicationCard:
         from pipeline import form_runner
         js = (STATIC / "application.js").read_text(encoding="utf-8")
         minutes = int(re.search(r"^const APPLICATION_WATCH_MS = (\d+) \* 60 \* 1000;", js, re.M).group(1))
-        assert minutes * 60 > server._APPLICATION_TURN + form_runner.MAX_SECONDS + 60
+        assert minutes * 60 > server._APPLICATION_TURN + form_runner.MAX_SECONDS + form_runner.CODE_SECONDS + 60
 
     def test_the_page_sends_only_what_the_routes_read(self):
         for request, body in ((server.ApplicationAnswerRequest, {"id", "question", "answer"}), (server.ApplicationAgreeRequest, {"text"}),

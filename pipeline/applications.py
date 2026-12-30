@@ -9,7 +9,9 @@ ended), the files that are sent, and a picture of the form before and after.
 - **Sent once, whatever happens.** A file that can only be made once (`SENT`) is on the
   disk before the form filler is told to go, and nothing is sent for an application that
   has one, whatever its record says. One left at `sending` by a crash is `unconfirmed`:
-  nobody here can say whether it arrived.
+  nobody here can say whether it arrived. While its record says `code`, the employer's
+  site has refused it until it is told the code it emailed the person, so it hasn't; it
+  is `sending` again before the code is handed over.
 - **What was approved is what is sent.** `approve` keeps a digest of the form, the
   answers, the files and everything agreed to; `begin` refuses when it differs now.
 - **Two windows can't undo each other.** Each save is of the record as it was last read
@@ -49,12 +51,14 @@ OPEN = "open"                    # waiting for answers only the person has
 READY = "ready"                  # filled in, and waiting for their yes
 APPROVED = "approved"
 SENDING = "sending"
+CODE = "code"                    # refused by the employer's site until it is told the code it emailed the person
 APPLIED = "applied"              # the employer's confirmation page was seen
 UNCONFIRMED = "unconfirmed"      # it may have arrived
 BY_HAND = "by hand"              # the form filler can't, and says why
 
 _ID = re.compile(r"\A[a-z]+-\d+\Z")
 CUT_OFF = "It was cut off while it was being sent."
+CUT_OFF_WAITING = "It was cut off while it waited for the code from your email, so it wasn't sent."
 BUSY = "Another application is being filled in. Try again in a few minutes."
 STOPPED = "Applications are stopped. Nothing is filled in or sent until you switch them back on."
 HELD_BACK = "It wasn't sent: applications were stopped. Approve it again to send it."
@@ -82,6 +86,17 @@ def folder(app_id: str) -> Path:
     return DIR / app_id
 
 
+def _patiently(do):
+    """Windows won't replace a file while another program reads it, nor open one that is
+    being replaced. That lasts a moment, and what a send came to has to be on record."""
+    for _ in range(25):
+        try:
+            return do()
+        except PermissionError:
+            time.sleep(0.02)
+    return do()
+
+
 def _write(path: Path, data: dict) -> None:
     """On the disk, not only on its way there: a machine that goes down after "go"
     must come back knowing it."""
@@ -93,7 +108,7 @@ def _write(path: Path, data: dict) -> None:
             json.dump(data, out, ensure_ascii=False, indent=1)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(new, path)
+        _patiently(lambda: os.replace(new, path))
     except BaseException:                        # a full disk, say: no half copy of the answers
         new.unlink(missing_ok=True)
         raise
@@ -125,7 +140,9 @@ def _unreadable(path: Path) -> Refused:
 
 def _read(path: Path) -> dict | None:
     try:
-        got = json.loads(path.read_text(encoding="utf-8"))
+        with changing:                           # the board reads it all the time while it is sent
+            text = _patiently(lambda: path.read_text(encoding="utf-8"))
+        got = json.loads(text)
         if isinstance(got, dict):
             return got
     except FileNotFoundError:
@@ -310,7 +327,7 @@ def _tell_cut_off() -> None:
             app = load(name)
             if app and app["state"] not in (APPLIED, UNCONFIRMED, BY_HAND) and sent_at(name):
                 app["sent_at"] = app.get("sent_at") or sent_at(name)
-                save(app, UNCONFIRMED, CUT_OFF)
+                save(app, *((BY_HAND, CUT_OFF_WAITING) if app["state"] == CODE else (UNCONFIRMED, CUT_OFF)))
         except (Refused, OSError) as exc:
             unreadable = unreadable or exc
     if unreadable:

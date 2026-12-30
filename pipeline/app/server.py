@@ -349,6 +349,7 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/application/self-id"),
     ("POST", "/api/application/fill"),
     ("POST", "/api/application/send"),
+    ("POST", "/api/application/code"),
     ("POST", "/api/application/withdraw"),
     ("POST", "/api/application/stop"),
 })
@@ -3994,6 +3995,10 @@ class ApplicationSendRequest(ApplicationRequest):
     shown: str                       # the card's digest of what they approved
 
 
+class ApplicationCodeRequest(ApplicationRequest):
+    code: str                        # from their email; blank to finish it by hand
+
+
 class ApplicationStopRequest(BaseModel):
     stopped: bool
 
@@ -4197,7 +4202,7 @@ def _application_worker(req, request: Request, doing: str, work, before=None, af
             if isinstance(exc, applications.Refused):
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             raise
-        _start_worker(task_id, _run_application, task_id, lambda: work(co, app), after and (lambda: after(co, app["id"])))
+        _start_worker(task_id, _run_application, task_id, lambda: work(co, app, task_id), after and (lambda: after(co, app["id"])))
     return JSONResponse({"task_id": task_id})
 
 
@@ -4205,7 +4210,7 @@ def _application_worker(req, request: Request, doing: str, work, before=None, af
 def application_fill(req: ApplicationRequest, request: Request) -> JSONResponse:
     """Fill the form in with the answers there are now. Nothing is sent."""
     return _application_worker(req, request, "fill",
-                               lambda co, app: apply_form.fill_in(co, app, wait=_APPLICATION_TURN))
+                               lambda co, app, _: apply_form.fill_in(co, app, wait=_APPLICATION_TURN))
 
 
 @app.post("/api/application/send")
@@ -4214,8 +4219,34 @@ def application_send(req: ApplicationSendRequest, request: Request) -> JSONRespo
     is approved, so a second tap watches the first and can't disturb it. One that
     doesn't end as it should is said by a message too: the page may be closed."""
     return _application_worker(req, request, "send",
-                               lambda co, app: apply_form.send(co, app["id"], wait=_APPLICATION_TURN),
+                               lambda co, app, task_id: apply_form.send(
+                                   co, app["id"], wait=_APPLICATION_TURN, code=lambda app: _their_code(task_id, app)),
                                before=lambda app: applications.approve(app, req.shown), after=notices.after_sending)
+
+
+def _their_code(task_id: str, app: dict) -> str:
+    """The code the employer's site emailed the person, once they enter it. The page
+    reads the card again at each step, and the message is for when it is closed."""
+    _tasks.step(task_id, "Waiting for the code from your email")
+    if not app["code"]["wrong"]:
+        threading.Thread(target=notices.code_wanted, args=(dict(app),), daemon=True).start()
+    if said := apply_form.code_from_board(app):
+        _tasks.step(task_id, "Sending it with the code")
+    return said
+
+
+@app.post("/api/application/code")
+def application_code(req: ApplicationCodeRequest) -> JSONResponse:
+    """The code from the person's email, for the form that is held open for it, or blank
+    to give that up and finish it by hand. It is never stored, and nothing here reads
+    their email: the employer's site asks for it to know that a person is there."""
+    row, key = _application_row(req)
+    co = _career_ops_local()
+    try:
+        apply_form.enter_code(_own_application(co, row), req.code)
+        return _application_json(co, row, key)
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
 @app.post("/api/application/stop")

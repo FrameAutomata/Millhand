@@ -14,6 +14,7 @@ const appUi = {
   btn: document.getElementById("application-btn"),
   panel: document.getElementById("application-panel"),
   stop: document.getElementById("stop-btn"),
+  codeWanted: document.getElementById("code-wanted"),
   job: null,        // the row the card is about
   card: null,       // the card as the server last described it
   view: 0,          // bumped when the card is put away, so an older view's watch stops
@@ -22,6 +23,7 @@ const appUi = {
   editing: 0,       // answers being changed and not saved
   old: false,       // something else changed while an answer was, so the card is to be read again
   settling: 0,      // how many saves redrew the card a moment ago
+  rereading: false, // the list is being read again for one that is being sent
   mine: new Set(),  // the questions that needed the person, which stay in place once answered
   msg: null,
   progress: null,
@@ -32,14 +34,17 @@ const APPLICATION_WATCH_MS = 90 * 60 * 1000;
 const APPLICATION_SETTLE_MS = 600;
 const APPLICATION_TAGS = {
   "ready": "Ready to send", "not sent": "Not sent", "open": "Not finished",
-  "approved": "Being sent", "sending": "Being sent", "unconfirmed": "May have been sent",
+  "approved": "Being sent", "sending": "Being sent", "code": "Needs the code from your email", "unconfirmed": "May have been sent",
   "by hand": "Yours to do by hand",
 };
 const APPLICATION_RUNS = {
   start: (t) => `Getting it ready for ${t}. This can take a few minutes, and nothing is sent.`,
   fill: (t) => `Filling in the form for ${t}. Nothing is sent.`,
-  send: (t) => `On its way for ${t}. It waits its turn if others are ahead of it. You can close this page.`,
+  send: (t, coded) => coded ? `On its way for ${t}. Keep this page open: it asks again if the code isn't taken.`
+    : `On its way for ${t}. It waits its turn if others are ahead of it. ${appUi.card.check
+      ? "Keep this page open: the employer's site may email you a code to enter here." : "You can close this page."}`,
 };
+const APPLICATION_WAITS = () => "Nothing more is sent until you enter it.";
 
 // Whether this role has an application waiting for something, and what the list says
 // of it. Nobody else is shown one: a viewer's card would only answer 403.
@@ -83,6 +88,7 @@ function showStopSwitch() {
 async function pressStopSwitch() {
   const want = !CAPS.applications_stopped;
   appUi.stop.disabled = true;
+  let coded = false;
   try {
     const resp = await kitFetch("/api/application/stop", {
       method: "POST",
@@ -93,11 +99,14 @@ async function pressStopSwitch() {
     if (!resp.ok) throw new Error(kitRefusal(resp, body));
     CAPS.applications_stopped = Boolean(body.stopped);
     if (body.stopped) {              // which takes back every yes that hadn't gone
-      for (const j of JOBS) if (j.application === "approved") j.application = "not sent";
+      const ends = { "approved": "not sent", "code": "by hand" };
+      coded = JOBS.some((j) => applicationOf(j) === "code");
+      for (const j of JOBS) j.application = ends[j.application] || j.application;
       render();
     }
     showAction(body.stopped
       ? "Applications are stopped. Nothing is filled in or sent, and one that was waiting to be sent needs a new yes."
+        + (coded ? " One was waiting for the code from your email, so that one is yours to finish by hand." : "")
         + (body.on_its_way ? " One was already on its way to the employer and can't be called back." : "")
       : "Applications are switched back on.", body.stopped ? "warn" : "ok");
   } catch (e) {
@@ -130,6 +139,7 @@ function resetApplication() {
                          msg: null, progress: null });
   appUi.panel.hidden = true;
   appUi.panel.textContent = "";
+  showCodeWanted();
 }
 
 async function openApplication(job) {
@@ -142,6 +152,7 @@ async function openApplication(job) {
   appUi.progress.hidden = true;
   appUi.panel.hidden = false;
   appUi.panel.appendChild(appUi.msg);
+  showCodeWanted();
   sayApplication("Opening the application…", "");
   if (await loadApplication(job, view)) sayApplication("", "");
 }
@@ -170,9 +181,33 @@ function openLinkedApplication() {
     showAction(`This role has no report, so the board can't open it. In a terminal: python -m pipeline.apply_form ${job.num}`, "warn");
     return;
   }
+  openRoleAndCard(job);
+}
+
+function openRoleAndCard(job) {
   if (applicationOf(job)) view = "ready";
   openReport(job);
   if (selectedJob === job && appUi.job !== job) openApplication(job);
+}
+
+// An employer's site waits a few minutes for a code from their email, and the card that
+// asks for it isn't the one that is open.
+function showCodeWanted() {
+  const job = JOBS.find((j) => applicationOf(j) === "code" && j.report_num && !(appUi.job && appUi.job.num === j.num));
+  appUi.codeWanted.hidden = !job;
+  appUi.codeWanted.onclick = () => openRoleAndCard(job);
+}
+
+// One that is being sent changes without this page: it was loaded again meanwhile, or
+// another device or a terminal has it. So the list is read again until that is over, but
+// not for the one whose open card is watched, nor under a card that is being dragged.
+async function rereadSends() {
+  const watched = appUi.watching && appUi.job.num;
+  const going = (j) => ["approved", "sending", "code"].includes(applicationOf(j)) && j.num !== watched;
+  if (document.hidden || appUi.rereading || !JOBS.some(going) || document.querySelector(".dragging")) return;
+  appUi.rereading = true;
+  await reloadRows();
+  appUi.rereading = false;
 }
 
 function sayApplication(text, kind) {
@@ -297,8 +332,27 @@ function watchApplication(job, task, view) {
   const here = () => view === appUi.view;
   appUi.watching = task;
   applyApplicationButtons();
+  let steps = 0;
+  let last = null;
+  const say = () => {
+    if (!here()) return;
+    showTaskProgress(appUi.progress, last, appUi.card.state === "code" ? APPLICATION_WAITS
+      : (t) => APPLICATION_RUNS[task.doing](t, steps > 0));
+  };
   const show = (t) => {
-    if (here()) showTaskProgress(appUi.progress, t, APPLICATION_RUNS[task.doing]);
+    // Each step of a send changes what the card is for: the employer's site wants the
+    // code it emailed them, or has been given it.
+    const reached = t && t.steps ? t.steps.length : steps;
+    if (reached > steps && task.doing === "send") {
+      const before = steps;
+      codeStep(here(), view, !before).then((read) => {
+        if (!read) steps = before;       // so the next look tries again
+        say();
+      });
+    }
+    steps = reached;
+    last = t;
+    say();
   };
   show({ steps: [], elapsed: 0 });
   appInView(appUi.progress);
@@ -326,7 +380,7 @@ function watchApplication(job, task, view) {
       if (!here()) return;
       appUi.watching = null;
       show(null);
-      sayApplication(text, kind);
+      sayApplication(appUi.card.state === "code" ? text.replace(goesOn, "It still waits for your code: reload this page to enter it.") : text, kind);
       applyApplicationButtons();
     },
     said: {
@@ -336,6 +390,18 @@ function watchApplication(job, task, view) {
       deadline: `This is taking far longer than it should, so the page stopped watching. ${goesOn}`,
     },
   });
+}
+
+// Read again what a send's new step has changed: the card, or the list when that is put
+// away. False when it couldn't be. A card that was opened after that step (`first`, the
+// first look at its task) is as it is already, and they may have begun to type there.
+async function codeStep(here, view, first) {
+  if (!here) await reloadRows();
+  if (!here || (first && appUi.card.state === "code")) return true;
+  if (!await loadApplication(appUi.job, view)) return false;
+  sayApplication("", "");
+  appInView(appUi.panel.firstChild);
+  return true;
 }
 
 // ── drawing it ──
@@ -366,7 +432,7 @@ function appRow(...parts) {
 
 const APPLICATION_HEADS = {
   "": "Not started", "open": "Not finished", "ready": "Ready to send", "approved": "Approved", "sending": "Being sent",
-  "applied": "Sent ✓", "unconfirmed": "May have been sent", "by hand": "Yours to do by hand",
+  "code": "Needs the code from your email", "applied": "Sent ✓", "unconfirmed": "May have been sent", "by hand": "Yours to do by hand",
 };
 
 function showApplication(card) {
@@ -389,7 +455,7 @@ function showApplication(card) {
   panel.appendChild(appUi.progress);
   panel.appendChild(appUi.msg);
   const draw = { "": drawNothingYet, "open": drawOpen, "ready": drawReady, "approved": drawApproved, "sending": drawSending,
-                 "applied": drawApplied, "unconfirmed": drawUnconfirmed, "by hand": drawByHand }[card.state];
+                 "code": drawCode, "applied": drawApplied, "unconfirmed": drawUnconfirmed, "by hand": drawByHand }[card.state];
   if (draw) draw(card, panel);
   applyApplicationButtons();
   tagApplication(card);
@@ -401,7 +467,8 @@ function showApplication(card) {
 // The list goes by the row, so it is told what the card has just learned.
 function tagApplication(card) {
   const held = (card.state === "ready" && card.why) || (card.state === "approved" && !card.task && !card.held);
-  const tag = held ? "not sent" : APPLICATION_TAGS[card.state] && (card.state !== "by hand" || card.listed) ? card.state : "";
+  const elsewhere = card.state === "code" && !card.task && !card.held;      // this job's other row is the one to open
+  const tag = elsewhere ? "" : held ? "not sent" : APPLICATION_TAGS[card.state] && (card.state !== "by hand" || card.listed) ? card.state : "";
   if ((appUi.job.application || "") === tag) return;
   appUi.job.application = tag;
   render();
@@ -793,7 +860,8 @@ function drawReady(card, panel) {
   appUnsaved(section);
   if (card.check) {
     section.appendChild(kitEl("p", "hint",
-      "This form checks for bots out of sight. If the employer's site stops it, the rest is yours by hand."));
+      "This form checks for bots out of sight. The employer's site may email you a code first, which you enter here within "
+      + "a few minutes. If it stops it in any other way, the rest is yours by hand."));
   }
   if (card.refused) section.appendChild(kitEl("p", "kit-warn", card.refused));
   const changed = card.items.some((item) => item.changed);
@@ -831,6 +899,46 @@ function drawApproved(card, panel) {
 
 function drawSending(card, panel) {
   panel.appendChild(kitEl("p", "", "The form is with the employer's site now, so it can't be called back."));
+  appForm(card, panel);
+}
+
+// The employer's site asks for a code to know that a person is there, so it is theirs to
+// fetch from their email and enter: nothing here reads it for them.
+function drawCode(card, panel) {
+  const { to, length, until, wrong } = card.code;
+  panel.appendChild(kitEl("p", wrong ? "kit-warn" : "", wrong
+    ? "The employer's site didn't take that code. Check it against the email and try again."
+    : "It isn't sent yet. The employer's site wants to know that a person is sending it, so it has emailed a code to "
+      + `${to || "the address on your application"}.`));
+  if (!card.task) {
+    panel.appendChild(kitEl("p", "", card.held ? "Enter it in the terminal you sent this from."
+      : "It is being sent from this job's other row in the list. Enter it there."));
+    return appForm(card, panel);
+  }
+  const said = kitEl("p", "kit-warn", "");
+  said.hidden = true;
+  const field = kitEl("input", "kit-field application-code");
+  Object.assign(field, { type: "text", autocomplete: "one-time-code", autocapitalize: "off", spellcheck: false, placeholder: `${length} letters and digits` });
+  field.setAttribute("aria-label", "The code from your email");
+  const give = async (code) => {
+    const given = await changeApplication("code", { code }, (sentence) => {
+      said.textContent = sentence;
+      said.hidden = false;
+    });
+    if (given) appUi.progress.hidden = true;     // it says it waits, until the next look
+  };
+  const enter = () => {
+    if (field.value.trim()) return give(field.value);
+    said.textContent = "Enter the code first.";
+    said.hidden = false;
+  };
+  field.addEventListener("keydown", (e) => { if (e.key === "Enter" && !appUi.sending) enter(); });
+  panel.appendChild(field);
+  panel.appendChild(said);
+  panel.appendChild(appRow(appButton("Send it with this code", enter, { primary: true, whileRunning: true }),
+                           appButton("I'll finish it by hand", () => give(""), { whileRunning: true })));
+  const time = new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  panel.appendChild(kitEl("p", "hint", `The form is held open until ${time}. After that it is yours to finish by hand.`));
   appForm(card, panel);
 }
 

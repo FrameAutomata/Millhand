@@ -50,7 +50,7 @@ from pathlib import Path
 from pipeline import (application_card, applications, apply_form, apply_kit, employer_posting, form_runner, hosted,
                       kit_files, never_apply, notices, role_select, screen, search_config, state_sync)
 from pipeline._batch_common import atomic_write_text, env_int, identity_key
-from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY as FILLED_IN, SENDING, UNCONFIRMED, Refused
+from pipeline.applications import APPLIED, APPROVED, BY_HAND, CODE, OPEN, READY as FILLED_IN, SENDING, UNCONFIRMED, Refused
 from pipeline.stdio import line_buffer_stdout
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -62,7 +62,8 @@ DEFAULT_LIMIT = 5
 PER_EMPLOYER = 2             # ready, waiting or already applied to
 MAX_FAILURES = 3             # in a row: the AI, or the browser, is down, and the next would fail too
 LOOKUPS = 20                 # roles whose employer is looked up in a day, before its applications are picked
-TURN = 600                   # seconds to wait while the board is filling in or sending one
+# Seconds to wait while the board is filling in or sending one, held open for a code included.
+TURN = form_runner.MAX_SECONDS + form_runner.CODE_SECONDS
 CUT_SHORT = 3600             # seconds after which nobody can still be getting one ready
 LONGEST_REST = 3             # runs a form that keeps failing sits out
 
@@ -221,7 +222,7 @@ def _in_hand(rows: list[dict], never) -> list[tuple[dict, dict]]:
     """(row, application) for each one under way whose role is still open, best first."""
     out = {}
     for app in application_card.records():       # of two for one row, the one that counts comes last
-        if app["state"] in (OPEN, FILLED_IN, APPROVED, SENDING) and not apply_form.on_never_list(app, never):
+        if app["state"] in (OPEN, FILLED_IN, APPROVED, SENDING, CODE) and not apply_form.on_never_list(app, never):
             with contextlib.suppress(Refused):
                 row = apply_form._on_board(rows, app)
                 if row.get("status_canonical") == "Evaluated" and not row.get("never_apply"):

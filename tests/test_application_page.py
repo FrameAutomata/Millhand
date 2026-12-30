@@ -92,6 +92,55 @@ def _look(phone, name):
         phone.page.locator("#report-pane").evaluate("e => { e.style.position = '' }")
 
 
+def test_the_code_from_their_email(phone):
+    """Asked for on the open card, wrong once, and entered after coming back by the message's link."""
+    from playwright.sync_api import expect
+    phone.practice.jobs["1000"]["code"] = "AB12cd34"
+    phone.open_role()
+    phone.press("Fill in the form")
+    phone.press("Yes, I agree")
+    phone.press("✓ Approve")
+    phone.press("Yes", exact=True)
+    phone.press("☑ Tick this")
+    phone.press("Fill in the form")
+    phone.press("Approve and send")
+    expect(phone.card).to_contain_text("Approved")
+    phone.page.reload()                          # as a phone does when they come back from their email
+    strip = phone.page.locator("#code-wanted")
+    strip.click()
+    box = phone.card.get_by_label("The code from your email")
+    expect(phone.card).to_contain_text("has emailed a code to a***@example.com")
+    expect(phone.card).to_contain_text("Nothing more is sent until you enter it.")
+    expect(phone.card).not_to_contain_text("You can close this page")
+    _look(phone, "7-code")
+    phone.page.click("#application-btn")         # put away: the board says so over whatever is open
+    expect(strip).to_be_visible()
+    phone.page.screenshot(path=f"{at}/9-strip.jpg", type="jpeg") if (at := os.environ.get("MILLHAND_LOOK")) else None
+    strip.click()                                # and not under it, or this can't be pressed
+    expect(box).to_be_visible()
+    expect(strip).to_be_hidden()
+    phone.press("Send it with this code")
+    expect(phone.card).to_contain_text("Enter the code first.")
+    box.fill("XX12")
+    phone.press("Send it with this code")
+    expect(phone.card).to_contain_text("8 letters and digits. This has 4.")
+    box.fill("XX12cd34")
+    box.press("Enter")
+    expect(phone.card).to_contain_text("didn't take that code")
+    _look(phone, "8-wrong-code")
+    [name] = applications.names()
+    phone.page.goto(f"{phone.page.url.split('?')[0]}?application={applications.load(name)['ref']}")
+    box.press_sequentially("AB12 cd34", delay=30)
+    phone.page.wait_for_timeout(3500)            # and what they are typing survives the page asking how it goes
+    expect(box).to_have_value("AB12 cd34")
+    phone.press("Send it with this code")
+    expect(phone.card).to_contain_text("Sent ✓")
+    expect(strip).to_be_hidden()
+    assert [a.get("security_code") for a in phone.practice.applications(phone.url)] == [None, "XX12cd34", "AB12cd34"]
+    assert phone.practice.taken == ["1000"] and phone.row()["status"] == "Applied"
+    assert [w for w in phone.wrong if "409" not in w] == []
+
+
 def test_from_the_board_to_the_employer(phone):
     from playwright.sync_api import expect
     phone.open_role()

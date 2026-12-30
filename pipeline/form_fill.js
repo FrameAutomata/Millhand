@@ -63,7 +63,7 @@
           required: el.getAttribute("aria-required") === "true" || starred(named) }, [el]);
         continue;
       }
-      if (el.closest(site.files) || el.getAttribute("aria-hidden") === "true") continue;
+      if (el.closest(site.files) || el.getAttribute("aria-hidden") === "true" || el.matches(site.code)) continue;
       if (!el.matches("input,select,textarea")) {
         const named = labelFor(el) || words(el);
         if (seen(el)) add({ key: el.id || `(${named})`, kind: "unknown", label: named, required: true }, [el]);
@@ -224,6 +224,10 @@
     return (el.value || "").trim() ? [el.value] : [];
   };
 
+  // The boxes for a code sent by email, a letter to each. They are no question of the
+  // form's: `signs` says they are there.
+  const codeBoxes = () => [...document.querySelectorAll(site.code)].filter(seen);
+
   // ── what the page is showing ─────────────────────────────────────────────
   const CHECK = /recaptcha|hcaptcha|turnstile|challenges\.cloudflare|arkoselabs|funcaptcha|captcha-delivery|px-cloud|perimeterx/i;
   const CODE = /(security|verification|one[- ]time|confirmation) (code|pin)|\botp\b/i;
@@ -274,8 +278,17 @@
       return out;
     },
     signs,
-    // Everything the form and the posting say, for noticing a change.
-    words: () => [form(), ...document.querySelectorAll(site.posting)].map(words),
+    codeLength: () => codeBoxes().length,
+    enterCode: (code) => {
+      [...code].forEach((letter, i) => type(codeBoxes()[i], letter));
+      return codeBoxes().map((b) => b.value).join("") === code;
+    },
+    // Everything the form and the posting say, for noticing a change. Being asked for a
+    // code is none.
+    words: () => [form(), ...document.querySelectorAll(site.posting)].map((el) => {
+      const asked = el && el.querySelector(site.codeBlock);
+      return asked ? norm(words(el).replace(words(asked), "")) : words(el);
+    }),
     ready: () => !!form(),
   };
 }
