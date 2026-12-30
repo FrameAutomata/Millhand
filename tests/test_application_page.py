@@ -92,6 +92,37 @@ def _look(phone, name):
         phone.page.locator("#report-pane").evaluate("e => { e.style.position = '' }")
 
 
+def test_try_again_when_the_code_was_not_entered(phone):
+    """From the card that says it is theirs by hand, to sent."""
+    from playwright.sync_api import expect
+    phone.practice.jobs["1000"]["code"] = "AB12cd34"
+    phone.open_role()
+    phone.press("Fill in the form")
+    phone.press("Yes, I agree")
+    phone.press("✓ Approve")
+    phone.press("Yes", exact=True)
+    phone.press("☑ Tick this")
+    phone.press("Fill in the form")
+    phone.press("Approve and send")
+    phone.press("I'll finish it by hand")
+    expect(phone.card).to_contain_text("The employer's site turned it away")
+    expect(phone.card).not_to_contain_text("It isn't sent again")
+    _look(phone, "10-try-again")
+    phone.press("Try again")
+    expect(phone.card).to_contain_text("Go on only if no confirmation has come from them")
+    _look(phone, "11-asked-again")
+    phone.press("Yes, go on")
+    phone.press("Yes, I agree")
+    phone.press("Fill in the form")
+    phone.press("Approve and send")
+    box = phone.card.get_by_label("The code from your email")
+    box.fill("AB12cd34")
+    box.press("Enter")
+    expect(phone.card).to_contain_text("The employer's confirmation page came up.")
+    assert [a.get("security_code") for a in phone.practice.applications(phone.url)] == [None, None, "AB12cd34"]
+    assert phone.wrong == []
+
+
 def test_the_code_from_their_email(phone):
     """Asked for on the open card, wrong once, and entered after coming back by the message's link."""
     from playwright.sync_api import expect
@@ -127,6 +158,7 @@ def test_the_code_from_their_email(phone):
     box.fill("XX12cd34")
     box.press("Enter")
     expect(phone.card).to_contain_text("didn't take that code")
+    expect(phone.card).to_contain_text("After that it is yours to finish by hand.")
     _look(phone, "8-wrong-code")
     [name] = applications.names()
     phone.page.goto(f"{phone.page.url.split('?')[0]}?application={applications.load(name)['ref']}")

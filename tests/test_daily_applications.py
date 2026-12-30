@@ -1649,6 +1649,20 @@ def test_the_kit_drafts_are_no_answers(daily):
     assert daily.run()[1].startswith("An application needs an answer from you.")
 
 
+def test_one_that_wanted_a_code_is_never_started_again_by_the_day(daily):
+    """Only the person may ask for that."""
+    form = daily.role(1)
+    daily.run()
+    app = _approve(daily, 1)
+    applications.begin(app, 5)
+    applications.save(app, BY_HAND, form_runner.WHY["code"])
+    assert applications.wanted_a_code(app)
+    before = len(form.modes())
+    for _ in range(2):
+        daily.run()
+    assert len(form.modes()) == before and daily.app(1)["state"] == BY_HAND and applications.sent_at(app["id"])
+
+
 def test_a_board_that_is_busy_all_the_time_is_no_fault(daily, monkeypatch):
     """The person is sending others: the day goes on without filling any in, what waits for
     them still counts, and nobody is told that something is broken."""

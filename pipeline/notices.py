@@ -26,6 +26,8 @@ FILLED_IN = "An application is filled in. Look it over, and approve it if it is 
 NOT_SENT = "An application you approved wasn't sent. Open it to see why."
 CODE_WANTED = ("The employer's site has emailed you a code, and one of your applications waits for it. "
                "Enter it on your board within {minutes} minutes.")
+NO_CODE = ("An application you approved wasn't sent, because the code from your email wasn't entered. "
+           "Open it to try again, or apply by hand.")
 CLOSED = "An application you approved couldn't be sent: the posting has closed."
 AFTER_A_YES = {
     READY: NOT_SENT,
@@ -48,10 +50,12 @@ def waits(app: dict, left: int) -> bool:
 def ended(app: dict) -> dict:
     """How the last yes ended: the entry after it in the record's history (`state`, `at`
     and `why`), whatever the daily run has done to the form since. {} when it went as it
-    should, hasn't ended, or was taken back by the person's own hand."""
+    should, hasn't ended, was taken back by the person's own hand, or is tried again."""
     history = app.get("history") or []
     yes = max((i for i, was in enumerate(history) if was["state"] in (APPROVED, SENDING, CODE)), default=len(history))
     was = history[yes + 1] if yes + 1 < len(history) else {}
+    if was and history[yes]["state"] in (SENDING, CODE) and not app.get("sent_at"):
+        return {}                                # `applications.let_go`
     own = was.get("why") in (apply_form.TOOK_BACK, applications.HELD_BACK, apply_form.RATHER_BY_HAND, apply_form.STOPPED_WAITING)
     return was if was.get("why") and not own else {}     # one that was sent has no reason
 
@@ -64,7 +68,7 @@ def about(app: dict, left: int | None = None) -> tuple[str, str]:
     said = applications.told(app["id"])
     if was := ended(app):
         what = f"{was['state']} {was['at']}"
-        text = CLOSED if app.get("why") == form_runner.WHY["closed"] else (
+        text = CLOSED if app.get("why") == form_runner.WHY["closed"] else NO_CODE if applications.wanted_a_code(app) else (
             AFTER_A_YES.get(BY_HAND if app["state"] == BY_HAND else was["state"], ""))
     elif left is not None and not said and waits(app, left):
         what = WAITING

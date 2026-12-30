@@ -3977,6 +3977,10 @@ class ApplicationRequest(BaseModel):
     req: str | None = None
 
 
+class ApplicationStartRequest(ApplicationRequest):
+    again: bool = False              # Try again on one the employer's site wanted a code for
+
+
 class ApplicationAnswerRequest(ApplicationRequest):
     id: str
     question: str                    # as the page showed it
@@ -4119,7 +4123,7 @@ def application_file(ref: str, kind: str, v: str = "") -> Response:
 
 
 @app.post("/api/application/start")
-def application_start(req: ApplicationRequest, request: Request) -> JSONResponse:
+def application_start(req: ApplicationStartRequest, request: Request) -> JSONResponse:
     """Read this role's form, bring its kit up to date and fill the form in, as
     far as it goes without the person. Nothing is sent. Answers {"task_id"}."""
     owner = _caller_kind(request) == "owner"
@@ -4136,7 +4140,7 @@ def application_start(req: ApplicationRequest, request: Request) -> JSONResponse
             _spend(_APPLICATION, provider, model, calls, owner=owner)
 
         _start_worker(task_id, _run_application, task_id, lambda: apply_form.prepare(
-            co, row, owner=owner, wait=_APPLICATION_TURN, spend=spent,
+            co, row, owner=owner, wait=_APPLICATION_TURN, again=req.again, spend=spent,
             on_step=lambda label: _tasks.step(task_id, label)))
     return JSONResponse({"task_id": task_id})
 

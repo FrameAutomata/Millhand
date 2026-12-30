@@ -43,6 +43,7 @@ left to the person is no failed service.
   The page stays open for `CODE_SECONDS`, nothing may be sent meanwhile, and the same
   application goes once more with each code the person gives, `CODE_TRIES` at most. The
   code is theirs to read and to give: nothing here or in the caller may read their email.
+  When they gave none, the caller may start over if they ask it to (`applications.let_go`).
 
 It stops at any question the job does not cover, any change since `seen`, a form
 that ends up holding something else, a login, and any bot check it can see. It has

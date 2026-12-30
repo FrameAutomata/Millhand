@@ -243,6 +243,10 @@ def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[
         first.append(f"The board says {job.role}, and the form is for {about['title'] or 'no title'}.")
     if job.area:
         first.append(f"It is outside the places you search: {job.area}.")
+    if app.get("tries"):
+        first.append(f"You tried to send this before ({app['tries'][-1][:10]}), and the employer's site turned it away, as it "
+                     "wanted the code from your email. Go on only if no confirmation has come from them, and you haven't "
+                     "applied by hand since.")
     for other in applications.everything():
         if (other["id"] != app["id"] and (at := applications.sent_at(other["id"])) and employer_posting.same_title(other["role"], job.role)
                 and _same_employer(other["company"], job.company)):
@@ -700,10 +704,11 @@ def started_elsewhere(rows: list[dict], app: dict, row: dict) -> dict | None:
     return others[0] if len(others) == 1 and not is_for(app, row) and app["state"] != BY_HAND else None
 
 
-def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0) -> dict:
+def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0, again: bool = False) -> dict:
     """Open this role's application and read its form, with no AI and nothing filled in.
     The record comes back `open`, or `by hand` when the form or its page rules it out.
-    `owner` is a hosted board's: a link of theirs is not followed onto its network."""
+    `owner` is a hosted board's: a link of theirs is not followed onto its network.
+    `again` is the person asking for one that `applications.wanted_a_code` once more."""
     applications.refuse_if_stopped()
     rules, co = read_rules(), Path(career_ops)
     job = _role(rules, row)
@@ -719,12 +724,15 @@ def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0) ->
         rules = read_rules()                     # both may have changed while this waited
         job = _role(rules, row)
         app = applications.load(app_id) or applications.new(app_id)
-        applications.refuse_if_sent(app["id"])
+        if not (again and applications.wanted_a_code(app)):
+            applications.refuse_if_sent(app["id"])
         if app.get("rev") and (other := started_elsewhere(_rows(co), app, row)):
             raise Refused(f"This is the same job as role {other['num']} on your board, and its application is there.")
         app.update(url=url, num=job.num, company=job.company, role=job.role, found=job.url, answers={}, blank=[],
                    approved="", listed=bool(app["kit"] or app.get("listed")), kit=False, only_self_id=False)
         events = _run(app, "read")
+        if app.get("sent_at"):
+            applications.let_go(app)
         if "form" not in events or events["done"]["outcome"] != form_runner.READ:
             return _stopped(app, events["done"])
         _take(app, events["form"])
@@ -736,12 +744,12 @@ def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0) ->
             raise
 
 
-def start(career_ops, row: dict, *, owner: bool = False, wait: float = 0, on_step=None, **kit) -> dict:
+def start(career_ops, row: dict, *, owner: bool = False, wait: float = 0, again: bool = False, on_step=None, **kit) -> dict:
     """`read_form`, and for a form that isn't ruled out the role's kit, built or brought
     up to date (which may cost AI calls), and its files put in the application."""
     on_step = on_step or (lambda label: None)
     on_step("Reading the employer's form")
-    app = read_form(career_ops, row, owner=owner, wait=wait)
+    app = read_form(career_ops, row, owner=owner, wait=wait, again=again)
     if app["state"] == BY_HAND:
         return app
     co = Path(career_ops)
@@ -1127,6 +1135,8 @@ _ENDED = {
 
 def _said(app: dict) -> int:
     print(f"\n{_ENDED[app['state']]}" + (f"\n{app['why']}" if app["why"] else ""))
+    if applications.wanted_a_code(app):
+        print(f"Or try it again, with a new code: python -m pipeline.apply_form {app['num']}")
     if app["state"] == BY_HAND and app.get("only_self_id"):
         print(f"To have it filled in, save your answers: python -m pipeline.apply_form self-id {app['num']}")
     if app["state"] == APPLIED:
@@ -1148,11 +1158,28 @@ def _ask_code(app: dict, ask) -> str:
     raise Refused(RATHER_BY_HAND)
 
 
+def _ask_again(career_ops, row: dict, job, ask) -> bool:
+    """Whether the person wants one that wanted a code sent once more. Refused when not."""
+    app_id = applications.id_of(address(career_ops, job)) if job else ""
+    app = applications.load(app_id) if app_id else None
+    if not (app and applications.sent_at(app_id) and applications.wanted_a_code(app)):
+        return False
+    applications.refuse_if_stopped()
+    _role(read_rules(), row)
+    print(f"The employer's site turned this application away ({applications.sent_at(app_id)[:10]}), as it wanted the code from "
+          "your email.\nIf you try again, you are asked for the new code here.")
+    if ask('  Type "again" to start it again, Enter to leave it: ').strip().lower() != "again":
+        raise Refused("Left as it was. It is yours to do by hand, with its apply kit.")
+    return True
+
+
 def apply_to(career_ops, num: str, ask=input) -> int:
     """The whole of one application, with the person at the keyboard."""
     row = _row(career_ops, num)
+    job = job_for_row(row)
+    again = _ask_again(career_ops, row, job, ask)
     print("Reading the form, then bringing the apply kit up to date. This can take a few minutes.")
-    app, job = start(career_ops, row), job_for_row(row)
+    app = start(career_ops, row, again=again)
     print(f"The form: {app['url']}")
     while True:
         if app["state"] == OPEN:
