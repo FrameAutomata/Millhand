@@ -62,8 +62,9 @@ DEFAULT_LIMIT = 5
 PER_EMPLOYER = 2             # ready, waiting or already applied to
 MAX_FAILURES = 3             # in a row: the AI, or the browser, is down, and the next would fail too
 LOOKUPS = 20                 # roles whose employer is looked up in a day, before its applications are picked
-# Seconds to wait while the board is filling in or sending one, held open for a code included.
-TURN = form_runner.MAX_SECONDS + form_runner.CODE_SECONDS
+# Seconds to wait while the board is filling in or sending: as long as a send there does,
+# since the ones queued there may go first each time.
+TURN = applications.LONGEST_WAIT
 CUT_SHORT = 3600             # seconds after which nobody can still be getting one ready
 LONGEST_REST = 3             # runs a form that keeps failing sits out
 
@@ -72,7 +73,7 @@ FAILED, ASKED, UNBUILT = "failed", "asked", "unbuilt"        # what the next run
 # A role in one of these is not one the person has applied to.
 _NOT_APPLIED = {"Evaluated", "Discarded", "SKIP"}
 
-BLOCKED, STOPPED, UNREADABLE = "blocked", "stopped", "unreadable"
+BLOCKED, STOPPED, UNREADABLE, BUSY = "blocked", "stopped", "unreadable", "busy"
 
 
 def _log(text: str) -> None:
@@ -93,6 +94,7 @@ class Day:
     waiting: list[str] = field(default_factory=list)     # applications it is the person's turn for
     others: int = 0          # under way, and not their turn: approved, or being got ready now
     made: int = 0            # of `waiting`, how many are today's
+    filled: int = 0          # forms filled in today, one they had to answer something for first included
     read: int = 0            # forms opened today
     barred: int = 0          # of those, how many the person's hidden_check setting leaves to them
     missed: int = 0          # in a row: the form filler itself failed
@@ -113,14 +115,16 @@ class Day:
 
     def fills(self, form: str) -> bool:
         """Is this form to be tried today?"""
-        return bool(form and self.forms) and self.missed < MAX_FAILURES and form not in self.resting
+        return bool(form and self.forms) and not self.trouble and self.missed < MAX_FAILURES and form not in self.resting
 
     def miss(self, form: str, why: str) -> None:
         """The form filler failed on this form. A fault that isn't the form's own ends the
         forms for today, and is nothing for it to sit out."""
         if applications.stopped():               # by the person, while this ran
             self.forms, self.trouble = 0, STOPPED
-        elif why == applications.BUSY or why.startswith((form_runner.WHY["browser"], apply_form.NO_ANSWER)):
+        elif why == applications.BUSY:           # the person is sending some, which is no fault at all
+            self.trouble = BUSY
+        elif why.startswith((form_runner.WHY["browser"], apply_form.NO_ANSWER)):
             self.missed = MAX_FAILURES
         else:
             self.missed += 1
@@ -197,14 +201,16 @@ def _forms(co: Path, root: Path, *, owner: bool) -> tuple[int, str]:
     asked for it). What an earlier run or the board left half done is put right first,
     whether or not they did."""
     from pipeline.app import features
-    trouble = ""
+    trouble, turn = "", 0                        # with none to fill in, whoever is at one now puts it right too
+    with contextlib.suppress(Refused):
+        turn = TURN if apply_form.prepares() else 0
     try:
-        applications.settle(wait=TURN)
-    except (Refused, OSError) as exc:            # a record that can't be read, or one being sent for ten minutes
+        applications.settle(wait=turn)
+    except (Refused, OSError) as exc:            # it is still busy, or a record can't be read
         print(f"[form] {exc}")
-        trouble = BLOCKED
+        trouble = BUSY if str(exc) == applications.BUSY else BLOCKED
     try:
-        if not apply_form.prepares():
+        if not apply_form.prepares():            # as it says now: that may have taken an hour
             return 0, ""
     except Refused as exc:
         print(f"[form] {exc}")
@@ -215,7 +221,7 @@ def _forms(co: Path, root: Path, *, owner: bool) -> tuple[int, str]:
     if gap:
         print(f"[form] {gap.message}")
         return 0, "" if gap.limit else BLOCKED   # a hosted board has nowhere to do it, and nobody there can help that
-    return (0, trouble) if trouble else (apply_form.read_rules().per_day, "")
+    return (0 if trouble == BLOCKED else apply_form.read_rules().per_day), trouble
 
 
 def _in_hand(rows: list[dict], never) -> list[tuple[dict, dict]]:
@@ -302,11 +308,14 @@ def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool, opened: bool
             app = apply_form.with_kit(co, row, app, owner=owner, wait=TURN)
         if app["state"] == OPEN and not _left(co, row, app):
             app, opened = apply_form.fill_in(co, app, wait=TURN), True
+            day.filled += app["state"] == FILLED_IN
         day.missed = 0 if opened else day.missed
     except Refused as exc:
         print(f"[form] {exc}")
-        day.miss(app["id"], str(exc))
-        app = applications.load(app["id"])       # as it is on record, not as this left it
+        now = applications.load(app["id"])       # as it is on record, not as this left it
+        if now.get("rev") == app.get("rev") or applications.stopped() or str(exc) == applications.BUSY:
+            day.miss(app["id"], str(exc))        # else the person has just approved it, say
+        app = now
     return app
 
 
@@ -555,13 +564,15 @@ def message(day: Day) -> str:
         return "\n".join(filter(None, ("Your search settings can't be read, so nothing was got ready today." + _why(),
                                        notices.link("#ready"))))
     if day.trouble == STOPPED:
-        lines.append(f"Applications are stopped, so no {'more ' if day.made else ''}forms were filled in.")
+        lines.append(f"Applications are stopped, so no {'more ' if day.filled else ''}forms were filled in.")
     elif day.forms and waiting:
         full = not day.made and waiting + day.others >= day.forms
         lines.append(_are(waiting, "application", "applications") + " waiting for you"
                      + (", so no new ones were filled in." if full else "."))
-    if day.trouble == BLOCKED or day.missed >= MAX_FAILURES or day.missed and not waiting:
-        lines.append(f"{'Some forms' if day.made else 'Forms'} couldn't be filled in today." + _why())
+    if day.trouble == BUSY:
+        lines.append(f"The board was busy with other applications, so no {'more ' if day.filled else ''}forms were filled in today.")
+    elif day.trouble == BLOCKED or day.missed >= MAX_FAILURES or day.missed and not waiting:
+        lines.append(f"{'Some forms' if day.filled else 'Forms'} couldn't be filled in today." + _why())
     elif day.barred and day.barred == day.read:
         lines.append("The forms opened today check for bots out of sight, and your settings leave those to you."
                      + (" To have them sent from the board, ask whoever runs this server." if hosted.owner_mode()
