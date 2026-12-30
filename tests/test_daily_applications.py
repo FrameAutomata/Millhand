@@ -466,7 +466,7 @@ def test_a_form_that_keeps_failing_is_never_given_up_for_good(daily):
     assert tries[-1] - tries[-1 - 2 * (packets.LONGEST_REST + 1)] == 2
 
 
-@pytest.mark.parametrize("fault", [applications.BUSY, form_runner.WHY["browser"] + apply_form._NO_BROWSER, "no answer"])
+@pytest.mark.parametrize("fault", [form_runner.WHY["browser"] + apply_form._NO_BROWSER, "no answer"])
 def test_a_fault_of_the_computer_is_not_held_against_the_forms(daily, monkeypatch, fault):
     """It is said every day, no more forms are tried that day, and all of them the day it is put right."""
     forms = [daily.role(n) for n in range(1, 4)]
@@ -1649,15 +1649,117 @@ def test_the_kit_drafts_are_no_answers(daily):
     assert daily.run()[1].startswith("An application needs an answer from you.")
 
 
-def test_a_wait_for_the_board_that_is_too_long(daily, monkeypatch):
-    """Another form is being sent: the day goes on without filling any in."""
-    def busy(*a, **k):
+def test_a_board_that_is_busy_all_the_time_is_no_fault(daily, monkeypatch):
+    """The person is sending others: the day goes on without filling any in, what waits for
+    them still counts, and nobody is told that something is broken."""
+    waited, hold = [], applications.one_at_a_time
+
+    def busy(wait=0, *a, **k):
+        waited.append(wait)
         raise Refused(applications.BUSY)
     daily.role(1)
     daily.run()
     monkeypatch.setattr(applications, "one_at_a_time", busy)
+    second = daily.role(2)
+    [text] = daily.run()
+    assert text.startswith("1 application is waiting for you.\nThe board was busy with other applications, so no forms were "
+                           "filled in today.\n1 role is ready to apply to by hand") and "couldn't" not in text and "log" not in text
+    assert daily.code == 0 and daily.by_hand() == ["Co 2"] and second.modes() == []
+    assert waited == [applications.LONGEST_WAIT]     # once, and for as long as the board's own sends wait
+
+
+    def free(wait=0, *a, **k):
+        waited.append(wait)
+        return hold(wait, *a, **k)
+    monkeypatch.setattr(applications, "one_at_a_time", free)
+    daily.run()
+    # Every turn waits as long: the sends queued on the board may go before any of them.
+    assert second.modes() == ["read", "prepare"] and len(waited) > 3 and set(waited) == {applications.LONGEST_WAIT}
+
+
+@pytest.mark.parametrize("now", ["filter:\n  never_apply: [Initech, Co 1]\n oops: [\n", ON.replace("prepare: true", "prepare: false")])
+def test_settings_changed_while_it_waits_for_the_board_count(daily, monkeypatch, now):
+    daily.role(1)
+    daily.run()
+    form, hold = daily.role(2), applications.one_at_a_time
+
+    def an_hour(*a, **k):
+        daily.desk.settings.write_text(now, encoding="utf-8")
+        return hold(*a, **k)
+    monkeypatch.setattr(applications, "one_at_a_time", an_hour)
+    [text] = daily.run()
+    assert form.modes() == [] and daily.app(2) is None
+    if "oops" in now:
+        assert text.startswith("Your search settings can't be read, so nothing was got ready today.")
+        assert daily.built == ["Co 1"] and daily.by_hand() == [] and daily.code == 1
+    else:
+        assert text.startswith("1 role is ready to apply to by hand") and daily.code == 0
+
+
+@pytest.mark.parametrize("then", ["", "stop"])
+def test_one_the_person_approves_while_its_kit_is_refreshed_is_no_failure(daily, monkeypatch, then):
+    daily.role(1)
+    daily.run()
+    with_kit = apply_form.with_kit
+
+    def meanwhile(*a, **k):
+        _approve(daily, 1)
+        if then:
+            applications.stop()
+        return with_kit(*a, **k)
+    monkeypatch.setattr(apply_form, "with_kit", meanwhile)
+    monkeypatch.setattr(apply_form, "outdated", lambda *a, **k: True)
+    said = " ".join(daily.run())
+    assert "couldn't" not in said and daily.code == 0
+    assert ("Applications are stopped" in said) == bool(then)
+    assert packets._load(daily.co)[packets.FAILED] == {}
+
+
+def test_a_form_they_had_to_answer_for_first_counts_as_filled_in(daily, monkeypatch):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    form = daily.role(1, None, NAME, RESUME, q("question_5", "How many years of Python do you have?"))
+    daily.run()
+    _answer(daily, 1, "How many years of Python do you have?", "Three.")
     daily.role(2)
-    assert "Forms couldn't be filled in today." in daily.run()[0] and daily.by_hand() == ["Co 2"]
+    run = apply_form._run
+
+    def busy(app, mode, **job):
+        if app["id"] != "greenhouse-1":
+            raise Refused(applications.BUSY)
+        return run(app, mode, **job)
+    monkeypatch.setattr(apply_form, "_run", busy)
+    text = daily.run()[0]
+    assert form.modes()[-1] == "prepare" and daily.app(1)["state"] == READY
+    assert "so no more forms were filled in today." in text
+
+
+def test_a_board_that_gets_busy_while_it_runs_is_no_fault(daily, monkeypatch):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    forms, run = [daily.role(n) for n in range(1, 4)], apply_form._run
+
+    def busy(app, mode, **job):
+        if app["id"] != "greenhouse-1":
+            raise Refused(applications.BUSY)
+        return run(app, mode, **job)
+    monkeypatch.setattr(apply_form, "_run", busy)
+    text = daily.run()[0]
+    assert "so no more forms were filled in today." in text and "couldn't" not in text and daily.code == 0
+    monkeypatch.setattr(apply_form, "_run", run)
+    daily.run()
+    assert [form.modes() for form in forms] == [["read", "prepare"]] * 3     # none sits it out
+
+
+def test_nobody_waits_for_the_board_when_no_form_is_to_be_filled_in(daily, monkeypatch):
+    waited = []
+
+    def busy(wait=0, *a, **k):
+        waited.append(wait)
+        raise Refused(applications.BUSY)
+    daily.role(1)
+    daily.run()
+    daily.desk.settings.write_text(ON.replace("prepare: true", "prepare: false"), encoding="utf-8")
+    monkeypatch.setattr(applications, "one_at_a_time", busy)
+    assert daily.run() == [] and waited == [0] and daily.code == 0       # nor is there anything to say
 
 
 def test_an_owner_is_told_whom_to_ask_and_not_to_read_a_log(monkeypatch):
