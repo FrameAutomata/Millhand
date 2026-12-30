@@ -133,7 +133,8 @@ def test_a_code_they_do_not_enter(board, waiting, how, why):
         assert board.post("stop", stopped=True).json() == {"stopped": True, "on_its_way": False}
     assert board.ended(sent)["error"] == why
     card = board.card()
-    assert (card["state"], card["why"], card["again"]) == ("by hand", why, False) and board.filler().given == []
+    assert (card["state"], card["why"], card["again"], card["wanted_code"]) == ("by hand", why, True, True)
+    assert board.filler().given == []
     assert board.post("code", code="AB12cd34").status_code == 409
     time.sleep(0.05)
     assert len(waiting.told) == 1                # they know: it was their own doing
@@ -144,12 +145,39 @@ def test_no_code_in_time_is_said(board, waiting, monkeypatch):
     sent = board.post("send", shown=board.ready(codes=1)["shown"])
     assert board.ended(sent)["status"] == "done"
     card = board.card()
-    assert (card["state"], card["why"]) == ("by hand", form_runner.WHY["no_code"])
+    assert (card["state"], card["why"], card["closed"]) == ("by hand", form_runner.WHY["no_code"], False)
+    with monkeypatch.context() as patch:
+        patch.setattr(application_card.apply_kit, "_employer", lambda co, job: {"closed": True})
+        assert board.card()["closed"]            # so trying again is no use
     for _ in range(200):
         if len(waiting.told) == 2:
             break
         time.sleep(0.01)
-    assert sorted("yours to do by hand" in t for t in waiting.told) == [False, True]
+    assert waiting.told[-1].startswith(notices.NO_CODE) and notices.CODE_WANTED[:30] in waiting.told[0]
+
+
+def test_try_again_on_one_that_wanted_a_code(board, waiting):
+    _, sent = waiting.ask()
+    board.post("code", code="")
+    board.ended(sent)
+    assert "unless you ask for it" in board.ended(board.post("start"))["error"]          # a page from before this
+    assert board.card()["wanted_code"]
+    board.board(("Globex", "Data Engineer", ROW["url"], "Applied"))
+    card = board.card()
+    assert "shows this role as Applied" in card["refused"]                               # by hand meanwhile, say
+    board.board(("Globex", "Data Engineer", ROW["url"], "Evaluated"))
+    assert board.ended(board.post("start", again=True))["status"] == "done"
+    card = board.card()
+    assert (card["state"], card["sent_at"], card["wanted_code"], card["last"]) == ("open", "", False, "")
+    [ask] = card["asks"]
+    assert board.post("agree", text=ask["text"]).status_code == 200
+    board.ended(board.post("fill"))
+    assert applications.told(applications.names()[0]) and len(waiting.told) == 1
+    assert notices.about(applications.everything()[0], 0) == ("", "")                    # they are at it
+    sent = board.post("send", shown=board.card()["shown"])
+    waiting.until("code")
+    board.post("code", code="AB12cd34")
+    assert board.ended(sent)["status"] == "done" and board.card()["state"] == "applied" and board.filler().sent == 2
 
 
 def test_a_board_that_restarted_while_it_waited_for_the_code(board):

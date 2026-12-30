@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import applications, apply_form, apply_kit, apply_mode, employer_posting, form_answers, form_runner, kit_files, search_config, state_sync
+from pipeline import applications, apply_form, apply_kit, apply_mode, employer_posting, form_answers, form_runner, kit_files, notices, search_config, state_sync
 from pipeline.app import data, reset
 from pipeline.applications import APPLIED, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from tests import practice_employer
@@ -627,6 +627,193 @@ def test_without_the_code_it_is_certain_that_nothing_was_sent(desk, why):
     with pytest.raises(Refused):                 # and it isn't tried again by itself
         apply_form.send(desk.co, app["id"], code=code)
     assert desk.filler.sent == 1
+
+
+def _sent_without_a_code(desk, code=None, **how):
+    """One that was approved and told to go. `code` is what they give the employer's site."""
+    desk.filler(**{"codes": 1, **how})
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+    apply_form.send(desk.co, app["id"], code=code)
+    return applications.load(app["id"])
+
+
+@pytest.mark.parametrize("code", [None, lambda app: ""], ids=["a version that can't ask", "none in time"])
+def test_one_that_only_wanted_a_code_can_go_again_when_they_ask(desk, code):
+    app = _sent_without_a_code(desk, code)
+    (applications.folder(app["id"]) / "sent.jpg").write_bytes(b"the page that wanted a code")
+    first = applications.sent_at(app["id"])
+    assert app["state"] == BY_HAND and first
+    with pytest.raises(Refused, match="unless you ask for it"):
+        desk.ready()                             # what the daily run and every other caller get
+    app = apply_form.start(desk.co, desk.row(), again=True)
+    assert app["state"] == OPEN and app["tries"] == [first] and not applications.sent_at(app["id"])
+    assert not (applications.folder(app["id"]) / "sent.jpg").exists() and applications.sent_today() == 1
+    [ask] = app["asks"]
+    assert ask["why"] == "first" and "only if no confirmation has come from them" in ask["text"]
+    apply_form.agree(app, ask["text"])
+    app = apply_form.fill_in(desk.co, app)
+    with pytest.raises(Refused, match="hasn't been approved"):
+        apply_form._send(desk.co, app["id"])     # the first yes was for the first try
+    applications.approve(app, applications.digest(app))
+    app = apply_form.send(desk.co, app["id"], code=lambda app: "AB12cd34")
+    assert app["state"] == APPLIED and desk.filler.sent == 2 and applications.sent_today() == 2
+    with pytest.raises(Refused, match="was sent"):
+        applications.refuse_if_sent(app["id"])
+
+
+def test_a_try_they_took_up_again_is_no_news(desk):
+    app = _sent_without_a_code(desk, lambda app: "")
+    assert notices.ended(app)["why"] == form_runner.WHY["no_code"]
+    app = apply_form.start(desk.co, desk.row(), again=True)
+    assert notices.ended(app) == {} and notices.about(app) == ("", "")
+
+
+def test_every_try_that_wanted_a_code_is_asked_about(desk):
+    _sent_without_a_code(desk, lambda app: "")
+    for tries in (1, 2):
+        app = apply_form.start(desk.co, desk.row(), again=True)
+        assert len(app["tries"]) == tries and len(app["asks"]) == 1 and app["agreed"] == []
+        app = _with_a_yes(desk, app, lambda app: "")
+        assert app["state"] == BY_HAND and applications.sent_today() == tries + 1
+
+
+def _with_a_yes(desk, app, code):
+    for ask in app["asks"]:
+        apply_form.agree(app, ask["text"])
+    app = apply_form.fill_in(desk.co, app)
+    applications.approve(app, applications.digest(app))
+    apply_form.send(desk.co, app["id"], code=code)
+    return applications.load(app["id"])
+
+
+def test_a_site_whose_code_cannot_be_entered_is_tried_again_once(desk):
+    """Its boxes are ones the form filler doesn't know, or it runs as an older service."""
+    _sent_without_a_code(desk)                   # which may be from before codes could be entered
+    app = _with_a_yes(desk, apply_form.start(desk.co, desk.row(), again=True), None)
+    assert app["why"] == form_runner.WHY["code"] and not applications.wanted_a_code(app)
+    with pytest.raises(Refused, match="isn't sent again"):
+        apply_form.start(desk.co, desk.row(), again=True)
+
+
+@pytest.mark.parametrize("then", ["enter", "ctrl-c", "a code", "none"])
+@pytest.mark.parametrize("ends", ["unconfirmed", "applied", "sending"])
+def test_a_terminal_left_at_its_question_cannot_undo_the_next_try(desk, then, ends):
+    """They walked away from it, and carried on from their phone."""
+    desk.filler(codes=1)
+    app = desk.ready()
+    applications.approve(app, applications.digest(app))
+    kept = []
+
+    def left_there(mine):
+        run = desk.filler
+        with applications.changing:              # its hold has run out by now, so the board says how it ended
+            board = applications.load(app["id"])
+            applications.save(board, BY_HAND, applications.CUT_OFF_WAITING)
+        applications._threads.release()
+        applications.release_process_lock(applications.DIR / applications.LOCK)
+        try:
+            again = apply_form.start(desk.co, desk.row(), again=True)
+            run.codes, run.ends = 0, {"outcome": "unconfirmed", "why": "no_page"} if ends == "unconfirmed" else run.ends
+            if ends == "sending":
+                for ask in again["asks"]:
+                    apply_form.agree(again, ask["text"])
+                again = apply_form.fill_in(desk.co, again)
+                applications.approve(again, applications.digest(again))
+                applications.begin(again, 5)     # and it is on its way right now
+            else:
+                assert _with_a_yes(desk, again, None)["state"] == ends
+        finally:
+            applications._take_turn(1, lambda: None)
+        kept.append((applications.folder(app["id"]) / applications.RECORD).read_bytes())
+        if then == "ctrl-c":
+            raise KeyboardInterrupt
+        if then == "enter":
+            raise Refused(apply_form.RATHER_BY_HAND)
+        return "AB12cd34" if then == "a code" else ""
+    with pytest.raises((Refused, KeyboardInterrupt)):
+        apply_form.send(desk.co, app["id"], code=left_there)
+    assert (applications.folder(app["id"]) / applications.RECORD).read_bytes() == kept[0]
+    assert not any(said for said, _ in desk.filler.given)    # and the old one passed on no code
+
+
+@pytest.mark.parametrize("how", [
+    {"codes": 2}, {"codes": 0, "ends": {"outcome": "not_sent", "why": "wrong_code"}},
+    {"codes": 1, "ends": {"outcome": "not_sent", "why": "code"}}, {"codes": 1, "ends": {"outcome": "not_sent", "why": "dead_code"}},
+    *({"codes": 0, "ends": {"outcome": "not_sent", "why": why}} for why in ("check", "refused", "slow", "no_code")),
+    {"codes": 0, "ends": {"outcome": "unconfirmed", "why": "no_page"}}, {"codes": 0}])
+def test_nothing_else_goes_again_even_when_they_ask(desk, how):
+    """Above all not once a code was given: the browser may have sent it twice, and the
+    answer we heard was to the second."""
+    codes = ["AB12cd34", ""]
+    app = _sent_without_a_code(desk, lambda app: codes.pop(0), **how)
+    before = (applications.folder(app["id"]) / applications.RECORD).read_bytes()
+    with pytest.raises(Refused, match="isn't sent again|already Applied|as Applied"):
+        apply_form.start(desk.co, desk.row(), again=True)
+    assert desk.filler.modes()[-1] == "send"     # their form isn't even opened for it
+    assert desk.filler.sent == 1 and applications.sent_at(app["id"]) and not applications.wanted_a_code(app)
+    assert (applications.folder(app["id"]) / applications.RECORD).read_bytes() == before
+
+
+def test_it_stays_shut_until_the_new_try_is_on_record(desk, monkeypatch):
+    app = _sent_without_a_code(desk)
+    run, record = desk.filler, applications.folder(app["id"]) / applications.RECORD
+    before = record.read_bytes()
+    run.on_read = {"outcome": "not_sent", "why": "slow"}
+    with pytest.raises(Refused):
+        apply_form.start(desk.co, desk.row(), again=True)
+    run.on_read = None
+    monkeypatch.setattr(applications, "_write", lambda *a: (_ for _ in ()).throw(OSError("full")))
+    stale = applications.load(app["id"])
+    stale["rev"] -= 1
+    applications.let_go(stale)
+    with pytest.raises(Refused, match="another window"):
+        applications.save(stale, OPEN)
+    assert record.read_bytes() == before and applications.sent_at(app["id"])
+    # And when it can't be written after all, it is known to have been tried, and can be asked for again.
+    with pytest.raises(OSError):
+        apply_form.start(desk.co, desk.row(), again=True)
+    assert record.read_bytes() == before and applications.sent_today() == 1
+    monkeypatch.undo()
+
+
+def test_one_whose_record_was_cut_off_as_it_was_let_go_can_be_started(desk):
+    app = _sent_without_a_code(desk)
+    (applications.folder(app["id"]) / applications.SENT).unlink()
+    assert applications.sent_today() == 1
+    app = apply_form.start(desk.co, desk.row(), again=True)
+    assert app["state"] == OPEN and len(app["tries"]) == 1 and "sent_at" not in app and applications.sent_today() == 1
+
+
+def test_a_form_that_has_closed_since_is_by_hand_for_that(desk):
+    _sent_without_a_code(desk)
+    desk.filler.on_read = {"outcome": "not_sent", "why": "closed"}
+    app = apply_form.start(desk.co, desk.row(), again=True)
+    assert (app["state"], app["why"]) == (BY_HAND, form_runner.WHY["closed"])
+
+
+def _told(desk, capsys):
+    capsys.readouterr()
+    assert apply_form._said(applications.everything()[0]) == 1
+    return capsys.readouterr().out
+
+
+def test_again_at_the_keyboard(desk, capsys):
+    _sent_without_a_code(desk)
+    assert "try it again, with a new code" in _told(desk, capsys)
+    with pytest.raises(Refused, match="Left as it was"):
+        desk.type_in("")
+    applications.stop()
+    with pytest.raises(Refused, match="stopped"):
+        desk.type_in()                           # before they are asked
+    applications.resume()
+    desk.board(("Globex", "Data Engineer", FORM, "Applied"))
+    with pytest.raises(Refused, match="as Applied"):
+        desk.type_in()
+    desk.board(("Globex", "Data Engineer", FORM, "Evaluated"))
+    asked = desk.type_in("again", "yes", "send", "AB12cd34")
+    assert 'Type "again"' in asked[0] and "turned this application away" in capsys.readouterr().out
+    assert applications.everything()[0]["state"] == APPLIED and desk.filler.sent == 2
 
 
 def test_it_waits_no_longer_than_we_say(desk):

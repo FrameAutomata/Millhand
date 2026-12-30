@@ -98,7 +98,7 @@ def card(career_ops, row: dict, *, busy: bool = False) -> dict:
     try:
         rules = apply_form.read_rules()
         out.update(per_day=rules.per_day, hidden_check=rules.hidden_check, sent_today=applications.sent_today())
-        if not (app and applications.sent_at(app["id"])):
+        if not (app and applications.sent_at(app["id"])) or applications.wanted_a_code(app):
             apply_form._role(rules, row)
             if app and apply_form.on_never_list(app, rules.never):
                 raise Refused(never_apply.REFUSAL.format(company=app["about"]["company"]))
@@ -120,14 +120,15 @@ def _may_know(co: Path, job) -> bool:
 
 def _application(co: Path, row: dict, job, app: dict) -> dict:
     state, sent = app["state"], applications.sent_at(app["id"])
+    wanted_code = bool(sent) and applications.wanted_a_code(app)
     about = app.get("about") or {}
     out = {"state": state, "why": app.get("why") or "", "url": app["url"], "sent_at": sent,
            **{k: about.get(k) or "" for k in ("company", "title", "place")},
-           "again": not sent, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
+           "again": not sent or wanted_code, "wanted_code": wanted_code, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
            "asks": [{**a, "agreed": a["text"] in app["agreed"]} for a in app.get("asks") or []],
            "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
            "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(co, row, app, apply_form.applied_to(co, apply_form._rows(co)))),
-           "closed": not sent and bool(apply_kit._employer(co, job).get("closed")),
+           "closed": (not sent or wanted_code) and bool(apply_kit._employer(co, job).get("closed")),
            "last": "" if app.get("why") else notices.ended(app).get("why", "")}
     if app.get("form"):
         items = apply_form.sort_out(co, job, app)

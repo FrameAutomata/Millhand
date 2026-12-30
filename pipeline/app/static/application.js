@@ -495,8 +495,8 @@ function appForm(card, panel) {
   panel.appendChild(section);
 }
 
-function startButton(label, primary) {
-  return appButton(label, () => runApplication("start"), { primary });
+function startButton(label, primary, extra) {
+  return appButton(label, () => runApplication("start", extra), { primary });
 }
 
 function kitButton() {
@@ -665,7 +665,7 @@ function appQuestions(card, panel) {
   }
   const rest = items.filter((item) => !mine.includes(item));
   if (rest.length) {
-    const section = kitSection(card.state === "open" ? "" : card.sent_at ? "What was sent" : "What is sent");
+    const section = kitSection(card.state === "open" ? "" : card.sent_at ? appWhatWent(card) : "What is sent");
     let into = section;
     if (card.state === "open") {
       into = kitEl("details", "");
@@ -938,8 +938,13 @@ function drawCode(card, panel) {
   panel.appendChild(appRow(appButton("Send it with this code", enter, { primary: true, whileRunning: true }),
                            appButton("I'll finish it by hand", () => give(""), { whileRunning: true })));
   const time = new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  panel.appendChild(kitEl("p", "hint", `The form is held open until ${time}. After that it is yours to finish by hand.`));
+  panel.appendChild(kitEl("p", "hint", `The form is held open until ${time}. ${wrong
+    ? "After that it is yours to finish by hand." : "After that you can start it again, or apply by hand."}`));
   appForm(card, panel);
+}
+
+function appWhatWent(card) {
+  return card.wanted_code ? "What you tried to send" : "What was sent";
 }
 
 // What went, folded away, and the last page the employer's site showed.
@@ -947,7 +952,7 @@ function appSent(card, panel) {
   const picture = appPicture(card.pictures.sent, "The employer's site afterwards");
   if (picture) panel.appendChild(picture);
   const details = kitEl("details", "");
-  details.appendChild(kitEl("summary", "", "What was sent"));
+  details.appendChild(kitEl("summary", "", appWhatWent(card)));
   appForm(card, details);
   appAsks(card, details);
   appQuestions(card, details);
@@ -980,12 +985,16 @@ function drawUnconfirmed(card, panel) {
 function drawByHand(card, panel) {
   appFacts(card, panel);
   if (card.only_self_id) appSelfId(card, panel);
-  if (!card.again) {
+  if (card.wanted_code && !card.refused && !card.closed) {
+    panel.appendChild(kitEl("p", "", "The employer's site turned it away, as it wants to know that a person is sending it. "
+      + "If you try again, it emails you a new code, and you enter it here. Nothing is sent before you approve it again."));
+  } else if (!card.again) {
     panel.appendChild(kitEl("p", "", "It isn't sent again from here. Apply by hand, with the role's apply kit."));
   }
-  panel.appendChild(appRow(kitButton(), card.again && !card.refused ? startButton("Try again", false) : null, skipButton(card)));
+  panel.appendChild(appRow(kitButton(),
+    card.again && !card.refused ? startButton("Try again", card.wanted_code && !card.closed, { again: true }) : null, skipButton(card)));
   if (card.refused) panel.appendChild(kitEl("p", "kit-warn", card.refused));
-  if (!card.again) appSent(card, panel);
+  if (card.sent_at) appSent(card, panel);
 }
 
 appUi.btn.addEventListener("click", () => toggleApplication());

@@ -11,7 +11,9 @@ ended), the files that are sent, and a picture of the form before and after.
   has one, whatever its record says. One left at `sending` by a crash is `unconfirmed`:
   nobody here can say whether it arrived. While its record says `code`, the employer's
   site has refused it until it is told the code it emailed the person, so it hasn't; it
-  is `sending` again before the code is handed over.
+  is `sending` again before the code is handed over. One that ended before any code was
+  given (`wanted_a_code`) is the only kind that may start again, when the person asks
+  and says that no confirmation has come.
 - **What was approved is what is sent.** `approve` keeps a digest of the form, the
   answers, the files and everything agreed to; `begin` refuses when it differs now.
 - **Two windows can't undo each other.** Each save is of the record as it was last read
@@ -176,8 +178,16 @@ def save(app: dict, state: str = "", why: str = "") -> dict:
     sender's alone, and always kept."""
     with changing:
         if not app.get("sent_at"):
+            if app.pop("let_go", False):
+                refuse_if_changed(app)
+                at = folder(app["id"])
+                (at / "sent.jpg").unlink(missing_ok=True)    # never beside what goes next
+                (at / SENT).unlink(missing_ok=True)
+                _on_disk(at)
             refuse_if_sent(app["id"])
             refuse_if_changed(app)
+        elif _started_again(app):
+            raise Refused("This application was started again in another window. Look at it there.")
         if state:
             app.update(state=state, why=why)
             app.setdefault("history", []).append({"at": _now().isoformat(timespec="seconds"), "state": state, "why": why})
@@ -185,6 +195,14 @@ def save(app: dict, state: str = "", why: str = "") -> dict:
         _write(folder(app["id"]) / RECORD, {**app, "rev": rev})
         app["rev"] = rev
         return app
+
+
+def _started_again(app: dict) -> bool:
+    """Is this the copy of a try that was let go since? A terminal left at its question, say."""
+    try:
+        return len((load(app["id"]) or app).get("tries", [])) != len(app.get("tries", []))
+    except Refused:                              # how a send ended is kept, whatever else is wrong
+        return False
 
 
 def refuse_if_changed(app: dict) -> None:
@@ -270,7 +288,29 @@ def sent_at(app_id: str) -> str:
 def sent_today() -> int:
     """How many were told to go today, however they ended. One with no time counts."""
     today = _now().date().isoformat()
-    return sum(at.startswith((today, "at")) for app in everything() if (at := sent_at(app["id"])))
+    return sum(at.startswith((today, "at")) for app in everything()
+               for at in (sent_at(app["id"]) or app.get("sent_at") or "", *app.get("tries", [])) if at)
+
+
+def wanted_a_code(app: dict) -> bool:
+    """Did the employer's site turn it away for want of the code it emails, and nobody gave
+    one? Then it isn't there, unless the line dropped, the browser sent it a second time
+    by itself and that was the answer we heard. So the person is asked whether they got a
+    confirmation. After a code that is likelier, and it stays shut. So does one that was
+    tried again and never got as far as asking for the code: it would end so each time."""
+    states = [was["state"] for was in app.get("history") or []]
+    last = states[len(states) - states[::-1].index(APPROVED):] if APPROVED in states else []
+    return last == [SENDING, CODE, BY_HAND] or (
+        last == [SENDING, BY_HAND] and app.get("why") == form_runner.WHY["code"] and not app.get("tries"))
+
+
+def let_go(app: dict) -> None:
+    """Have one that `wanted_a_code` start again, since the person asked for it. Its SENT
+    goes as the record is next saved and no sooner, and the record keeps when it was tried.
+    Every yes they gave was for that try."""
+    if not wanted_a_code(app):
+        refuse_if_sent(app["id"])
+    app.update(tries=[*app.get("tries", []), app.pop("sent_at")], agreed=[], let_go=True)
 
 
 def held_elsewhere() -> bool:
@@ -389,7 +429,11 @@ def reopen(app: dict) -> dict:
 
 def refuse_if_sent(app_id: str) -> None:
     if at := sent_at(app_id):
-        how = "was sent" if (load(app_id) or {}).get("state") == APPLIED else "may have been sent"
+        app = load(app_id) or {}
+        if wanted_a_code(app):
+            raise Refused(f"The employer's site turned this application away ({at[:10]}), as it wanted the code from "
+                          "your email. It isn't sent again unless you ask for it: reload the page and press Try again.")
+        how = "was sent" if app.get("state") == APPLIED else "may have been sent"
         raise Refused(f"This application {how} ({at[:10]}), so it isn't sent again.")
 
 

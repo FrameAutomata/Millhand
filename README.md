@@ -472,6 +472,8 @@ Push from another copy reaches a board only with the next daily run on GitHub.
   enter the code on the card (or in the terminal), which sends the application you
   approved. The board says so when one is waiting, and with Discord set up you get a
   message too. Millhand never reads your email for the code, and never stores it.
+  If you never entered one, **Try again** on the card starts it over, with a new code.
+  It asks you first to make sure that no confirmation has come from the employer.
 - **Self-identification.** Optional questions about gender, race, disability or veteran
   status are left blank, and it says so. To have them answered, press **Answer them
   instead** on the card, or run `python -m pipeline.apply_form self-id 123`, once. Those answers stay in
