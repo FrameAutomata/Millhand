@@ -369,7 +369,7 @@ def test_every_role_has_its_turn_at_being_looked_up(daily, monkeypatch):
     """Not the same few best ones for good: never asked first, and an answer that couldn't
     be kept counts as having been asked."""
     monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
-    monkeypatch.setattr(packets, "LOOKUPS", 2)
+    monkeypatch.setattr(packets, "MOST_LOOKUPS", 2)
     for n in range(1, 6):
         daily.role(n, url=f"https://www.linkedin.com/jobs/view/400000000{n}")
     daily.role(6)                                # its own link is the form
@@ -431,7 +431,7 @@ def test_the_employers_are_asked_in_one_go(daily, monkeypatch, capsys):
         if len(asked) > 1:
             raise RuntimeError("Globex can't be asked")
     monkeypatch.setattr(employer_posting, "find", find)
-    monkeypatch.setattr(packets, "LOOKUPS", 1)
+    monkeypatch.setattr(packets, "MOST_LOOKUPS", 1)
     daily.role(1)
     for n in (2, 3):
         daily.role(n, url=f"https://www.linkedin.com/jobs/view/400000000{n}")
@@ -440,6 +440,88 @@ def test_the_employers_are_asked_in_one_go(daily, monkeypatch, capsys):
     assert sorted(asked[0] + asked[1]) == ["Co 1", "Co 2", "Co 3"] and asked[1][0] == "Co 1"
     assert daily.app(1)["state"] == READY and len(daily.by_hand()) == 2
     assert "Globex" not in "".join(capsys.readouterr())
+
+
+# ── how many wait at once ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("asked,config,waiting", [({}, "", 5), ({"limit": 3}, "", 3), ({"limit": 8}, "", 7), ({"limit": None}, "", 7),
+                                                  ({"min_score": 4.0}, "", 5), ({"limit": None}, "  per_day: 2\n", 2)])
+def test_as_many_wait_as_they_want_kept_ready(daily, asked, config, waiting):
+    """What the search config says is the most stays the most."""
+    daily.desk.settings.write_text(ON + config, encoding="utf-8")
+    packets.set_settings(asked)
+    for n in range(1, 8):
+        daily.role(n)
+    daily.run(limit=packets.settings()["limit"] or packets.NO_LIMIT)
+    assert sum(app["state"] == READY for app in applications.everything()) == waiting and daily.sent() == 0
+    assert len(daily.by_hand()) == min(7 - waiting, asked.get("limit", 5) or 7)
+
+
+def test_many_new_ones_do_not_mean_as_many_messages(daily):
+    """The best few get one of their own; the day's message counts the rest, which is all that is said of them."""
+    packets.set_settings({"limit": None})
+    for n in range(1, 9):
+        daily.role(n)
+    daily.discord = 500
+    assert len(daily.run()) == 1 + packets.OWN_MESSAGES
+    assert not any(applications.told(app["id"]) for app in applications.everything())
+    daily.discord = 204
+    said = daily.run()
+    assert said[0].startswith("8 applications are waiting for you.") and len(said) == 1 + packets.OWN_MESSAGES
+    assert all(applications.told(app["id"]) == notices.WAITING for app in applications.everything())
+    daily.role(9)
+    said = daily.run()
+    assert said[1:] == [f"{notices.FILLED_IN}\n{_link(daily.app(9))}"]
+
+
+def test_one_that_did_not_go_is_said_however_many_wait(daily):
+    packets.set_settings({"limit": None})
+    for n in range(1, 9):
+        daily.role(n)
+    daily.discord = 500
+    daily.run()
+    daily.discord = 204
+    last = list(daily.rows)[-1]
+    applications.withdraw(_approve(daily, last), "It has changed.")
+    said = daily.run()
+    assert sum(text.startswith("An application wasn't sent") for text in said) == 1 and len(said) == 2 + packets.OWN_MESSAGES
+
+
+def test_no_form_is_opened_once_time_is_up(daily, monkeypatch):
+    forms = [daily.role(n) for n in (1, 2)]
+    monkeypatch.setattr(packets, "RUN_FOR", -1)
+    said = daily.run()
+    assert not daily.built and not any(form.runs for form in forms)
+    assert said == [f"There wasn't time today for all of them. The next run carries on.\n{BOARD}/#ready"] and daily.code == 0
+    monkeypatch.setattr(packets, "RUN_FOR", 3600)
+    daily.run()
+    monkeypatch.setattr(packets, "RUN_FOR", -1)
+    os.utime(daily.desk.tmp / "handoff" / "PROFILE.md")          # a new résumé, and no time to fill them in again
+    daily.current.clear()
+    opened = [len(form.runs) for form in forms]
+    said = daily.run()[0]
+    assert said.startswith("2 applications are waiting for you.") and "The next run carries on." in said
+    assert [len(form.runs) for form in forms] == opened
+    monkeypatch.setattr(packets, "RUN_FOR", 3600)
+    daily.run()
+    monkeypatch.setattr(packets, "RUN_FOR", -1)
+    assert "carries on" not in daily.run()[0]    # there was nothing left to do
+
+
+def test_forms_there_was_no_time_for_are_said_though_the_packets_are_full(daily, monkeypatch):
+    daily.role(1, url="https://careers.example/1")
+    forms, build = [daily.role(n) for n in (2, 3)], apply_kit.build
+
+    def slowly(*args, **how):
+        monkeypatch.setattr(packets, "RUN_FOR", -1)
+        return build(*args, **how)
+    monkeypatch.setattr(apply_kit, "build", slowly)
+    [said] = daily.run(limit=1)
+    assert said.startswith("1 role is ready to apply to by hand.\nThere wasn't time today for all of them.")
+    assert not any(form.runs for form in forms) and daily.code == 0
+    monkeypatch.setattr(packets, "RUN_FOR", 3600)
+    monkeypatch.setattr(apply_kit, "build", build)
+    assert "carries on" not in daily.run(limit=1)[0] and all(form.runs for form in forms)
 
 
 # ── what an earlier day left ─────────────────────────────────────────────────
@@ -761,6 +843,14 @@ def test_a_kit_that_cannot_be_rebuilt_leaves_the_application_as_it_was(daily):
     daily.broken.add("Co 1")
     daily.run()
     assert daily.app(1) == before and daily.code == 0
+
+
+def test_and_it_is_not_said_to_be_missing(daily):
+    daily.role(1)
+    daily.run()
+    daily.current.clear()
+    daily.broken.add("Co 1")
+    assert daily.run() == [f"1 application is waiting for you.\n{BOARD}/#ready"]
 
 
 def test_the_persons_own_answers_are_never_lost(daily):

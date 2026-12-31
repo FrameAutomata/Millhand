@@ -240,6 +240,14 @@ def _current_why(why: str) -> str:
     return resume_content.render_tools_missing() if why in _RENDER_TOOLS else why
 
 
+def unusable(co: Path, key: str) -> str:
+    """When this kit was last built, if it has no tailored résumé because what the AI wrote
+    couldn't be used, though it did answer. Else ""."""
+    kit = kit_files.read_kit_json(Path(co) / kit_files.KITS_DIR / key)
+    why = str(kit.get("resume_why") or "")
+    return str(kit.get("built_at") or "?") if why == resume_content.NOT_JSON or why.startswith(resume_content.SPILLED) else ""
+
+
 def _resume_failed(why: str, *, hosted: bool) -> str:
     """resume_content.build_resume's reason, said for the person: why no
     résumé was tailored and what to do. What the kit offers instead is the

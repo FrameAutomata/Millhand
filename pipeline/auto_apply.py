@@ -184,8 +184,10 @@ def unfit(career_ops, app: dict, row: dict, settings: dict) -> str:
         return "Its evaluation says to skip this role."
     if row.get("area"):
         return f"It is outside the places you search: {row['area']}."
-    if (score := row.get("score_value")) is None or score < settings["min_score"]:
-        return f"Its score is under {settings['min_score']}."
+    from pipeline import packets                 # which imports this module
+    line = max(settings["min_score"], packets._saved().get("min_score", 0))     # nothing under that is got ready
+    if (score := row.get("score_value")) is None or score < line:
+        return f"Its score is under {line}."
     return doubts(career_ops, row) or unsure_of_place(app, row)
 
 
@@ -290,19 +292,21 @@ def in_line(career_ops, settings: dict, now: datetime) -> tuple[list[tuple[dict,
     """(each application that may go by itself with its `goes_at`, best score first and
     then the one ready longest, what went wrong with looking at one: its kind, and no
     names). One bad record keeps no other back, but Refused when one can't be read."""
-    rows, going, wrong = apply_form._rows(Path(career_ops)), [], ""
-    for app in applications.everything():
-        if app["state"] != READY:
-            continue
-        try:
-            row = apply_form._on_board(rows, app)
-            if not why_not(career_ops, app, row, settings):
-                going.append((-row["score_value"], _ready_at(app), app["id"], app, goes_at(app, settings, now)))
-        except Refused:                          # it has no row any more
-            continue
-        except Exception as exc:                 # noqa: BLE001 - its text could name the employer
-            wrong = type(exc).__name__
-            print(f"[auto] one application couldn't be looked at ({wrong})")
+    going, wrong = [], ""
+    with apply_form.one_reading():
+        rows = apply_form._rows(Path(career_ops))
+        for app in applications.everything():
+            if app["state"] != READY:
+                continue
+            try:
+                row = apply_form._on_board(rows, app)
+                if not why_not(career_ops, app, row, settings):
+                    going.append((-row["score_value"], _ready_at(app), app["id"], app, goes_at(app, settings, now)))
+            except Refused:                      # it has no row any more
+                continue
+            except Exception as exc:             # noqa: BLE001 - its text could name the employer
+                wrong = type(exc).__name__
+                print(f"[auto] one application couldn't be looked at ({wrong})")
     return [(app, at) for *_, app, at in sorted(going, key=lambda each: each[:3])], wrong
 
 

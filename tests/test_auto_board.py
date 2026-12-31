@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from pipeline import application_card, applications, apply_form, auto_apply, notices, state_sync, usual_answers, wordings  # noqa: E402
+from pipeline import application_card, applications, apply_form, auto_apply, notices, packets, state_sync, usual_answers, wordings  # noqa: E402
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused  # noqa: E402
 from pipeline.app import features  # noqa: E402
 from tests.test_application_card import hosted  # noqa: E402, F401 - a fixture
@@ -356,7 +356,58 @@ def test_the_loop_runs_for_as_long_as_the_server_does(board, monkeypatch):
     assert not looks[0].is_alive() and len(looks) == n
 
 
+def test_a_look_reads_the_board_once_however_many_are_ready(board):
+    """Each reading of it takes a moment, and it looks every minute."""
+    reads, rows = [], state_sync.board_rows
+    board.patch.setattr(state_sync, "board_rows", lambda path: reads.append(1) or rows(path))
+    for most in (1, 4):
+        for n in range(1, most + 1):
+            board.ready(n)
+        reads.clear()
+        going, wrong = auto_apply.in_line(board.d.co, applications.auto(), NOON)
+        assert len(going) == most and not wrong and len(reads) == 1
+    reads.clear()
+    with apply_form.one_reading():               # a send at that moment, in its own thread, reads it afresh
+        apply_form._rows(board.d.co)
+        sending = threading.Thread(target=apply_form._rows, args=(board.d.co,))
+        sending.start()
+        sending.join()
+    assert len(reads) == 2
+    auto_apply.refuse(board.d.co, board.d.app(1))
+    assert len(reads) > 1                        # and again when one is about to go
+
+
 # ── the routes ───────────────────────────────────────────────────────────────
+
+def test_how_much_is_kept_ready_is_set_on_the_board(board):
+    url, asked = "/api/ready", {"limit": None, "min_score": 4.2}
+    r = board.client.get(url)
+    assert board.client.get("/api/capabilities").json()["packets"] is False
+    board.d.run()
+    assert board.client.get("/api/capabilities").json()["packets"] is True
+    assert r.headers["cache-control"] == "no-store"
+    assert r.json() == {"limit": 5, "min_score": 4.0, "per_employer": 2, "lowest": 4.0, "places": None, "forms": 5}
+    board.patch.setenv(packets.LIMIT_ENV, "12")
+    assert [board.client.get(url).json()[k] for k in ("limit", "forms")] == [12, 5]          # as before there was a setting
+    assert board.client.post(url, json={"changes": asked}).json() == {**r.json(), **asked, "forms": None}
+    r = board.client.post(url, json={"changes": {"per_employer": 9, "limit": 0}})
+    assert r.status_code == 409 and "from 1 to 500" in r.json()["detail"] and packets.settings()["per_employer"] == 2
+    settings = board.d.desk.settings
+    settings.write_text(ON + "  per_day: 3\n", encoding="utf-8")
+    assert [board.client.get(url).json()[k] for k in ("places", "forms")] == [3, 3]
+    settings.write_text("filter: [", encoding="utf-8")
+    assert board.client.get(url).json()["places"] is None
+
+
+def test_only_the_owner_sees_or_sets_how_much_is_kept_ready(board, hosted):  # noqa: F811
+    url = "/api/ready"
+    for login in (None, "someone-else"):
+        c = hosted(login)
+        assert c.get(url).status_code == c.post(url, json={"changes": {"limit": 1}}).status_code == 403
+        assert "ready-bar" in c.get("/api/capabilities").json()["mode"]["hide"]
+    c = hosted(OWNER_LOGIN)
+    assert c.get(url).json()["limit"] == 5 and c.post(url, json={"changes": {"limit": 1}}).json()["limit"] == 1
+
 
 def test_the_panels_page_and_a_save(board, monkeypatch):
     monkeypatch.delenv("PUSH_ON_REFRESH", raising=False)

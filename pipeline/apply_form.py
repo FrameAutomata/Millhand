@@ -96,7 +96,7 @@ class Rules:
     never: tuple[str, ...]
     per_day: int = PER_DAY
     hidden_check: bool = False   # may a form that checks for bots out of sight be sent?
-    places: int = PER_DAY        # how many may wait for the person at once
+    places: int | None = None    # how many may wait for the person at once, where the search config says
 
 
 def _settings(root: Path | None) -> list[Path]:
@@ -143,7 +143,7 @@ def read_rules(root: Path | None = None) -> Rules:
     (`applications.auto`) are on the list too, whether or not Auto is on. Refused when one
     can't be read or has no never-apply list to go by: nothing is sent on a guess that there
     is none. With no `per_day` in either, more than the standard may go in a day if the
-    person asked for more in Auto's settings, though no more wait for them at once."""
+    person asked for more in Auto's settings, and how many wait for them is packets' to say."""
     never, days, hidden, own_auto = None, [], [], applications.auto()
     for path, names, own in settings(root):
         limit, check = own.get("per_day"), own.get("hidden_check")
@@ -159,8 +159,8 @@ def read_rules(root: Path | None = None) -> Rules:
             hidden.append(check == "send")
     if never is None:
         raise Refused(_NO_LIST_HOSTED if owner_mode() else _NO_LIST)
-    never, places = [*never, *own_auto["never"]], min(days, default=PER_DAY)
-    return Rules(tuple(dict.fromkeys(never)), places if days else max(places, own_auto["per_day"]), bool(hidden) and all(hidden), places)
+    never, most = [*never, *own_auto["never"]], min(days, default=None)
+    return Rules(tuple(dict.fromkeys(never)), max(PER_DAY, own_auto["per_day"]) if most is None else most, bool(hidden) and all(hidden), most)
 
 
 def leaves_to_them(root: Path | None = None) -> list[str]:
@@ -799,8 +799,25 @@ def _take(app: dict, form: dict) -> None:
                about={k: form.get(k) or "" for k in ("company", "title", "place")})
 
 
+_reading = threading.local()
+
+
+@contextlib.contextmanager
+def one_reading():
+    """The board is read once for all that this thread asks in here, which takes a moment each
+    time. For looking many applications over, never for the last word on one."""
+    _reading.rows = {}
+    try:
+        yield
+    finally:
+        del _reading.rows
+
+
 def _rows(co: Path) -> list[dict]:
-    return state_sync.board_rows(co / "data" / "applications.md")
+    kept = getattr(_reading, "rows", {})
+    if co not in kept:
+        kept[co] = state_sync.board_rows(co / "data" / "applications.md")
+    return kept[co]
 
 
 def is_for(app: dict, row: dict) -> bool:

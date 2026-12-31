@@ -308,7 +308,8 @@ screen:
 #                              # does without this line, and `false` stops it too
 #   per_day: 5                 # the most it sends in one day, and the most that
 #                              # wait for you at once. Without this line, more may
-#                              # go in a day if you set that in Auto
+#                              # go in a day if you set that in Auto, and more may
+#                              # wait if you want more kept ready
 #   hidden_check: stop         # most forms check for bots out of sight. `stop`
 #                              # leaves those to you; `send` sends them after your
 #                              # yes or Auto's, and stops if the site turns it away

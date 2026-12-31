@@ -123,6 +123,13 @@ button.action-msg[hidden] { display: none; }
 main { display: flex; height: calc(100vh - 78px); }
 
 #table-pane { flex: 1; overflow: auto; }
+.ready-bar { padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.ready-bar .hint { margin: 0; }
+.ready-bar .answers-fact { border-top: 0; padding: 0; max-width: 34em; }
+.ready-bar .kit-field { width: 7em; }
+.ready-bar .kit-row > button:not(.primary) {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+}
 
 .viewtoggle { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .viewtoggle button {
@@ -759,7 +766,7 @@ tbody tr.selected { background: #233047; }
 
   /* Big enough for a thumb, and 16px so iOS doesn't zoom the page into a field. */
   .kit-panel { font-size: 15px; }
-  .kit-panel button, .kit-panel a.kit-go, .kit-download, .report-head button, .report-head select, .answers-fact button {
+  .kit-panel button, .kit-panel a.kit-go, .kit-download, .report-head button, .report-head select, .answers-fact button, .ready-bar .kit-row > button {
     min-height: 44px; font-size: 15px;
   }
   .kit-panel a.kit-go, .kit-download { display: inline-flex; align-items: center; }
