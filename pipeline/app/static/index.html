@@ -30,6 +30,7 @@
       <button id="handoff-btn" title="Build the work-order your browser agent applies from (batch hand-off)">🤝 Hand off</button>
       <button id="recheck-btn" title="Check whether your evaluated roles are still open, and mark closed ones Discarded">🩺 Re-check liveness</button>
       <a id="setup-link" href="/onboard" title="Set up or update your profile and search config">⚙ Setup</a>
+      <button id="answers-btn" title="What application forms ask again and again, answered once for all of them">🗂 My answers</button>
       <button id="stop-btn" title="One switch for every application: while it is off, no form is filled in or sent" hidden>⏸ Stop applications</button>
       <button id="update-btn" title="A newer version of the app is available from the template — merge it in and push" hidden>⬆ Update available</button>
     </div>
@@ -166,7 +167,20 @@
     </div>
   </div>
 
+  <!-- My answers -->
+  <div id="answers-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="answers-title">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="answers-title" tabindex="-1">My answers</h2>
+        <button id="answers-close" title="Close">✕</button>
+        <button id="answers-code" class="action-msg warn" hidden>✉ An application needs the code its employer has just emailed you. Open it.</button>
+      </div>
+      <div id="answers-body"></div>
+    </div>
+  </div>
+
   <script src="application.js"></script>
+  <script src="answers.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

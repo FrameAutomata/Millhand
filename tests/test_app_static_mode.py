@@ -4339,10 +4339,30 @@ class TestTheApplicationCard:
                               (server.ApplicationSelfIdRequest, {"answers"}), (server.ApplicationSendRequest, {"shown"})):
             assert set(request.model_fields) == {"num", "company", "role", "url", "req"} | body
 
-    def test_every_element_it_looks_up_is_on_the_page_before_it(self):
-        js, page = (STATIC / "application.js").read_text(encoding="utf-8"), (STATIC / "index.html").read_text(encoding="utf-8")
+    def test_it_says_which_answers_come_from_my_answers_and_which_could(self):
+        items = [_question("a", "filled", status="usual", answer="Yes", source="work"), _question("b", near={"fact": "work", "text": ""}),
+                 _question("c", near={"fact": "work", "text": "Your usual answer is “Yes”, but the job is in Canada."}, note="Only you.")]
+        [text, asked] = _application(f"""
+          await __open({_card(items=items)});
+          const __opened = [];
+          globalThis.openAnswers = () => __opened.push(1);
+          __out.push(__text());
+          __button("🗂 Answer once, in My answers").click();
+          __out.push(__opened.length);
+        """)
+        assert "From My answers. A change here is for this application alone." in text and "One of this form's questions is asked" in text
+        assert text.count("You can answer this once for every form") == 1 and "but the job is in Canada." in text and "Only you." not in text
+        assert asked == 1
+
+    @pytest.mark.parametrize("script", ["application.js", "answers.js"])
+    def test_every_element_it_looks_up_is_on_the_page_before_it(self, script):
+        js, page = (STATIC / script).read_text(encoding="utf-8"), (STATIC / "index.html").read_text(encoding="utf-8")
         assert set(re.findall(r'getElementById\("([^"]+)"\)', js)) <= _page_ids()
-        assert page.index('src="application.js"') < page.index('src="app.js"') and page.index('id="application-panel"') < page.index("<script")
+        assert page.index(f'src="{script}"') < page.index('src="app.js"')
+        assert max(page.index(f'id="{i}"') for i in ("application-panel", "answers-modal")) < page.index("<script")
+
+    def test_my_answers_sets_every_word_as_text(self):
+        assert not re.search(r"innerHTML|insertAdjacentHTML|outerHTML", (STATIC / "answers.js").read_text(encoding="utf-8"))
 
 
 # ── "Open posting", run under node (#256) ────────────────────────────────────

@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -262,7 +263,7 @@ def test_an_answer_to_a_question_the_form_no_longer_asks(board):
 def test_a_line_to_agree_to_is_shown_whole_and_only_once_agreed(board):
     line = "By applying you agree to the Globex terms."
     card = board.ready(words=["Apply", "Data Engineer", line])
-    assert card["asks"] == [{"text": line, "why": "agree", "agreed": False}] and card["waiting"]
+    assert card["asks"] == [{"text": line, "why": "agree", "agreed": False, "usual": False}] and card["waiting"]
     assert board.post("agree", text="By applying you agree to nothing.").status_code == 409
     card = board.post("agree", text=line).json()
     assert card["asks"][0]["agreed"] and not card["waiting"]
@@ -886,3 +887,92 @@ def test_an_employer_put_on_the_list_by_the_name_its_form_goes_by(desk, monkeypa
     with pytest.raises(Refused, match="Hooli is on your never-apply list"):
         desk.send(app)
     assert filler.sent == 0
+
+
+# ── My answers ───────────────────────────────────────────────────────────────
+
+HOME = {"street": "", "city": "Dallas", "state": "TX", "zip": "", "country": "United States", "zone": ""}
+SPONSOR = q("sponsor", "Will you now or in the future require sponsorship?", "choice", options=["Yes", "No"])
+
+
+def _keep(c, fact, value):
+    return c.post("/api/usual-answers", json={"fact": fact, "value": value})
+
+
+def test_my_answers_are_kept_shown_and_forgotten(board, capsys):
+    r = board.client.get("/api/usual-answers")
+    assert r.headers["cache-control"] == "no-store" and {f["value"] for f in r.json()["facts"]} == {None}
+    assert _keep(board.client, "home", HOME).status_code == 200
+    facts = {f["id"]: f for f in _keep(board.client, "work", {"status": "any"}).json()["facts"]}
+    assert facts["home"]["value"] == HOME and facts["work"]["value"] == {"status": "any"}
+    assert _keep(board.client, "about", {"gender": "man"}).json()["about"][1]["value"] == "man"
+    facts = {f["id"]: f for f in _keep(board.client, "work", None).json()["facts"]}
+    assert facts["work"]["value"] is None
+    said = "".join(capsys.readouterr())
+    assert not re.search(r"\b(?:Dallas|man|any)\b", said)
+
+
+@pytest.mark.parametrize("fact,value,says", [
+    ("work", {"status": "any"}, "Save where you live first."), ("home", {**HOME, "city": ""}, "City"), ("about", {"gender": "x"}, "Choose"),
+    ("about", {"shoe": "9"}, "Choose")])
+def test_an_answer_refused_is_a_sentence(board, fact, value, says):
+    r = _keep(board.client, fact, value)
+    assert r.status_code == 409 and says in r.json()["detail"]
+
+
+def test_my_answers_that_cant_be_read_say_so(board):
+    applications.DIR.mkdir(parents=True, exist_ok=True)
+    (applications.DIR / "usual-answers.json").write_text("{", encoding="utf-8")
+    assert board.client.get("/api/usual-answers").status_code == 409 and _keep(board.client, "adult", {"yes": True}).status_code == 409
+
+
+def test_the_card_says_which_answers_came_from_there(board):
+    needed = board.ready(NAME, SPONSOR, place="Dallas, TX")["items"][1]
+    assert (needed["state"], needed["source"], needed["near"]) == ("needed", "", {"fact": "work", "text": ""})
+    _keep(board.client, "home", HOME)
+    _keep(board.client, "work", {"status": "any"})
+    card = board.card()
+    assert (card["items"][1]["state"], card["items"][1]["answer"], card["items"][1]["source"]) == ("filled", "No", "work")
+    assert card["items"][0]["source"] == "" and not card["waiting"]
+
+
+def test_what_they_say_on_the_card_is_not_said_to_be_from_my_answers(board):
+    _keep(board.client, "home", HOME)
+    _keep(board.client, "work", {"status": "any"})
+    board.ready(NAME, SPONSOR, place="Dallas, TX")
+    card = board.post("answer", id="sponsor", question=SPONSOR["label"], answer="Yes").json()
+    assert (card["items"][1]["answer"], card["items"][1]["source"]) == ("Yes", "")
+
+
+def test_a_sent_card_says_nothing_of_todays_answers(board):
+    _keep(board.client, "home", HOME)
+    _keep(board.client, "work", {"status": "any"})
+    pay = q("pay", "What are your salary expectations?")
+    board.ready(NAME, SPONSOR, {**pay, "required": False}, place="Dallas, TX")
+    app = applications.load("greenhouse-77")
+    for state, says in ((READY, ("work", True)), (APPLIED, ("", False))):
+        app["state"] = state
+        items = [application_card._item(app, i) for i in apply_form.sort_out(board.co, apply_form.job_for_row(board.row()), app)]
+        assert (items[1]["source"], bool(items[2]["near"])) == says
+
+
+def test_a_privacy_notice_on_an_open_card_follows_what_they_say(board):
+    """It waits for nothing else, so without this nothing on the card would say to go on."""
+    line = "By applying, you acknowledge that you have read our Privacy Policy."
+    assert board.ready(NAME, words=["Apply", "Data Engineer", line])["waiting"]
+    for value, waiting in (({"yes": True}, False), (None, True)):
+        _keep(board.client, "privacy", value)
+        card = board.card()
+        assert (card["waiting"], card["asks"][0]["agreed"], card["asks"][0]["usual"]) == (waiting, not waiting, not waiting)
+    _keep(board.client, "privacy", {"yes": True})
+    assert board.ended(board.post("fill"))["status"] == "done" and board.card()["state"] == "ready"
+    assert applications.load("greenhouse-77")["agreed"] == [line]
+
+
+def test_only_the_owner_sees_or_changes_my_answers(board, hosted):
+    for login in (None, "someone-else"):
+        assert hosted(login).get("/api/usual-answers").status_code == 403 and _keep(hosted(login), "adult", {"yes": True}).status_code == 403
+    c = hosted(OWNER_LOGIN)
+    assert _keep(c, "adult", {"yes": True}).status_code == 200 and c.get("/api/usual-answers").status_code == 200
+    assert "answers-btn" not in c.get("/api/capabilities").json()["mode"]["hide"]
+    assert "answers-btn" in hosted(None).get("/api/capabilities").json()["mode"]["hide"]

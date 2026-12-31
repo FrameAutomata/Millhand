@@ -273,7 +273,10 @@ def _look_up(co: Path, jobs: list, *, owner: bool) -> None:
 
 def _left(co: Path, row: dict, app: dict) -> int:
     """How many things in it only the person can answer."""
-    return apply_form.unanswered(app, apply_form.sort_out(co, apply_form.job_for_row(row), app)) if app.get("form") else 0
+    if not app.get("form"):
+        return 0
+    apply_form.accept_notices(co, app)
+    return apply_form.unanswered(app, apply_form.sort_out(co, apply_form.job_for_row(row), app))
 
 
 def _waits(co: Path, row: dict, app: dict) -> bool:

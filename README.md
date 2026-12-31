@@ -427,11 +427,30 @@ python -m pipeline.apply_form list          # what was filled in and sent
 python -m pipeline.apply_form stop          # nothing is filled in or sent until `resume`
 ```
 
-So far it knows Greenhouse's forms. It uses your profile, the answers you have
-approved, and the kit's drafts, which wait for your yes. It asks you the rest: anything
-only you can say, such as whether you worked there before, and anything the form has you
-agree to, shown in full. Run it where your board's data and LibreOffice are. Building the
-kit first can use a few AI calls.
+So far it knows Greenhouse's forms. It uses your profile, your usual answers (below), the
+answers you have approved, and the kit's drafts, which wait for your yes. It asks you the
+rest, and shows you in full anything the form has you agree to. Run it where your board's
+data and LibreOffice are. Building the kit first can use a few AI calls.
+
+**Answer the usual questions once.** Most forms ask the same things: whether you can work
+in the country and need a visa, where you live, whether you'd move, whether you worked
+there before, what pay you want and when you could start. Press **🗂 My answers** at the
+top of the board, or run `python -m pipeline.apply_form answers`, and answer them once.
+Every form that asks then gets your answer, worded the way that form wants it.
+
+- It answers only a question it is sure about. One it can't be sure of, such as a
+  sponsorship question on a job in another country, is still yours, and the card says why.
+- Anything you leave empty is asked on each form, as before. Changing an answer on one
+  application changes it there alone. Changing it in **My answers** holds back any
+  application you had approved and that hasn't gone yet, so you can look at it again.
+- **About you** is for the diversity questions: gender, race, veteran status, disability.
+  They are optional, and left blank until you answer them there. They are never guessed
+  and never shown to an AI.
+- One box lets it accept an employer's privacy notice for you. It is off until you tick
+  it, and a line that asks for anything more is still shown to you.
+
+Your answers are in `output/applications/` on the computer that fills in the forms. The AI
+is no longer asked to draft answers to these questions.
 
 It sends nothing to an employer on your never-apply list (the list has to be in
 `config/search.yml`, even if it is empty: `never_apply: []`), nothing when the posting or
@@ -593,8 +612,9 @@ are laid out for a phone as well.
 **The form's questions.** Where the employer uses Greenhouse, which publishes
 its forms, the kit lists that form's own questions in order. Elsewhere your AI
 suggests up to six the form is likely to ask. Your contact details are filled in
-from your profile, and the rest get a drafted answer marked **Not approved**,
-with the line of your profile it rests on. **✓ Approve** keeps an answer, **✎
+from your profile. The questions **🗂 My answers** covers are answered from there,
+or left to you. The rest get a drafted answer marked **Not approved**, with the
+line of your profile it rests on. **✓ Approve** keeps an answer, **✎
 Edit** lets you write your own, and an approved answer is offered again when
 another form asks the same question (one about that employer stays with that
 role). Nothing is sent anywhere: you copy each answer into the form yourself.
@@ -602,10 +622,12 @@ role). Nothing is sent anywhere: you copy each answer into the form yourself.
 - A draft is thrown away, with the reason, when it names a tool, an employer or a
   number that isn't in your profile. This catches invented facts, not every
   overstatement, so read each draft before you approve it.
-- Self-identification, ID details, anything to sign or consent to, agreements with
-  an employer, criminal record, citizenship, your current pay, whether they may
-  contact you and other people's details are never drafted or stored. You answer
-  those on the form.
+- ID details, anything to sign or consent to, agreements with an employer, criminal
+  record, citizenship, your current pay, whether they may contact you and other
+  people's details are never drafted or stored. You answer those on the form, except
+  an employer's privacy notice if you chose in **🗂 My answers** to accept it.
+- Self-identification is never drafted or shown to an AI, and is kept only if you
+  save an answer to it yourself (**About you** in **🗂 My answers**).
 - If the posting or the form asks applicants not to use AI, nothing is drafted
   and the kit quotes the sentence.
 

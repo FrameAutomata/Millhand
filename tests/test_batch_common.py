@@ -5453,7 +5453,8 @@ class TestNoUnredactedProfileReads:
             "eval_system_prompt; build_system_prompt redacts both inputs, and "
             "only target_roles' names and fit are parsed out of it",
         'profile = handoff._load_yaml_or_empty(co / "config" / "profile.yml")':
-            "form_answers: contact details for the page alone; a question they answer is not sent",
+            "form_answers: contact details for the page alone; a question they answer is not sent. "
+            "usual_answers: where they live and the pay they want, offered on the person's own page",
         'where = handoff._dsect(handoff._load_yaml_or_empty(Path(career_ops) / "config" / "profile.yml"), "location")':
             "apply_form: the city for an application form's search box; no AI runs there",
         'profile = _load_yaml_or_empty(Path(career_ops) / "config" / "profile.yml")':

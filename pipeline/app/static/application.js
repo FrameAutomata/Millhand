@@ -15,6 +15,7 @@ const appUi = {
   panel: document.getElementById("application-panel"),
   stop: document.getElementById("stop-btn"),
   codeWanted: document.getElementById("code-wanted"),
+  codeInAnswers: document.getElementById("answers-code"),        // My answers lies over the board and the card
   job: null,        // the row the card is about
   card: null,       // the card as the server last described it
   view: 0,          // bumped when the card is put away, so an older view's watch stops
@@ -196,6 +197,9 @@ function showCodeWanted() {
   const job = JOBS.find((j) => applicationOf(j) === "code" && j.report_num && !(appUi.job && appUi.job.num === j.num));
   appUi.codeWanted.hidden = !job;
   appUi.codeWanted.onclick = () => openRoleAndCard(job);
+  const open = appUi.card && appUi.card.state === "code";
+  appUi.codeInAnswers.hidden = !job && !open;
+  appUi.codeInAnswers.onclick = () => { if (closeAnswers() && !open) openRoleAndCard(job); };
 }
 
 // One that is being sent changes without this page: it was loaded again meanwhile, or
@@ -257,6 +261,7 @@ function freshApplication(card) {
   CAPS.applications_stopped = Boolean(card.stopped);
   showStopSwitch();
   showApplication(card);
+  showCodeWanted();
 }
 
 // POST one of the card's requests. The answer's body, or null when it was refused, which
@@ -591,7 +596,9 @@ function showAppQuestion(card, box, item) {
     box.appendChild(kitEl("p", "kit-warn",
       "Your answer to this has changed since the form was filled in. Fill it in again to use the new one."));
   }
-  if (APP_NEEDS.includes(item.state) && item.note) box.appendChild(kitEl("p", "hint", item.note));
+  if (item.source && value && !item.changed) box.appendChild(kitEl("p", "hint", "From My answers. A change here is for this application alone."));
+  if (item.near) box.appendChild(kitEl("p", "hint", item.near.text || "You can answer this once for every form, in My answers."));
+  else if (APP_NEEDS.includes(item.state) && item.note) box.appendChild(kitEl("p", "hint", item.note));
   if (item.fixed) box.appendChild(kitEl("p", "hint", item.fixed));
   if (!appCanChange(card) || item.fixed || item.self_id || item.state === "stops") return;
   const save = (answer) => saveAppAnswer(card, box, item, answer);
@@ -660,6 +667,12 @@ function appQuestions(card, panel) {
   if (mine.length) {
     const section = kitSection(!needed.length ? "Your answers"
       : needed.length === 1 ? "One question needs you" : `${needed.length} questions need you`);
+    const often = items.filter((item) => item.near && !item.near.text).length;
+    if (often) {
+      section.appendChild(appRow(kitEl("span", "hint", often === 1 ? "One of this form's questions is asked on form after form."
+        : `${often} of this form's questions are asked on form after form.`),
+                                 appButton("🗂 Answer once, in My answers", () => openAnswers(), { whileRunning: true })));
+    }
     for (const item of mine) section.appendChild(appQuestion(card, item));
     panel.appendChild(section);
   }
@@ -755,7 +768,7 @@ function appAsks(card, panel) {
     for (const ask of asks) {
       const box = kitEl("div", "kit-question");
       box.appendChild(kitEl("div", "kit-answer-text", ask.text));
-      box.appendChild(ask.agreed ? kitEl("div", "kit-good", "✓ You said yes to this")
+      box.appendChild(ask.agreed ? kitEl("div", "kit-good", ask.usual ? "✓ Accepted for you, as you chose in My answers" : "✓ You said yes to this")
         : appRow(appButton(yes, () => changeApplication("agree", { text: ask.text }))));
       section.appendChild(box);
     }

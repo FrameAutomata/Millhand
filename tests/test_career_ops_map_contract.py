@@ -10,6 +10,7 @@ with `fetch` swapped for one that answers from a file and logs what was sent."""
 import json
 import shutil
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,9 @@ def _runnable() -> bool:
 pytestmark = pytest.mark.skipif(
     not _runnable(), reason=f"needs node and a career-ops with the Map and its npm deps at {CAREER_OPS}")
 
+NOW = datetime.now(timezone.utc)
+BUILT, POSTED = (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), (NOW - timedelta(days=3)).date().isoformat()
+
 STUB = """
 import { readFileSync, appendFileSync } from 'node:fs';
 const plan = JSON.parse(readFileSync(process.env.MILLHAND_TEST_PLAN, 'utf-8'));
@@ -45,7 +49,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   const { arguments: args } = JSON.parse(opts.body).params;
   if (plan.status) return new Response('no', { status: plan.status });
-  const result = { ...(plan.pages[args.query] ?? { results: [] }), catalog: { built_at: '2026-12-24T01:00:00Z' } };
+  const result = { ...(plan.pages[args.query] ?? { results: [] }), catalog: { built_at: plan.built } };
   return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { structuredContent: result } }),
     { status: 200, headers: { 'content-type': 'application/json' } });
 };
@@ -58,7 +62,7 @@ def server(tmp_path, monkeypatch):
     def install(**plan):
         stub, path = tmp_path / "stub.mjs", tmp_path / "plan.json"
         stub.write_text(STUB, encoding="utf-8")
-        path.write_text(json.dumps({"pages": {}, "html": {}, **plan}), encoding="utf-8")
+        path.write_text(json.dumps({"pages": {}, "html": {}, "built": BUILT, **plan}), encoding="utf-8")
         monkeypatch.setenv("NODE_OPTIONS", f"--import {stub.as_uri()}")
         monkeypatch.setenv("MILLHAND_TEST_PLAN", str(path))
         log = Path(f"{path}.log")
@@ -69,7 +73,7 @@ def server(tmp_path, monkeypatch):
 def card(n, title, company, *locations, **more):
     url = f"https://jobs.example.com/{n}"
     return {"id": str(n), "title": title, "url": url, "employer": {"name": company},
-            "locations": list(locations), "posted_on": "2026-12-20", **more}
+            "locations": list(locations), "posted_on": POSTED, **more}
 
 
 def test_every_posting_keeps_its_own_link_and_town(server):
@@ -87,7 +91,7 @@ def test_every_posting_keeps_its_own_link_and_town(server):
         "1": "Waterloo, Iowa, 50702", "2": "Dallas, TX, United States", "3": "Plano, TX"}
     assert {c["url"][-1] for c in cards if c["remote"]} == {"4"}
     assert len(cards) == 5
-    assert {c["posted"] for c in cards} == {"2026-12-20"}
+    assert {c["posted"] for c in cards} == {POSTED}
     assert progress["searches"], "where the scan got to is what the next run starts from"
 
 
@@ -108,7 +112,7 @@ def test_the_next_scan_carries_on_from_the_last(server):
     _, progress = cmap._scan(CAREER_OPS, ["patient access"], "US", {})
     cmap._scan(CAREER_OPS, ["patient access"], "US", progress)
     first, second = (json.loads(r["body"])["params"]["arguments"]["first_seen_since"] for r in sent())
-    assert second == "2026-12-24T01:00:00Z" > first
+    assert second == BUILT > first
 
 
 def test_a_server_that_refuses_is_said_and_nothing_is_kept(server):
