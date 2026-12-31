@@ -3816,7 +3816,7 @@ _CARD = {
     "hidden_check": True, "status": "Evaluated", "score": 4.4, "area": "", "facts": {}, "ask_first": "", "task": None,
     "url": "https://job-boards.greenhouse.io/acme/jobs/1", "sent_at": "", "company": "Acme", "title": "Analyst", "place": "",
     "again": True, "only_self_id": False, "kit": True, "asks": [], "items": [], "files": [], "pictures": {}, "check": False,
-    "later": False, "waiting": True, "shown": "d1"}
+    "later": False, "waiting": True, "shown": "d1", "by": "", "auto": {"goes": "", "why": "", "later": False}}
 
 
 def _card(state="open", **over) -> str:
@@ -3830,8 +3830,8 @@ def _question(id_, state="needed", **over) -> dict:
             "fixed": "", "changed": False, **over}
 
 
-def _application(scenario: str) -> list:
-    """All of application.js, over app.js's own helpers."""
+def _application(scenario: str, more: str = "") -> list:
+    """All of application.js, over app.js's own helpers, with `more` after it."""
     js = _js()
     dom = _KIT_DOM.replace("function resetApplication() {}\n", "").replace(
         "contains: (c) => classes.has(c) },", "contains: (c) => classes.has(c), toggle() {} }, scrollIntoView() {},\n"
@@ -3855,7 +3855,7 @@ def _application(scenario: str) -> list:
         await openApplication(selectedJob);
         __asked.length = 0;
       }
-    """, scenario)
+    """ + more, scenario)
 
 
 class TestTheApplicationCard:
@@ -3867,10 +3867,20 @@ class TestTheApplicationCard:
         (_card("open", kit=False), ["Carry on", "✕ Skip this role"]),
         (_card("ready", waiting=False), ["Approve and send", "↻ Start again with the kit as it is now", "✕ Skip this role"]),
         (_card("ready", stopped=True), ["↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("ready", stopped=True, own_resume=True), ["↻ Start again with the apply kit", "✕ Skip this role"]),
         (_card("ready", refused="Not today."), ["✕ Skip this role"]),
         (_card("open", refused="On your never-apply list.", items=[_question("a")]), ["📋 Open the apply kit", "✕ Skip this role"]),
         (_card("open", refused="Skipped.", status="SKIP"), ["📋 Open the apply kit"]),
+        (_card("ready", waiting=False, auto={"goes": "2026-12-29T14:00:00", "why": "", "later": False}),
+         ["Don't send this one", "Send it now", "↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("ready", waiting=False, auto={"goes": "", "why": "3 went today.", "later": True}),
+         ["Don't send this one", "Send it now", "↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("ready", waiting=False, auto={"goes": "", "why": "Its score is under 4.", "later": False}),
+         ["Approve and send", "↻ Start again with the kit as it is now", "✕ Skip this role"]),
+        (_card("open", waiting=False, auto={"goes": "", "why": "", "later": True}),
+         ["Fill in the form", "↻ Start again with the kit as it is now", "✕ Skip this role", "Don't send this one"]),
         (_card("approved"), ["Send it now", "Don't send this one"]),
+        (_card("approved", by="auto", task={"id": "t1", "doing": "send"}), ["Don't send this one"]),
         (_card("sending"), []),
         (_card("applied", status="Applied", sent_at="2026-12-29T10:00:00"), []),
         (_card("applied", sent_at="2026-12-29T10:00:00"), ["✓ Mark Applied"]),
@@ -3880,6 +3890,48 @@ class TestTheApplicationCard:
     ])
     def test_what_each_state_offers(self, card, offered):
         assert _application(f"await __open({card}); __out.push(__labels());") == [offered]
+
+    @pytest.mark.parametrize("on,editing,reads", [(True, 1, True), (True, 0, False), (False, 1, False)])
+    def test_while_an_answer_is_being_changed_the_board_knows_it_is_open(self, on, editing, reads):
+        """Auto leaves one alone whose card was opened in the last ten minutes."""
+        card = _card("ready", waiting=False, auto={"goes": "2026-12-29T14:00:00", "why": "", "later": False})
+        read, kept = _application(f"""
+          document.querySelector = () => null;
+          CAPS = {{ auto: {json.dumps(on)} }};
+          await __open({card});
+          JOBS[0].application = "ready";
+          loadJobs = async () => {{ JOBS = [{{ ...__job(), application: "ready" }}]; }};      // new rows each time, as the board's
+          appUi.editing = {editing};
+          const before = appUi.panel.children[0];
+          for (let i = 0; i < 60; i++) {{ __now += 10000; await rereadSends(); await __settle(); }}
+          __out.push(__asked.length, appUi.panel.children[0] === before);
+        """)
+        assert (read >= 5) is reads and (reads or read == 0) and kept
+
+    @pytest.mark.parametrize("tag", ["ready", "not sent"])
+    def test_with_auto_on_an_open_page_learns_that_one_went(self, tag):
+        """One that didn't go today may go by itself tomorrow, and its row would invite them to apply by hand."""
+        assert _application(f"""
+          document.querySelector = () => null;
+          CAPS = {{ auto: true }};
+          let gone = false;
+          JOBS = [{{ ...__job(), application: "{tag}" }}];
+          loadJobs = async () => {{ JOBS = [gone ? {{ ...__job(), application: "", status: "Applied" }} : {{ ...__job(), application: "{tag}" }}]; }};
+          for (let i = 0; i < 24; i++) {{ __now += 10000; gone = i > 10; await rereadSends(); await __settle(); }}
+          __out.push(JOBS[0].application, JOBS[0].status);
+        """) == ["", "Applied"]
+
+    @pytest.mark.parametrize("by", ["", "auto"])
+    def test_one_that_wanted_a_code_claims_nothing_the_person_did(self, by):
+        """Auto may have sent it: they tried nothing, and approved nothing before."""
+        card = _card("by hand", by=by, waiting=False, wanted_code=True, again=True, sent_at="2026-12-29T10:00:00", why="No code.")
+        text = _application(f"await __open({card}); __out.push(__text());")[0]
+        assert "What was filled in" in text and "Nothing is sent before you approve it." in text
+        assert "you tried" not in text and "approve it again" not in text
+
+    def test_one_left_for_later_says_so(self):
+        text = _application(f"await __open({_card('open', kit=False, parked=True)}); __out.push(__text());")[0]
+        assert "left for later" in text and "cut short" not in text
 
     def test_a_messages_link_opens_that_role_and_its_card(self):
         """From the table; a role that has moved on too; one that is gone; and one with no report to open."""
@@ -4195,6 +4247,26 @@ class TestTheApplicationCard:
         """)
         assert got == [0, 0, 1, 1, 1, 0, 0, 0, 0, 1]
 
+    def test_with_auto_on_one_that_is_ready_is_looked_at_once_a_minute(self):
+        """And its open card is read again only once its row says something new, since reading it puts off its going."""
+        got = _application(f"""
+          document.querySelector = () => null;
+          await __open({_card("ready", waiting=False)});
+          const look = async (at, says) => {{
+            __now = at;
+            __nextJobs = [{{ ...__job(), application: says }}];
+            __asked.length = 0;
+            const before = __reloads;
+            await rereadSends();
+            await __settle();
+            return [__reloads - before, __asked.length];
+          }};
+          __out.push(await look(100000, "ready"));
+          CAPS = {{ auto: true }};
+          __out.push(await look(100000, "ready"), await look(130000, "ready"), await look(160000, "sending"));
+        """)
+        assert got == [[0, 0], [1, 0], [0, 0], [1, 1]]
+
     def test_the_board_says_a_code_is_wanted_while_its_card_is_not_open(self):
         got = _application(f"""
           const wanted = () => {{ showCodeWanted(); return !appUi.codeWanted.hidden; }};
@@ -4354,15 +4426,358 @@ class TestTheApplicationCard:
         assert text.count("You can answer this once for every form") == 1 and "but the job is in Canada." in text and "Only you." not in text
         assert asked == 1
 
-    @pytest.mark.parametrize("script", ["application.js", "answers.js"])
+    @pytest.mark.parametrize("card,says,never", [
+        (_card("ready", waiting=False, auto={"goes": "2026-12-29T14:05:00", "why": "", "later": False}),
+         ["It goes by itself on Tuesday 29 December at about 14:05. Look it over below."], ["waits for your yes"]),
+        (_card("ready", waiting=False, auto={"goes": "", "why": "3 went today.", "later": True}),
+         ["It goes by itself, but not yet. 3 went today."], ["waits for your yes"]),
+        (_card("ready", waiting=False, auto={"goes": "", "why": "You kept this one for yourself.", "later": False}),
+         ["It waits for your yes. You kept this one for yourself."], ["by itself"]),
+        (_card("ready", waiting=False), [], ["by itself", "waits for your yes"]),
+        (_card("ready", waiting=False, stopped=True, auto={"goes": "", "why": "Applications are stopped.", "later": False}),
+         ["Applications are stopped. Switch them back on"], ["waits for your yes"]),
+        (_card("open"), ["Nothing is sent until you have looked it over and approved it."], ["by itself"]),
+        (_card("open", waiting=False, auto={"goes": "", "why": "", "later": True}),
+         ["Once it is filled in it goes by itself, unless something in it needs you."], ["Nothing is sent until"]),
+        (_card("approved", by="auto", task={"id": "t1", "doing": "send"}), ["Goes by itself", "It is about to go by itself."], ["You approved"]),
+        (_card("approved", by="auto"), ["the board isn't sending it"], ["You approved", "It is about to go"]),
+        (_card("applied", by="auto", sent_at="2026-12-29T10:00:00", status="Applied"), ["Sent by itself on 2026-12-29."], []),
+        (_card("applied", sent_at="2026-12-29T10:00:00", status="Applied"), ["Sent on 2026-12-29."], ["by itself"]),
+        (_card("unconfirmed", by="auto", sent_at="2026-12-29T10:00:00"), ["It went by itself on 2026-12-29. The employer's site didn't"], []),
+        (_card("unconfirmed", sent_at="2026-12-29T10:00:00"), ["didn't confirm it"], ["by itself"]),
+        (_card("ready", waiting=False, by="auto", last="It has changed."), ["What became of Auto's last try: It has changed."], ["your last yes"]),
+    ])
+    def test_what_it_says_of_auto(self, card, says, never):
+        (text,) = _application(f"await __open({card}); __out.push(__text());")
+        assert all(words in text for words in says) and not [words for words in never if words in text], text
+
+    def test_one_that_goes_today_says_the_time_alone(self):
+        (text,) = _application("""
+          const at = new Date(); at.setHours(23, 58, 0);
+          __out.push(appWhen(at.toISOString()));
+        """)
+        assert text == "at about 23:58"
+
+    def test_one_kept_back_at_the_top_of_the_card_is_withdrawn(self):
+        goes = _card("ready", waiting=False, auto={"goes": "2026-12-29T14:00:00", "why": "", "later": False})
+        kept = _card("ready", waiting=False, auto={"goes": "", "why": "You kept this one for yourself.", "later": False})
+        posts, text, approve = _application(f"""
+          await __open({goes});
+          __answer = () => __json(200, {kept});
+          await __button("Don't send this one").click();
+          __out.push(__posts().map((p) => p[0]), __text(), Boolean(__button("Approve and send")));
+        """)
+        assert posts == ["withdraw"] and "It waits for your yes. You kept" in text and approve
+
+    def test_switching_back_on_says_what_becomes_of_auto(self):
+        for auto, said in (("true", True), ("false", False)):
+            got = _application(f"""
+              CAPS = {{ auto: {auto} }};
+              appUi.stopped = true;
+              __answer = () => __json(200, {{ stopped: false, on_its_way: false }});
+              await pressStopSwitch();
+              __out.push(__action.text);
+            """)
+            assert got[0].startswith("Applications are switched back on.") and ("Auto starts afresh" in got[0]) is said
+
+    def test_the_same_job_on_another_row_is_tagged(self):
+        got = _application("""
+          const row = (over) => Object.assign(__job(), { sent_already: true }, over);
+          __out.push([row({}), row({ application: "ready" }), row({ status_canonical: "Applied" }), row({ sent_already: false })].map(
+            (j) => applicationTag(j).replace(/<[^>]*>/g, "").trim()));
+        """)
+        assert got == [["Sent already?", "✍ Ready to send", "", ""]]
+
+    @pytest.mark.parametrize("script", ["application.js", "answers.js", "auto.js"])
     def test_every_element_it_looks_up_is_on_the_page_before_it(self, script):
         js, page = (STATIC / script).read_text(encoding="utf-8"), (STATIC / "index.html").read_text(encoding="utf-8")
         assert set(re.findall(r'getElementById\("([^"]+)"\)', js)) <= _page_ids()
         assert page.index(f'src="{script}"') < page.index('src="app.js"')
-        assert max(page.index(f'id="{i}"') for i in ("application-panel", "answers-modal")) < page.index("<script")
+        assert max(page.index(f'id="{i}"') for i in ("application-panel", "answers-modal", "auto-modal")) < page.index("<script")
 
-    def test_my_answers_sets_every_word_as_text(self):
-        assert not re.search(r"innerHTML|insertAdjacentHTML|outerHTML", (STATIC / "answers.js").read_text(encoding="utf-8"))
+    @pytest.mark.parametrize("script", ["answers.js", "auto.js"])
+    def test_these_two_set_every_word_as_text(self, script):
+        assert not re.search(r"innerHTML|insertAdjacentHTML|outerHTML", (STATIC / script).read_text(encoding="utf-8"))
+
+
+# ── Auto's panel, run under node ─────────────────────────────────────────────
+
+_AUTO = {
+    "settings": {"on": True, "hold_minutes": 0, "per_day": 3, "per_week": 10, "min_score": 4.0, "hours": [9, 21], "never": []},
+    "clock": "14:05", "halted": "", "today": 2, "week": 6, "day_limit": 3, "hidden_check": True, "listed": ["Globex", "Initech"],
+    "going": 0, "goes": [], "sent": [], "messages": True, "pushes": True, "prepares": True, "resume": True, "look": {"at": "2026-12-29T14:04:10-06:00", "wrong": ""}}
+
+
+def _panel(settings=(), **over) -> str:
+    """What GET /api/auto answers, as a JS expression."""
+    return json.dumps({**_AUTO, "settings": {**_AUTO["settings"], **dict(settings)}, **over})
+
+
+def _auto(scenario: str, page: str = "") -> list:
+    """auto.js over application.js, with what a form of its own needs of the page."""
+    return _application("""
+      __answer = () => __json(200, PAGE);
+      await openAuto();
+    """.replace("PAGE", page or _panel()) + scenario, """
+      const __made = document.createElement;
+      document.createElement = (tag) => Object.assign(__made(tag), {
+        append(...parts) { for (const part of parts) this.appendChild(part); },
+        focus() { document.activeElement = this; },
+        querySelectorAll(tags) { return __flat(this).filter((n) => tags.split(", ").includes(n.tagName)); },
+        querySelector() { return __flat(this).find((n) => n.tagName === "button" && n.className === "primary"); },
+      });
+      document.addEventListener = () => {};
+      for (const id of ["auto-title", "auto-btn"]) document.getElementById(id).focus = () => {};
+      document.getElementById("auto-modal").hidden = true;
+    """ + (STATIC / "auto.js").read_text(encoding="utf-8") + """
+      const __in = (tag) => __flat(autoUi.body).filter((n) => n.tagName === tag);
+      const __shown = () => autoUi.body.textContent;
+      const __type = (n, value) => { __in("input")[n].value = value; autoUi.form.oninput(); };
+      const __save = async () => { autoUi.form.onsubmit({ preventDefault() {} }); await __settle(); };
+      const __sent = () => __asked.filter((a) => a.method === "POST").map((a) => a.body);
+    """)
+
+
+class TestAutosPanel:
+    def test_what_it_says_when_all_is_well(self):
+        text, values, button = _auto("""
+          __out.push(__shown(), [...__in("input"), ...__in("textarea")].map((n) => (n.type === "checkbox" ? n.checked : n.value)), autoUi.btn.textContent);
+        """)
+        assert values == [True, "0", "3", "10", "4", "9", "21", ""] and button == "Auto: on"
+        for words in ("the board's clock says 14:05", "Never sent to: Globex, Initech.", "Today 2 of 3. Last 7 days 6 of 10.",
+                      "None is ready to go by itself.", "It sends only while this board is running."):
+            assert words in text
+        for words in ("out of sight", "Discord", "Push", "It is waiting", "last look", "allow no more", "Sent by itself in the last"):
+            assert words not in text
+
+    @pytest.mark.parametrize("page,says", [
+        (_panel(hidden_check=False), "Most forms check for bots out of sight"), (_panel(messages=False), "No Discord message is set up"),
+        (_panel(pushes=False), "Press Push"), (_panel(halted="3 went today."), "It is waiting. 3 went today."),
+        (_panel({"on": False}, halted="Applications are stopped."), "Applications are stopped."),
+        (_panel(look={"at": "2026-12-29T14:04:10-06:00", "wrong": "The form filler isn't running."}),
+         "It couldn't send at its last look (14:04). The form filler isn't running."),
+        (_panel({"per_day": 9}, day_limit=5), "Your search settings allow no more than 5 in a day."), (_panel(going=1), "One is ready and goes by itself."),
+        (_panel(going=2), "2 are ready and go by themselves."), (_panel(listed=[]), "Never sent to: nobody yet."),
+        (_panel(prepares=False), "Your search settings leave filling in forms to you"), (_panel(resume=False), "Your own résumé wasn't found"),
+        (_panel(goes=[{"company": "Acme", "role": "Analyst", "ref": "aaaa"}]), "Ready to go by itselfAcme · Analyst")])
+    def test_each_warning_is_there_when_it_is_so(self, page, says):
+        assert says in _auto("__out.push(__shown());", page)[0] and says not in _auto("__out.push(__shown());")[0]
+
+    def test_what_went_wrong_at_a_look_is_nothing_once_it_is_off(self):
+        page = _panel({"on": False}, look={"at": "2026-12-29T14:04:10-06:00", "wrong": "The form filler isn't running."})
+        assert "last look" not in _auto("__out.push(__shown());", page)[0]
+
+    def test_a_save_sends_what_was_changed_and_nothing_else(self):
+        sent, text, dirty = _auto(f"""
+          __type(1, "30");
+          __in("textarea")[0].value = "Hooli\\n\\n Vandelay ";
+          __answer = () => __json(200, {_panel({"hold_minutes": 30, "on": False})});
+          await __save();
+          __out.push(__sent(), autoUi.btn.textContent + __shown(), Boolean(autoUi.form.dirty));
+        """)
+        assert sent == [{"changes": {"hold_minutes": 30, "never": ["Hooli", "Vandelay"]}}]
+        assert text.startswith("Auto: off") and "✓ Saved" in text and dirty is False
+
+    def test_an_empty_number_is_refused_by_the_server_not_taken_for_0(self):
+        sent, text, off, dirty = _auto("""
+          __type(2, " ");
+          __answer = () => __json(409, { detail: "Most in a day takes a number from 0 to 50." });
+          await __save();
+          __out.push(__sent(), __shown(), __in("input").some((n) => n.disabled), autoUi.form.dirty);
+        """)
+        assert sent == [{"changes": {"per_day": None}}] and "Not saved. Most in a day takes a number" in text and not off and dirty
+
+    @pytest.mark.parametrize("held,says,button", [
+        (_panel({"on": False}), "✓ Saved", "Auto: off"), (_panel(), "Not saved. ", "Auto: on"),
+        ("null", "It isn't known whether that was saved.", "Auto: on")])
+    @pytest.mark.parametrize("lost", ['{ throw new TypeError("Failed to fetch"); }', '{ return __json(504, null); }'])
+    def test_a_save_whose_answer_is_lost_says_what_the_board_holds(self, lost, held, says, button):
+        """`held` is what it answers when it is asked, null for nothing at all."""
+        text, shown = _auto("""
+          __in("input")[0].checked = false;
+          autoUi.form.oninput();
+          const lost = () => LOST, held = HELD;
+          let asked = 0;
+          __answer = () => (asked++ && held ? __json(200, held) : lost());
+          await __save();
+          __out.push(__shown(), autoUi.btn.textContent);
+        """.replace("LOST", lost).replace("HELD", held))
+        assert says in text and shown == button
+        assert sum(words in text for words in ("✓ Saved", "Not saved. ", "It isn't known whether")) == 1
+
+    def test_a_name_another_window_added_is_kept(self):
+        """And one it took off stays off."""
+        [body] = _auto(f"""
+          __answer = () => __json(200, {_panel({"never": ["Initech", "Hooli"]})});
+          __in("textarea")[0].value = "Initech\\nVandelay";
+          await __save();
+          __out.push(__sent());
+        """, _panel({"never": ["Initech", "Umbrella"]}))[0]
+        assert body == {"changes": {"never": ["Initech", "Hooli", "Vandelay"]}}
+
+    def test_a_late_answer_is_not_drawn_over_what_is_typed(self):
+        assert _auto(f"""
+          closeAuto();
+          const late = [];
+          __answer = () => new Promise((done) => late.push(done));
+          openAuto(); await __settle(); closeAuto(); openAuto(); await __settle();
+          late[1](__json(200, {_panel()})); await __settle();
+          __type(1, "45");
+          late[0](__json(200, {_panel()})); await __settle();
+          __out.push(late.length, __in("input")[1].value, autoUi.form.dirty);
+        """) == [2, "45", True]
+
+    @pytest.mark.parametrize("answer,says", [(f"__json(200, {_panel()})", "Auto: saved."), ('__json(409, { detail: "No." })', "Auto: Not saved. No.")])
+    def test_closing_while_it_saves_asks_nothing_and_says_how_it_ended(self, answer, says):
+        assert _auto("""
+          const said = [];
+          showAction = (text) => said.push(text);
+          __type(1, "45");
+          let done;
+          __answer = () => new Promise((resolve) => { done = resolve; });
+          await __save();
+          __out.push(closeAuto(), __confirms.length);
+          done(ANSWER);
+          await __settle();
+          __out.push(said);
+        """.replace("ANSWER", answer)) == [True, 0, [says]]
+
+    @pytest.mark.parametrize("typed", [False, True])
+    def test_opened_again_while_it_saves_it_shows_what_was_saved(self, typed):
+        """Unless something new is being typed there."""
+        before, after, button, said = _auto(f"""
+          const said = [];
+          showAction = (text) => said.push(text);
+          __in("input")[0].checked = true;
+          autoUi.form.oninput();
+          let done;
+          __answer = (url, o) => (o && o.method === "POST" ? new Promise((resolve) => {{ done = resolve; }}) : __json(200, {_panel({"on": False})}));
+          await __save();
+          closeAuto();
+          await openAuto(); await __settle();
+          const shown = () => [__in("input")[0].checked, __in("input")[1].value];
+          if ({json.dumps(typed)}) __type(1, "45");
+          __out.push(shown());
+          done(__json(200, {_panel()}));
+          await __settle();
+          __out.push(shown(), autoUi.btn.textContent, said);
+        """, _panel({"on": False}))
+        assert button == "Auto: on" and said == ["Auto: saved."]
+        assert (before, after) == (([False, "45"], [False, "45"]) if typed else ([False, "0"], [True, "0"]))
+
+    def test_so_it_does_when_it_was_only_just_opening(self):
+        """Its own reading is older than the save, and waits for the list to load."""
+        page = _panel(sent=[{"company": "Acme", "role": "Analyst", "ref": "aaaa", "state": "applied", "at": "2026-12-29T14:00:00"}])
+        off = page.replace('"on": true', '"on": false')
+        assert off != page and _auto(f"""
+          let listed, saved;
+          reloadRows = () => new Promise((resolve) => {{ listed = resolve; }});
+          __in("input")[0].checked = false;
+          autoUi.form.oninput();
+          __answer = (url, o) => (o && o.method === "POST" ? new Promise((resolve) => {{ saved = resolve; }}) : __json(200, {page}));
+          await __save();
+          closeAuto();
+          const opened = openAuto(); await __settle();
+          __out.push(autoUi.form === null);
+          saved(__json(200, {off})); await __settle();
+          listed(); await opened; await __settle();
+          __out.push(__in("input")[0].checked, autoUi.btn.textContent);
+        """) == [True, False, "Auto: off"]
+
+    def test_a_name_typed_twice_is_saved_once_and_said_to_be(self):
+        text, held = _auto(f"""
+          let held = ["Initech"];
+          __answer = (url, o) => {{
+            const page = {_panel()};
+            if (o && o.method === "POST") {{ held = [...new Set(JSON.parse(o.body).changes.never)]; throw new TypeError("Failed to fetch"); }}
+            page.settings.never = held;
+            return __json(200, page);
+          }};
+          __in("textarea")[0].value = "Initech\\nGlobex\\nGlobex";
+          autoUi.form.oninput();
+          await __save();
+          __out.push(__shown(), held);
+        """, _panel({"never": ["Initech"]}))
+        assert held == ["Initech", "Globex"] and "✓ Saved" in text and "Not saved." not in text
+
+    def test_nothing_can_be_typed_while_it_saves(self):
+        assert _auto("""
+          __answer = () => new Promise(() => {});
+          await __save();
+          __out.push([...__in("input"), ...__in("textarea"), ...__in("button")].every((n) => n.disabled));
+        """) == [True]
+
+    def test_closing_asks_about_what_is_not_saved(self):
+        assert _auto("""
+          __confirmAnswer = false;
+          __type(1, "5");
+          __out.push(closeAuto(), autoUi.modal.hidden, __confirms.length);
+          __confirmAnswer = true;
+          __out.push(closeAuto(), autoUi.modal.hidden);
+          await openAuto();
+          __out.push(closeAuto(), __confirms.length);
+        """) == [False, False, 1, True, True, True, 2]
+
+    def test_what_it_sent_opens_its_role(self):
+        sent = [{"company": "Acme", "role": "Analyst", "ref": "aaaa", "state": "applied", "at": "2026-12-29T10:15:00-06:00"},
+                {"company": "Hooli", "role": "Analyst", "ref": "bbbb", "state": "unconfirmed", "at": "2026-12-28T10:15:00-06:00"}]
+        labels, text, opened, shut = _auto("""
+          JOBS = [];                             // as it was before the first one went
+          __nextJobs = [{ ...__job(), application_ref: "aaaa" }];
+          autoUi.modal.hidden = true;
+          await openAuto();
+          const opened = [];
+          openRoleAndCard = (job) => opened.push(job.application_ref);
+          const [open] = __in("button").filter((n) => n.textContent.startsWith("Acme"));
+          __out.push(__in("button").map((n) => n.textContent), __shown());
+          await open.click();
+          __out.push(opened, autoUi.modal.hidden);
+        """, _panel(sent=sent))
+        assert labels == ["Save", "Acme · Analyst 2026-12-29 10:15"] and "Hooli · Analyst 2026-12-28 10:15 (not confirmed)" in text
+        assert opened == ["aaaa"] and shut is True
+
+    def test_markup_in_a_name_is_text(self):
+        """The stub throws on innerHTML."""
+        bad = "<img src=x onerror=alert(1)>"
+        page = _panel({"never": [bad]}, listed=[bad], halted=bad, sent=[{"company": bad, "role": bad, "ref": "a", "state": "applied", "at": ""}])
+        assert _auto("__out.push(__shown());", page)[0].count(bad) == 4
+
+    def test_settings_that_cannot_be_read_are_said(self):
+        assert _auto("""
+          closeAuto();
+          __answer = () => __json(409, { detail: "Auto's settings can't be read." });
+          await openAuto();
+          __out.push(__shown(), __in("form").length);
+        """) == ["Auto's settings can't be read.", 0]
+
+    def test_the_button_is_where_applications_are(self):
+        got = _auto("""
+          for (const application of [undefined, { available: false, limits: ["no_forms"] }, { available: false, limits: [] }]) {
+            CAPS = { features: { application }, auto: false };
+            applyApplicationFeature();
+            applyAutoFeature();
+            __out.push([autoUi.btn.hidden, autoUi.btn.textContent]);
+          }
+        """)
+        assert got == [[True, "Auto: off"], [True, "Auto: off"], [False, "Auto: off"]]
+        assert "applyApplicationFeature();\n  applyAutoFeature();" in _js()
+
+    def test_a_code_wanted_meanwhile_is_said_over_it(self):
+        assert _auto("""
+          JOBS = [{ ...__job(), application: "code" }];
+          showCodeWanted();
+          const opened = [];
+          openRoleAndCard = (job) => opened.push(job.num);
+          __out.push(appUi.codeInAuto.hidden);
+          appUi.codeInAuto.onclick();
+          __out.push(autoUi.modal.hidden, opened);
+        """) == [False, True, [7]]
+
+    def test_the_page_sends_only_settings_there_are(self):
+        from pipeline import applications
+        js = (STATIC / "auto.js").read_text(encoding="utf-8")
+        named = set(re.findall(r"^  reads\.(\w+) =", js, re.M)) | set(re.findall(r'\["(\w+)", "[A-Z]', js))
+        assert named == set(applications._SETTINGS) - {"since"}
 
 
 # ── "Open posting", run under node (#256) ────────────────────────────────────

@@ -504,6 +504,15 @@ class TestApproved:
         kit.make(job=self.OTHER)
         assert next(i for i in kit.view(job=self.OTHER)["items"] if i["label"] == "Why Globex?")["status"] == "blank"
 
+    @pytest.mark.parametrize("label,options,here", [
+        ("Cover Letter", [], True), ("Message to the hiring team", [], True), ("What motivates you to apply?", [], True),
+        ("What makes you want to join?", [], True), ("Motivation", [], True), ("Additional information", [], True),
+        ("What is it about the company that appeals to you?", [], True), ("What is your notice period?", [], False),
+        ("Additional Links (e.g., portfolio)", [], False), ("Which language do you know best?", [], False),
+        ("Can you do the essential duties of the position?", ["Yes", "No"], False)])
+    def test_what_is_written_to_one_employer_is_of_no_use_to_another(self, label, options, here):
+        assert fa._for_this_one({"after": "", "label": label, "options": options}) is here
+
     def test_the_persons_own_words_are_not_checked(self, kit):
         kit.make()
         kit.approve("Why Globex?", "I've run Kafka since 2015.")

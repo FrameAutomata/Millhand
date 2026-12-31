@@ -4,17 +4,21 @@ For someone returning after a long break: clears the tracker, scan-history,
 reports, eval queue, batch state, generated outputs, and UI overlays — but keeps
 who you are (profile, CV, modes/_profile, story bank, portals, search config,
 resumes) and all career-ops system code. Everything wiped is snapshotted first
-so a misclick is recoverable.
+so a misclick is recoverable. The record of what was applied to stays too, so nothing
+is sent twice, and Auto is switched off: whoever starts over has not said that the new
+search may apply by itself.
 
 clear_cloud_caches() removes the cloud GitHub Actions state cache so the cloud
 pipeline restarts dedup from scratch (otherwise the offline-first Refresh would
 merge the old cloud history straight back into the freshly-reset local tracker).
 """
 
+import contextlib
 import json
 import shutil
 from pathlib import Path
 
+from pipeline import applications
 from pipeline._batch_common import BATCH_API_STATE
 from pipeline.app import gh
 
@@ -56,6 +60,12 @@ def reset_job_search(career_ops: Path, repo_root: Path, ui_cache: Path,
     removed. Missing paths are skipped (safe to run on an already-clean tree)."""
     removed: list[str] = []
     failed: list[dict] = []
+    if (applications.DIR / applications.AUTO).exists():
+        try:
+            with contextlib.suppress(applications.Refused):      # it can't be read, so nothing is sent as it is
+                applications.set_auto({"on": False})
+        except OSError as e:
+            failed.append({"path": f"output/applications/{applications.AUTO}", "error": str(e)})
 
     def snapshot(src: Path, rel: str) -> None:
         dest = backup_dir / rel

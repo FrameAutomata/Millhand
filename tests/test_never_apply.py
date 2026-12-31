@@ -8,7 +8,7 @@ import json
 import pytest
 
 from pipeline import filter as filter_mod
-from pipeline import handoff, never_apply, role_select
+from pipeline import applications, handoff, never_apply, role_select
 from pipeline.app import data
 
 HEAD = ("| # | Date | Company | Role | Score | Status | PDF | Report | Notes |\n"
@@ -47,6 +47,14 @@ class TestMatches:
         assert never_apply.matches("Lowe's Companies", ["Lowes"])
         assert never_apply.matches("テスト株式会社", ["テスト"])
 
+    @pytest.mark.parametrize("listed,company,barred", [
+        ("Globex, Inc.", "Globex", True), ("Acme Corporation", "Acme", True), ("Acme Corporation", "Acme Corp.", True),
+        ("Acme L.L.C.", "Acme", True), ("Acme Corporation", "Acme Robotics", False), ("Acme Solutions", "Acme", False),
+        ("Globex and Company", "Globex", True), ("Globex & Co.", "Globex and Company", True), ("Globex and Sons", "Globex", False),
+        ("Inc.", "Co.", False)])
+    def test_a_name_with_its_inc_covers_the_employer_without(self, listed, company, barred):
+        assert never_apply.matches(company, [listed]) is barred
+
     def test_an_empty_name_bars_nobody(self):
         assert not never_apply.matches("Acme", ["", "—"])
 
@@ -67,6 +75,15 @@ class TestListed:
         assert set(never_apply.listed(root=tmp_path)) == {"Example Bank", "Other Co"}
         assert set(never_apply.listed({"filter": {"never_apply": ["Third"]}}, tmp_path)) == {
             "Example Bank", "Other Co", "Third"}
+
+    def test_the_names_on_autos_panel_count_whether_or_not_it_is_on(self, tmp_path, monkeypatch, capsys):
+        """For a browser agent, a kit and the board too, not only for the form filler."""
+        monkeypatch.setattr(never_apply, "_warned", set())
+        applications.set_auto({"never": ["Example Bank"]})
+        assert never_apply.listed(root=tmp_path) == never_apply.listed({}, tmp_path) == ("Example Bank",)
+        (applications.DIR / applications.AUTO).write_text("{", encoding="utf-8")
+        assert never_apply.listed(root=tmp_path) == never_apply.listed(root=tmp_path) == ()
+        assert capsys.readouterr().out.count("the names listed there are NOT in effect") == 1
 
     def test_no_config_is_no_list(self, tmp_path):
         assert never_apply.listed(root=tmp_path) == ()

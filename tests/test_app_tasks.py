@@ -115,3 +115,11 @@ def test_importable_without_the_ui_dependencies():
              "tasks.Registry().create('kit', 'k')\n")
     res = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_running_is_said_of_one_kind_until_it_ends():
+    registry = tasks.Registry()
+    task_id = registry.create("application", "greenhouse-1")
+    assert registry.running("application") and not registry.running("kit")
+    registry.finish(task_id, {})
+    assert not registry.running("application")

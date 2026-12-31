@@ -263,7 +263,7 @@ function neverTag(j) {
   if (!j.never_apply) return "";
   return ` <span class="skip-tag" title="${escapeAttr(
     "This employer is on your never-apply list (never_apply in your search " +
-    "settings), so no kit, letter, r\u00e9sum\u00e9 or work-order is made for it."
+    "settings, or the list in Auto), so no kit, letter, r\u00e9sum\u00e9 or work-order is made for it."
   )}">Never apply</span>`;
 }
 
@@ -1254,6 +1254,7 @@ async function loadCaps() {
   } catch { /* leave defaults; buttons explain the no-capability case */ }
   applyKitFeature();
   applyApplicationFeature();
+  applyAutoFeature();
   applyPrepFeature();
   renderSkillActions();
 }

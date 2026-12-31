@@ -334,6 +334,16 @@ def test_stopped_and_switched_back_on_still_wants_a_new_yes(board):
     assert board.ended(board.post("send", shown=card["shown"]))["result"] == {"state": APPLIED}
 
 
+def test_they_stay_stopped_when_autos_settings_cannot_be_read(board):
+    """Those say which employers are never applied to, and which switch-on this is."""
+    applications._write(applications.DIR / applications.AUTO, {"on": "yes"})
+    assert board.post("stop", stopped=True).json()["stopped"]
+    refused = board.post("stop", stopped=False)
+    assert refused.status_code == 409 and "Auto's settings" in refused.json()["detail"] and applications.stopped()
+    applications._write(applications.DIR / applications.AUTO, {"on": True, "since": "before"})
+    assert not board.post("stop", stopped=False).json()["stopped"] and applications.auto()["since"] not in ("", "before")
+
+
 def test_a_form_waiting_to_be_filled_in_is_dropped_as_soon_as_stop_is_pressed(board):
     board.ready()
     with applications.one_at_a_time():

@@ -32,6 +32,7 @@
       <a id="setup-link" href="/onboard" title="Set up or update your profile and search config">⚙ Setup</a>
       <button id="answers-btn" title="What application forms ask again and again, answered once for all of them">🗂 My answers</button>
       <button id="stop-btn" title="One switch for every application: while it is off, no form is filled in or sent" hidden>⏸ Stop applications</button>
+      <button id="auto-btn" title="Send an application by itself when nothing in it needs you" hidden>Auto: off</button>
       <button id="update-btn" title="A newer version of the app is available from the template — merge it in and push" hidden>⬆ Update available</button>
     </div>
     <div id="action-msg" class="action-msg" hidden></div>
@@ -168,19 +169,32 @@
   </div>
 
   <!-- My answers -->
-  <div id="answers-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="answers-title">
+  <div id="answers-modal" class="modal answers-modal" hidden role="dialog" aria-modal="true" aria-labelledby="answers-title">
     <div class="modal-box">
       <div class="modal-head">
         <h2 id="answers-title" tabindex="-1">My answers</h2>
         <button id="answers-close" title="Close">✕</button>
-        <button id="answers-code" class="action-msg warn" hidden>✉ An application needs the code its employer has just emailed you. Open it.</button>
+        <button id="answers-code" class="answers-code action-msg warn" hidden>✉ An application needs the code its employer has just emailed you. Open it.</button>
       </div>
-      <div id="answers-body"></div>
+      <div id="answers-body" class="answers-body"></div>
+    </div>
+  </div>
+
+  <!-- Auto -->
+  <div id="auto-modal" class="modal answers-modal" hidden role="dialog" aria-modal="true" aria-labelledby="auto-title">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="auto-title" tabindex="-1">Auto</h2>
+        <button id="auto-close" title="Close">✕</button>
+        <button id="auto-code" class="answers-code action-msg warn" hidden>✉ An application needs the code its employer has just emailed you. Open it.</button>
+      </div>
+      <div id="auto-body" class="answers-body"></div>
     </div>
   </div>
 
   <script src="application.js"></script>
   <script src="answers.js"></script>
+  <script src="auto.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

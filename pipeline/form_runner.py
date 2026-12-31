@@ -13,7 +13,7 @@ it. A job is
                  {"find": what to type, "accept": [choices that will do]} |
                  {"file": {"name", "type", "data" (base64)}}},
      "blank": [keys of optional questions to leave alone],
-     "seen": the form's fingerprint when the person approved it (send),
+     "seen": the form's fingerprint when it was approved (send),
      "added": the questions `held` said appeared as others were answered (send),
      "hidden_check": "send" to send although the page checks for bots,
      "code": "ask" to wait for the code the employer's site may email the person (send)}

@@ -1,8 +1,9 @@
 // ── One application ──────────────────────────────────────────────────────────
 // The employer's form for one role, filled in on the server, looked over here and
-// sent when the person approves it (/api/application/…; pipeline/application_card.py
-// says what the card holds). Loaded before app.js, whose helpers (kitEl, kitFetch,
-// watchTask, …) it uses only once something is pressed.
+// sent when the person approves it, or by itself where they switched Auto on (auto.js).
+// (/api/application/…; pipeline/application_card.py says what the card holds.) Loaded
+// before app.js, whose helpers (kitEl, kitFetch, watchTask, …) it uses only once
+// something is pressed.
 //
 // The person decides from what is on this card, so: a value is shown as the server
 // says it is sent; Approve is off while a change is still unsaved on the screen; a
@@ -15,7 +16,8 @@ const appUi = {
   panel: document.getElementById("application-panel"),
   stop: document.getElementById("stop-btn"),
   codeWanted: document.getElementById("code-wanted"),
-  codeInAnswers: document.getElementById("answers-code"),        // My answers lies over the board and the card
+  codeInAnswers: document.getElementById("answers-code"),        // My answers and Auto lie over the board and the card
+  codeInAuto: document.getElementById("auto-code"),
   job: null,        // the row the card is about
   card: null,       // the card as the server last described it
   view: 0,          // bumped when the card is put away, so an older view's watch stops
@@ -25,6 +27,7 @@ const appUi = {
   old: false,       // something else changed while an answer was, so the card is to be read again
   settling: 0,      // how many saves redrew the card a moment ago
   rereading: false, // the list is being read again for one that is being sent
+  reread: 0,        // when that was last done
   mine: new Set(),  // the questions that needed the person, which stay in place once answered
   msg: null,
   progress: null,
@@ -33,6 +36,7 @@ const appUi = {
 // A send waits for the ones ahead of it (server._APPLICATION_TURN), then runs.
 const APPLICATION_WATCH_MS = 90 * 60 * 1000;
 const APPLICATION_SETTLE_MS = 600;
+const AUTO_REREAD_MS = 60 * 1000;
 const APPLICATION_TAGS = {
   "ready": "Ready to send", "not sent": "Not sent", "open": "Not finished",
   "approved": "Being sent", "sending": "Being sent", "code": "Needs the code from your email", "unconfirmed": "May have been sent",
@@ -56,6 +60,10 @@ function applicationOf(j) {
 
 function applicationTag(j) {
   const state = applicationOf(j);
+  if (!state && j.sent_already && j.status_canonical === "Evaluated") {
+    return ` <span class="skip-tag application-tag" title="${escapeAttr(
+      "An application for this job was sent from another row, or for a job with the same title at the same employer. Check that before you apply.")}">Sent already?</span>`;
+  }
   if (!state) return "";
   const good = state === "ready" ? " application-ready" : "";
   return ` <span class="skip-tag application-tag${good}" title="${escapeAttr(
@@ -109,7 +117,8 @@ async function pressStopSwitch() {
       ? "Applications are stopped. Nothing is filled in or sent, and one that was waiting to be sent needs a new yes."
         + (coded ? " One was waiting for the code from your email, so that one is yours to finish by hand." : "")
         + (body.on_its_way ? " One was already on its way to the employer and can't be called back." : "")
-      : "Applications are switched back on.", body.stopped ? "warn" : "ok");
+      : "Applications are switched back on." + (CAPS.auto ? " Auto starts afresh: what was ready before waits for your yes." : ""),
+    body.stopped ? "warn" : "ok");
   } catch (e) {
     showAction(`${want ? "Not stopped" : "Not switched back on"}. ${e.message || e}`, "error");
   }
@@ -198,20 +207,35 @@ function showCodeWanted() {
   appUi.codeWanted.hidden = !job;
   appUi.codeWanted.onclick = () => openRoleAndCard(job);
   const open = appUi.card && appUi.card.state === "code";
-  appUi.codeInAnswers.hidden = !job && !open;
-  appUi.codeInAnswers.onclick = () => { if (closeAnswers() && !open) openRoleAndCard(job); };
+  for (const [strip, close] of [[appUi.codeInAnswers, () => closeAnswers()], [appUi.codeInAuto, () => closeAuto()]]) {
+    strip.hidden = !job && !open;
+    strip.onclick = () => { if (close() && !open) openRoleAndCard(job); };
+  }
 }
 
 // One that is being sent changes without this page: it was loaded again meanwhile, or
 // another device or a terminal has it. So the list is read again until that is over, but
-// not for the one whose open card is watched, nor under a card that is being dragged.
+// not for the one whose open card is watched, nor under a card that is being dragged. With
+// Auto on, one that is ready, or that didn't go, may go at any time, so then it is read once
+// a minute. The open card is read again only if its row says something new: that puts off
+// its going.
 async function rereadSends() {
   const watched = appUi.watching && appUi.job.num;
-  const going = (j) => ["approved", "sending", "code"].includes(applicationOf(j)) && j.num !== watched;
+  const soon = CAPS.auto && Date.now() - appUi.reread >= AUTO_REREAD_MS;
+  const read = ["approved", "sending", "code", ...(soon ? ["ready", "not sent"] : [])];
+  const going = (j) => read.includes(applicationOf(j)) && j.num !== watched;
   if (document.hidden || appUi.rereading || !JOBS.some(going) || document.querySelector(".dragging")) return;
-  appUi.rereading = true;
+  const card = appUi.job;
+  const said = card && card.application;
+  Object.assign(appUi, { rereading: true, reread: Date.now() });
   await reloadRows();
   appUi.rereading = false;
+  // The board leaves one alone that was opened in the last ten minutes: say that it still is.
+  const open = card && appUi.job && appUi.job.num === card.num;
+  if (open && CAPS.auto && appUi.editing) {
+    kitFetch(`/api/application/${encodeURIComponent(String(card.num))}?${new URLSearchParams(rowIdentity(card))}`).catch(() => null);
+  }
+  if (open && appUi.job.application !== said) rereadApplication();
 }
 
 function sayApplication(text, kind) {
@@ -449,14 +473,14 @@ function showApplication(card) {
   const head = kitEl("div", "kit-head");
   head.appendChild(kitEl("strong", "", "✍ Application"));
   head.appendChild(kitEl("span", "hint", card.state === "open" && card.waiting && !card.refused ? "Needs your answers"
-    : APPLICATION_HEADS[card.state] || card.state));
+    : card.state === "approved" && byAuto(card) ? "Goes by itself" : APPLICATION_HEADS[card.state] || card.state));
   panel.appendChild(head);
   if (card.stopped) {
     panel.appendChild(kitEl("p", "kit-warn", "Applications are stopped. Switch them back on at the top of the board."));
   }
   if (card.closed) panel.appendChild(kitEl("p", "kit-warn", "The posting has closed, so there is nothing to apply to any more."));
   if (card.why) panel.appendChild(kitEl("p", "kit-warn", card.why));
-  if (card.last) panel.appendChild(kitEl("p", "hint", `What became of your last yes: ${card.last}`));
+  if (card.last) panel.appendChild(kitEl("p", "hint", `What became of ${byAuto(card) ? "Auto's last try" : "your last yes"}: ${card.last}`));
   panel.appendChild(appUi.progress);
   panel.appendChild(appUi.msg);
   const draw = { "": drawNothingYet, "open": drawOpen, "ready": drawReady, "approved": drawApproved, "sending": drawSending,
@@ -827,7 +851,7 @@ function appUnsaved(panel) {
 }
 
 function startAgain(card) {
-  return card.refused ? null : startButton("↻ Start again with the kit as it is now", false);
+  return card.refused ? null : startButton(card.own_resume ? "↻ Start again with the apply kit" : "↻ Start again with the kit as it is now", false);
 }
 
 function drawOpen(card, panel) {
@@ -839,7 +863,8 @@ function drawOpen(card, panel) {
   }
   if (!card.kit) {                  // the form was read, and the rest was cut short
     if (!card.why && !card.task) {
-      panel.appendChild(kitEl("p", "", "This one isn't ready yet: the daily run may still be at it, or it was cut short. "
+      panel.appendChild(kitEl("p", "", card.parked ? "As many applications as may wait for you already do, so this one was left for later. "
+        + "You can carry on with it now." : "This one isn't ready yet: the daily run may still be at it, or it was cut short. "
         + "Nothing was sent. If it looks the same in an hour, carry on from here."));
     }
     panel.appendChild(appRow(startButton("Carry on", true), skipButton(card)));
@@ -854,11 +879,38 @@ function drawOpen(card, panel) {
   if (card.waiting) section.appendChild(kitEl("p", "hint", "Answer what is waiting for you above, then the form can be filled in."));
   else section.appendChild(appRow(appButton("Fill in the form", () => runApplication("fill"), { primary: true })));
   section.appendChild(appRow(startAgain(card), skipButton(card)));
-  section.appendChild(kitEl("p", "hint", "Nothing is sent until you have looked it over and approved it."));
+  if (card.auto.later) section.appendChild(appRow(takeBackButton()));
+  section.appendChild(kitEl("p", "hint", card.auto.later ? "Once it is filled in it goes by itself, unless something in it needs you."
+    : "Nothing is sent until you have looked it over and approved it."));
   panel.appendChild(section);
 }
 
+function byAuto(card) {
+  return card.by === "auto";
+}
+
+// "at about 14:00", or "on Wednesday 2 December at about 09:00" when that isn't today.
+function appWhen(iso) {
+  const at = new Date(iso);
+  const day = at.toDateString() === new Date().toDateString() ? ""
+    : `on ${at.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" }).replace(",", "")} `;
+  return `${day}at about ${at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+// What Auto makes of one that is filled in, and the way to keep it back, before anything
+// else on the card: they may be here because a message said that it goes. Whether it goes
+// without them.
+function appAuto(card, panel) {
+  const { goes, why, later } = card.auto;
+  if (card.stopped || card.refused || !(goes || why)) return false;
+  panel.appendChild(kitEl("p", "", goes ? `It goes by itself ${appWhen(goes)}. Look it over below.`
+    : `${later ? "It goes by itself, but not yet." : "It waits for your yes."} ${why}`));
+  if (goes || later) panel.appendChild(appRow(takeBackButton()));
+  return Boolean(goes || later);
+}
+
 function drawReady(card, panel) {
+  const goes = appAuto(card, panel);
   appFacts(card, panel);
   appForm(card, panel);
   appAsks(card, panel);
@@ -880,7 +932,8 @@ function drawReady(card, panel) {
   const changed = card.items.some((item) => item.changed);
   if (changed) section.appendChild(appRow(appButton("↻ Fill it in again", () => runApplication("fill"))));
   if (!card.refused && !card.stopped) {
-    section.appendChild(appRow(appButton("Approve and send", () => runApplication("send", { shown: card.shown }), { primary: true })));
+    section.appendChild(appRow(appButton(goes ? "Send it now" : "Approve and send", () => runApplication("send", { shown: card.shown }),
+                                         { primary: true })));
     section.appendChild(kitEl("p", "hint", "This sends exactly what is above, once." + appToday(card)));
   }
   section.appendChild(appRow(startAgain(card), skipButton(card)));
@@ -899,8 +952,10 @@ function takeBackButton() {
 
 function drawApproved(card, panel) {
   const waiting = Boolean(card.task);
-  panel.appendChild(kitEl("p", "", waiting ? "You approved it, and it goes as soon as it is its turn."
-    : "You approved it, and the board isn't sending it: it was restarted, say. If you sent it from a terminal just now, leave it be."));
+  panel.appendChild(kitEl("p", "", byAuto(card)
+    ? waiting ? "It is about to go by itself." : "It was about to go by itself, and the board isn't sending it: it was restarted, say."
+    : waiting ? "You approved it, and it goes as soon as it is its turn."
+      : "You approved it, and the board isn't sending it: it was restarted, say. If you sent it from a terminal just now, leave it be."));
   panel.appendChild(appRow(waiting || card.refused || card.stopped ? null
     : appButton("Send it now", () => runApplication("send", { shown: card.shown }), { primary: true }), takeBackButton()));
   if (card.refused) panel.appendChild(kitEl("p", "kit-warn", card.refused));
@@ -957,7 +1012,7 @@ function drawCode(card, panel) {
 }
 
 function appWhatWent(card) {
-  return card.wanted_code ? "What you tried to send" : "What was sent";
+  return card.wanted_code ? "What was filled in" : "What was sent";
 }
 
 // What went, folded away, and the last page the employer's site showed.
@@ -980,7 +1035,8 @@ function appliedButton() {
 }
 
 function drawApplied(card, panel) {
-  panel.appendChild(kitEl("p", "kit-good", `Sent on ${card.sent_at.slice(0, 10)}. The employer's confirmation page came up.`));
+  panel.appendChild(kitEl("p", "kit-good",
+    `Sent ${byAuto(card) ? "by itself " : ""}on ${card.sent_at.slice(0, 10)}. The employer's confirmation page came up.`));
   if (card.status === "Evaluated") {
     panel.appendChild(kitEl("p", "", "The board still shows this role as Evaluated."));
     panel.appendChild(appRow(appliedButton()));
@@ -989,8 +1045,8 @@ function drawApplied(card, panel) {
 }
 
 function drawUnconfirmed(card, panel) {
-  panel.appendChild(kitEl("p", "",
-    "The employer's site didn't confirm it. Look for their email before you do anything else. It isn't sent again from here."));
+  panel.appendChild(kitEl("p", "", (byAuto(card) ? `It went by itself on ${card.sent_at.slice(0, 10)}. ` : "")
+    + "The employer's site didn't confirm it. Look for their email before you do anything else. It isn't sent again from here."));
   panel.appendChild(appRow(card.status === "Evaluated" ? appliedButton() : null, skipButton(card)));
   appSent(card, panel);
 }
@@ -1000,7 +1056,7 @@ function drawByHand(card, panel) {
   if (card.only_self_id) appSelfId(card, panel);
   if (card.wanted_code && !card.refused && !card.closed) {
     panel.appendChild(kitEl("p", "", "The employer's site turned it away, as it wants to know that a person is sending it. "
-      + "If you try again, it emails you a new code, and you enter it here. Nothing is sent before you approve it again."));
+      + "If you try again, it emails you a new code, and you enter it here. Nothing is sent before you approve it."));
   } else if (!card.again) {
     panel.appendChild(kitEl("p", "", "It isn't sent again from here. Apply by hand, with the role's apply kit."));
   }

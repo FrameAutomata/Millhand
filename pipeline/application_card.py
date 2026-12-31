@@ -5,7 +5,8 @@ fetch, nothing filled in.
 - **What is shown is what is sent.** Once the form is filled in, every answer on the
   card is the one the record holds (`apply_form.as_sent`), not the one the person's saved
   answers give today; one that has changed since says so. `shown` is the record's digest,
-  and Approve sends it back.
+  and Approve sends it back. Where Auto sends it, nobody has to press anything, and the
+  card says when it goes (`auto_apply.outlook`).
 - **A picture or a file has its content in its link**, so a page can't show an old one
   beside new answers. Links name the application by its random `ref`, never by the
   employer's posting.
@@ -18,9 +19,10 @@ import hashlib
 import re
 from pathlib import Path
 
-from pipeline import applications, apply_form, apply_kit, employer_posting, form_answers, form_runner, never_apply, notices, search_config
+from pipeline import (applications, apply_form, apply_kit, auto_apply, employer_posting, form_answers, form_runner, handoff, never_apply,
+                      notices, search_config)
 from pipeline.app import data
-from pipeline.applications import APPLIED, APPROVED, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused
+from pipeline.applications import APPLIED, APPROVED, BY_AUTO, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from pipeline.role_select import job_for_row
 from pipeline.screen import posting_key
 
@@ -31,6 +33,7 @@ _DONE = (APPLIED, UNCONFIRMED, BY_HAND)
 
 ONLY_YOU = "Only you can answer this. Your answer is used for this application alone."
 FROM_KIT = "This comes from the role's apply kit. Build it again there, then start this one again."
+OWN_RESUME = "This is your own résumé. To send one made for this role, start again with the apply kit."
 FROM_PROFILE = "Your city comes from your profile."
 NOT_FILLED = ("In a search box like this the form filler can only put your city, and only when your profile has your "
               "city, state and country. This one is left blank.")
@@ -118,20 +121,35 @@ def _may_know(co: Path, job) -> bool:
     return bool(apply_form.form_of(co, job))
 
 
+def _why(app: dict) -> str:
+    """What the record says of why it is where it is. Not for one of Auto's that only waits
+    for its turn, the day's room or the form filler: it is tried again, and the card says
+    what Auto makes of it now."""
+    why = app.get("why") or ""
+    return "" if app["state"] == READY and app.get("by") == BY_AUTO and apply_form.no_fault(why) else why
+
+
+def _outlook(co: Path, app: dict, row: dict) -> dict:
+    """What Auto makes of it. Nothing when something can't be read, which the card says already."""
+    with contextlib.suppress(Refused):
+        return auto_apply.outlook(co, app, row)
+    return dict(auto_apply.NOTHING)
+
+
 def _application(co: Path, row: dict, job, app: dict) -> dict:
     state, sent = app["state"], applications.sent_at(app["id"])
     wanted_code = bool(sent) and applications.wanted_a_code(app)
     about = app.get("about") or {}
     if state == OPEN and app.get("form"):
         apply_form.accept_notices(co, app)       # they may have said so since it was read
-    out = {"state": state, "why": app.get("why") or "", "url": app["url"], "sent_at": sent,
+    out = {"state": state, "why": _why(app), "url": app["url"], "sent_at": sent, "by": app.get("by") or "", "auto": _outlook(co, app, row),
            **{k: about.get(k) or "" for k in ("company", "title", "place")},
            "again": not sent or wanted_code, "wanted_code": wanted_code, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
            "asks": [{**a, "agreed": a["text"] in app["agreed"], "usual": bool(a.get("usual"))} for a in app.get("asks") or []],
            "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
            "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(co, row, app, apply_form.applied_to(co, apply_form._rows(co)))),
            "closed": (not sent or wanted_code) and bool(apply_kit._employer(co, job).get("closed")),
-           "last": "" if app.get("why") else notices.ended(app).get("why", "")}
+           "last": "" if _why(app) else notices.ended(app).get("why", "")}
     if app.get("form"):
         items = apply_form.sort_out(co, job, app)
         out["items"] = [_item(app, item) for item in items]
@@ -144,6 +162,7 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
         out["held"] = applications.held_elsewhere()
     if state == CODE:
         out["code"] = app["code"]
+    out.update(parked=state == OPEN and bool(app.get("parked")), own_resume=bool(app.get("auto")))
     if state in (READY, APPROVED):
         out.update(shown=applications.digest(app), later=bool(app.get("later")))
     for kind in ("filled",) if state in (READY, APPROVED) else PICTURES if sent else ():
@@ -159,7 +178,10 @@ def _item(app: dict, item: dict) -> dict:
         out["note"] = ""
     elif item["status"] == form_answers.YOURS and item["state"] != apply_form.STOPS:
         out["note"] = ONLY_YOU
-    out["fixed"] = FROM_KIT if item["kind"] == "file" else "" if not item["lookup"] else FROM_PROFILE if item.get("city") else NOT_FILLED
+    if item["kind"] == "file":
+        out["fixed"] = OWN_RESUME if app.get("auto") else FROM_KIT
+    else:
+        out["fixed"] = "" if not item["lookup"] else FROM_PROFILE if item.get("city") else NOT_FILLED
     out["changed"] = False
     if app["state"] not in (OPEN, READY):        # nothing to change there now, and today's answers aren't what was sent
         out.update(source="", near=None)
@@ -220,10 +242,13 @@ _summaries: dict[Path, tuple] = {}               # the board asks for every reco
 
 def _tag(app: dict) -> str:
     """What the list says of it. One the form filler had to leave to the person stays on it
-    from when its kit was first built, until they move the role on (or `_still_theirs`)."""
+    from when its kit was first built, until they move the role on (or `_still_theirs`).
+    One with no place to wait yet (packets.py) is a packet and nothing else."""
+    if app["state"] == OPEN and app.get("parked"):
+        return ""
     if app["state"] == BY_HAND:
         return BY_HAND if (app.get("kit") or app.get("listed")) and app.get("why") != form_runner.WHY["closed"] else ""
-    return "" if app["state"] == APPLIED else NOT_SENT if app["state"] == READY and app.get("why") else app["state"]
+    return "" if app["state"] == APPLIED else NOT_SENT if app["state"] == READY and _why(app) else app["state"]
 
 
 def _still_theirs(co: Path, row: dict, app: dict, applied: list) -> bool:
@@ -236,14 +261,16 @@ def _still_theirs(co: Path, row: dict, app: dict, applied: list) -> bool:
 
 
 def _summary(path: Path) -> tuple | None:
-    """(whose row, what the list says of it, its name in a link) for one record."""
+    """(whose row, what the list says of it, its name in a link, the title it was sent for
+    or "") for one record."""
     try:
         at = path.stat()
         stamp = (at.st_mtime_ns, at.st_size)
         if (kept := _summaries.get(path)) and kept[0] == stamp:
             return kept[1]
         app = applications.load(path.parent.name)
-        got = (app["company"], app["role"], posting_key(app["found"])), _tag(app), app["ref"]
+        got = ((app["company"], app["role"], posting_key(app["found"])), _tag(app), app["ref"],
+               handoff.role_key(app["company"], app["role"]) if app["state"] in (APPLIED, UNCONFIRMED) else "")
     except (OSError, Refused, KeyError):
         return None
     _summaries[path] = (stamp, got)
@@ -254,13 +281,17 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
     """Set `application` on each row still waiting for one: open, ready, not sent (it was
     approved, and something kept it), approved, sending, code, unconfirmed, by hand, or "". `working`
     says whether this board is filling in or sending a row's. And, whatever the row's
-    status, `application_ref`, by which a message's link finds it."""
-    co, tags, applied = Path(career_ops), {}, None
+    status, `application_ref`, by which a message's link finds it. `sent_already` is on a
+    row that looks like the same job as one sent from another row."""
+    co, tags, sent, applied = Path(career_ops), {}, set(), None
     for name in _names():
         if got := _summary(applications.folder(name) / applications.RECORD):
-            tags[got[0]] = name, *got[1:]
+            whose, tag, ref, title = got
+            tags[whose] = name, tag, ref
+            sent |= {name, title} if title else set()
     for row in rows:
         row["application"] = row["application_ref"] = ""
+        row["sent_already"] = False
         if not tags:
             continue
         name, tag, row["application_ref"] = tags.get(
@@ -273,6 +304,15 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
                 with contextlib.suppress(Refused):
                     tag = BY_HAND if _still_theirs(co, row, applications.load(name), applied) else ""
             row["application"] = tag
+            row["sent_already"] = bool(sent) and not name and _was_sent(row, sent)
+
+
+def _was_sent(row: dict, sent: set[str]) -> bool:
+    """Is this job, or this title at this employer, one of those `sent`? By its link and its
+    title alone, as this is asked of every row each time the board is opened: a role found
+    on a job board under another title isn't known here, though nothing is sent for it."""
+    return (apply_form.id_in(data.extract_url(row["notes"]), row["company"]) in sent
+            or handoff.role_key(row["company"], row["role"]) in sent)
 
 
 def _dropped(name: str) -> str:

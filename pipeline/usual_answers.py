@@ -212,7 +212,7 @@ def save(career_ops, fact_id: str, value: dict | None) -> None:
         kept[fact_id] = {"value": new, "on": now, "replaced": was.get("replaced", "") if same else now}
         applications._write(applications.DIR / FILE, {"facts": kept})
         if new != was.get("value"):
-            applications.hold_approved("You changed My answers after you approved this one. Look at it again first.")
+            applications.hold_approved(applications.ANSWERS_CHANGED)
 
 
 def _same(fact_id: str, was: dict, new: dict | None) -> bool:

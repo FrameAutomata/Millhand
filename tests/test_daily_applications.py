@@ -18,7 +18,7 @@ from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDI
 from tests.test_apply_form import NAME, RESUME, Filler, desk, q  # noqa: F401 - a fixture
 
 BOARD = "https://board.example"
-ON = "filter:\n  never_apply: [Initech]\napplications:\n  prepare: true\n  hidden_check: send\n"
+ON = "searches:\n  - {name: Dallas, location: 'Dallas, TX'}\nfilter:\n  never_apply: [Initech]\napplications:\n  prepare: true\n  hidden_check: send\n"
 WORK = q("question_9", "Are you authorized to work in the United States?", "list", options=["Yes", "No"])
 WORKED = q("question_8", "Have you worked here before?", "list", options=["Yes", "No"])
 NOT_THERE = {"outcome": "not_sent", "why": "slow"}
@@ -170,6 +170,66 @@ def test_no_message_says_so_to_nobody(daily):
     daily.role(1)
     assert daily.run(notify=False) == [] and daily.app(1)["state"] == READY
     assert len(daily.run()) == 2                 # and it is still to be said
+
+
+def test_one_they_took_back_still_waits_for_them(daily):
+    daily.role(1)
+    daily.run()
+    _approve(daily, 1)
+    applications.keep_back(daily.app(1))
+    assert daily.run()[0].startswith("1 application is waiting for you.")
+
+
+def test_forms_that_never_work_do_not_end_the_day_for_the_others(daily):
+    for n in range(1, 4):
+        daily.role(n, None, prepare=NOT_THERE)
+        daily.run()
+    for _ in range(12):
+        new = 10 + len(daily.rows)
+        daily.role(new)
+        daily.run()
+        assert daily.app(new)["state"] == READY
+        applications.withdraw(daily.app(new))
+        daily.role(new, status="SKIP")
+
+
+@pytest.mark.parametrize("fault", ["read", "prepare"])
+def test_nor_does_a_new_one_beside_those_that_failed_before(daily, monkeypatch, fault):
+    """One more each day, and the best of the day."""
+    monkeypatch.setattr(packets, "candidates", lambda rows, jobs, real=packets.candidates: sorted(
+        real(rows, jobs), key=lambda pair: (pair[1].company.startswith("Good"), -int(pair[0]["num"]))))
+    for day in range(1, 9):
+        daily.role(2 * day, None, **{fault: NOT_THERE})
+        daily.role(2 * day + 1, f"Good {day}")
+        daily.run()
+        app = daily.app(2 * day + 1)
+        assert app and app["state"] == READY, day
+        applications.withdraw(app)
+        daily.role(2 * day + 1, f"Good {day}", status="SKIP")
+
+
+@pytest.mark.parametrize("fault", ["read", "prepare"])
+def test_when_no_form_works_for_days_it_is_said_beside_what_waits(daily, fault):
+    """Though fewer than three a day are new to it."""
+    daily.role(1)
+    daily.run()
+    told = []
+    for day in range(6):
+        for n in (2 * day + 2, 2 * day + 3):
+            daily.role(n, None, **{fault: NOT_THERE})
+        told.append(("couldn't be filled in today" in daily.run()[0], daily.code))
+    assert told == [(False, 0)] * 2 + [(True, 1)] * 4
+
+
+def test_forms_that_failed_before_do_not_end_the_day_for_a_new_one(daily, monkeypatch):
+    monkeypatch.setattr(packets, "candidates", _in_order(packets.candidates))
+    for n in (1, 2, 3):
+        daily.role(n, None, read=NOT_THERE)
+    daily.run()
+    daily.run()                                  # they sit this one out
+    daily.role(4)
+    daily.run()
+    assert [len(daily.forms[f"greenhouse-{n}"].runs) for n in (1, 2, 3)] == [2, 2, 2] and daily.app(4)["state"] == READY
 
 
 def test_no_more_wait_than_may_be_sent_in_a_day(daily):
@@ -330,6 +390,20 @@ def test_every_role_has_its_turn_at_being_looked_up(daily, monkeypatch):
         daily.run(limit=1)
     waiting = ["Co 6"]                           # under way, so it is asked about every day
     assert looked == [["Co 1", "Co 2"], [*waiting, "Co 3", "Co 4"], [*waiting, "Co 5", "Co 2"], [*waiting, "Co 3", "Co 2"]]
+
+
+def test_those_with_no_place_to_wait_are_not_looked_up_without_end(daily, monkeypatch):
+    """With Auto on, any number of them may be left for later. A day has places for as many as it has forms."""
+    daily.desk.settings.write_text(ON + "  per_day: 2\n", encoding="utf-8")
+    applications.set_auto({"on": True})
+    asked = []
+    monkeypatch.setattr(packets, "_look_up", lambda co, jobs, *, owner: asked.append(len(jobs)))
+    for day in range(5):
+        for n in range(3):
+            daily.role(3 * day + n + 1, None, NAME, RESUME, WORKED)
+        daily.run(limit=1)
+    parked = sum(bool(app.get("parked")) for app in applications.everything())
+    assert parked > 4 and max(asked) == 2 + 2 + 1          # those that wait, as many of the parked, and the packet
 
 
 def test_a_role_found_on_a_job_board_is_opened_at_its_employers(daily, monkeypatch):

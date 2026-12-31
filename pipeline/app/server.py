@@ -108,7 +108,7 @@ from pipeline.tailoring_guidance import read_guidance
 # routes here are wrappers. Read its paths through the module, never bound
 # here: a copy bound here is one a test could redirect while the core wiped
 # the real .ui-cache.
-from pipeline import (application_card, applications, apply_form, apply_kit, form_answers, handoff, hosted,
+from pipeline import (application_card, applications, apply_form, apply_kit, auto_apply, form_answers, handoff, hosted,
                       kit_files, notices, packets, recheck, state_sync, usual_answers)
 # The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
 # against: the digest's own figure.
@@ -216,7 +216,23 @@ class _PathOnly(logging.Filter):
 
 logging.getLogger("uvicorn.access").addFilter(_PathOnly())
 
-app = FastAPI(title="Millhand UI")
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """While the server runs, so does Auto's loop (_auto_loop). One that is being sent as
+    it stops isn't waited for: the next start says what became of it
+    (_settle_applications)."""
+    over = threading.Event()
+    loop = threading.Thread(target=_auto_loop, args=(over,), daemon=True)
+    loop.start()
+    try:
+        yield
+    finally:
+        over.set()
+        await run_in_threadpool(loop.join, 3)
+
+
+app = FastAPI(title="Millhand UI", lifespan=_lifespan)
 
 # ── Cross-origin guard ───────────────────────────────────────────────────────
 # This server binds to localhost, but "localhost" is reachable from any web page
@@ -353,6 +369,7 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/application/withdraw"),
     ("POST", "/api/application/stop"),
     ("POST", "/api/usual-answers"),
+    ("POST", "/api/auto"),
 })
 # The apply kit's reads: its state and its files.
 _KIT_READS = frozenset({
@@ -364,12 +381,13 @@ _PREP_READS = frozenset({
     "/api/skills/prep/{num}",
     "/api/skills/prep/{num}/file",
 })
-# An application's: every answer on the form, its pictures and files, and the
-# answers the person gives to every form.
+# An application's: every answer on the form, its pictures and files, the answers
+# the person gives to every form, and Auto's settings with what it has sent.
 _APPLICATION_READS = frozenset({
     "/api/application/{num}",
     "/api/application/file/{ref}/{kind}",
     "/api/usual-answers",
+    "/api/auto",
 })
 # A background task's progress (pipeline/app/tasks.py's poll route): a kit
 # build's, a prep's or an application's.
@@ -1022,6 +1040,10 @@ def health(request: Request) -> dict:
     return body
 
 
+def _sends_on_refresh() -> bool:
+    return (os.environ.get(state_sync.PUSH_ON_REFRESH_ENV) or "").strip().lower() in _TRUTHY
+
+
 @app.post("/api/refresh")
 def refresh() -> JSONResponse:
     """Wrapper over state_sync.refresh, which also sends the changes waiting here
@@ -1032,9 +1054,8 @@ def refresh() -> JSONResponse:
     _refuse_during_local_run exists to prevent — mid-sweep it drops the
     Discarded marks written so far, and between an Add-Job minting its numbers
     and merging its row it collides with those numbers (_add_job_running)."""
-    send = (os.environ.get(state_sync.PUSH_ON_REFRESH_ENV) or "").strip().lower() in _TRUTHY
     with _no_other_tracker_writer("refreshing"):
-        return _sync(lambda career_ops: state_sync.refresh(career_ops, send=send))
+        return _sync(lambda career_ops: state_sync.refresh(career_ops, send=_sends_on_refresh()))
 
 
 @app.post("/api/run")
@@ -1540,9 +1561,11 @@ _CONTROL_ROUTES = {
     # owner's too.
     "kit-btn": ("POST", "/api/kit/build"),
     "prep-btn": ("POST", "/api/skills/start"),
-    # So are an application's, and the switch in the toolbar that stops them all.
+    # So are an application's, the switch in the toolbar that stops them all, and
+    # the one that has them go by themselves.
     "application-btn": ("POST", "/api/application/start"),
     "stop-btn": ("POST", "/api/application/stop"),
+    "auto-btn": ("POST", "/api/auto"),
     "answers-btn": ("POST", "/api/usual-answers"),
 }
 
@@ -1608,6 +1631,7 @@ def capabilities(request: Request) -> JSONResponse:
         "features": features.report(_career_ops_local(), hosted=mode["kind"] == "owner",
                                     root=ROOT),
         "applications_stopped": applications.stopped(),
+        "auto": _auto_is_on(),
     })
 
 
@@ -3949,8 +3973,9 @@ def kit_file(key: str, kind: str, request: Request) -> FileResponse:
 
 # ── Applications ─────────────────────────────────────────────────────────────
 # One role's application: its form filled in on this server, shown to the
-# person, and sent when they approve it (pipeline/apply_form.py decides,
-# pipeline/application_card.py is what the page shows). Every rule that stops
+# person, and sent when they approve it, or by itself where they switched Auto
+# on (_auto_tick, below). pipeline/apply_form.py decides,
+# pipeline/application_card.py is what the page shows. Every rule that stops
 # one is in apply_form and applications, and each refusal is a sentence for the
 # person (applications.Refused), so the routes only hand them on. Three of them
 # work in the background, one at a time for each application: `start` reads the
@@ -4093,9 +4118,11 @@ def _own_application(co: Path, row: dict) -> dict:
 
 def _application_json(co: Path, row: dict, key: str) -> JSONResponse:
     task = _application_task(key)
+    card = application_card.card(co, row, busy=task is not None)
+    if card.get("url"):
+        _cards_opened[applications.id_of(card["url"])] = applications._now()
     # Never cached: every answer the person gave, on what may be a shared phone.
-    return JSONResponse({**application_card.card(co, row, busy=task is not None), "task": task},
-                        headers={"Cache-Control": "no-store"})
+    return JSONResponse({**card, "task": task}, headers={"Cache-Control": "no-store"})
 
 
 def _refuse_without_forms(co: Path, owner: bool) -> None:
@@ -4187,12 +4214,13 @@ def application_self_id(req: ApplicationSelfIdRequest) -> JSONResponse:
 @app.post("/api/application/withdraw")
 def application_withdraw(req: ApplicationRequest) -> JSONResponse:
     """Take back an approval that hasn't been sent, one waiting its turn or
-    already in the browser included: the last step checks for it."""
+    already in the browser included: the last step checks for it. And keep the
+    application for the person: Auto never sends it, only their own Approve."""
     row, key = _application_row(req)
     co = _career_ops_local()
     try:
         with applications.changing:
-            applications.withdraw(_own_application(co, row), apply_form.TOOK_BACK)
+            applications.keep_back(_own_application(co, row))
         return _application_json(co, row, key)
     except applications.Refused as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -4267,7 +4295,10 @@ def application_stop(req: ApplicationStopRequest) -> JSONResponse:
     """The switch: while it is on nothing is filled in or sent, and what was
     approved and hasn't gone needs a new yes. `on_its_way` says that one had
     already gone to the employer's site, which nothing can call back."""
-    on_its_way = applications.stop() if req.stopped else applications.resume()
+    try:
+        on_its_way = applications.stop() if req.stopped else applications.resume()
+    except applications.Refused as exc:          # Auto's settings can't be read
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     return JSONResponse({"stopped": applications.stopped(), "on_its_way": bool(on_its_way)})
 
 
@@ -4294,6 +4325,137 @@ def usual_answers_save(req: UsualAnswerRequest) -> JSONResponse:
     except applications.Refused as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     return usual_answers_page()
+
+
+# ── Auto ─────────────────────────────────────────────────────────────────────
+# What goes without a tap is sent from here: the board runs all day, has the form
+# filler, and is where a code from the person's email is entered. One thread looks
+# about every minute for as long as the server runs, and sends at most one each time,
+# in that same thread. pipeline/auto_apply.py decides which and when, and is asked
+# again as the form is about to go. Nothing here logs a name.
+
+_AUTO_EVERY = 60                                 # seconds
+_AUTO_BUSY = "Another application is being filled in or sent. It looks again in a minute."
+_auto_look = {"at": "", "wrong": ""}             # when it last looked, and what kept it from sending
+_auto_settled = False                            # what an earlier server left behind has been put right
+_cards_opened: dict[str, datetime.datetime] = {} # by application: when its card was last read
+
+
+def _settle_applications(co: Path) -> None:
+    """Once after a start, whether Auto is on or off: say how a send ended that was cut
+    off, and take back a yes nobody is acting on any more. The person is told, as they
+    are of one that ends while the board runs."""
+    global _auto_settled
+    before = {app["id"]: app["state"] for app in application_card.records()}
+    if before:
+        try:
+            applications.settle(by=applications.BY_AUTO)     # only this loop gives and acts on Auto's yes, and it has just started
+        finally:                                 # one that can't be read doesn't keep the rest from being said
+            for app in application_card.records():
+                if app["state"] != before.get(app["id"], app["state"]):
+                    notices.after_sending(co, app["id"])
+    _auto_settled = True
+
+
+def _send_one(co: Path) -> str:
+    """Send the application that goes by itself now, if there is one. What kept it from
+    looking or from sending, or "": how a send ended is on its record."""
+    if not _auto_settled:
+        _settle_applications(co)
+    settings = applications.auto()
+    if not settings["on"] or applications.stopped():
+        return ""
+
+    def missing(**how) -> str:
+        blocker = features.first_blocker(features.application_gaps(co, hosted=hosted.owner_mode(), root=ROOT, **how))
+        return blocker.message if blocker else ""
+    if why := missing():
+        return why
+    if _tasks.running(_APPLICATION) or applications.held_elsewhere():
+        return _AUTO_BUSY
+    said = auto_apply.say_holds(co, settings)
+
+    def opened() -> set[str]:
+        since = applications._now() - auto_apply.LOOKING
+        return {app_id for app_id, at in list(_cards_opened.items()) if at > since}
+    app, wrong = auto_apply.next_one(co, settings, skip=opened())
+    if app is None:
+        return said or (f"One application couldn't be looked at ({wrong})." if wrong else "")
+    if why := missing(ask=True):                 # before the yes: one that comes to nothing counts against it
+        return why
+    if app["id"] in opened():                    # while the form filler was asked
+        return ""
+    task_id, started = _claim_application(_application_key(apply_form._on_board(apply_form._rows(co), app)), "send")
+    if not started:
+        return _AUTO_BUSY
+    try:
+        auto_apply.say_yes(co, app["id"])
+    except BaseException:
+        _tasks.discard(task_id)
+        raise
+    _run_application(task_id, lambda: apply_form.send(co, app["id"], wait=60, code=lambda app: _their_code(task_id, app),
+                                                      last_look=auto_apply.refuse),
+                     lambda: notices.after_sending(co, app["id"]))
+    return ""
+
+
+def _auto_tick() -> None:
+    """One look. Whatever goes wrong, the next one comes, and the panel says what it was."""
+    wrong = "Something went wrong as it looked." + applications.or_ask(" The log says what kind of error it was.")
+    try:
+        wrong = _send_one(_career_ops_local())
+    except applications.Refused as exc:
+        wrong = _AUTO_BUSY if str(exc) == applications.BUSY else str(exc)
+    except HTTPException:                        # they pressed something on its card this very moment
+        wrong = _AUTO_BUSY
+    except Exception as exc:                     # noqa: BLE001 - its text could name the employer
+        print(f"[auto] failed ({type(exc).__name__})")
+    _auto_look.update(at=applications._now().isoformat(timespec="seconds"), wrong=wrong)
+
+
+def _auto_loop(over: threading.Event) -> None:
+    while not over.is_set():
+        _auto_tick()
+        over.wait(_AUTO_EVERY)
+
+
+def _auto_is_on() -> bool:
+    try:
+        return applications.auto()["on"]
+    except applications.Refused:                 # nothing is sent, and the panel says why
+        return False
+
+
+class AutoRequest(BaseModel):
+    changes: dict                                # only the settings that were changed
+
+
+@app.get("/api/auto")
+def auto_page() -> JSONResponse:
+    """Auto's settings, what it has sent and what holds it up (auto_apply.page), and what
+    of this server matters to it: whether the person can be sent a message, whether
+    Applied is passed on to their other copies, and how the last look ended."""
+    try:
+        page = auto_apply.page(_career_ops_local())
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    from pipeline import apply_kit
+    prepares = None                              # not known: what can't be read is said already
+    with contextlib.suppress(applications.Refused):
+        prepares = apply_form.prepares()
+    resume = bool(apply_kit._resume_on_file(ROOT, hosted=hosted.owner_mode()))
+    return JSONResponse({**page, "prepares": prepares, "resume": resume, "messages": notices.set_up(), "pushes": _sends_on_refresh(), "look": _auto_look},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/auto")
+def auto_save(req: AutoRequest) -> JSONResponse:
+    """Keep the settings the person changed (applications.set_auto), all of them or none."""
+    try:
+        applications.set_auto(req.changes)
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return auto_page()
 
 
 # ── Interview prep ───────────────────────────────────────────────────────────

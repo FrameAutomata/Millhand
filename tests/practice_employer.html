@@ -9,7 +9,7 @@
   .trap { position: absolute; left: -5000px } .error { color: #b00 }
 </style>
 <main>
-  <div class="job__header"><h1 class="job__title"></h1><div class="job__location">Springfield</div></div>
+  <div class="job__header"><h1 class="job__title"></h1><div class="job__location"></div></div>
   <div class="job__description"></div>
   <form id="application-form" novalidate></form>
 </main>
@@ -21,8 +21,9 @@
 const how = /*HOW*/null, on = (host) => `http://${host}.localhost:${location.port}`, send = `${on("boards")}/send/jobs/${how.id}`;
 window.__remixContext = { state: { loaderData: {
   root: { boardConfiguration: { disable_captcha: how.check === "off" } },
-  job: { jobPost: { company_name: "Globex", title: how.title, job_post_location: "Springfield" } } } } };
+  job: { jobPost: { company_name: "Globex", title: how.title, job_post_location: how.place || "Springfield" } } } } };
 document.querySelector(".job__title").textContent = how.title;
+document.querySelector(".job__location").textContent = how.place || "Springfield";
 document.querySelector(".job__description").textContent = how.posting;
 
 const form = document.querySelector("form"), state = {}, make = (html) => {
