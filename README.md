@@ -470,11 +470,12 @@ applications:
   hidden_check: send      # most of these forms check for bots out of sight
 ```
 
-The best roles whose form it knows are then filled in and wait for your yes, up to
-`per_day` (5) at a time. Each one gets a Discord
-message of its own, which says whether it needs answers or only your yes and links to
-it on your board. You also get a message when one you approved wasn't sent, or may not
-have been. A role whose form can't be filled in stays in the list to apply to by hand,
+The best roles whose form it knows are then filled in and wait for your yes, 5 at a time
+or as many as you want kept ready (set above the **📋 Ready** list; a `per_day` in your
+search settings counts instead). Each one gets a Discord message of its own, which says
+whether it needs answers or only your yes and links to it on your board (at most 5 of
+these a day; the day's own message counts the rest). You also get a message when one you
+approved wasn't sent, or may not have been. A role whose form can't be filled in stays in the list to apply to by hand,
 and a form that keeps failing is tried again only every few days. If a search config can't be
 read, nothing is prepared that day and the message says so, since your never-apply list
 is in there.
@@ -679,18 +680,21 @@ role). Nothing is sent anywhere: you copy each answer into the form yourself.
 Approved answers are kept in `approved-answers.json`, beside your `PROFILE.md`.
 
 **A few ready each day.** `python -m pipeline.packets` builds the kits of the best
-few roles (5 unless you set `PACKETS_LIMIT`) and sends one Discord message saying
-how many are ready, with a link to your board's **📋 Ready** list. Opening a role
-from that list opens its kit, or its application if one is under way. The message holds a count and a link: no company,
+few roles and sends one Discord message saying how many are ready, with a link to your
+board's **📋 Ready** list. It keeps 5 ready unless you say otherwise: **Change**, above
+that list, sets how many (or no limit), the lowest score, and how many at one employer
+(2). Where nobody has set a number there, `PACKETS_LIMIT` is it. Opening a role from that list opens its kit, or its application if one is under way. The message holds a count and a link: no company,
 role or score. Run it from a timer on the machine your board runs on, after the
 board's own daily refresh. With `applications: prepare: true` it also fills in forms
 ([above](#have-a-form-filled-in-for-you-greenhouse)).
 
 - It takes roles still marked Evaluated, above the tailoring line and within
-  reach, best first: no more than two at one employer, and a job posted twice
-  only once. Closed postings and employers on your never-apply list are left out.
+  reach, best first, and a job posted twice only once. Closed postings and employers on your never-apply list are left out.
 - A kit that is still current costs nothing, so a day on which you applied to
-  none builds none. New ones use your AI key, as **Build kit** does.
+  none builds none. New ones use your AI key, as **Build kit** does. When your profile
+  changes, every kit on the list is written again, which adds up with a high limit.
+- One run works for about 2 hours at most. Each role is on the list as soon as it is
+  ready, and the next run carries on with the rest.
 - A recruiter's posting that doesn't name the employer is listed for you to decide
   on, and nothing is built for it once that is known.
 - Set `PACKETS_DISCORD_WEBHOOK` and `PACKETS_BOARD_URL` where it runs (`--no-send`

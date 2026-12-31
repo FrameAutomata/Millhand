@@ -327,8 +327,8 @@ def test_the_more_cautious_of_two_settings_files_counts(desk):
     assert apply_form.read_rules().never == ("Hooli",)
 
 
-@pytest.mark.parametrize("config,asked,most,places", [("", {}, 5, 5), ("", {"per_day": 12}, 12, 5), ("", {"per_day": 12, "on": True}, 12, 5),
-                                                      ("", {"per_day": 1, "on": True}, 5, 5), ("  per_day: 3\n", {"per_day": 12, "on": True}, 3, 3),
+@pytest.mark.parametrize("config,asked,most,places", [("", {}, 5, None), ("", {"per_day": 12}, 12, None), ("", {"per_day": 12, "on": True}, 12, None),
+                                                      ("", {"per_day": 1, "on": True}, 5, None), ("  per_day: 3\n", {"per_day": 12, "on": True}, 3, 3),
                                                       ("  per_day: 8\n", {"per_day": 2, "on": True}, 8, 8), ("  per_day: 0\n", {"per_day": 12}, 0, 0)])
 def test_more_a_day_can_be_asked_for_on_the_board(desk, config, asked, most, places):
     """A number the person put in the search config stays the most. The standard one makes way."""

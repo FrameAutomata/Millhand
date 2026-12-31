@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("fastapi")
 import uvicorn  # noqa: E402
 
-from pipeline import applications, apply_form, form_runner, kit_files, usual_answers  # noqa: E402
+from pipeline import applications, apply_form, form_runner, kit_files, packets, usual_answers  # noqa: E402
 from tests import practice_employer  # noqa: E402
 from tests.test_apply_form import desk, real, runs  # noqa: E402, F401 - fixtures
 from tests.test_form_runner import browser, practice  # noqa: E402, F401 - fixtures
@@ -284,6 +284,31 @@ def test_auto_sends_one_with_no_tap_and_keeps_another_back(phone, monkeypatch):
     expect(phone.card).to_contain_text("Sent by itself on")
     _look(phone, "36-sent")
     assert phone.wrong == []
+
+
+def test_how_many_are_kept_ready_is_set_above_the_list(phone, monkeypatch):
+    from playwright.sync_api import expect
+    page, bar, at = phone.page, phone.page.locator("#ready-bar"), os.environ.get("MILLHAND_LOOK")
+    (phone.co / "output").mkdir(exist_ok=True)
+    (phone.co / packets.PACKETS_JSON).write_text("{}", encoding="utf-8")
+    page.reload()
+    expect(bar).to_be_hidden()
+    page.get_by_role("button", name="Ready (0)").click()
+    expect(bar).to_contain_text("The daily run keeps up to 5 roles ready, scored 4.0 or more, at most 2 at one employer.")
+    page.screenshot(path=f"{at}/50-ready-line.jpg", type="jpeg") if at else None
+    bar.get_by_role("button", name="Change").click()
+    page.screenshot(path=f"{at}/51-ready-form.jpg", type="jpeg") if at else None
+    bar.get_by_label("Only roles scored").fill("3.5")
+    bar.get_by_label("Most to keep ready").fill("")
+    bar.get_by_role("button", name="Save").click()
+    assert page.evaluate("document.activeElement.value") == "3.5" and packets.settings()["limit"] == 5         # the browser says why
+    bar.get_by_label("Only roles scored").fill("4.2")
+    bar.get_by_role("button", name="Save").click()
+    expect(bar).to_contain_text("The daily run gets every role ready that scored 4.2 or more, at most 2 at one employer.")
+    page.screenshot(path=f"{at}/52-ready-saved.jpg", type="jpeg") if at else None
+    assert packets.settings() == {"limit": None, "min_score": 4.2, "per_employer": 2} and phone.wrong == []
+    page.get_by_role("button", name="Table").click()
+    expect(bar).to_be_hidden()
 
 
 def test_my_answers_from_the_keyboard_and_over_a_slow_line(phone):

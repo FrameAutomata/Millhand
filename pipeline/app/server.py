@@ -370,6 +370,7 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/application/stop"),
     ("POST", "/api/usual-answers"),
     ("POST", "/api/auto"),
+    ("POST", "/api/ready"),
 })
 # The apply kit's reads: its state and its files.
 _KIT_READS = frozenset({
@@ -382,12 +383,14 @@ _PREP_READS = frozenset({
     "/api/skills/prep/{num}/file",
 })
 # An application's: every answer on the form, its pictures and files, the answers
-# the person gives to every form, and Auto's settings with what it has sent.
+# the person gives to every form, Auto's settings with what it has sent, and how
+# much the daily run keeps ready.
 _APPLICATION_READS = frozenset({
     "/api/application/{num}",
     "/api/application/file/{ref}/{kind}",
     "/api/usual-answers",
     "/api/auto",
+    "/api/ready",
 })
 # A background task's progress (pipeline/app/tasks.py's poll route): a kit
 # build's, a prep's or an application's.
@@ -1567,6 +1570,7 @@ _CONTROL_ROUTES = {
     "stop-btn": ("POST", "/api/application/stop"),
     "auto-btn": ("POST", "/api/auto"),
     "answers-btn": ("POST", "/api/usual-answers"),
+    "ready-bar": ("POST", "/api/ready"),
 }
 
 
@@ -1632,6 +1636,7 @@ def capabilities(request: Request) -> JSONResponse:
                                     root=ROOT),
         "applications_stopped": applications.stopped(),
         "auto": _auto_is_on(),
+        "packets": packets.has_run(_career_ops_local()),
     })
 
 
@@ -4456,6 +4461,36 @@ def auto_save(req: AutoRequest) -> JSONResponse:
     except applications.Refused as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     return auto_page()
+
+
+# ── How much is kept ready ───────────────────────────────────────────────────
+
+class ReadyRequest(BaseModel):
+    changes: dict                                # only the settings that were changed
+
+
+@app.get("/api/ready")
+def ready_page() -> JSONResponse:
+    """How many roles the daily run keeps ready, from which score, and how many at one
+    employer (packets.settings; null is no limit); `lowest`, the score nothing is written
+    below; `places`, how many filled-in forms may wait where the search settings say; and
+    `forms`, how many may as things stand."""
+    from pipeline import apply_kit
+    places = None
+    with contextlib.suppress(applications.Refused):      # the form filler says what is wrong with them
+        places = apply_form.read_rules().places
+    return JSONResponse({**packets.settings(), "lowest": apply_kit.tailor_line(), "places": places, "forms": packets.forms(places)},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/ready")
+def ready_save(req: ReadyRequest) -> JSONResponse:
+    """Keep the settings the person changed (packets.set_settings), all of them or none."""
+    try:
+        packets.set_settings(req.changes)
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return ready_page()
 
 
 # ── Interview prep ───────────────────────────────────────────────────────────

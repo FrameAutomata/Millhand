@@ -1149,6 +1149,60 @@ def test_those_that_need_them_never_keep_the_others_out(auto):
     assert len([app for app in applications.everything() if app.get("parked")]) == 1
 
 
+@pytest.mark.parametrize("asked", [{"min_score": 4.3, "per_employer": None}, {"per_employer": 1}])
+def test_more_places_are_not_for_those_the_new_settings_leave_out(auto, asked):
+    """They were read and parked under the old ones, and a kit costs."""
+    packets.set_settings({"limit": 1})
+    for n in range(1, 6):
+        auto.d.role(n, "Acme" if n > 2 else None, NAME, RESUME, WORK, title=f"Engineer {n}")
+    for _ in range(2):
+        auto.d.run(limit=1)
+    parked = [int(app["id"].split("-")[1]) for app in applications.everything() if app.get("parked")]
+    assert len(parked) >= 3
+    low = parked[-1]
+    row = f"| {low} | 2026-12-01 | {auto.d.rows[low][0]} | Engineer {low} | "
+    auto.edit(row + "4.4/5", row + "4.1/5")
+    packets.set_settings({"limit": None, **asked})
+    now = packets.settings()
+    auto.d.run(limit=packets.NO_LIMIT, min_score=now["min_score"], per_employer=now["per_employer"] or packets.NO_LIMIT)
+    apps = {int(app["id"].split("-")[1]): app for app in applications.everything()}
+    waiting = sorted(n for n, app in apps.items() if app["kit"])
+    if "min_score" in asked:
+        assert waiting == [n for n in sorted(apps) if n != low] and apps[low]["parked"]
+    else:
+        assert sum(auto.d.rows[n][0] == "Acme" for n in waiting) == 1 and len(waiting) == 3
+
+
+@pytest.mark.parametrize("asked", [{"min_score": 4.5}, {"per_employer": 1}])
+def test_nor_do_they_go_by_themselves_once_they_need_nobody(auto, asked):
+    packets.set_settings({"limit": 1})
+    for n in (1, 2, 3):
+        auto.d.role(n, "Acme", NAME, RESUME, WORK, title=f"Engineer {n}")
+    auto.d.run(limit=1, per_employer=9)
+    waiting = next(int(app["id"].split("-")[1]) for app in applications.everything() if app["kit"])
+    packets.set_settings(asked)
+    now = packets.settings()
+    _answer(auto.d, waiting, WORK["label"], "Yes")
+    auto.d.run(limit=1, min_score=now["min_score"], per_employer=now["per_employer"])
+    assert not [app for app in applications.everything() if app.get("auto")]
+
+
+def test_one_already_filled_in_does_not_go_under_the_score_of_the_ready_list(auto):
+    auto.ready()
+    assert auto.refused() == ""
+    packets.set_settings({"min_score": 4.5})
+    assert auto.refused() == "It didn't go by itself. Its score is under 4.5."
+    packets.set_settings({"min_score": 4.0})
+    assert auto.refused() == ""
+
+
+def test_no_form_is_opened_once_time_is_up_though_it_needs_no_kit(auto, monkeypatch):
+    forms = [auto.d.role(n) for n in (1, 2)]
+    monkeypatch.setattr(packets, "RUN_FOR", -1)
+    said = auto.d.run()
+    assert not any(form.runs for form in forms) and "The next run carries on." in said[0]
+
+
 def test_one_with_no_place_goes_by_itself_once_an_answer_of_theirs_settles_it(auto):
     auto.d.desk.settings.write_text(ON + "  per_day: 1\n", encoding="utf-8")
     for n in (1, 2):

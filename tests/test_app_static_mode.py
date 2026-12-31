@@ -4488,16 +4488,243 @@ class TestTheApplicationCard:
         """)
         assert got == [["Sent already?", "✍ Ready to send", "", ""]]
 
-    @pytest.mark.parametrize("script", ["application.js", "answers.js", "auto.js"])
+    @pytest.mark.parametrize("script", ["application.js", "answers.js", "auto.js", "ready.js"])
     def test_every_element_it_looks_up_is_on_the_page_before_it(self, script):
         js, page = (STATIC / script).read_text(encoding="utf-8"), (STATIC / "index.html").read_text(encoding="utf-8")
         assert set(re.findall(r'getElementById\("([^"]+)"\)', js)) <= _page_ids()
         assert page.index(f'src="{script}"') < page.index('src="app.js"')
         assert max(page.index(f'id="{i}"') for i in ("application-panel", "answers-modal", "auto-modal")) < page.index("<script")
 
-    @pytest.mark.parametrize("script", ["answers.js", "auto.js"])
-    def test_these_two_set_every_word_as_text(self, script):
+    @pytest.mark.parametrize("script", ["answers.js", "auto.js", "ready.js"])
+    def test_these_set_every_word_as_text(self, script):
         assert not re.search(r"innerHTML|insertAdjacentHTML|outerHTML", (STATIC / script).read_text(encoding="utf-8"))
+
+
+# ── how much is kept ready, run under node ───────────────────────────────────
+
+def _kept(**over) -> str:
+    """What /api/ready answers, as a JS expression."""
+    kept = {"limit": 5, "min_score": 4, "per_employer": 2, "lowest": 4, "places": None, **over}
+    return json.dumps({"forms": kept["limit"] if kept["places"] is None else kept["places"], **kept})
+
+
+def _ready(scenario: str, answer: str = "") -> list:
+    """ready.js over application.js, with the Ready list open."""
+    js = _js()
+    return _application("""
+      __answer = () => ANSWER;
+      showReadyBar();
+      await __settle();
+    """.replace("ANSWER", answer or f"__json(200, {_kept()})") + scenario, """
+      let view = "ready";
+      render = () => showReadyBar();
+      const __made = document.createElement;
+      document.createElement = (tag) => Object.assign(__made(tag), {
+        append(...parts) { for (const part of parts) this.appendChild(part); },
+        focus() { document.activeElement = this; },
+        querySelectorAll(tags) { return __flat(this).filter((n) => tags.split(", ").includes(n.tagName)); },
+        querySelector(tag) { return __flat(this).find((n) => n.tagName === tag); },
+      });
+      appUi.stop.hidden = false;
+      CAPS.packets = true;
+    """ + _js_function("gated", js) + "\n" + _js_function("skipTagged", js) + "\n" + (STATIC / "ready.js").read_text(encoding="utf-8") + """
+      const __in = () => __flat(readyUi.bar).filter((n) => n.tagName === "input");
+      const __shown = () => readyUi.bar.textContent;
+      const __press = (label) => __button(label, readyUi.bar).onclick();
+      const __save = async () => { readyUi.form.onsubmit({ preventDefault() {} }); await __settle(); };
+      const __sent = () => __asked.filter((a) => a.method === "POST").map((a) => a.body);
+    """)
+
+
+class TestHowMuchIsKeptReady:
+    @pytest.mark.parametrize("kept,says", [
+        (_kept(), "The daily run keeps up to 5 roles ready, scored 4.0 or more, at most 2 at one employer."),
+        (_kept(limit=1, per_employer=None), "The daily run keeps up to 1 role ready, scored 4.0 or more."),
+        (_kept(limit=None, min_score=4.25), "The daily run gets every role ready that scored 4.25 or more, at most 2 at one employer.")])
+    def test_what_it_says(self, kept, says):
+        assert _ready("__out.push(__shown(), readyUi.bar.hidden);", f"__json(200, {kept})") == [says + "Change", False]
+
+    def test_it_is_there_on_the_ready_list_alone_and_asked_for_when_that_opens(self):
+        assert _ready("""
+          showReadyBar(); await __settle();
+          const once = __asked.length;
+          view = "table"; showReadyBar();
+          const away = readyUi.bar.hidden;
+          view = "ready"; showReadyBar(); await __settle();
+          __out.push(once, away, __asked.length, readyUi.bar.hidden);
+        """) == [1, True, 2, False]
+
+    @pytest.mark.parametrize("answer", ['__json(403, { detail: "Not yours." })', "__json(504, null)"])
+    def test_a_list_without_an_answer_does_without(self, answer):
+        assert _ready("showReadyBar(); await __settle(); __out.push(readyUi.bar.hidden, __asked.length);", answer) == [True, 1]
+
+    def test_no_limit_and_a_higher_score(self):
+        sent, text, focus = _ready(f"""
+          __press("Change");
+          __in()[0].value = "";
+          __in()[1].value = "4.2";
+          __answer = () => __json(200, {_kept(limit=None, min_score=4.2)});
+          document.activeElement = null;         // a browser's, once the form is switched off
+          await __save();
+          __out.push(__sent(), __shown(), document.activeElement.textContent);
+        """)
+        assert sent == [{"changes": {"limit": None, "min_score": 4.2}}] and focus == "Change"
+        assert text == ("The daily run gets every role ready that scored 4.2 or more, at most 2 at one employer.Change"
+                        "✓ Saved. The next daily run goes by it.")
+
+    def test_what_was_typed_and_is_no_number_is_not_taken_for_no_limit(self):
+        sent, text, off = _ready("""
+          __press("Change");
+          Object.assign(__in()[0], { value: "", validity: { badInput: true } });
+          __answer = () => __json(409, { detail: "The most to keep ready is a whole number from 1 to 500." });
+          await __save();
+          __out.push(__sent(), __shown(), __in().some((n) => n.disabled));
+        """)
+        assert sent == [{"changes": {"limit": ""}}] and "Not saved. The most to keep ready is" in text and not off
+
+    @pytest.mark.parametrize("holds,says", [
+        (_kept(limit=9), "The daily run keeps up to 9 roles ready, scored 4.0 or more, at most 2 at one employer.Change✓ Saved."),
+        (_kept(), "Not saved."), (None, "It isn't known whether that was saved.")])
+    def test_an_answer_that_is_lost_is_asked_for_again(self, holds, says):
+        [text] = _ready("""
+          __press("Change");
+          __in()[0].value = "9";
+          __answer = (url, opts) => { if (HOLDS === null || (opts || {}).method === "POST") throw new TypeError("Failed to fetch"); return __json(200, HOLDS); };
+          await __save();
+          __out.push(__shown());
+        """.replace("HOLDS", json.dumps(holds) if holds is None else holds))
+        assert says in text and sum(words in text for words in ("✓ Saved.", "Not saved.", "It isn't known")) == 1
+
+    def test_cancel_then_asks_what_the_board_has(self):
+        """And the form stays for as long as the board doesn't say."""
+        first, then, text, focus = _ready(f"""
+          __press("Change");
+          __in()[0].value = "9";
+          __answer = () => {{ throw new TypeError("Failed to fetch"); }};
+          await __save();
+          showReadyBar();
+          __out.push(!readyUi.bar.hidden);
+          __press("Cancel"); await __settle();
+          __out.push(!readyUi.bar.hidden && __in()[0].value === "9");
+          __answer = () => __json(200, {_kept(limit=9)});
+          __press("Cancel"); await __settle();
+          __out.push(__shown(), document.activeElement.textContent);
+        """)
+        assert first and then and text == "The daily run keeps up to 9 roles ready, scored 4.0 or more, at most 2 at one employer.Change" and focus == "Change"
+
+    def test_the_old_number_can_be_put_back_after_a_save_nobody_answered(self):
+        """The board may hold the new one, so "no change" is a change."""
+        assert _ready(f"""
+          __press("Change");
+          __in()[0].value = "";
+          __answer = () => {{ throw new TypeError("Failed to fetch"); }};
+          await __save();
+          __in()[0].value = "5";
+          __answer = () => __json(200, {_kept()});
+          await __save();
+          __out.push(__sent());
+        """) == [[{"changes": {"limit": None}}, {"changes": {"limit": 5}}]]
+
+    def test_the_servers_own_limit_is_not_taken_for_a_save_that_was_lost(self):
+        kept = _kept(limit=12, forms=5)
+        [text] = _ready(f"""
+          __press("Change");
+          __answer = (url, opts) => {{ if ((opts || {{}}).method === "POST") throw new TypeError("Failed to fetch"); return __json(200, {kept}); }};
+          await __save();
+          __out.push(__shown());
+        """, f"__json(200, {kept})")
+        assert "Not saved." in text and "✓ Saved" not in text
+
+    def test_a_slow_save_leaves_the_keyboard_where_they_have_gone(self):
+        assert _ready(f"""
+          __press("Change");
+          const search = document.createElement("input");
+          __in()[0].value = "9";
+          search.focus();
+          await __save();
+          const after = document.activeElement === search;
+          __press("Change");
+          search.focus();
+          __in()[0].value = "0";
+          __answer = () => __json(409, {{ detail: "No." }});
+          await __save();
+          __out.push(after, document.activeElement === search);
+        """) == [True, True]
+
+    def test_a_limit_that_is_only_the_servers_becomes_theirs(self):
+        """Or the forms that wait would stay at 5 beside a limit of 12."""
+        text, sent = _ready("""
+          __press("Change");
+          __out.push(__shown());
+          await __save();
+          __out.push(__sent());
+        """, f"__json(200, {_kept(limit=12, forms=5)})")
+        assert "up to 5 now and the same number once you save." in text and sent == [{"changes": {"limit": 12}}]
+
+    def test_nothing_changed_sends_nothing_new(self):
+        assert _ready("__press('Change'); await __save(); __out.push(__sent());") == [[{"changes": {}}]]
+
+    def test_there_is_none_where_no_daily_run_gets_roles_ready(self):
+        assert _ready("""
+          CAPS.packets = false; __asked.length = 0;
+          view = "table"; showReadyBar(); view = "ready"; showReadyBar(); await __settle();
+          __out.push(readyUi.bar.hidden, __asked.length);
+        """) == [True, 0]
+
+    @pytest.mark.parametrize("lowest,score,step", [(4, 4, 0.1), (4, 4.2, 0.1), (3.75, 4, "any"), (4, 4.25, "any")])
+    def test_a_round_score_can_be_chosen_whatever_the_lowest(self, lowest, score, step):
+        assert _ready("__press('Change'); __out.push(__in()[1].step);", f"__json(200, {_kept(lowest=lowest, min_score=score)})") == [step]
+
+    @pytest.mark.parametrize("auto", ["true", "false"])
+    def test_what_a_higher_limit_means_is_said(self, auto):
+        [text] = _ready(f"CAPS.auto = {auto}; __press('Change'); __out.push(__shown());")
+        assert "on your key" in text and "about 2 hours" in text and "counting those you applied to" in text
+        assert ("Auto sends only what is got ready" in text) == (auto == "true")
+
+    def test_cancel_changes_nothing(self):
+        assert _ready("""
+          __press("Change");
+          __in()[0].value = "9";
+          __press("Cancel");
+          const text = __shown();
+          __press("Change");
+          __out.push(text.startsWith("The daily run keeps up to 5"), __in()[0].value, __sent());
+        """) == [True, "5", []]
+
+    def test_opening_the_list_again_leaves_what_is_being_typed(self):
+        assert _ready("""
+          __press("Change");
+          __in()[0].value = "9";
+          view = "table"; showReadyBar(); view = "ready"; showReadyBar(); await __settle();
+          __out.push(__in()[0].value, readyUi.bar.hidden);
+        """) == ["9", False]
+
+    def test_how_many_roles_a_score_lets_in(self):
+        assert _ready("""
+          const row = (score, over) => Object.assign(__job(), { score_value: score, area: "" }, over);
+          JOBS = [row(4), row(4.2), row(4.6), row(null), row(4.6, { area: "On-site Chicago, IL" }), row(4.6, { skip_decided: true }),
+                  row(4.6, { never_apply: true }), row(4.6, { sent_already: true }), row(4.6, { status_canonical: "Applied" })];
+          __press("Change");
+          const said = [];
+          for (const score of ["4", "4.2", "4.3", "5"]) {
+            __in()[1].value = score;
+            readyUi.form.oninput();
+            said.push(/\\d+ roles? you could still apply to scores? that much now/.exec(__shown())[0]);
+          }
+          __out.push(...said);
+        """) == ["3 roles you could still apply to score that much now", "2 roles you could still apply to score that much now",
+                 "1 role you could still apply to scores that much now", "0 roles you could still apply to score that much now"]
+
+    @pytest.mark.parametrize("places,off,says", [(None, "false", "are counted on their own, up to the same number"),
+                                                 (2, "false", "No more than 2 filled-in forms wait for your yes at once"), (None, "true", "")])
+    def test_what_it_says_of_filled_in_forms(self, places, off, says):
+        [text] = _ready(f"appUi.stop.hidden = {off}; __press('Change'); __out.push(__shown());", f"__json(200, {_kept(places=places)})")
+        assert (says in text) if says else "illed-in form" not in text
+
+    def test_the_button_is_there_wherever_the_daily_run_is(self):
+        """Or a score nothing reaches could not be lowered again."""
+        js = _js()
+        assert "els.viewReady.hidden = !packets && !CAPS.packets && view !== \"ready\";" in js and "showReadyBar();" in _js_function("render", js)
 
 
 # ── Auto's panel, run under node ─────────────────────────────────────────────

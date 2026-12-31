@@ -146,7 +146,7 @@ function readyRank(j) {
 
 function render() {
   const packets = JOBS.filter((j) => packetOf(j) || applicationOf(j)).length;
-  els.viewReady.hidden = !packets && view !== "ready";
+  els.viewReady.hidden = !packets && !CAPS.packets && view !== "ready";
   els.viewReady.textContent = `📋 Ready (${packets})`;
   els.viewReady.classList.toggle("active", view === "ready");
   els.tablePane.hidden = view === "board";
@@ -155,6 +155,7 @@ function render() {
   els.viewBoard.classList.toggle("active", view === "board");
   if (view === "board") renderBoard();
   else renderTable();
+  showReadyBar();
   showCodeWanted();
 }
 
