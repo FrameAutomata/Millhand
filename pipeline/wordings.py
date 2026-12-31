@@ -2,8 +2,8 @@
 form takes it. Code only; nothing here reads or writes a file.
 
 A fact answers a question only when the WHOLE sentence is one of the patterns below, any
-other sentence beside it is one known to change nothing, and the choice it takes says just
-that. One word more ("spouse", "affiliates", "and able to travel") and the question is the
+other sentence beside it is one known to change nothing (or, for pay, says how to write it),
+and the choice it takes says just that. One word more ("spouse", "affiliates", "and able to travel") and the question is the
 person's, with what they said shown beside it. Add a pattern only for a sentence somebody
 has read on a real form.
 
@@ -23,6 +23,7 @@ from pipeline._batch_common import has_non_latin_letter, name_form
 # they will need a sponsor later; or they need one now.
 ANY, LATER, NEEDS = "any", "later", "needs"
 DECLINE = "decline"
+NEGOTIABLE = "Negotiable"
 _LABEL, _SENTENCE, _CHOICE, _CV = 1000, 300, 200, 200_000        # the most of each that is read
 
 
@@ -197,11 +198,20 @@ _ONE_OF_THESE = re.compile(rf"are you {_NOW}(?:living|located|based) in(?P<work>
                            rf"|states|locations)")
 _FROM = re.compile(r"(?:from )?where (?:do|will) you (?:intend|plan|expect) to (?:work|be working|be based)(?: from)?")
 _MOVE = re.compile(rf"(?:are|would) you (?:be )?(?:willing|open|able|willing and able) to relocat(?:e|ing|ion)(?: for this {_ROLE})?")
-_PAY = re.compile(r"(?:(?:what (?:is|are) )?your )?(?:(?:desired|expected|target)(?: (?:annual|base|yearly)){0,2} (?:salary"
-                  r"|compensation|pay)(?: range| overall compensation package)?"
-                  rf"|(?:(?:annual|base) )?(?:salary|compensation|pay)(?: range)? (?:expectations?"
-                  rf"|requirements?))(?: for this {_ROLE})?(?P<usd> in usd)?"
+_PAY = re.compile(r"(?:(?:(?:what (?:is|are)|please provide) )?your )?(?:(?:desired|expected|target)(?: (?:annual|base|yearly|gross)){0,2}"
+                  r" (?:salary|compensation|pay)(?: range| overall compensation package)?"
+                  rf"|(?:(?:annual|base|gross) ){{0,2}}(?:salary|compensation|pay)(?: range)? (?:expectations?"
+                  rf"|requirements?))(?: for this {_ROLE})?(?P<how>(?: [\w'$]+){{1,20}})?"
                   r"|what (?:salary|compensation|pay)(?: range)? are you (?:expecting|looking for|seeking)")
+# What may be said of how to write it, one part after another: "(annual)", "in USD", "numbers only, no commas".
+_MARKS = r"(?:special characters|commas|(?:currency )?symbols)"
+_HOW = re.compile(r"(?:(?:and|or) )?(?:(?P<year>annual|annually|yearly|(?:per|a) year)|(?P<kind>gross|base)|(?P<usd>(?:in )?usd|\$)"
+                  r"|(?P<local>in local currency)|(?P<number>(?:please )?(?:(?:enter|provide|use) )?(?:(?:just|only) )?(?:(?:in|as) )?"
+                  r"(?:(?:a|an|the) )?(?:(?:numeric|numerical|number) (?:format|value)|numbers?|numeric|numerical|digits|amount|figure|value)"
+                  rf"(?: only)?|(?:without|no) {_MARKS}(?: (?:and|or) {_MARKS}){{0,2}}))(?: |$)")
+_MONEY = r"(?:usd?|cad?|aud?|nzd?|gbp|eur|chf|inr|rs|jpy|sgd|hkd|sek|nok|dkk|pln|czk|mxn|brl|ils|zar)"
+_PER_YEAR = re.compile(rf"(?:{_MONEY} ?)?[$\u20ac\u00a3\u00a5\u20b9]? ?(?P<n>\d[\d,.]*)(?P<k> ?k)?(?: ?{_MONEY}| ?\u20ac)?"
+                       r"(?: ?(?:a|per|/) ?(?:year|yr|annum)| annually| yearly)?")
 _NOTICE = re.compile(r"(?:what is |how long is )?(?:your )?(?:current )?notice period"
                      r"|how much notice do you (?:need|have) to give(?: your (?:current )?employer)?")
 _START = re.compile(rf"(?:if you were offered (?:a|the|this) {_ROLE} )?(?:how (?:soon|quickly)|when) (?:can|could"
@@ -262,7 +272,8 @@ _TOPICS = [(fact, re.compile(p)) for fact, p in (
      r"|\b(?:zip|postal) code (?:of|where) (?:\w+ ){0,3}you"),
     ("pay", r"\byour (?:\w+ ){0,4}(?:salary|compensation|pay) (?:\w+ )?(?:expect\w+|require\w+)\b"
      r"|^(?:\w+ ){0,2}(?:salary|compensation|pay) (?:\w+ )?(?:expect\w+|require\w+)(?: (?:for|in|and|or|usd|per|range|do you have)\b.*)?$"
-     r"|\b(?:desired|expected|target) (?:\w+ )?(?:salary|compensation|pay)\b(?! plans?)"),
+     r"|\b(?:desired|expected|target) (?:\w+ ){0,3}(?:salary|compensation|pay)\b(?! plans?)"
+     r"|\bwhat (?:salary|compensation|pay)(?: range)? are you (?:expecting|looking for|seeking)\b"),
     ("start", r"\b(?:when (?:can|could|will|are)|how (?:soon|quickly) (?:can|could|would|will|are)|when would) you (?:\w+ ){0,4}"
      r"(?:start|join|begin|available)\b(?! using)(?= (?:to|from|by|work\w*|with|at|in|on|as|for|if|full|part|this)\b|(?: [\w']+){0,3}$)"
      r"|(?<!'s )\bstart date\b(?! (?:month|year))"
@@ -279,9 +290,11 @@ _NOT_THEM = re.compile(r"(?:please )?(?:describe|tell us|tell me|explain|share a
 def topic(label: str) -> str:
     """The fact a question is about, or "" when it isn't about the person's own case."""
     text = _fold(_plain(label))[:_LABEL]
-    if _NOT_THEM.match(text) or not (re.search(r"\b(?:you|your|i|my)\b", text) or len(text.split()) <= 5):
+    bare = re.sub(r"\([^()]{1,120}\)", " ", text)             # "Desired salary (must be a number)"
+    if _NOT_THEM.match(text) or not (re.search(r"\b(?:you|your|i|my)\b", text) or len(bare.split()) <= 5):
         return ""
-    return next((fact for fact, p in _TOPICS if p.search(re.sub(r"[^\w']+", " ", text).strip())), "")
+    said = [re.sub(r"[^\w']+", " ", t).strip() for t in (text, bare)]
+    return next((fact for fact, p in _TOPICS if any(p.search(t) for t in said)), "")
 
 
 # ── a form's own choices ─────────────────────────────────────────────────────
@@ -308,6 +321,18 @@ _DECLINES = re.compile(r"(?:i )?(?:(?:do not|don't|would not|wouldn't) (?:wish|w
                        r"|(?:would )?(?:prefer|rather|choose|chose|elect|wish) not|decline)(?: to)?"
                        r"(?: (?:say|answer|disclose|self|identify|specify|state|respond|share|provide|reply|this|the|question"
                        r"|information|my|status)){0,8}")
+
+
+def a_year(pay: str) -> str:
+    """The one amount for a year that this says, in digits ("$95K" is 95000). "" when it
+    says a range, an hour's or a month's pay, or anything else."""
+    if not (m := _PER_YEAR.fullmatch(_plain(pay)[:_CHOICE].casefold())):
+        return ""
+    if m["k"]:
+        return f"{m['n']}000" if re.fullmatch(r"\d{2,4}", m["n"]) else ""
+    n = re.sub(r"[.,]\d\d$", "", m["n"])         # without the cents
+    digits = re.sub(r"[,.]", "", n)
+    return digits if re.fullmatch(r"\d+|\d{1,3}(?:[,.]\d{2,3})*[,.]\d{3}", n) and 5 <= len(digits) <= 9 else ""
 
 
 def fact_of(label: str) -> str:
@@ -485,18 +510,21 @@ def country_of(about) -> str | None:
 
 # ── the answer ───────────────────────────────────────────────────────────────
 
+_ANYTHING = re.compile(r"[\w$\u20ac\u00a3\u00a5\u20b9]")      # "($)" says something too
+
+
 class _Asked:
     """One question, as it was read."""
 
     def __init__(self, item, facts, about):
         self.item, self.facts, self.about, self.company = item, facts, about, about.get("company") or ""
-        said = [s for s in _SPLIT.split(_said(item["label"])) if re.search(r"\w", s)]
+        said = [s for s in _SPLIT.split(_said(item["label"])) if _ANYTHING.search(s)]
         wants = [s for s in said if _is(_IF_YES, _norm(s))]          # "If yes, please explain."
         self.details, said = bool(wants), [s for s in said if s not in wants]
         asks = [s for s in said if "?" in s] or said[:1]
         self.q = _norm(asks[0], self.company) if len(asks) == 1 else ""       # "" when it asks two things
         self.beside = [_norm(s, self.company) for s in [*(s for s in said if s is not asks[0]), *_SPLIT.split(_said(item["hint"]))]
-                       if re.search(r"\w", s)] if self.q else []
+                       if _ANYTHING.search(s)] if self.q else []
 
     def theirs(self, fact, why):
         return Match(fact, why=why)
@@ -791,18 +819,39 @@ def _move(a) -> Match | None:
     return a.yes_or_no("move", move == "yes")
 
 
+def _how(text: str) -> set | None:
+    """What a sentence says of how to write one's pay, or None when it says anything else."""
+    out = set()
+    while text:
+        if not (m := _HOW.match(text)):
+            return None
+        out.add(m.lastgroup)
+        text = text[m.end():]
+    return out
+
+
 def _pay(a) -> Match | None:
-    if not (m := _is(_PAY, a.q)):
+    m = _is(_PAY, a.q)
+    if not m or (how := _how((m["how"] or "").strip())) is None:
         return None
-    pay = a.facts.get("pay") or {}
-    if a.item["options"]:
+    pay, options = a.facts.get("pay") or {}, a.item["options"]
+    for s in a.beside[:]:
+        if (more := _how(s)) is not None:
+            how |= more
+            a.beside.remove(s)
+    if pay.get("open") and (options or not how & {"usd", "local", "number"}):        # true in any country's money
+        if said := _one(options, lambda o: _norm(o) == "negotiable") if options else NEGOTIABLE:
+            return a.say("pay", said)
+    if options:
         return a.theirs("pay", "it gives choices")
-    if country_of(a.about) not in ("", pay.get("country")) or m["usd"] and pay.get("country") != "US":
+    if country_of(a.about) not in ("", pay.get("country")) or "usd" in how and pay.get("country") != "US":
         return a.theirs("pay", "it may be paid in another country's money")
     text = pay.get("text") or ""
-    if re.search(r"\b(?:annual|yearly)\b", a.q) and re.search(r"(?i)\b(?:hour|hr|hourly|day|daily|week|month)", text) \
+    a_years = "year" in how or re.search(r"\b(?:annual|yearly)\b", a.q)
+    if "number" in how or a_years and re.search(r"(?i)\b(?:hour|hr|hourly|day|daily|week|month)", text) \
             and not re.search(r"(?i)\b(?:year|yr|annual|annum)", text):
-        return a.theirs("pay", "it asks for a year's pay")
+        return a.say("pay", pay["year"]) if pay.get("year") else a.theirs(
+            "pay", "it takes one amount, and you haven't given one for a year in My answers")
     return a.say("pay", text)
 
 

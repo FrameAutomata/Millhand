@@ -440,6 +440,8 @@ Every form that asks then gets your answer, worded the way that form wants it.
 
 - It answers only a question it is sure about. One it can't be sure of, such as a
   sponsorship question on a job in another country, is still yours, and the card says why.
+- For pay, tick **Say “Negotiable” instead** and a form gets your figure only when it asks
+  for one. Some take only a number, so give one yearly amount for those too.
 - Anything you leave empty is asked on each form, as before. Changing an answer on one
   application changes it there alone. Changing it in **My answers** holds back any
   application you had approved and that hasn't gone yet, so you can look at it again.

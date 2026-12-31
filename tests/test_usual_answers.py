@@ -70,6 +70,7 @@ def test_what_the_profile_says_is_offered_and_never_an_answer(sheet):
     ("home", {**HOME, "state": ""}, "Fill in your state"),
     ("home", {**HOME, "city": " "}, "City"), ("work", {"status": "maybe"}, "Choose"), ("work", {"status": ""}, "Choose"),
     ("before", {"also": "Hooli"}, "Tick"), ("adult", {"yes": "yes"}, "Tick"), ("pay", {"text": "9" * 500}, "most"),
+    ("pay", {"text": "$90,000", "year": "$45 an hour"}, "whole year"), ("pay", {"open": True}, "Fill in “Pay”"),
     ("shoe size", {"text": "9"}, "Reload")])
 def test_what_is_not_an_answer_is_refused_and_not_kept(sheet, fact, value, says):
     sheet.save(home=HOME)
@@ -91,6 +92,56 @@ def test_what_they_typed_is_theirs_whatever_it_holds(sheet):
     sheet.save(home={**HOME, "street": "{} Elm"}, pay={"text": "$90,000 {OTE $110,000}"})
     sheet_now = usual_answers.read(sheet.co)
     assert sheet_now.words["pay"] == "$90,000 {OTE $110,000}" and "{} Elm" in sheet_now.words["home"]
+
+
+def test_negotiable_or_a_number_by_what_the_form_takes(sheet):
+    pay, only = q("pay", "What are your salary expectations?"), q("only", "What is your desired salary (numbers only)?")
+    sheet.save(home=HOME)
+    # As it was saved before there was more to say than the pay.
+    kept = json.loads(sheet.file.read_text(encoding="utf-8"))
+    kept["facts"]["pay"] = {"value": {"text": "$90,000 to $110,000", "in": "US"}, "on": "2026-12-30T10:00:00", "replaced": ""}
+    sheet.file.write_text(json.dumps(kept), encoding="utf-8")
+    assert _what(sheet.items(pay, only)[1], "pay", "only") == [("filled", "$90,000 to $110,000"), ("needed", "")]
+    sheet.save(pay={"text": "$90,000 to $110,000", "open": True, "year": "$95K"})
+    app, items = sheet.items(pay, only)
+    assert _what(items, "pay", "only") == [("filled", "Negotiable"), ("filled", "95000")]
+    assert usual_answers.read(sheet.co).words["pay"] == "Negotiable, or $90,000 to $110,000"
+    sheet.save(pay={"text": "$90,000", "open": True, "year": ""})
+    assert _what(sheet.items(pay, only)[1], "only") == [("filled", "90000")]       # the one amount it says
+    sheet.save(home={**HOME, "city": "Warsaw", "state": "", "zip": "", "country": "Poland", "zone": ""}, pay={"text": "15000 PLN"})
+    assert usual_answers.read(sheet.co).facts["pay"]["year"] == ""                 # a month's, there
+
+
+def test_saying_negotiable_keeps_the_number_they_approved_before(sheet):
+    only = q("only", "What is your desired salary (numbers only)?")
+    sheet.save(home=HOME, pay={"text": "$90,000 to $110,000"})
+    item = sheet.items(only)[1]["only"]
+    assert item["state"] == "needed" and "in My answers" in item["near"]["text"]
+    _say(sheet, "only", "99000", only)
+    _older(form_answers._approved_path())
+    there = lambda: _what(sheet.items(only, row="2", title="Support Engineer")[1], "only")
+    assert there() == [("filled", "99000")]
+    sheet.save(pay={"text": "$90,000 to $110,000", "open": True})
+    assert there() == [("filled", "99000")]
+    sheet.save(pay={"text": "$95,000 to $115,000", "open": True})
+    assert there() == [("needed", "")]
+
+
+def test_saving_again_what_was_saved_before_there_was_more_to_say_changes_nothing(sheet):
+    sheet.save(home=HOME, pay={"text": "$90,000"})
+    kept = json.loads(sheet.file.read_text(encoding="utf-8"))
+    kept["facts"]["pay"] = {"value": {"text": "$90,000", "in": "US"}, "on": "2026-12-30T10:00:00", "replaced": ""}
+    sheet.file.write_text(json.dumps(kept), encoding="utf-8")
+    app, _ = sheet.items(q("pay", "What are your salary expectations?"))
+    app.update(state=applications.APPROVED, approved=applications.digest(app))
+    applications.save(app, applications.APPROVED)
+    shown = next(f for f in usual_answers.page(sheet.co) if f["id"] == "pay")
+    sheet.save(pay={**shown["value"], "in": shown["in"]})
+    assert applications.load(app["id"])["state"] == applications.APPROVED
+    assert json.loads(sheet.file.read_text(encoding="utf-8"))["facts"]["pay"]["replaced"] == ""
+    del kept["facts"]["pay"]["value"]["text"]    # what has to be there still has to
+    sheet.file.write_text(json.dumps(kept), encoding="utf-8")
+    assert usual_answers.read(sheet.co).facts == {}
 
 
 def test_an_answer_is_about_the_country_its_question_named(sheet):

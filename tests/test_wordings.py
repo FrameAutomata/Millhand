@@ -453,11 +453,63 @@ def test_pay_is_said_only_for_a_job_in_their_own_country():
     assert ask("toronto", "What are your base salary expectations in USD?", place="Toronto, ON") == ""
 
 
+GROSS = "Please provide your annual gross salary expectation (in local currency and numerical format without special characters)"
+
+
+def test_a_form_that_takes_only_a_number_gets_one():
+    one, both = (person(pay={"text": PAY, "country": "US", "year": "95000", "open": o}) for o in (False, True))
+    for label, hint in ((GROSS, ""), ("Desired salary (numbers only)", ""), ("What are your salary expectations?", "Please enter a number."),
+                        ("Expected salary in USD (digits only, no commas)", ""), ("Desired salary (no commas or symbols)", ""),
+                        ("Desired salary", "Please enter the amount without currency symbols."), ("Desired salary (amount only)", ""), ("Desired pay (number format)", ""),
+                        ("Desired salary", "Numeric value only"), ("Desired base salary", "Please enter the amount per year.")):
+        assert ask(one, label, hint=hint) == ask(both, label, hint=hint) == "95000", label
+        assert ask("dallas", label, hint=hint) == ask(one, label, hint=hint, place="Berlin, Germany") == "", label      # a range is no number
+    for label, hint in (("Desired salary (numbers only, monthly)", ""), ("Desired salary", "Numbers only. We pay weekly."),
+                        ("Desired salary (no numbers)", ""), ("Desired salary", "Without numbers"), ("Desired salary currency", ""),
+                        ("Desired salary", "Currency"), ("Desired salary format", ""), ("Desired salary (£)", ""), ("Desired salary", "€")):
+        assert ask(one, label, hint=hint) == ask(both, label, hint=hint) == "", (label, hint)
+    assert ask(one, "Desired salary (in local currency)") == ask(both, "Desired salary (in local currency)") == PAY
+    for label, hint in (("What are your base salary expectations in USD?", ""), ("Desired salary ($)", ""), ("Desired salary", "$")):
+        assert ask(one, label, hint=hint) == ask(both, label, hint=hint) == PAY
+        assert ask(both, label, hint=hint, place="Toronto, ON") == ""
+    assert ask(one, "Desired salary (annual)") == PAY
+
+
+def test_negotiable_wherever_no_amount_is_asked_for():
+    said = person(pay={"text": PAY, "country": "US", "year": "95000", "open": True})
+    for label in ("Desired salary", "What salary range are you expecting?", "What are your annual salary expectations?", "Desired salary (annual)"):
+        assert ask(said, label) == ask(said, label, place="Berlin, Germany") == "Negotiable", label
+        assert ask(said, label, hint="Please be specific.") == ask(said, label, hint="“Negotiable” is not an answer.") == "", label
+    assert ask(said, "What are your base salary expectations in USD?") == PAY
+    assert ask(said, GROSS) == ask(said, "Desired salary", hint="Please enter a number.") == "95000"
+    assert ask(said, "What is your current salary?") == ask(said, "Do you accept the listed salary range?", YES_NO) == ""
+    choices = ["Under $90,000", "$90,000 or more", "Negotiable"]
+    assert ask(said, "Desired salary", choices) == ask(said, "Desired salary in USD", choices) == "Negotiable"
+    assert ask(said, "Desired salary", choices[:2]) == ask("dallas", "Desired salary", choices) == ""
+    assert ask(said, "Desired salary", [*choices[:2], "Non-negotiable"]) == ""
+
+
+@pytest.mark.parametrize("year, pay", rows("""
+    95000 | $95,000 | 95000 | 95k | $95K a year | USD 95,000 | 95,000 USD per year | $95,000.00 annually | \u20ac95.000 | US$95,000
+    95000 | $95,000.60 | \u20ac95.000,50 | 95,000/yr | \u00a395,000 per annum | 95000\u20ac
+    2500000 | \u20b925,00,000
+          | $90K-110K | $90,000 to $110,000 a year | $45 | $45 an hour | $7,500 a month | 90,000 110,000 | about $95,000 | $95,00 | Negotiable
+          | $112.50 | $7,500.50 | $97.50k | 1.5M | 9,5000 | 60,000 net | net 60,000 | OTE $140,000 | 15,000 pcm | max 95000 | 95000 day
+          | 1234567890 | 1k | 12,345,67.00
+"""))
+def test_one_amount_for_a_year(year, pay):
+    assert w.a_year(pay) == year
+
+
 def test_an_hours_pay_is_no_answer_to_a_years():
     for text, want in (("$45 an hour", ""), ("$45 an hour or $90,000 a year", "$45 an hour or $90,000 a year")):
         hourly = person(pay={"text": text, "country": "US"})
         assert ask(hourly, "What are your annual salary expectations?") == ask(hourly, "What is your expected yearly pay?") == want
+        assert ask(hourly, "Desired salary (per year)") == ask(hourly, "Desired salary", hint="Annual") == ask(hourly, "Desired pay annually") == want
         assert ask(hourly, "What are your salary expectations?") == text
+    hourly["pay"]["year"] = "93600"
+    hourly["pay"]["text"] = "$45 an hour"
+    assert ask(hourly, "What are your annual salary expectations?") == "93600"
 
 
 def test_a_job_they_have_left():
@@ -665,6 +717,11 @@ def test_a_line_that_only_points_to_the_notice_agrees_to_nothing():
     work    | Would you need Globex to sponsor you?
     home    | In which time zone are you?
     pay     | Salary requirements for this position
+    work    | What is your status (work authorization)?
+    pay     | Desired salary (must be a number)
+    pay     | Desired salary (numbers only, e.g. 95000)
+    pay     | What is your desired annual base salary (in dollars)?
+    pay     | What salary are you looking for (whole numbers only)?
     start   | When will you be available to work as a full-time, permanent employee?
     adult   | Are you over 18?
             | Which event sponsorship are you proudest of?
