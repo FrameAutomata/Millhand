@@ -11,11 +11,18 @@ first. Each becomes one of two things:
   applied builds nothing new.
 - **An application**, its employer's form filled in and waiting for the person's
   yes (pipeline/apply_form.py), where the search config says `applications:
-  prepare: true` and the form filler knows the form. As many wait at once as may
-  be sent in a day (`per_day`). **Nothing is ever sent from here.** Those already
-  waiting come first: one that was cut short, or that an answer given since or a
-  new résumé has moved on, is filled in again. A form that can't be filled in
-  leaves its role a packet, and one that failed sits out a few runs (`_sit_out`).
+  prepare: true`, or Auto is on, and the form filler knows the form. At most
+  `per_day` of them (5) wait at once. **Nothing is ever sent from here**:
+  what Auto sends goes from the board's server (pipeline/auto_apply.py). Those
+  already waiting come first: one that was cut short, or that an answer given
+  since or a new résumé has moved on, is filled in again. A form that can't be
+  filled in leaves its role a packet, and one that failed sits out a few runs
+  (`_sit_out`).
+
+**With Auto on**, a form is read before any kit is built (`_by_itself`). One that
+leaves nothing to the person goes by itself: it is filled in with their own résumé,
+needs no AI, and takes no place of those that wait for them (`going`). One that needs
+them while as many as may wait already do is `parked`: a packet until there is room.
 
 Left out: a posting that has closed, a recruiter's posting that names no employer
 (counted as waiting for the person's decision), a third role at one employer, and
@@ -44,10 +51,10 @@ import time
 import traceback
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from pipeline import (application_card, applications, apply_form, apply_kit, employer_posting, form_runner, hosted,
+from pipeline import (application_card, applications, apply_form, apply_kit, auto_apply, employer_posting, form_runner, hosted,
                       kit_files, never_apply, notices, role_select, screen, search_config, state_sync)
 from pipeline._batch_common import atomic_write_text, env_int, identity_key
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, CODE, OPEN, READY as FILLED_IN, SENDING, UNCONFIRMED, Refused
@@ -98,20 +105,34 @@ class Day:
     read: int = 0            # forms opened today
     barred: int = 0          # of those, how many the person's hidden_check setting leaves to them
     missed: int = 0          # in a row: the form filler itself failed
+    opened: bool = False     # did it work on any form today?
     bad: set[str] = field(default_factory=set)           # the forms it failed on
     resting: set[str] = field(default_factory=set)       # the forms that sit this run out
+    failed_before: set[str] = field(default_factory=set) # those the form filler failed on in an earlier run
     unbuilt: set[str] = field(default_factory=set)       # the roles, by kit key, whose kit couldn't be built today
     last: set[str] = field(default_factory=set)          # and in the last run, if they were enough to stop it
     rested: bool = False     # did a form that would have been opened sit this run out?
+    auto: dict = field(default_factory=dict)             # Auto's settings, while it is on and may send any
+    daily: int = 0           # how many go by themselves in a day
+    going: list[str] = field(default_factory=list)       # applications that go by themselves
+    runs: int = 1            # how many of these runs one of those is under way for, with the time to look at it first
 
     @property
     def broke(self) -> bool:
         return self.in_a_row >= MAX_FAILURES
 
     @property
+    def place(self) -> bool:
+        """May one more wait for the person?"""
+        return len(self.waiting) + self.others < self.forms
+
+    @property
     def room(self) -> bool:
-        """May one more form be opened?"""
-        return len(self.waiting) + self.others < self.forms and self.read < 2 * self.forms
+        """May one more form be opened? With Auto on, until as many go by themselves as may
+        in a day and the rest have filled the places."""
+        alone = min(self.runs * self.daily, self.auto["per_week"]) if self.auto else 0
+        return (self.forms > 0 and min(len(self.waiting) + self.others, self.forms) + len(self.going) < self.forms + alone
+                and self.read < 2 * (self.forms + (max(self.forms, self.daily) if self.auto else 0)))
 
     def fills(self, form: str) -> bool:
         """Is this form to be tried today?"""
@@ -124,16 +145,21 @@ class Day:
             self.forms, self.trouble = 0, STOPPED
         elif why == applications.BUSY:           # the person is sending some, which is no fault at all
             self.trouble = BUSY
-        elif why.startswith((form_runner.WHY["browser"], apply_form.NO_ANSWER)):
+        elif apply_form.filler_down(why):
             self.missed = MAX_FAILURES
-        else:
-            self.missed += 1
+        else:                                    # one that failed before says nothing new of the form filler
+            self.missed += form not in self.failed_before
             self.bad.add(form)
+
+    @property
+    def down(self) -> bool:
+        """Does the form filler itself seem to fail? Also when all it was tried on failed before."""
+        return self.missed >= MAX_FAILURES or len(self.bad) >= MAX_FAILURES and not self.opened
 
     @property
     def nothing_new(self) -> bool:
         """Were roles there to prepare that couldn't be?"""
-        return self.broke or self.trouble == UNREADABLE or bool(self.failed) and not (self.ready or self.waiting)
+        return self.broke or self.trouble == UNREADABLE or bool(self.failed) and not (self.ready or self.waiting or self.going)
 
 
 # ── which roles ──────────────────────────────────────────────────────────────
@@ -210,6 +236,7 @@ def _forms(co: Path, root: Path, *, owner: bool) -> tuple[int, str]:
         print(f"[form] {exc}")
         trouble = BUSY if str(exc) == applications.BUSY else BLOCKED
     try:
+        applications.auto()                      # its never-apply list counts whether or not Auto is on
         if not apply_form.prepares():            # as it says now: that may have taken an hour
             return 0, ""
     except Refused as exc:
@@ -221,19 +248,20 @@ def _forms(co: Path, root: Path, *, owner: bool) -> tuple[int, str]:
     if gap:
         print(f"[form] {gap.message}")
         return 0, "" if gap.limit else BLOCKED   # a hosted board has nowhere to do it, and nobody there can help that
-    return (0 if trouble == BLOCKED else apply_form.read_rules().per_day), trouble
+    return (0 if trouble == BLOCKED else apply_form.read_rules().places), trouble
 
 
 def _in_hand(rows: list[dict], never) -> list[tuple[dict, dict]]:
-    """(row, application) for each one under way whose role is still open, best first."""
+    """(row, application) for each one under way whose role is still open, best first, and
+    those with no place to wait yet after the others."""
     out = {}
     for app in application_card.records():       # of two for one row, the one that counts comes last
         if app["state"] in (OPEN, FILLED_IN, APPROVED, SENDING, CODE) and not apply_form.on_never_list(app, never):
             with contextlib.suppress(Refused):
                 row = apply_form._on_board(rows, app)
-                if row.get("status_canonical") == "Evaluated" and not row.get("never_apply"):
+                if row.get("status_canonical") == "Evaluated" and not never_apply.matches(row["company"], never):
                     out[row["num"]] = row, app
-    return sorted(out.values(), key=lambda pair: -(pair[0].get("score_value") or 0))
+    return sorted(out.values(), key=lambda pair: (bool(pair[1].get("parked")), -(pair[0].get("score_value") or 0)))
 
 
 def _utc() -> str:
@@ -279,8 +307,22 @@ def _left(co: Path, row: dict, app: dict) -> int:
     return apply_form.unanswered(app, apply_form.sort_out(co, apply_form.job_for_row(row), app))
 
 
-def _waits(co: Path, row: dict, app: dict) -> bool:
-    return notices.waits(app, _left(co, row, app))
+def _counted(co: Path, row: dict, app: dict, day: Day, *, new: bool, ours: bool = True) -> bool:
+    """Count one that is under way: it goes by itself, waits for the person, or is at
+    neither. False for one that couldn't be filled in: its role is a packet. One they kept
+    back from Auto takes a place, and they aren't told that it waits. `ours` is whether
+    nobody else is getting it ready now."""
+    waits = notices.waits(app, _left(co, row, app))
+    if app["state"] == FILLED_IN and day.auto and auto_apply.why_not(co, app, row, day.auto) in ("", *auto_apply._FOR_NOW):
+        day.going.append(app["id"])
+    elif waits and not (day.auto and app.get("yours")):
+        day.waiting.append(app["id"])
+        day.made += new
+    elif not waits and (app["state"] == BY_HAND or app["state"] == OPEN and ours):
+        return False
+    else:
+        day.others += 1
+    return True
 
 
 def _read(co: Path, row: dict, form: str, never, day: Day, *, owner: bool) -> dict | None:
@@ -297,22 +339,34 @@ def _read(co: Path, row: dict, form: str, never, day: Day, *, owner: bool) -> di
         day.miss(form, str(exc))
         return None
     if app["state"] == BY_HAND:                  # else filling it in says whether the form filler works
-        day.missed = 0
+        day.missed, day.opened = 0, True
         day.barred += app["why"] == form_runner.WHY["hidden_check"]
     return app
 
 
-def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool, opened: bool = False) -> dict:
+def _changed(co: Path, row: dict, app: dict, day: Day) -> bool:
+    """Is one that has its files to be done again? With Auto on also when an answer or a
+    rule has changed since it was filled in, or it would wait for the person for good,
+    which one they kept for themselves does anyway."""
+    if day.auto and app["state"] == FILLED_IN and not app.get("yours"):
+        return apply_form.look_again(co, row, app)[2]
+    return apply_form.outdated(co, row, apply_form.job_for_row(row), app, only_files=True)
+
+
+def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool, opened: bool = False, since: str = "") -> dict:
     """Put the kit in and fill the form in, as far as that goes without the person. The
     kit is current. One somebody else has just changed is left as they have it. `opened`
-    is whether its form was read just now, which shows that the form filler works."""
+    is whether its form was read just now, which shows that the form filler works. `since`
+    is the stamp of one that is to go by itself, with the person's own résumé and no kit."""
     try:
-        if not app["kit"] or apply_form.outdated(co, row, apply_form.job_for_row(row), app, only_files=True):
-            app = apply_form.with_kit(co, row, app, owner=owner, wait=TURN)
+        if not app["kit"] or _changed(co, row, app, day):
+            app = (apply_form.with_own_resume(co, row, app, since, owner=owner, wait=TURN) if since else
+                   apply_form.with_kit(co, row, app, owner=owner, wait=TURN))
         if app["state"] == OPEN and not _left(co, row, app):
             app, opened = apply_form.fill_in(co, app, wait=TURN), True
             day.filled += app["state"] == FILLED_IN
-        day.missed = 0 if opened else day.missed
+        if opened:
+            day.missed, day.opened = 0, True
     except Refused as exc:
         print(f"[form] {exc}")
         now = applications.load(app["id"])       # as it is on record, not as this left it
@@ -320,6 +374,43 @@ def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool, opened: bool
             day.miss(app["id"], str(exc))        # else the person has just approved it, say
         app = now
     return app
+
+
+def _alone(co: Path, row: dict, app: dict, day: Day, *, owner: bool) -> bool:
+    """May this one go by itself once it is filled in? With Auto on, when neither the role
+    nor anything in the form is left to the person, and it isn't one they started."""
+    if not day.auto or any(app.get(k) for k in ("yours", "theirs", "tries")) or auto_apply.unfit(co, app, row, day.auto):
+        return False
+    with contextlib.suppress(Refused):           # which filling it in says too
+        return apply_form.needs_nobody(co, row, app, owner=owner)
+    return False
+
+
+def _by_itself(co: Path, row: dict, app: dict, day: Day, *, owner: bool, stuck: bool, opened: bool = False) -> tuple[dict, bool]:
+    """Auto's part of getting one ready. (the application, whether it is now to be got ready
+    with its kit, as one that needs the person is). One that needs nobody is filled in here,
+    with no kit. One that needs them is `parked` while there is no place for it to wait, or
+    no kit to be had (`stuck`). One got ready to go by itself keeps its stamp when it is done
+    again, so an old one still waits for the person after Auto was switched off and on, and
+    keeps their own résumé when they keep it for themselves."""
+    stamp = app.get("auto")
+    if not stamp and (app["kit"] or not day.auto):
+        return app, True
+    if stamp and app.get("yours"):
+        return _fill(co, row, app, day, owner=owner, since=stamp), False
+    if app["state"] == FILLED_IN and not _changed(co, row, app, day):
+        return app, False
+    if _alone(co, row, app, day, owner=owner):
+        app = _fill(co, row, app, day, owner=owner, opened=opened, since=stamp or day.auto["since"])
+        if app["state"] != OPEN or not _left(co, row, app):
+            return app, False
+    if day.auto and (stuck or not day.place):
+        if not app.get("parked"):
+            app.update(kit=False, auto="", parked=True)
+            with contextlib.suppress(Refused):   # somebody else has just changed it
+                applications.save(app, OPEN)
+        return app, False
+    return {**app, "kit": False}, True
 
 
 def _finish(co: Path, root: Path, hand: list[tuple[dict, dict]], taken: _Taken, day: Day, *, owner: bool) -> None:
@@ -334,22 +425,20 @@ def _finish(co: Path, root: Path, hand: list[tuple[dict, dict]], taken: _Taken, 
             continue                             # on another board meanwhile
         try:
             print(f"── {app['company']} — {app['role']} ({app['id']}, {app['state']})")
-            ours = app["state"] in (OPEN, FILLED_IN) and (app["kit"] or applications.age(app) > CUT_SHORT)
+            ours = app["state"] in (OPEN, FILLED_IN) and (app["kit"] or app.get("parked") or applications.age(app) > CUT_SHORT)
+            if app.get("parked") and not day.place and not _alone(co, row, app, day, owner=owner):
+                continue                         # it stays where it is, and its posting needn't be asked for
             if day.forms and app["state"] in (OPEN, FILLED_IN) and _closed(co, job):
                 day.closed += 1
                 taken.done.add(key)
                 continue
-            if ours and day.fills(app["id"]) and not _stuck(co, row, key, day) and _kit(co, root, row, key, day, owner=owner):
-                app = _fill(co, row, app, day, owner=owner)
-            if app["state"] == BY_HAND:
+            if ours and day.fills(app["id"]):
+                stuck = _stuck(co, row, key, day)
+                app, kit = _by_itself(co, row, app, day, owner=owner, stuck=stuck)
+                if kit and not stuck and _kit(co, root, row, key, day, owner=owner):
+                    app = _fill(co, row, app, day, owner=owner)
+            if not _counted(co, row, app, day, new=new, ours=ours):
                 continue
-            if _waits(co, row, app):
-                day.waiting.append(app["id"])
-                day.made += new
-            elif app["state"] == OPEN and ours:
-                continue
-            else:
-                day.others += 1
         except Exception:                        # noqa: BLE001 - one bad one must not cost the day
             traceback.print_exc()
             day.failed += 1
@@ -427,9 +516,17 @@ def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool) -> Day:
     unbuilt = last.get(UNBUILT) or []
     day.last = set(unbuilt if len(unbuilt) >= MAX_FAILURES else [])
     day.resting = {form for form, (_, left) in failed.items() if left > 0}
+    day.failed_before = set(failed)
     rows = state_sync.board_rows(co / "data" / "applications.md")
     pairs = candidates(rows, role_select.select(co, min_score=apply_kit.tailor_line()))
-    never, taken = never_apply.listed(root=search_config.ROOT), _Taken()
+    auto = applications.auto()
+    never, taken = [*never_apply.listed(root=search_config.ROOT), *auto["never"]], _Taken()
+    pairs = [(row, job) for row, job in pairs if not never_apply.matches(job.company, never)]
+    if auto["on"] and day.forms and min(daily := auto_apply._day(auto), auto["per_week"]):
+        day.auto, day.daily, now = auto, daily, applications._now()
+        told = auto_apply._opening(now, auto["hours"])
+        day.runs += (auto_apply._opening(told + timedelta(minutes=auto["hold_minutes"]), auto["hours"]) - now).days
+        apply_kit._render_base(root)             # their own résumé, where it is a Markdown file: no kit does it here
     for r in rows:
         if r.get("status_canonical") not in _NOT_APPLIED:
             job = role_select.job_for_row(r)
@@ -445,7 +542,9 @@ def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool) -> Day:
         theirs = {app["id"] for app in application_card.records() if application_card._tag(app) == BY_HAND}
         listed = [job for key, job in keys.items() if (form := apply_form.id_in(job.url, job.company))
                   and (key in was_ready or form in theirs)]
-        _look_up(co, [*(apply_form.job_for_row(r) for r, _ in hand), *listed, *ask], owner=owner)
+        # Of the parked, which come last, only those that may get a place today.
+        soon = hand[:sum(not app.get("parked") for _, app in hand) + day.forms]
+        _look_up(co, [*(apply_form.job_for_row(r) for r, _ in soon), *listed, *ask], owner=owner)
         # An answer that couldn't be kept is remembered here, or it would be asked for every day.
         now = _utc()
         asked = {key: now if job in ask else asked[key] for key, job in keys.items() if job in ask or key in asked}
@@ -484,7 +583,7 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
         return
     leave, app = _on_record(co, row, rows, never)
     day.rested |= form in day.resting
-    try_form = (not stuck and app is None and day.room and day.fills(form)
+    try_form = ((day.auto or not stuck) and app is None and day.room and day.fills(form)
                 and bool(row.get("report_num")) and bool(apply_form.address(co, job)))       # the board opens it by its report
     if leave or full and not try_form:
         return
@@ -493,7 +592,7 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
         if not full:
             day.ask.append(key)
         return
-    if stuck and not keep:
+    if stuck and not keep and not try_form:
         return
     if _closed(co, job):
         day.closed += 1
@@ -506,6 +605,12 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
         day.closed += 1
         return
     by_hand = not try_form or app is None or app["state"] == BY_HAND
+    if day.auto and not by_hand:
+        app, kit = _by_itself(co, row, app, day, owner=owner, stuck=stuck, opened=True)
+        if not kit and _counted(co, row, app, day, new=True):
+            taken.add(job.company, job.role, app["id"])
+            return
+        by_hand = not kit
     if full and by_hand:
         return
     built = not stuck and _kit(co, root, row, key, day, owner=owner)
@@ -519,13 +624,7 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
         return
     if built and not by_hand:
         app = _fill(co, row, app, day, owner=owner, opened=True)
-        if _waits(co, row, app):
-            day.waiting.append(app["id"])
-            day.made += 1
-            taken.add(job.company, job.role, app["id"])
-            return
-        if app["state"] not in (OPEN, BY_HAND):              # they have approved it meanwhile, say
-            day.others += 1
+        if _counted(co, row, app, day, new=True):            # they may have approved it meanwhile, say
             taken.add(job.company, job.role, app["id"])
             return
     if by_hand and _on_record(co, row, rows, never)[0]:      # filled in on the board while its kit was built
@@ -564,23 +663,30 @@ def message(day: Day) -> str:
     """The day's one message, or "" when there is nothing to say. Counts and a link, no names."""
     lines, waiting = [], len(day.waiting)
     if day.trouble == UNREADABLE:
-        return "\n".join(filter(None, ("Your search settings can't be read, so nothing was got ready today." + _why(),
+        what = "search settings"
+        try:
+            applications.auto()                  # its never-apply list counts here as well
+        except Refused:
+            what = "settings for Auto"
+        return "\n".join(filter(None, (f"Your {what} can't be read, so nothing was got ready today." + _why(),
                                        notices.link("#ready"))))
     if day.trouble == STOPPED:
         lines.append(f"Applications are stopped, so no {'more ' if day.filled else ''}forms were filled in.")
     elif day.forms and waiting:
-        full = not day.made and waiting + day.others >= day.forms
+        full = not day.made and waiting + day.others >= day.forms and not day.auto
         lines.append(_are(waiting, "application", "applications") + " waiting for you"
                      + (", so no new ones were filled in." if full else "."))
+    if day.trouble != STOPPED and (n := len(day.going)):
+        lines.append(_are(n, "application", "applications") + f" ready to go by {'themselves' if n > 1 else 'itself'}, as your limits allow.")
     if day.trouble == BUSY:
         lines.append(f"The board was busy with other applications, so no {'more ' if day.filled else ''}forms were filled in today.")
-    elif day.trouble == BLOCKED or day.missed >= MAX_FAILURES or day.missed and not waiting:
+    elif day.trouble == BLOCKED or day.down or day.bad and not (waiting or day.going):
         lines.append(f"{'Some forms' if day.filled else 'Forms'} couldn't be filled in today." + _why())
     elif day.barred and day.barred == day.read:
         lines.append("The forms opened today check for bots out of sight, and your settings leave those to you."
                      + (" To have them sent from the board, ask whoever runs this server." if hosted.owner_mode()
                         else " The setting is hidden_check, under applications."))
-    elif day.forms and day.rested and not (day.read or waiting or day.others):
+    elif day.forms and day.rested and not (day.read or waiting or day.others or day.going):
         lines.append("Forms couldn't be filled in lately, so none was tried today. They are tried again within a few days.")
     if ready := len(day.ready):
         fresh = "" if day.new == ready else f", {day.new} of them new" if day.new else ", none of them new"
@@ -632,6 +738,7 @@ def run(co: Path, root: Path, *, limit: int, owner: bool, notify: bool = True, u
     if gap:
         _log(gap.message)
     _log(f"{len(day.ready)} ready ({day.new} new), {len(day.waiting)} applications waiting ({day.made} new), "
+         + (f"{len(day.going)} going by themselves, " if day.auto else "") +
          f"{len(day.ask)} to decide on, {day.closed} closed, {day.failed} failed; details in {path}")
     if notify:
         if text := message(day):
@@ -640,7 +747,7 @@ def run(co: Path, root: Path, *, limit: int, owner: bool, notify: bool = True, u
             time.sleep(1)                        # Discord takes a few at a time
             notices.tell(*each, urlopen=urlopen)
     # A form filler that is down is for whoever runs the timer to hear of too.
-    return 1 if day.nothing_new or day.trouble == BLOCKED or day.missed >= MAX_FAILURES else 0
+    return 1 if day.nothing_new or day.trouble == BLOCKED or day.down else 0
 
 
 def main(argv=None) -> int:

@@ -534,13 +534,17 @@ tbody tr.selected { background: #233047; }
 }
 .answers-fact button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .answers-fact button:disabled { opacity: 0.5; cursor: default; }
-#answers-body .hint { margin: 0; font-size: 12px; }
-#answers-body > .hint { margin-bottom: 12px; }
+.answers-fact p, .answers-body .hint { margin: 0; }
+.answers-body .hint { font-size: 12px; }
+.answers-body > .hint { margin-bottom: 12px; }
 /* It is long, so its ✕ stays in reach. */
-#answers-modal .modal-head { position: sticky; top: -24px; margin: -24px -24px 0; padding: 16px 24px; background: var(--panel); z-index: 1; flex-wrap: wrap; }
-#answers-modal h2:focus { outline: none; }
-#answers-code { flex-basis: 100%; }
-#answers-body .kit-good { font-size: 12px; }
+.answers-modal .modal-head { position: sticky; top: -24px; margin: -24px -24px 0; padding: 16px 24px; background: var(--panel); z-index: 1; flex-wrap: wrap; }
+.answers-modal h2:focus { outline: none; }
+.answers-code { flex-basis: 100%; }
+.answers-body .kit-good { font-size: 12px; }
+.answers-body .kit-row .kit-field { width: 5em; }
+.answers-fact .auto-sent { text-align: left; }
+.auto-sent .hint { display: block; }
 
 #add-job-form { display: flex; flex-direction: column; gap: 8px; }
 #add-job-form label { font-size: 13px; color: var(--muted); }
@@ -755,7 +759,7 @@ tbody tr.selected { background: #233047; }
 
   /* Big enough for a thumb, and 16px so iOS doesn't zoom the page into a field. */
   .kit-panel { font-size: 15px; }
-  .kit-panel button, .kit-panel a.kit-go, .kit-download, .report-head button, .report-head select {
+  .kit-panel button, .kit-panel a.kit-go, .kit-download, .report-head button, .report-head select, .answers-fact button {
     min-height: 44px; font-size: 15px;
   }
   .kit-panel a.kit-go, .kit-download { display: inline-flex; align-items: center; }

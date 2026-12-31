@@ -412,8 +412,9 @@ kit and not 🤝 Hand off.
 ### Have a form filled in for you (Greenhouse)
 
 This fills in one role's application form in a browser of its own, shows you every
-answer and a picture of the form, and sends it only when you approve it. Install its
-browser part once, in the venv: `pip install -r requirements-forms.txt`.
+answer and a picture of the form, and sends it only when you approve it, unless you
+switch [Auto](#auto-send-the-ones-that-need-nothing-from-you) on. Install its browser
+part once, in the venv: `pip install -r requirements-forms.txt`.
 
 On the board, open a role and press **✍ Fill in the form**. The card asks you what only
 you can answer, then shows the form as it will be sent. **Approve and send** sends
@@ -456,9 +457,9 @@ is no longer asked to draft answers to these questions.
 
 It sends nothing to an employer on your never-apply list (the list has to be in
 `config/search.yml`, even if it is empty: `never_apply: []`), nothing when the posting or
-the site's terms turn automation away, nothing twice, and at most 5 a day. If the form
-has changed since you approved it, you see it again first. A role counts as applied
-only once the employer's confirmation page appears.
+the site's terms turn automation away, nothing twice, and at most 5 a day unless you set
+another number. If the form has changed since you approved it, you see it again first. A
+role counts as applied only once the employer's confirmation page appears.
 
 **Have them filled in every day.** Put this in `config/search.yml`, and run
 `python -m pipeline.packets` from a timer (see "A few ready each day" below):
@@ -470,7 +471,7 @@ applications:
 ```
 
 The best roles whose form it knows are then filled in and wait for your yes, up to
-`per_day` (5) at a time. It still sends nothing by itself. Each one gets a Discord
+`per_day` (5) at a time. Each one gets a Discord
 message of its own, which says whether it needs answers or only your yes and links to
 it on your board. You also get a message when one you approved wasn't sent, or may not
 have been. A role whose form can't be filled in stays in the list to apply to by hand,
@@ -499,6 +500,48 @@ Push from another copy reaches a board only with the next daily run on GitHub.
   status are left blank, and it says so. To have them answered, press **Answer them
   instead** on the card, or run `python -m pipeline.apply_form self-id 123`, once. Those answers stay in
   `output/applications/` where your board runs, and no AI sees them.
+
+### Auto: send the ones that need nothing from you
+
+Off until you switch it on, with the **Auto: off** button at the top of the board. The
+daily run above then gets ready the applications that need nothing from you, and the
+board sends them without a tap. Everything else waits for your yes, as before.
+
+One goes by itself only when all of this is so:
+
+- Your profile, **My answers** or an answer you approved covers every question it has to
+  answer. Optional questions they don't cover are left blank. A text you wrote on another
+  employer's form doesn't count, as it may be about them. An answer of up to six words does.
+- It uses your own résumé, with no letter. Nothing in it was written by an AI, apart from
+  answers you have read and approved.
+- It doesn't ask you to agree to anything, apart from a privacy notice if you ticked that
+  box in **My answers**.
+- The role scores 4.5 or more, its evaluation says to apply, names nothing that may rule
+  it out and doesn't find the posting suspicious, and it is clearly somewhere you can work.
+- You didn't start it yourself, keep it back, or skip the same job elsewhere on the board,
+  and it isn't one you approved that then didn't go.
+
+You set the score, the most in a day (3) and in 7 days (10), the hours it may send in (9
+to 21) and how long you get to look first (2 hours; 0 sends at once). The ones you sent
+yourself count too, and a number above 5 lets you send that many yourself, whether or not
+Auto is on. If your search settings have a `per_day`, no more than that go in a day,
+whatever you set here.
+
+With Discord set up, you get a message when that time starts and another once it was
+sent. **Don't send this one**, on its card, keeps it back. An application whose card you
+have just opened is left alone for 10 minutes.
+
+It stops until the next day if an employer's emailed code isn't entered in time, or if
+three in a row don't go. **⏸ Stop applications** stops it at once. What was ready before
+you switched it off, or stopped it, waits for your yes when you switch it back on.
+
+- It needs `hidden_check: send` (above) for most forms. It doesn't need `prepare: true`,
+  but `prepare: false` keeps it from getting any ready.
+- It sends only while the board is running, so it suits a board that is always on. Switch
+  it on in one place only.
+- Names you add under **Also never** count like your never-apply list, on that board.
+- If you use other copies, set `PUSH_ON_REFRESH=true` where it runs, so they learn what
+  was applied to.
 
 ### What happens at the Submit button — your call
 

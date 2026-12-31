@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from pipeline import handoff, kit_files, usual_answers, wordings
+from pipeline import handoff, kit_files, never_apply, usual_answers, wordings
 from pipeline._batch_common import atomic_write_text, job_description_block, one_line, parse_json_loose
 
 APPROVED = "approved-answers.json"
@@ -628,6 +628,15 @@ _lock = threading.Lock()
 # About this employer or role, so its answer is no use to another.
 _THIS_ONE = re.compile(r"\b(?:why|interest\w*|excit\w*|commut\w*|(?-i:us)|our|we|here|"
                        r"this (?:role|position|job|company|team|opportunity|opening))\b", re.I)
+# Said by a text box alone: "Are you able to do the job?" with a yes or a no is of use to any.
+_WRITTEN_TO = re.compile(r"\b(?:letter|message|additional (?:info\w*|details?|comments?|notes?|remarks?)|anything else|motivat\w*|"
+                         r"appeal\w*|draws?|attract\w*|join|the (?:role|position|company|team|opportunity|organi[sz]ation))\b", re.I)
+
+
+def _for_this_one(item: dict) -> bool:
+    """Is this question about this employer or role, so that its answer is no use to another?"""
+    asked = f"{item['after']} {item['label']}"
+    return bool(_THIS_ONE.search(asked) or not item["options"] and _WRITTEN_TO.search(asked))
 
 
 def _approved_path() -> Path:
@@ -642,7 +651,7 @@ def _load_approved() -> list[dict]:
     got = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(got, dict) or not isinstance(got.get("answers"), list):
         raise ValueError("no list of answers in it")
-    return [{k: str(a.get(k) or "") for k in ("question", "after", "answer", "only", "on", "country")}
+    return [{k: str(a.get(k) or "") for k in ("question", "after", "answer", "only", "on", "country", "role")}
             for a in got["answers"] if isinstance(a, dict) and a.get("question") and a.get("answer")]
 
 
@@ -684,7 +693,8 @@ def _where(item: dict, country: str | None) -> str | None:
 def _approval(item: dict, approved: list[dict], kit: str, country: str | None) -> dict | None:
     """The approved answer that fits this question: this posting's own first."""
     where = _where(item, country)
-    fits = [a for a in approved if _asks(a, item) and (a["only"] == kit or not a["only"] and a["country"] == where)
+    here = _for_this_one(item)                   # one saved before a word was known for it says no `only`
+    fits = [a for a in approved if _asks(a, item) and (a["only"] == kit or not a["only"] and not here and a["country"] == where)
             and (not item["options"] or _chosen(a["answer"], item))]
     return max(fits, key=lambda a: bool(a["only"]), default=None)
 
@@ -732,7 +742,7 @@ def _shown(career_ops, job, items: list[dict], about: dict | None = None) -> lis
         if a and usual and not a["only"] and a["on"] < (sheet.on[usual.fact] if usual.answer else sheet.replaced.get(usual.fact, "")):
             a = None
         if a:
-            shown.update(status="approved", answer=a["answer"], basis="",
+            shown.update(status="approved", answer=a["answer"], basis="", elsewhere=not a["only"] and a["role"] != kit,
                          note=f"Approved {a['on'][:10]}" + (" for this role." if a["only"] else ". Used whenever a form asks this."))
         elif usual and usual.answer:
             shown.update(status=USUAL, answer=usual.answer, basis="", note="", source=usual.fact)
@@ -804,10 +814,10 @@ def save(job, item: dict, answer: str, country: str | None = None) -> None:
     if answer and item["options"] and not (answer := _chosen(answer, item)):
         raise NotSaved("Choose one of the form's own answers.")
     kit = kit_files.kit_key(job.url, job.role)
-    company = _key(job.company)
-    asked = f"{item['after']} {item['label']}"
+    company, stem = _key(job.company), " ".join(never_apply._stem(job.company))      # nobody writes "Globex, Inc." in an answer
+    said = _key(f"{item['after']} {item['label']} {answer}")
     where = _where(item, country)
-    only = kit if where is None or _THIS_ONE.search(asked) or (company and company in _key(f"{asked} {answer}")) else ""
+    only = kit if where is None or _for_this_one(item) or company and company in said or stem and f" {stem} " in f" {said} " else ""
     with _lock:
         try:
             kept = _load_approved()
@@ -816,6 +826,6 @@ def save(job, item: dict, answer: str, country: str | None = None) -> None:
         kept = [a for a in kept if not (_asks(a, item) and (a["only"] == kit or not a["only"] and a["country"] == (where or "")))
                 and not _of_themselves(a["question"])]     # saved before it was known for one
         if answer:
-            kept.append({"question": item["label"], "after": item["after"], "answer": answer, "only": only,
+            kept.append({"question": item["label"], "after": item["after"], "answer": answer, "only": only, "role": kit,
                          "country": "" if only else where, "on": datetime.now().isoformat(timespec="seconds")})
         atomic_write_text(_approved_path(), json.dumps({"answers": kept}, ensure_ascii=False, indent=1) + "\n")

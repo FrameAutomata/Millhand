@@ -15,12 +15,16 @@ ended), the files that are sent, and a picture of the form before and after.
   given (`wanted_a_code`) is the only kind that may start again, when the person asks
   and says that no confirmation has come.
 - **What was approved is what is sent.** `approve` keeps a digest of the form, the
-  answers, the files and everything agreed to; `begin` refuses when it differs now.
+  answers, the files and everything agreed to; `begin` refuses when it differs now. The
+  yes is the person's, or Auto's where they switched Auto on (pipeline/auto_apply.py), and
+  the record says which (`by`).
 - **Two windows can't undo each other.** Each save is of the record as it was last read
   (`rev`); one from before another window's change is refused, and `changing` is held
   around a read, a change and a save in this process.
 - **The switch.** While output/applications/STOP is there, nothing is filled in or sent.
   Throwing it takes back every yes that hasn't gone, so switching back on sends nothing.
+- **Auto's settings** are here too (`auto`, `set_auto`), and nowhere else: a search config
+  is copied between computers, and two copies with Auto on would each apply.
 - **A record that can't be read stops all sending**, since it may be the one that
   counts towards the day's limit.
 
@@ -30,6 +34,7 @@ reset leaves it alone: it is what stops a second application."""
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -37,7 +42,7 @@ import re
 import secrets
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pipeline import form_runner
@@ -48,9 +53,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "output" / "applications"
 RECORD, SENT, STOP, LOCK, SELF_ID = "application.json", "SENT", "STOP", ".lock", "self-identification.json"
 TOLD = "TOLD"                    # the last thing the person was sent a message about (pipeline/notices.py)
+AUTO = "auto.json"
+BY_AUTO = "auto"                 # whose yes it was, on the record and in its history: the person's own says nothing
 
 OPEN = "open"                    # waiting for answers only the person has
-READY = "ready"                  # filled in, and waiting for their yes
+READY = "ready"                  # filled in, and waiting for a yes: theirs, or Auto's
 APPROVED = "approved"
 SENDING = "sending"
 CODE = "code"                    # refused by the employer's site until it is told the code it emailed the person
@@ -65,6 +72,11 @@ BUSY = "Another application is being filled in. Try again in a few minutes."
 STOPPED = "Applications are stopped. Nothing is filled in or sent until you switch them back on."
 HELD_BACK = "It wasn't sent: applications were stopped. Approve it again to send it."
 LOST = "It wasn't sent: the board stopped before its turn came. Approve it again to send it."
+TOOK_BACK = "You took it back before it was sent."
+ANSWERS_CHANGED = "You changed My answers before it was sent. Look at it again first."
+AUTO_OFF = "Auto was switched off before it was sent."
+PAUSED = "Auto is waiting. "       # what follows holds up every one of Auto's, and says nothing of this one
+AT_LIMIT = "and the most in a day is"
 ASK = " Ask whoever runs this server."
 LONGEST_WAIT = 3600              # seconds an approved one waits for the ones ahead of it
 _LOCK_AGE = form_runner.MAX_SECONDS + 300
@@ -190,7 +202,8 @@ def save(app: dict, state: str = "", why: str = "") -> dict:
             raise Refused("This application was started again in another window. Look at it there.")
         if state:
             app.update(state=state, why=why)
-            app.setdefault("history", []).append({"at": _now().isoformat(timespec="seconds"), "state": state, "why": why})
+            by = {"by": app["by"]} if state == APPROVED and app.get("by") else {}
+            app.setdefault("history", []).append({"at": _now().isoformat(timespec="seconds"), "state": state, "why": why, **by})
         rev = app.get("rev", 0) + 1
         _write(folder(app["id"]) / RECORD, {**app, "rev": rev})
         app["rev"] = rev
@@ -234,10 +247,14 @@ def told(app_id: str) -> str:
         return ""
 
 
-def keep_told(app_id: str, what: str) -> None:
-    """In a file of its own: a change to the record would undo what someone has open."""
-    with contextlib.suppress(OSError):           # they are told twice, at worst
+def keep_told(app_id: str, what: str) -> bool:
+    """In a file of its own: a change to the record would undo what someone has open.
+    Whether it was kept: they are told twice where it wasn't."""
+    try:
         (folder(app_id) / TOLD).write_text(what, encoding="utf-8")
+    except OSError:
+        return False
+    return True
 
 
 # ── the switch and the limit ─────────────────────────────────────────────────
@@ -266,7 +283,12 @@ def stop() -> bool:
 
 
 def resume() -> None:
-    (DIR / STOP).unlink(missing_ok=True)
+    """Switch applications back on. Auto starts afresh, so what it had got ready before
+    waits for the person. Refused when its settings can't be read."""
+    with changing:
+        if stopped() and (settings := auto())["on"]:
+            _write(DIR / AUTO, {**settings, "since": _since()})
+        (DIR / STOP).unlink(missing_ok=True)
 
 
 def refuse_if_stopped() -> None:
@@ -285,11 +307,17 @@ def sent_at(app_id: str) -> str:
         raise _unreadable(path) from None
 
 
-def sent_today() -> int:
-    """How many were told to go today, however they ended. One with no time counts."""
-    today = _now().date().isoformat()
-    return sum(at.startswith((today, "at")) for app in everything()
+def sent_in(days: int) -> int:
+    """How many were told to go in the last `days` days, today being one of them, however
+    they ended. One with no time counts."""
+    today = _now().date()
+    first, last = ((today + timedelta(days=n)).isoformat() for n in (1 - days, 1))    # tomorrow's too: the time zone may have moved back
+    return sum(at.startswith("at") or first <= at[:10] <= last for app in everything()
                for at in (sent_at(app["id"]) or app.get("sent_at") or "", *app.get("tries", [])) if at)
+
+
+def sent_today() -> int:
+    return sent_in(1)
 
 
 def wanted_a_code(app: dict) -> bool:
@@ -374,10 +402,11 @@ def _tell_cut_off() -> None:
         raise unreadable
 
 
-def settle(wait: float = 0) -> None:
+def settle(wait: float = 0, *, by: str | None = None) -> None:
     """Put right what a board or a terminal that was shut down left behind: a send that
     was cut off (`one_at_a_time` does those), and a yes nobody is acting on any more,
-    older than anyone waits for a turn."""
+    older than anyone waits for a turn. One given by `by` is taken back however new it is:
+    who asks knows that nobody is acting on it."""
     if not names():
         return
     try:
@@ -388,8 +417,80 @@ def settle(wait: float = 0) -> None:
             for name in names():
                 with contextlib.suppress(Refused, OSError):
                     app = load(name)
-                    if app and app["state"] == APPROVED and age(app) > LONGEST_WAIT + form_runner.MAX_SECONDS:
+                    if app and app["state"] == APPROVED and (by and app.get("by") == by or age(app) > LONGEST_WAIT + form_runner.MAX_SECONDS):
                         withdraw(app, LOST)
+
+
+# ── Auto's settings ──────────────────────────────────────────────────────────
+
+def _whole(value, most: int) -> bool:
+    return type(value) is int and 0 <= value <= most
+
+
+# Each with its default, what will do for it, and what to say when something else is given.
+_SETTINGS = {
+    "on": (False, lambda v: type(v) is bool, "Auto is either on or off."),
+    "since": ("", lambda v: isinstance(v, str), ""),
+    "hold_minutes": (120, lambda v: _whole(v, 10080), "The minutes to wait are a whole number from 0 to 10080, which is a week."),
+    "per_day": (3, lambda v: _whole(v, 50), "The most in a day is a whole number from 0 to 50."),
+    "per_week": (10, lambda v: _whole(v, 200), "The most in 7 days is a whole number from 0 to 200."),
+    "min_score": (4.5, lambda v: type(v) in (int, float) and 0 <= v <= 5, "The score is a number from 0 to 5."),
+    "hours": ([9, 21], lambda v: isinstance(v, list) and len(v) == 2 and all(_whole(h, 24) for h in v) and v[0] < v[1],
+              "The hours are two whole numbers from 0 to 24, the earlier one first."),
+    "never": ([], lambda v: isinstance(v, list) and len(v) <= 200 and all(
+        isinstance(n, str) and len(n) <= 100 and any(c.isalnum() for c in n) for n in v),
+              "Write one employer's name to a line: at most 200 of them, each at most 100 letters long."),
+}
+
+
+def _checked(settings: dict) -> dict:
+    """Every setting, with the default where there is none. Refused when one won't do."""
+    out = {}
+    for name, (default, will_do, says) in _SETTINGS.items():
+        value = settings.get(name, copy.deepcopy(default))
+        if name == "never" and isinstance(value, list) and all(isinstance(n, str) for n in value):
+            value = list(dict.fromkeys(filter(None, map(str.strip, value))))
+        if not will_do(value):
+            raise Refused(says)
+        out[name] = value
+    return out
+
+
+def auto() -> dict:
+    """Auto's settings: `on`, `since` (which switch-on this is), `hold_minutes`, `per_day`,
+    `per_week`, `min_score`, `hours` and `never`, the employers the person added to the
+    never-apply list there. Those count for every application, so when this can't be read
+    none is sent, a yes of the person's own included."""
+    try:
+        settings = _checked(_read(DIR / AUTO) or {})
+        return {**settings, "on": settings["on"] and bool(settings["since"])}     # on by hand is no switch-on
+    except Refused:
+        raise Refused(f"Auto's settings ({_named(DIR / AUTO)}) can't be read, so nothing is sent, by Auto or by you, "
+                      "until they are put right." + or_ask("")) from None
+
+
+def _since() -> str:
+    """A name for this switch-on, which no earlier one had."""
+    return f"{_now().isoformat(timespec='seconds')} {secrets.token_hex(4)}"
+
+
+def set_auto(changes: dict) -> dict:
+    """Keep the settings the person changed. Switching Auto on starts afresh: what was got
+    ready before is not Auto's to send. Switching it off takes back each yes of its own that
+    hasn't gone. Refused, with nothing kept, when a value won't do."""
+    if set(changes) - (set(_SETTINGS) - {"since"}):
+        raise Refused("This page is out of date. Reload it first.")
+    with changing:
+        was = auto()
+        now = _checked({**was, **changes})
+        if now["on"] and not was["on"]:
+            now["since"] = _since()
+        elif not now["on"]:
+            now["since"] = ""
+        _write(DIR / AUTO, now)
+        if was["on"] and not now["on"]:
+            hold_approved(AUTO_OFF, by=BY_AUTO)
+    return now
 
 
 # ── approving and sending ────────────────────────────────────────────────────
@@ -400,13 +501,15 @@ def digest(app: dict) -> str:
     return hashlib.sha256(json.dumps(covered, sort_keys=True).encode()).hexdigest()
 
 
-def approve(app: dict, shown: str) -> dict:
-    """The person's yes to what they were shown (`digest` as it was then)."""
+def approve(app: dict, shown: str, by: str = "") -> dict:
+    """The person's yes to what they were shown (`digest` as it was then), or Auto's, with
+    `by` saying so."""
     if app["state"] not in (READY, APPROVED) or shown != digest(app):
         raise Refused("The application has changed since you looked at it. Look at it again first.")
     if app["state"] == APPROVED:                 # the same yes again, which may be on its way already
         return app
-    app["approved"] = shown
+    app.pop("by", None)
+    app.update(approved=shown, **({"by": by} if by else {}))
     return save(app, APPROVED)
 
 
@@ -417,12 +520,21 @@ def withdraw(app: dict, why: str = "") -> dict:
     return save(app, READY, why) if app["state"] == APPROVED else app
 
 
-def hold_approved(why: str) -> None:
-    """Take back every yes that hasn't been sent."""
+def keep_back(app: dict) -> dict:
+    """The person keeps this one for themselves: Auto never sends it, filled in again or
+    not, and a yes that hasn't gone is taken back. Their own Approve still sends it."""
+    refuse_if_sent(app["id"])
+    app["yours"] = True
+    return withdraw(app, TOOK_BACK) if app["state"] == APPROVED else save(app)
+
+
+def hold_approved(why: str, by: str = "") -> None:
+    """Take back every yes that hasn't been sent, or only those given `by` Auto."""
     with changing:
         for name in names():
             with contextlib.suppress(Refused, OSError):
-                if (app := load(name)) and app["state"] == APPROVED and not sent_at(name):
+                app = load(name)
+                if app and app["state"] == APPROVED and by in ("", app.get("by")) and not sent_at(name):
                     withdraw(app, why)
 
 
@@ -448,7 +560,7 @@ def refuse_if_sent(app_id: str) -> None:
 
 def refuse_if_full(per_day: int) -> None:
     if (n := sent_today()) >= per_day:
-        raise Refused(f"{n} application{'s were' if n != 1 else ' was'} sent today, which is your limit of {per_day}.")
+        raise Refused(f"{n} application{'s were' if n != 1 else ' was'} sent today, {AT_LIMIT} {per_day}.")
 
 
 def begin(app: dict, per_day: int) -> dict:
@@ -471,5 +583,12 @@ def begin(app: dict, per_day: int) -> dict:
             refuse_if_sent(app["id"])
             raise
         _on_disk(folder(app["id"]))
+        try:                                     # `changing` holds up no terminal: Stop may have been pressed there since
+            refuse_if_stopped()
+            refuse_if_changed(app)
+        except Refused:
+            (folder(app["id"]) / SENT).unlink()
+            _on_disk(folder(app["id"]))
+            raise
         app["sent_at"] = at
         return save(app, SENDING)

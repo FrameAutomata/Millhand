@@ -3,9 +3,11 @@
 A task is started by a fixed-path POST that answers its id at once, runs on a
 thread, and is read back by the one poll route (`GET /api/tasks/{task_id}`):
 its kind, whether it is still running, the named steps it has reached, how long
-it has run, and then its result or the sentence saying why it failed. Two
-kinds: an apply kit's build and interview prep. Add-Job keeps its own store,
-because it shares a lock with the tracker slot and the sync count.
+it has run, and then its result or the sentence saying why it failed. Three
+kinds: an apply kit's build, interview prep, and an application being got
+ready, filled in or sent (one Auto sends runs on the server's own loop, with
+no POST). Add-Job keeps its own store, because it shares a lock with the
+tracker slot and the sync count.
 
 `key` is the feature's own name for what the task is about — the kit key of a
 posting, the file a prep is written to; never a tracker number, since a
@@ -93,6 +95,11 @@ class Registry:
             return next((tid for tid, t in self._tasks.items()
                          if t["status"] == PENDING and t["kind"] == kind and t["key"] == key),
                         None)
+
+    def running(self, kind: str) -> bool:
+        """Is any task of `kind` running?"""
+        with self._lock:
+            return any(t["status"] == PENDING and t["kind"] == kind for t in self._tasks.values())
 
     def discard(self, task_id: str) -> None:
         """Forget a task that never started running (its thread could not start)."""

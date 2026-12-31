@@ -293,6 +293,14 @@ def _upload(root: Path, *, hosted: bool) -> Path | None:
     return path
 
 
+def _resume_on_file(root: Path, *, hosted: bool) -> bool:
+    """Is there a résumé of the person's own that a form takes, or a Markdown one, which
+    is made into one when it is needed?"""
+    from pipeline.resume_text import resolve_resume_path
+    path = resolve_resume_path(os.environ.get("RESUME_PATH", ""), root)
+    return _upload(root, hosted=hosted) is not None or bool(path and path.is_file() and (not hosted or _inside(path, root)))
+
+
 def _base_status(root: Path, *, hosted: bool, failed: bool) -> tuple[Path | None, str]:
     """The person's own résumé as a kit offers it now, and what to say about
     it: read, nothing rendered, so a note goes when its cause does (a résumé
@@ -340,11 +348,16 @@ def _below(row: dict, line: float) -> bool:
     return score is None or score < line
 
 
-def _facts(co: Path, job) -> dict:
-    """report_facts of the row's own report; every field blank with none here."""
+def _report(co: Path, job) -> str:
+    """The text of the row's own report, "" with none here."""
     path = (resolve_report(co, job.report_path, num_text=job.report_num, company=job.company)
             if job.report_path else None)
-    return report_facts.facts(read_text(path) if path else "")
+    return read_text(path) if path else ""
+
+
+def _facts(co: Path, job) -> dict:
+    """report_facts of the row's own report; every field blank with none here."""
+    return report_facts.facts(_report(co, job))
 
 
 def _employer(co: Path, job) -> dict:
@@ -782,6 +795,18 @@ def download_name(kind: str, *, full_name: str, company: str, suffix: str) -> st
     return f"{name} - Resume{suffix}" if name else f"Resume{suffix}"
 
 
+def own_resume(career_ops, root, *, owner: bool):
+    """(path, media type, download name) of the person's own résumé as a form takes it, or
+    None. It is no kit's, so none is needed for it."""
+    from pipeline.candidate_profile import ApplyProfile
+    path = _upload(Path(root), hosted=owner)
+    media = _BASE_TYPES.get(path.suffix.lower()) if path else None
+    if media is None or not path.is_file():
+        return None
+    return path, media, download_name("base-resume", full_name=ApplyProfile.load(Path(career_ops)).full_name,
+                                      company="", suffix=path.suffix.lower())
+
+
 def kit_file(career_ops, root, key: str, kind: str, *, owner: bool):
     """(path, media type, download name) of one file of the kit `key` names, or
     None: an unknown kind, a key that is not a kit key or names no kit, or a
@@ -794,18 +819,12 @@ def kit_file(career_ops, root, key: str, kind: str, *, owner: bool):
     folder = kit_files.dir_for_key(co, key)
     if folder is None or kind not in KINDS:
         return None
+    if kind == "base-resume":
+        return own_resume(co, root, owner=owner)
     if kind == "resume":
         path, media, suffix = folder / kit_files.RESUME_PDF, "application/pdf", ".pdf"
-    elif kind == "cover":
-        path, media, suffix = folder / kit_files.COVER_MD, "text/plain; charset=utf-8", ".txt"
     else:
-        path = _upload(Path(root), hosted=owner)
-        if path is None:
-            return None
-        suffix = path.suffix.lower()
-        media = _BASE_TYPES.get(suffix)
-        if media is None:
-            return None
+        path, media, suffix = folder / kit_files.COVER_MD, "text/plain; charset=utf-8", ".txt"
     if not path.is_file():
         return None
     company = kit_files.read_kit_json(folder).get("company") or ""

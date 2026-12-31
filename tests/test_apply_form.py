@@ -20,7 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import applications, apply_form, apply_kit, apply_mode, employer_posting, form_answers, form_runner, kit_files, notices, search_config, state_sync
+from pipeline import (applications, apply_form, apply_kit, apply_mode, auto_apply, employer_posting, form_answers, form_runner, kit_files,
+                      notices, search_config, state_sync)
 from pipeline.app import data, reset
 from pipeline.applications import APPLIED, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused
 from tests import practice_employer
@@ -55,7 +56,7 @@ class Filler:
         self.questions, self.more, self.runs = list(questions), list(more), []
         self.ends = ends or {"outcome": "confirmed", "page": "Thank you", "picture": PICTURE}
         self.on_prepare, self.on_read = prepare, read
-        self.form = {"company": "Globex", "title": "Data Engineer", "place": "Dallas", "check": "hidden", "seen": "v1",
+        self.form = {"company": "Globex", "title": "Data Engineer", "place": "Dallas, TX", "check": "hidden", "seen": "v1",
                      "words": ["Apply for this job", "Data Engineer", JD], **form}
         self.sent = 0
 
@@ -321,9 +322,20 @@ def test_the_more_cautious_of_two_settings_files_counts(desk):
     desk.settings.write_text(SETTINGS + "  per_day: 3\n", encoding="utf-8")
     (desk.tmp / "config" / "search.local.yml").write_text(
         "filter: {never_apply: Hooli}\napplications: {per_day: 2, hidden_check: stop}\n", encoding="utf-8")
-    assert apply_form.read_rules() == apply_form.Rules(("Initech", "Hooli"), 2, False)
+    assert apply_form.read_rules() == apply_form.Rules(("Initech", "Hooli"), 2, False, 2)
     desk.settings.write_text("filter: {never_apply: []}\n", encoding="utf-8")
     assert apply_form.read_rules().never == ("Hooli",)
+
+
+@pytest.mark.parametrize("config,asked,most,places", [("", {}, 5, 5), ("", {"per_day": 12}, 12, 5), ("", {"per_day": 12, "on": True}, 12, 5),
+                                                      ("", {"per_day": 1, "on": True}, 5, 5), ("  per_day: 3\n", {"per_day": 12, "on": True}, 3, 3),
+                                                      ("  per_day: 8\n", {"per_day": 2, "on": True}, 8, 8), ("  per_day: 0\n", {"per_day": 12}, 0, 0)])
+def test_more_a_day_can_be_asked_for_on_the_board(desk, config, asked, most, places):
+    """A number the person put in the search config stays the most. The standard one makes way."""
+    desk.settings.write_text(SETTINGS + config, encoding="utf-8")
+    applications.set_auto(asked)
+    rules = apply_form.read_rules()
+    assert (rules.per_day, rules.places) == (most, places)
 
 
 def test_an_unknown_question_waits_for_the_person(desk):
@@ -428,7 +440,7 @@ def test_the_days_limit(desk):
     desk.send(desk.ready())
     filler.form["company"] = "Hooli"
     app = desk.ready("2")
-    with pytest.raises(Refused, match="limit of 1"):
+    with pytest.raises(Refused, match="1 application was sent today, and the most in a day is 1."):
         desk.send(app)
     assert filler.sent == 1 and applications.load("greenhouse-78")["state"] == READY
 
@@ -1103,6 +1115,25 @@ def test_a_role_with_no_form_it_knows(desk, url):
     assert filler.runs == [] and applications.everything() == []
 
 
+SENDING_MEANS = [
+    "When you apply, you consent to the processing of your data.", "Submitting this application means you accept our arbitration agreement.",
+    "Submission of this application constitutes consent to receive text messages.", "If you apply, you agree to be contacted by SMS.",
+    "Upon submission you authorize Globex to contact your references.", "Applicants agree to a background check.",
+    "Your application is your acceptance of our terms.", "By applying, you waive any right to a jury trial.",
+    "By submitting this application, you give your permission for Globex to process your personal data.",
+    "Applicants are bound by the Globex Mutual Arbitration Agreement.", "By applying you declare that everything you have written is true.",
+    "By submitting your application you represent that it is complete.",
+    "By continuing you agree to our Terms of Use.", "By providing your phone number, you opt in to receive text messages from Globex.",
+    "When you submit this application, you give Globex permission to keep it for five years.",
+    "Submitting an application gives Globex permission to run a background check.",
+    "Submitting an application gives Globex, Inc. permission to run a background check.",
+    "Submitting an application grants Globex Inc. and its affiliates the right to contact your references.",
+    "By applying, you give Globex, Inc. permission to process your data.", "By applying, you permit Globex to run a credit check.",
+    "By submitting this application, you allow Globex to contact your previous employers.",
+    "By applying, you release Globex from any liability for checking your references.",
+    "By entering your phone number, you agree to receive texts from Globex."]
+
+
 @pytest.mark.parametrize("words,said", [
     (["Name* By submitting you agree to the Globex Inc. Privacy Policy. Submit", "", ""],
      ["By submitting you agree to the Globex Inc. Privacy Policy."]),
@@ -1112,9 +1143,28 @@ def test_a_role_with_no_form_it_knows(desk, url):
     (["Name\nDisabilities include, but are not limited to: " + "a made-up condition, " * 80, "", ""], []),
     ([line := "Disabilities include, but are not limited to: " + "a made-up condition, " * 80 + "and I agree to the terms of Globex", "", ""], [line]),
     ([line := "Our story: " + "we move data, " * 80 + "every day", "", ""], [line]),                     # too long to be sure
+    *[(["Name Submit", "", f"Great team. {line} Come and see."], [line]) for line in SENDING_MEANS],
+    *[([f"Name. {line} Submit", "", ""], [line]) for line in SENDING_MEANS],
+    (["Name Submit", "", "Agree the outcome, and confirm a custom application is the right answer. We consent to nothing. Candidates get an "
+      "equal chance. You are authorized to work in the United States. Submit your application today."], []),
+    (["Name Submit", "", "We give customers the right to choose. You will represent the team. Applicants come from every field, and nobody who applies "
+      "is bound to move. Opt in to our values."], []),
 ])
 def test_what_sending_agrees_to(words, said):
     assert apply_form.statements(words, [q("n", "Name"), q("a", "", "choice", options=["I agree to the notice."])]) == said
+
+
+@pytest.mark.parametrize("label,theirs", [
+    ("Resume", True), ("Résumé/CV", True), ("Upload your CV", True), ("Please attach your most recent resume (PDF)", True), ("Curriculum Vitae", True),
+    ("Candidate Resume", True), ("1. Resume", True), ("PDF of your resume", True), ("Please upload your up-to-date resume", True),
+    ("Please attach a writing sample, separate from your resume", False), ("Portfolio (not your resume)", False),
+    ("References (if not listed on resume)", False), ("Resume and transcript", False), ("Resume / Portfolio (one PDF)", False),
+    ("CV and list of publications", False), ("Please upload your resume and a writing sample", False)])
+def test_the_resume_goes_only_where_it_is_asked_for(desk, label, theirs):
+    desk.filler(NAME, RESUME, q("question_9", label, "file"))
+    app = desk.ready()
+    assert app["state"] == (READY if theirs else BY_HAND)
+    assert (app["answers"].get("question_9") == {"file": "resume"}) is theirs
 
 
 # ── talking to the form filler ───────────────────────────────────────────────
@@ -1378,6 +1428,35 @@ def test_a_check_at_the_button_or_a_code_they_would_rather_not_enter(real, says,
     [app] = applications.everything()
     assert app["state"] == BY_HAND and real.row()["status"] == "Evaluated"
     assert len(real.practice.applications(url)) == arrived
+
+
+def test_one_that_goes_by_itself(real, monkeypatch):
+    """With the person's own résumé, and stopped by the last look before anything has left."""
+    own = real.tmp / "own.pdf"
+    own.write_bytes(b"%PDF Pat's own")
+    monkeypatch.setenv("RESUME_PATH", str(own))
+    url = real.job(questions=practice_employer.QUESTIONS[:6], place="Springfield, IL")
+    real.settings.write_text("searches:\n  - {name: anywhere, location: United States}\n" + real.settings.read_text(encoding="utf-8"), encoding="utf-8")
+    (real.co / "reports").mkdir(exist_ok=True)
+    (real.co / "reports" / "1-x.md").write_text(
+        '# Evaluation\n\n## Machine Summary\n```yaml\nfinal_decision: "Apply"\nhard_stops: []\n```\n', encoding="utf-8")
+    since = applications.set_auto({"on": True, "hold_minutes": 0, "min_score": 4, "hours": [0, 24]})["since"]
+    app = apply_form.read_form(real.co, real.row())
+    assert apply_form.needs_nobody(real.co, real.row(), app)
+    app = apply_form.fill_in(real.co, apply_form.with_own_resume(real.co, real.row(), app, since))
+    assert app["state"] == READY
+    auto_apply.say_yes(real.co, app["id"])
+
+    def no(co, app):
+        applications.set_auto({"per_day": 0})
+        auto_apply.refuse(co, app)
+    with pytest.raises(Refused, match="the most in a day is 0"):
+        apply_form.send(real.co, app["id"], last_look=no)
+    assert real.practice.applications(url) == [] and applications.load(app["id"])["state"] == READY
+    applications.set_auto({"per_day": 1})
+    auto_apply.say_yes(real.co, app["id"])
+    assert apply_form.send(real.co, app["id"], last_look=auto_apply.refuse)["state"] == APPLIED
+    assert len(real.practice.applications(url)) == 1 and real.row()["status"] == "Applied"
 
 
 def test_a_code_by_email_and_all(real):

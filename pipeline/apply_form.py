@@ -1,5 +1,5 @@
 """Fill in an employer's application form, show the person what it holds, and send it
-when they say so.
+when they say so, or when Auto does (pipeline/auto_apply.py), if they switched that on.
 
     python -m pipeline.apply_form 123           the role numbered 123 on the board
     python -m pipeline.apply_form list          what was filled in and sent
@@ -11,7 +11,7 @@ when they say so.
 This decides; pipeline/form_runner.py fills in, and pipeline/applications.py keeps the
 record. No AI runs here: answers come from the profile, from the person's usual answers
 (pipeline/usual_answers.py), from what they have approved, and from the kit's drafts,
-which wait for their yes. Before anything is sent:
+which wait for their yes. Before anything is sent, whoever approved it:
 
 - the employer is not on the never-apply list, which must be there and readable;
 - neither the posting nor the site's terms turn automation away;
@@ -75,11 +75,13 @@ _TRY_AGAIN = ("bad_job", "browser", "broke", "slow", "not_loaded", "no_go", "upl
 _LOOK_AGAIN = ("changed", "unanswered", "gone", "no_option", "two_options")
 NOT_KNOWN = ("The form filler can't fill in this role's form: so far it knows Greenhouse's, reached from "
              "a link that is certainly this job's. Use its apply kit.")
-TOOK_BACK = "You took it back before it was sent."
+TOOK_BACK = applications.TOOK_BACK
 RATHER_BY_HAND = "You chose to finish this one by hand."
 STOPPED_WAITING = "You stopped applications while it waited for the code from your email, so it wasn't sent."
 NOT_ON_A_BOARD = "This board can't fill in application forms yet." + ASK
 NO_ANSWER = "The form filler didn't answer"
+# The person's own hand kept it from being sent.
+THEIR_HAND = (TOOK_BACK, applications.HELD_BACK, RATHER_BY_HAND, STOPPED_WAITING)
 _NO_BROWSER = (" It needs Playwright (pip install -r requirements-forms.txt) and a Chromium, "
                "which setup.sh installs, or Chrome.")
 _NO_LIST = ("Say which employers you never want to apply to first: add never_apply under filter "
@@ -94,6 +96,7 @@ class Rules:
     never: tuple[str, ...]
     per_day: int = PER_DAY
     hidden_check: bool = False   # may a form that checks for bots out of sight be sent?
+    places: int = PER_DAY        # how many may wait for the person at once
 
 
 def _settings(root: Path | None) -> list[Path]:
@@ -129,16 +132,19 @@ def settings(root: Path | None = None) -> list[tuple[Path, list[str] | None, dic
 
 def prepares(root: Path | None = None) -> bool:
     """Is the daily run (pipeline/packets.py) to fill in forms? Only where a search config
-    says `applications: prepare: true` and none says otherwise."""
+    says `applications: prepare: true`, or Auto is on, and no config says otherwise."""
     said = [own["prepare"] for _, _, own in settings(root) if "prepare" in own]
-    return bool(said) and all(answer is True for answer in said)
+    return all(answer is True for answer in said) and (bool(said) or applications.auto()["on"])
 
 
 def read_rules(root: Path | None = None) -> Rules:
     """The never-apply list and the `applications` settings, from every search config in
-    effect, the more cautious where two differ. Refused when one can't be read or has no
-    never-apply list to go by: nothing is sent on a guess that there is none."""
-    never, days, hidden = None, [], []
+    effect, the more cautious where two differ. The employers the person added on the board
+    (`applications.auto`) are on the list too, whether or not Auto is on. Refused when one
+    can't be read or has no never-apply list to go by: nothing is sent on a guess that there
+    is none. With no `per_day` in either, more than the standard may go in a day if the
+    person asked for more in Auto's settings, though no more wait for them at once."""
+    never, days, hidden, own_auto = None, [], [], applications.auto()
     for path, names, own in settings(root):
         limit, check = own.get("per_day"), own.get("hidden_check")
         if names is not None:
@@ -153,7 +159,8 @@ def read_rules(root: Path | None = None) -> Rules:
             hidden.append(check == "send")
     if never is None:
         raise Refused(_NO_LIST_HOSTED if owner_mode() else _NO_LIST)
-    return Rules(tuple(dict.fromkeys(never)), min(days, default=PER_DAY), bool(hidden) and all(hidden))
+    never, places = [*never, *own_auto["never"]], min(days, default=PER_DAY)
+    return Rules(tuple(dict.fromkeys(never)), places if days else max(places, own_auto["per_day"]), bool(hidden) and all(hidden), places)
 
 
 def leaves_to_them(root: Path | None = None) -> list[str]:
@@ -178,10 +185,21 @@ def _role(rules: Rules, row: dict):
 
 # ── what the posting and the form say ────────────────────────────────────────
 
+# "You waive any right to a jury trial", "gives Globex permission to run a background check".
+_ON = r"(?:[^.!?\n]|\.(?=\W))"                   # past the dot of "Globex, Inc. permission", and not into "rigor.We"
+_GIVES = (r"(?:opt(?:ing)?[- ]?in|waiv(?:e|es|ing)|declar(?:e|es|ing)|represents?(?: and warrants?)? that|(?:be |is |are )?bound by|"
+          rf"(?:give|gives|giving|grants?|granting)\b{_ON}{{0,80}}\b(?:permission|right|licen[cs]e))\b")
 _BY_APPLYING = re.compile(
-    r"\bby (?:clicking|selecting|checking|agreeing|submitting|applying|typing|signing|completing|sending|providing)\b"
-    r"[^.!?\n]{0,200}\b(?:you|i|we|candidates?|applicants?)\b[^.!?\n]{0,60}"
-    r"\b(?:agree|acknowledge|consent|certif|confirm|understand|accept|authori[sz]e|attest|warrant)\w*", re.I)
+    r"\bby (?:clicking|selecting|checking|agreeing|submitting|applying|typing|signing|completing|sending|providing|entering|continuing|"
+    rf"proceeding)\b{_ON}{{0,200}}\b(?:you|i|we|candidates?|applicants?)\b{_ON}{{0,60}}"
+    r"\b(?:(?:allow|permit|release)s?\b|(?:agree|acknowledge|consent|certif|confirm|understand|accept|authori[sz]e|attest|warrant)\w*|"
+    rf"{_GIVES})", re.I)
+# "Submission of an application means that you consent to ...", "Applicants agree to ...".
+_SENDING_MEANS = re.compile(
+    r"(?=.*\b(?:submi(?:t|ts|tted|tting|ssion)|apply|applying|applicants?|candidates?|(?:your|this|the|an|my|any|each|job|employment|of) applications?)\b)"
+    r"(?=.*\b(?:agree|agrees|agreeing|agreement to|consent|consents|consenting|acknowledge|acknowledges|acknowledging|certif(?:y|ies|ying)|"
+    r"attest|attests|authori[sz]e|authori[sz]es|acceptance of|accepts? (?:our|the|these|this|its|all))\b"
+    rf"|.*\b{_GIVES})", re.I)
 _SENTENCE = re.compile(r"(?<!\bInc\.)(?<!\bLtd\.)(?<!\bCorp\.)(?<!\bCo\.)(?<!\bNo\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<=[.!?])\s+(?=\W?[A-Z])|\n+")
 
 
@@ -200,13 +218,13 @@ def _agrees(line: str) -> bool:
 
 def statements(words: list[str], questions: list[dict]) -> list[str]:
     """What a person agrees to by sending the form, and no question asks: the lines
-    beside its button, and "By applying, you agree ..." in the posting."""
+    beside its button, and what the posting says that applying means."""
     form, *posting = [*words, ""]
     asked = {text for q in questions for text in (q["label"], q["hint"], *(q["options"] or [])) if text}
     for text in sorted(asked, key=len, reverse=True):
         form = re.sub(rf"(?<!\w){re.escape(text)}(?!\w)\s*\*?", "\n", form)
-    said = [s for s in _SENTENCE.split(form) if _agrees(s)]
-    said += [s for s in _SENTENCE.split("\n".join(posting)) if _BY_APPLYING.search(s)]
+    said = [s for s in _SENTENCE.split(form) if _agrees(s) or _BY_APPLYING.search(s) or _SENDING_MEANS.match(s)]
+    said += [s for s in _SENTENCE.split("\n".join(posting)) if _BY_APPLYING.search(s) or _SENDING_MEANS.match(s)]
     return list(dict.fromkeys(s.strip() for s in said))
 
 
@@ -214,6 +232,21 @@ def _same_employer(a: str, b: str) -> bool:
     a, b = html.unescape(a), html.unescape(b)
     key = "".join(_employer_tokens(a))
     return bool(key) and key == "".join(_employer_tokens(b)) or companies_match_ignoring_corporate_form(a, b)
+
+
+def same_opening(a: dict, b: dict) -> bool:
+    """Do two applications look like one: this title, at this employer?"""
+    return employer_posting.same_title(a["role"], b["role"]) and _same_employer(a["company"], b["company"])
+
+
+def same_job(a: dict, b: dict) -> bool:
+    """`same_opening` for applications, or one and a row, by the board's names and the
+    form's: "Globex Labs" there may be "Globex" here."""
+    def known_as(app):
+        about = app.get("about") or {}
+        return [{"company": c, "role": r} for c in {app["company"], about.get("company") or app["company"]}
+                for r in {app["role"], about.get("title") or app["role"]}]
+    return any(same_opening(x, y) for x in known_as(a) for y in known_as(b))
 
 
 def on_never_list(app: dict, names) -> bool:
@@ -260,13 +293,13 @@ def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[
     if job.area:
         first.append(f"It is outside the places you search: {job.area}.")
     if app.get("tries"):
-        first.append(f"You tried to send this before ({app['tries'][-1][:10]}), and the employer's site turned it away, as it "
+        first.append(f"This was sent before ({app['tries'][-1][:10]}), and the employer's site turned it away, as it "
                      "wanted the code from your email. Go on only if no confirmation has come from them, and you haven't "
                      "applied by hand since.")
     for other in applications.everything():
-        if (other["id"] != app["id"] and (at := applications.sent_at(other["id"])) and employer_posting.same_title(other["role"], job.role)
-                and _same_employer(other["company"], job.company)):
-            first.append(f"You applied, or tried to, for this title there ({at[:10]}).")
+        if (other["id"] != app["id"] and (at := applications.sent_at(other["id"]))
+                and same_job(other, {**app, "company": job.company, "role": job.role})):
+            first.append(f"An application for this title there was sent, or may have been ({at[:10]}).")
             break
     else:
         if among(applied_to(co, _rows(co)), job, app, alike=True):
@@ -278,6 +311,13 @@ def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[
 # ── an answer for each question ──────────────────────────────────────────────
 
 FILLED, BLANK, DRAFT, NEEDED, STOPS = "filled", "blank", "draft", "needed", "stops"
+SHORT = 6       # words: more is a text and not a fact, so it may be about the employer it was written for
+
+
+# "Upload your most recent CV", and neither "A writing sample, separate from your resume" nor "Resume and transcript".
+_THE_RESUME = re.compile(r"(?!.*\b(?:not|separate\w*|besides|other than|in addition|samples?|portfolios?|references?|referees?|transcripts?|"
+                         r"publications?|certificat\w*|letters?|supplement\w*|additional|documents)\b).*(?:\b(?:resume|cv|curriculum vitae)\b|résumé)",
+                         re.I | re.S)
 
 
 def _in_order(app: dict) -> list[dict]:
@@ -335,7 +375,7 @@ def save_about_you(said: dict[str, str]) -> None:
         now = {name: value for name, value in {**once, **said}.items() if value}
         applications._write(applications.DIR / applications.SELF_ID, {"answers": exact, "usual": now})
         if now != once:
-            applications.hold_approved("You changed My answers after you approved this one. Look at it again first.")
+            applications.hold_approved(applications.ANSWERS_CHANGED)
 
 
 def _fits(answer: str, item: dict) -> str:
@@ -346,7 +386,8 @@ def _fits(answer: str, item: dict) -> str:
 def sort_out(career_ops, job, app: dict) -> list[dict]:
     """The form's questions in order, each with its answer and a `state`: filled, blank
     (left alone), draft (the kit's, for them to approve), needed (theirs to answer) or
-    stops (nothing the form filler may put there)."""
+    stops (nothing the form filler may put there). One got ready to go by itself
+    (`with_own_resume`) has no drafts."""
     questions, about = _in_order(app), app.get("about") or {}
     items = form_answers.on_form(career_ops, job, [
         {**q, "id": q["key"], "label": q["label"] or " / ".join(q["options"] or []), "options": q["options"] or [],
@@ -358,12 +399,15 @@ def sort_out(career_ops, job, app: dict) -> list[dict]:
         given = app["given"].get(item["id"]) or {}
         given = given if given.get("label") == item["label"] else {}
         status, answer = item["status"], item["answer"] or ""
-        state = {"approved": FILLED, "profile": FILLED, "usual": FILLED, "draft": DRAFT}.get(status, NEEDED if q["required"] else BLANK)
+        if app.get("auto") and item.get("elsewhere") and not item["options"] and len(answer.split()) > SHORT:
+            status, item["note"] = "", ""        # written on another employer's form, and nobody looks at this one
+        state = {"approved": FILLED, "profile": FILLED, "usual": FILLED, "draft": "" if app.get("auto") else DRAFT}.get(status)
+        state = state or (NEEDED if q["required"] else BLANK)
         if q["kind"] in ("secret", "unknown"):
             state = STOPS
         elif q["kind"] == "file":
             which = "cover" if re.search(r"cover", f"{q['key']} {q['label']}", re.I) else (
-                "resume" if re.search(r"resume|résumé|\bcv\b", f"{q['key']} {q['label']}", re.I) else "")
+                "resume" if q["key"] == "resume" or _THE_RESUME.match(q["label"]) else "")
             answer = which if which in app["files"] else ""
             state = FILLED if answer else STOPS if q["required"] else BLANK
         elif q["lookup"]:
@@ -394,6 +438,16 @@ def _for_runner(item: dict) -> dict:
     if item["lookup"]:
         return item["city"]
     return {"pick": item["answer"].split("\n")} if item["options"] else {"text": item["answer"]}
+
+
+def _filled(items: list[dict]) -> tuple[dict, list[str]]:
+    """What the form filler is given: (each answer by its question, the questions left blank)."""
+    return {i["id"]: _for_runner(i) for i in items if i["state"] == FILLED}, [i["id"] for i in items if i["state"] == BLANK]
+
+
+def fits(app: dict, items: list[dict]) -> bool:
+    """Do today's answers come to what the form was filled in with?"""
+    return _filled(items) == (app["answers"], app["blank"])
 
 
 def answer(career_ops, job, app: dict, item: dict, said: str) -> None:
@@ -705,24 +759,35 @@ def _kit_files(career_ops, row: dict, job, *, owner: bool):
             yield which, kit[which], media, name, path.read_bytes()
 
 
+def _files(career_ops, row: dict, job, app: dict, *, owner: bool):
+    """What goes in this application now, as `_kit_files` gives it: the kit's files, or the
+    person's own résumé alone in one that may go by itself."""
+    if not app.get("auto"):
+        return _kit_files(career_ops, row, job, owner=owner)
+    own = apply_kit.own_resume(career_ops, ROOT, owner=owner)
+    return [("resume", {"state": "untailored", "note": "", "label": "Your résumé (not tailored)"},
+             own[1], own[2], own[0].read_bytes())] if own else []
+
+
 def outdated(career_ops, row: dict, job, app: dict, *, only_files: bool = False) -> bool:
     """Has the résumé or the letter been made again since they were put in this
     application, or (unless `only_files`) the profile they were made from changed?"""
-    now = list(_kit_files(career_ops, row, job, owner=owner_mode()))
+    now = list(_files(career_ops, row, job, app, owner=owner_mode()))
     return (not only_files and any(kit["state"] == "stale" for _, kit, *_ in now)
             or {which: hashlib.sha256(content).hexdigest() for which, *_, content in now}
             != {which: kept["sha"] for which, kept in app["files"].items()})
 
 
 def _copy_files(career_ops, row: dict, job, app: dict, *, owner: bool) -> None:
-    """Put the kit's résumé and letter in the application, as they are now."""
+    """Put its files in the application, as they are now. `ai` is whether one was written
+    by an AI, which is so of all but the person's own résumé."""
     app["files"] = {}
-    for which, kit, media, name, content in _kit_files(career_ops, row, job, owner=owner):
+    for which, kit, media, name, content in _files(career_ops, row, job, app, owner=owner):
         sha = hashlib.sha256(content).hexdigest()    # in its name: the record on the disk may still mean the last one
         at = applications.folder(app["id"]) / f"{which}-{sha[:12]}{Path(name).suffix}"
         at.write_bytes(content)
         app["files"][which] = {"name": name, "type": media.split(";")[0], "path": at.name, "sha": sha, "note": kit["note"] or "",
-                               "label": kit.get("label") or "Cover letter"}
+                               "label": kit.get("label") or "Cover letter", "ai": which == "cover" or kit["state"] != "untailored"}
     app["kit"] = True
 
 
@@ -759,11 +824,13 @@ def started_elsewhere(rows: list[dict], app: dict, row: dict) -> dict | None:
     return others[0] if len(others) == 1 and not is_for(app, row) and app["state"] != BY_HAND else None
 
 
-def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0, again: bool = False) -> dict:
+def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0, again: bool = False, theirs: bool = False) -> dict:
     """Open this role's application and read its form, with no AI and nothing filled in.
-    The record comes back `open`, or `by hand` when the form or its page rules it out.
+    The record comes back `open`, or `by hand` when the form or its page rules it out, and
+    it isn't Auto's to send unless the daily run says so again (`with_own_resume`).
     `owner` is a hosted board's: a link of theirs is not followed onto its network.
-    `again` is the person asking for one that `applications.wanted_a_code` once more."""
+    `again` is the person asking for one that `applications.wanted_a_code` once more, and
+    `theirs` whether it is the person who starts it, which Auto then leaves to them."""
     applications.refuse_if_stopped()
     rules, co = read_rules(), Path(career_ops)
     job = _role(rules, row)
@@ -784,7 +851,8 @@ def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0, ag
         if app.get("rev") and (other := started_elsewhere(_rows(co), app, row)):
             raise Refused(f"This is the same job as role {other['num']} on your board, and its application is there.")
         app.update(url=url, num=job.num, company=job.company, role=job.role, found=job.url, answers={}, blank=[],
-                   approved="", listed=bool(app["kit"] or app.get("listed")), kit=False, only_self_id=False)
+                   approved="", listed=bool(app["kit"] or app.get("listed")), kit=False, only_self_id=False, auto="", parked=False,
+                   theirs=theirs or bool(app.get("theirs")))
         events = _run(app, "read")
         if app.get("sent_at"):
             applications.let_go(app)
@@ -804,7 +872,7 @@ def start(career_ops, row: dict, *, owner: bool = False, wait: float = 0, again:
     up to date (which may cost AI calls), and its files put in the application."""
     on_step = on_step or (lambda label: None)
     on_step("Reading the employer's form")
-    app = read_form(career_ops, row, owner=owner, wait=wait, again=again)
+    app = read_form(career_ops, row, owner=owner, wait=wait, again=again, theirs=True)
     if app["state"] == BY_HAND:
         return app
     co = Path(career_ops)
@@ -817,11 +885,25 @@ def start(career_ops, row: dict, *, owner: bool = False, wait: float = 0, again:
 def with_kit(career_ops, row: dict, app: dict, *, owner: bool = False, wait: float = 0) -> dict:
     """Put the role's kit, as it is now, in an application whose form was read. Refused
     when somebody else has changed it since `app` was read."""
+    return _put_in(career_ops, row, app, "", owner=owner, wait=wait)
+
+
+def with_own_resume(career_ops, row: dict, app: dict, since: str, *, owner: bool = False, wait: float = 0) -> dict:
+    """`with_kit` for one that may go by itself (`needs_nobody`): the person's own résumé,
+    no letter and none of the kit's drafts, so nothing in it was written by an AI but answers
+    they approved, and there need be no kit. `since` is its stamp, the switch-on of Auto it
+    was got ready under (`applications.auto`): only the daily run gives one, and nothing goes
+    by itself without. One that was sent before and turned away gets none."""
+    return _put_in(career_ops, row, app, "" if app.get("tries") else since, owner=owner, wait=wait)
+
+
+def _put_in(career_ops, row: dict, app: dict, since: str, *, owner: bool, wait: float) -> dict:
     co = Path(career_ops)
     with applications.one_at_a_time(wait):
         rules = read_rules()
         applications.refuse_if_sent(app["id"])
         job = _role(rules, _on_board(_rows(co), app))
+        app.update(auto=since, parked=False)
         _copy_files(co, row, job, app, owner=owner)
         return _judged(app, _look(co, rules, job, app)[0])
 
@@ -869,6 +951,27 @@ def _look(co: Path, rules: Rules, job, app: dict) -> tuple[str, list[dict]]:
     return barred, items
 
 
+def needs_nobody(career_ops, row: dict, app: dict, *, owner: bool = False) -> bool:
+    """Would a form that was read leave nothing to the person, with their own résumé, no
+    letter and no drafts? Asked before anything is put in it, and nothing is saved."""
+    job, trial = job_for_row(row), {**app, "auto": "asked", "kit": True}
+    trial["files"] = {which: {} for which, *_ in _files(career_ops, row, job, trial, owner=owner)}
+    barred, items = _look(Path(career_ops), read_rules(), job, trial)
+    return any(i["kind"] == "file" and i["answer"] == "resume" for i in items) and not barred and not unanswered(trial, items)
+
+
+def look_again(career_ops, row: dict, app: dict) -> tuple[str, str, bool]:
+    """One that is filled in, by today's rules, answers and files: (why it is the person's
+    to do by hand, or "", what in it is left for them, or "", whether filling it in again
+    would come to anything else). Nothing is saved."""
+    co, job, now = Path(career_ops), job_for_row(row), {**app}
+    barred, items = _look(co, read_rules(), job, now)
+    left = next((a["text"] for a in now["asks"] if a["text"] not in now["agreed"]),
+                next((f"It asks “{i['label']}”, which needs an answer from you." for i in items if i["state"] in (NEEDED, DRAFT)), ""))
+    return barred, left, (bool(barred or left) or applications.digest(now) != applications.digest(app) or not fits(app, items)
+                          or outdated(co, row, job, app, only_files=True))
+
+
 def _judged(app: dict, barred: str, why: str = "") -> dict:
     app.update(approved="", by_rule=bool(barred))
     return applications.save(app, BY_HAND if barred else OPEN, barred or why)
@@ -882,7 +985,7 @@ def still_by_hand(career_ops, row: dict, app: dict) -> bool:
         return True
     try:
         job = job_for_row(row)
-        now = {which: {} for which, *_ in _kit_files(career_ops, row, job, owner=owner_mode())}
+        now = {which: {} for which, *_ in _files(career_ops, row, job, app, owner=owner_mode())}
         return bool(_look(Path(career_ops), read_rules(), job, {**app, "files": now})[0])
     except Refused:
         return True
@@ -905,8 +1008,7 @@ def fill_in(career_ops, app: dict, *, wait: float = 0) -> dict:
             barred, items = _look(co, rules, job, app)
             if barred or unanswered(app, items):
                 return _judged(app, barred)
-            app["answers"] = {i["id"]: _for_runner(i) for i in items if i["state"] == FILLED}
-            app["blank"] = [i["id"] for i in items if i["state"] == BLANK]
+            app["answers"], app["blank"] = _filled(items)
             events = _run(app, "prepare", answers=app["answers"], blank=app["blank"])
             done, form = events["done"], events.get("form")
             if form and form["seen"] != app["seen"]:
@@ -927,14 +1029,29 @@ def fill_in(career_ops, app: dict, *, wait: float = 0) -> dict:
         return applications.save(app, BY_HAND, "The form kept changing as it was filled in.")
 
 
-def send(career_ops, app_id: str, *, wait: float = 0, code=None) -> dict:
+def filler_down(why: str) -> bool:
+    """Did the form filler itself fail, which is no fault of the form's?"""
+    return why.startswith((form_runner.WHY["browser"], NO_ANSWER))
+
+
+def no_fault(why: str) -> bool:
+    """Did a yes come to nothing for a reason that says nothing of the application: the
+    person's own hand (which gives none when they changed an answer), its turn or the day's
+    room that wasn't there, or the form filler?"""
+    return (why in ("", *THEIR_HAND, applications.ANSWERS_CHANGED, applications.AUTO_OFF, applications.BUSY, applications.LOST)
+            or why.startswith(applications.PAUSED) or applications.AT_LIMIT in why or filler_down(why))
+
+
+def send(career_ops, app_id: str, *, wait: float = 0, code=None, last_look=None) -> dict:
     """Send an approved application, once. The record comes back `applied`,
     `unconfirmed`, `by hand` (the employer's site said no, or stopped it), or `open` when
     the form has changed since it was approved and has to be looked at again. Refused
     when anything else keeps it from going: the record then says so, and the yes is spent.
     `code(app)` gets the person's code when the employer's site has emailed them one
     (`app["code"]` says where to, how long it is and until when), "" when none came in
-    time, and may refuse; without it such a form is theirs to finish by hand."""
+    time, and may refuse; without it such a form is theirs to finish by hand.
+    `last_look(career_ops, app)` is asked once, when the form is filled in and about to go,
+    and stops it by raising: Auto's own rules, which a yes of the person's is not held to."""
     def still_wanted() -> None:
         applications.refuse_if_sent(app_id)
         app = applications.load(app_id) or {}
@@ -942,7 +1059,7 @@ def send(career_ops, app_id: str, *, wait: float = 0, code=None) -> dict:
             raise Refused(app.get("why") or TOOK_BACK)
     try:
         with applications.one_at_a_time(wait, still_wanted):
-            return _send(Path(career_ops), app_id, code)
+            return _send(Path(career_ops), app_id, code, last_look)
     except BaseException as exc:
         said, why = isinstance(exc, Refused), ""
         with contextlib.suppress(Refused, OSError), applications.changing:
@@ -956,7 +1073,7 @@ def send(career_ops, app_id: str, *, wait: float = 0, code=None) -> dict:
         raise
 
 
-def _send(co: Path, app_id: str, code=None) -> dict:
+def _send(co: Path, app_id: str, code=None, last_look=None) -> dict:
     applications.refuse_if_stopped()
     rules, app = read_rules(), applications.load(app_id)
     if app is None:
@@ -985,6 +1102,8 @@ def _send(co: Path, app_id: str, code=None) -> dict:
         now = still_right()
         app["held"] = event["held"]
         _picture(app, "filled.jpg", event)
+        if last_look:                            # here only: once a code is wanted, this one counts towards the day itself
+            last_look(co, app)
         applications.begin(app, now.per_day)
 
     def wanted(event: dict) -> str:

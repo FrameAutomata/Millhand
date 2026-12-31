@@ -476,15 +476,15 @@ def _spots(place: str) -> list[list[str]]:
 def _countries_of(place: str) -> set[str] | None:
     """The countries a posting's place names. Empty when it names no place at all
     ("Remote"), None when it names one that can't be settled ("London", "CA")."""
-    out = set()
-    for parts in _spots(place):
-        named = {places.country_code(p) for p in parts}
-        named |= {c for c in ("US", "CA") for p in parts if p.lower() in places._country(c).regions}
-        fits = [c for c in named - {None} if _reads_in(c, parts)]
-        if len(fits) != 1:
-            return None
-        out.add(fits[0])
-    return out
+    out = {_country_of_one(parts) for parts in _spots(place)}
+    return None if None in out else out
+
+
+def _country_of_one(parts: list[str]) -> str | None:
+    named = {places.country_code(p) for p in parts}
+    named |= {c for c in ("US", "CA") for p in parts if p.lower() in places._country(c).regions}
+    fits = [c for c in named - {None} if _reads_in(c, parts)]
+    return fits[0] if len(fits) == 1 else None
 
 
 def job_is_in(place: str, code: str) -> bool | None:

@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ pytest.importorskip("fastapi")
 import uvicorn  # noqa: E402
 
 from pipeline import applications, apply_form, form_runner, kit_files, usual_answers  # noqa: E402
+from tests import practice_employer  # noqa: E402
 from tests.test_apply_form import desk, real, runs  # noqa: E402, F401 - fixtures
 from tests.test_form_runner import browser, practice  # noqa: E402, F401 - fixtures
 
@@ -30,6 +32,7 @@ REPORT = """# Evaluation: Globex — Data Engineer
 ```yaml
 final_decision: Apply
 top_strengths: ["Three years of Python services."]
+hard_stops: []
 soft_gaps: ["No Airflow on record."]
 ```
 """
@@ -45,6 +48,9 @@ def phone(real, monkeypatch):  # noqa: F811
     expect.set_options(timeout=60_000)
     monkeypatch.setattr(server.features, "application_gaps", lambda *a, **k: [])
     monkeypatch.setattr(server.features, "kit_gaps", lambda *a, **k: [])
+    monkeypatch.setattr(server, "_AUTO_EVERY", 1)
+    for name, fresh in (("_cards_opened", {}), ("_auto_look", {"at": "", "wrong": ""}), ("_auto_settled", False)):
+        monkeypatch.setattr(server, name, fresh)
     url = real.job(small_print="By applying you agree to the Globex terms.",
                    more=[{"key": "gender", "type": "list", "label": "Gender", "options": ["Female", "Male", "Decline to say"]}])
     (real.co / "reports").mkdir()
@@ -211,6 +217,73 @@ def test_from_the_board_to_the_employer(phone):
     [sent] = phone.practice.applications(phone.url)
     assert sent["answers"]["question_3"].startswith("I have kept Python")
     assert phone.row()["status"] == "Applied" and phone.wrong == []
+
+
+def test_auto_sends_one_with_no_tap_and_keeps_another_back(phone, monkeypatch):
+    """Switched on in the panel. One they keep back on its card, and one nobody touches."""
+    from playwright.sync_api import expect
+    page, panel = phone.page, phone.page.locator("#auto-modal")
+    own = phone.tmp / "own.pdf"
+    own.write_bytes(b"%PDF Pat's own")
+    monkeypatch.setenv("RESUME_PATH", str(own))
+    phone.settings.write_text("searches:\n  - {name: anywhere, location: United States}\n" + phone.settings.read_text(encoding="utf-8"), encoding="utf-8")
+    asks = {"questions": practice_employer.QUESTIONS[:6], "place": "Springfield, IL"}
+    phone.practice.jobs["1000"].update(asks, small_print="")
+    other = phone.practice.job(check="hidden", title="Platform Engineer", **asks)
+    phone.board(("Globex", "Data Engineer", phone.url, "Evaluated"), ("Globex", "Platform Engineer", other, "Evaluated"))
+    for n, url in ((1, phone.url), (2, other)):
+        (phone.co / "reports" / f"{n}-x.md").write_text(REPORT.format(url=url), encoding="utf-8")
+
+    def filled_in(num):                          # as the daily run does
+        row = phone.row(num)
+        app = apply_form.read_form(phone.co, row)
+        assert apply_form.needs_nobody(phone.co, row, app)
+        return apply_form.fill_in(phone.co, apply_form.with_own_resume(phone.co, row, app, applications.auto()["since"]))
+
+    def save():
+        panel.get_by_role("button", name="Save").click()
+        expect(panel).to_contain_text("✓ Saved")
+        page.screenshot(path=f"{at}/{30 + len(applications.names())}-panel.jpg", type="jpeg") if at else None
+        panel.get_by_role("button", name="✕").click()
+    at = os.environ.get("MILLHAND_LOOK")
+    page.reload()
+    page.get_by_role("button", name="Auto: off").click()
+    expect(panel).to_contain_text("Never sent to: Initech.")
+    page.screenshot(path=f"{at}/29-panel-off.jpg", type="jpeg") if at else None
+    panel.get_by_label("Send applications by itself").check()
+    panel.get_by_label("Minutes to wait").fill("60")
+    panel.get_by_label("Only roles scored").fill("4")
+    panel.get_by_label("From this hour").fill("0")
+    panel.get_by_label("Until this hour").fill("24")
+    save()
+    expect(page.get_by_role("button", name="Auto: on")).to_be_visible()
+    kept = filled_in("1")["id"]
+    phone.open_role()
+    expect(phone.card).to_contain_text("It goes by itself")
+    _look(phone, "33-goes")
+    phone.press("Don't send this one")
+    expect(phone.card).to_contain_text("It waits for your yes. You kept this one for yourself.")
+    _look(phone, "34-kept")
+    page.click("#report-close")
+    page.click("#auto-btn")
+    panel.get_by_label("Minutes to wait").fill("0")
+    save()
+    filled_in("2")
+    deadline = time.monotonic() + 60
+    while not phone.practice.taken and time.monotonic() < deadline:
+        time.sleep(0.2)
+    page.wait_for_timeout(3000)                  # a few more looks
+    assert phone.practice.taken == ["1001"] and len(phone.practice.applications(other)) == 1
+    assert phone.practice.applications(phone.url) == [] and applications.load(kept)["state"] == "ready"
+    assert [phone.row(n)["status"] for n in ("1", "2")] == ["Evaluated", "Applied"]
+    page.click("#auto-btn")
+    expect(panel).to_contain_text("Today 1 of 3. Last 7 days 1 of 10.")
+    panel.locator(".modal-box").evaluate("e => e.scrollTo(0, e.scrollHeight)") if at else None
+    page.screenshot(path=f"{at}/35-sent-list.jpg", type="jpeg") if at else None
+    panel.get_by_role("button", name="Globex · Platform Engineer").click()
+    expect(phone.card).to_contain_text("Sent by itself on")
+    _look(phone, "36-sent")
+    assert phone.wrong == []
 
 
 def test_my_answers_from_the_keyboard_and_over_a_slow_line(phone):

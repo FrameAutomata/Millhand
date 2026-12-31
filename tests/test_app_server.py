@@ -2485,7 +2485,7 @@ class TestCapabilitiesMode:
         assert set(mode["hide"]) == (set(owner.module._CONTROL_ROUTES)
                                      - {"add-job-btn", "setup-link", "run-btn", "recheck-btn",
                                         "kit-btn", "prep-btn", "application-btn", "stop-btn",
-                                        "answers-btn", "push-btn", "refresh-btn"})
+                                        "answers-btn", "auto-btn", "push-btn", "refresh-btn"})
 
     def test_the_owner_is_told_the_settings_they_cannot_set(self, owner):
         """The route refuses them (TestOwnerLocalConfig), so the page hides
