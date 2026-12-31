@@ -5,8 +5,10 @@ Fill is content × layout size, so no single fixed typography fills the page acr
 candidates with different amounts of content. fit_to_page deterministically
 searches the largest scale that still fits one page within the aim band — a
 content-rich résumé stays tight (Cowork density), a lighter one scales up to fill —
-with NO LLM and no padding. The 3c loop supplies the (grounded, tailored) content;
-this decides how big to render it. docx→PDF is resume_tailor's job.
+with NO LLM and no padding. What is too long even at the smallest scale loses its
+last bullets (`cut_order`), as many as it takes. The 3c loop
+supplies the (grounded, tailored) content; this decides how big to render it, and
+how much of it. docx→PDF is resume_tailor's job.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ class BuildResult:
     pdf: Path
     scale: float
     fit: resume_fit.FitResult
+    cut: int = 0              # bullets left out so that it fits
 
     def discard(self) -> None:
         """Remove the rendered PDF — for a result the caller has REJECTED (an
@@ -55,12 +58,57 @@ def _search_scale(measure_at, *, lo: float = 0.9, hi: float = 1.35, steps: int =
     return best
 
 
+def cut_order(content: dict) -> list[tuple[str, int, int]]:
+    """Every bullet that may be left out, the first to go first, as (section, entry,
+    bullet). The last of the longest list goes first, and of two as long the one
+    further down the page: the model puts what matters most at the top of each. Every
+    entry keeps its first bullet, so no job or project disappears."""
+    sections = ["experience", "projects"]
+    if content.get("projects_first"):
+        sections.reverse()
+    found = []
+    for section in sections:
+        entries = content.get(section)
+        for e, entry in enumerate(entries if isinstance(entries, list) else []):
+            bullets = entry.get("bullets") if isinstance(entry, dict) else None
+            shown = [b for b, text in enumerate(bullets if isinstance(bullets, list) else []) if text]
+            found += [(depth, len(found), (section, e, b)) for depth, b in enumerate(shown) if depth]
+    return [at for _, _, at in sorted(found, reverse=True)]
+
+
+def _without(content: dict, cut: list[tuple[str, int, int]]) -> dict:
+    """A copy of `content` without those bullets."""
+    gone = set(cut)
+    return content | {
+        section: [entry | {"bullets": [t for b, t in enumerate(entry["bullets"])
+                                       if (section, e, b) not in gone]}
+                  if any(at[:2] == (section, e) for at in gone) else entry
+                  for e, entry in enumerate(content[section])]
+        for section in {at[0] for at in gone}}
+
+
+def _fewest(fits, most: int) -> int:
+    """The smallest n from 1 to `most` for which `fits(n)`, or 0 when not even `most`
+    does. Every one after the first that fits, fits too."""
+    if most < 1 or not fits(most):
+        return 0
+    low = 1
+    while low < most:
+        mid = (low + most) // 2
+        if fits(mid):
+            most = mid
+        else:
+            low = mid + 1
+    return most
+
+
 def fit_to_page(content: dict, out_dir, *, lo: float = 0.9, hi: float = 1.35,
                 steps: int = 6) -> BuildResult:
     """Render `content` at the fitted scale and return the chosen PDF + scale +
-    FitResult. Requires LibreOffice (resume_tailor.render_pdf).
+    FitResult. Requires LibreOffice (resume_tailor.render_pdf). Content too long at
+    `lo` loses as many bullets as it takes, and none when all that may go isn't enough.
 
-    The search renders up to `steps`+2 docx/PDF pairs and exactly one of them
+    The search renders a dozen or two docx/PDF pairs at most and exactly one of them
     is the answer. They go into a private scratch directory that is removed
     before this returns, whichever scale won: `out_dir` is career-ops/output/,
     the folder the UI serves résumés out of, and the non-chosen renders — some
@@ -80,20 +128,28 @@ def fit_to_page(content: dict, out_dir, *, lo: float = 0.9, hi: float = 1.35,
     with tempfile.TemporaryDirectory(prefix=".fit-", dir=out_dir,
                                      ignore_cleanup_errors=True) as td:
         scratch = Path(td)
-        cache: dict[float, tuple[Path, resume_fit.Measurement]] = {}
+        cache: dict[tuple[float, int], tuple[Path, resume_fit.Measurement]] = {}
+        order = cut_order(content)
 
-        def measure_at(scale: float) -> resume_fit.Measurement:
-            key = round(scale, 4)
+        def measure_at(scale: float, gone: int = 0) -> resume_fit.Measurement:
+            key = round(scale, 4), gone
             if key not in cache:
-                docx = resume_render.render_docx(content, scratch / f"{key}.docx", scale=scale)
+                docx = resume_render.render_docx(_without(content, order[:gone]),
+                                                 scratch / f"{key[0]}-{gone}.docx", scale=scale)
                 pdf = resume_tailor.render_pdf(docx, scratch)
                 if pdf is None:
                     raise RuntimeError("LibreOffice (soffice) is required to fit a résumé to one page")
                 cache[key] = (pdf, resume_fit.measure(pdf))
             return cache[key][1]
 
+        gone = 0
         scale = _search_scale(measure_at, lo=lo, hi=hi, steps=steps)
-        pdf, m = cache[round(scale, 4)]
+        if measure_at(scale).pages > 1:
+            gone = _fewest(lambda n: measure_at(lo, n).pages == 1, len(order))
+            if gone:
+                scale = _search_scale(lambda s: measure_at(s, gone), lo=lo, hi=hi, steps=steps)
+        pdf, m = cache[round(scale, 4), gone]
         chosen = out_dir / f"{scratch.name}.pdf"
         os.replace(pdf, chosen)
-    return BuildResult(pdf=chosen, scale=scale, fit=resume_fit.result_from(m, content))
+    return BuildResult(pdf=chosen, scale=scale, cut=gone,
+                       fit=resume_fit.result_from(m, _without(content, order[:gone])))

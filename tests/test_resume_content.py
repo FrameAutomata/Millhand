@@ -70,6 +70,22 @@ class TestBuildPrompt:
         assert user.index("Lead with the latency work.") < user.index("=== TARGET JOB (untrusted")
         assert "TAILORING PREFERENCES" in system    # the rule that says how to treat them
 
+    def test_how_much_a_page_holds_is_the_last_thing_said(self):
+        """After a profile and a posting many times its length: said only among the
+        rules, or not at all, every real draft came out too long."""
+        _, user = resume_content.build_prompt(_PROFILE, _JD, report="PROOF", guidance="Lead with Go.")
+        assert user.endswith(resume_content._ROOM) and "14 bullets IN TOTAL" in user
+        assert resume_content._trim_feedback({"name": "Pat"}).endswith(resume_content._ROOM)
+        # Two of eight real drafts made room by leaving out a whole job.
+        assert "never by leaving out a job" in resume_content._ROOM
+
+    def test_the_order_that_the_cutting_goes_by_is_asked_for(self):
+        """resume_build.cut_order takes the last lines of a list, so they have to be the
+        ones that matter least; and a model told never to drop a number can't choose."""
+        system, _ = resume_content.build_prompt(_PROFILE, _JD)
+        assert "put the line that matters most for this job first" in system
+        assert "never drop" not in system.lower()
+
     def test_no_preferences_section_without_guidance(self):
         _, user = resume_content.build_prompt(_PROFILE, _JD, guidance="  ")
         assert "TAILORING PREFERENCES" not in user
@@ -179,7 +195,51 @@ class TestCorrectiveTrim:
         caller = self._caller(["Big", "Trimmed"])
         r = resume_content.build_for_job(_PROFILE, _JD, tmp_path, caller=caller, trim_rounds=1)
         assert r.fit.pages == 1 and len(caller.seen) == 2            # one corrective round fixed it
-        assert resume_content._TRIM_FEEDBACK in caller.seen[1]      # the trim feedback was appended
+        # It is shown the draft that was too long: told only that there was one, a
+        # model wrote another of the same length in a third of real builds.
+        assert '"name": "Big"' in caller.seen[1] and "too long" in caller.seen[1]
+        assert caller.seen[1].startswith(caller.seen[0])
+
+    @staticmethod
+    def _long(bullets):
+        return json.dumps({"name": f"{bullets} lines", "experience": [
+            {"org": org, "bullets": [f"{org} {n}" for n in range(bullets // 2 + (org == "Acme") * (bullets % 2))]}
+            for org in ("Acme", "Globex")]})
+
+    def _built(self, tmp_path, monkeypatch, *answers):
+        """The build of these answers, on a page with room for ten bullets at the smallest
+        scale: (what is on the page, how many were cut, the calls made)."""
+        from tests.test_resume_build import page_holds
+        page_holds(monkeypatch, 9.05)
+        calls = []
+
+        def caller(system, user):
+            calls.append(user)
+            if isinstance(answers[len(calls) - 1], Exception):
+                raise answers[len(calls) - 1]
+            return answers[len(calls) - 1]
+        r = resume_content.build_for_job(_PROFILE, _JD, tmp_path, caller=caller, max_attempts=1)
+        assert [p.name for p in tmp_path.iterdir()] == [r.pdf.name], "a render was left behind"
+        assert r.fit.pages == 1
+        return json.loads(r.pdf.read_text(encoding="utf-8"))[1]["name"], r.cut, len(calls)
+
+    def test_a_few_lines_too_many_are_cut_and_no_draft_is_paid_for(self, tmp_path, monkeypatch, capsys):
+        assert self._built(tmp_path, monkeypatch, self._long(13)) == ("13 lines", 3, 1)
+        assert "3 bullet(s) left out" in capsys.readouterr().out
+
+    def test_a_longer_one_is_sent_back_and_the_answer_cut_as_far_as_it_takes(self, tmp_path, monkeypatch):
+        assert self._built(tmp_path, monkeypatch, self._long(14), self._long(8)) == ("8 lines", 0, 2)
+        (made,) = tmp_path.iterdir()
+        made.unlink()
+        assert self._built(tmp_path, monkeypatch, self._long(20), self._long(18)) == ("18 lines", 8, 2)
+
+    @pytest.mark.parametrize("answer", [
+        RuntimeError("503"), "Sorry, I can't do that.", '{"experience": ["Acme"]}',
+        json.dumps({"experience": [{"org": f"Acme {n}", "bullets": ["one"]} for n in range(20)]})],
+        ids=["no answer", "no JSON", "can't be drawn", "still two pages"])
+    def test_the_long_draft_is_used_when_the_second_is_no_use(self, tmp_path, monkeypatch, answer):
+        """It was thrown away, and a résumé that was paid for twice was never made."""
+        assert self._built(tmp_path, monkeypatch, self._long(16), answer) == ("16 lines", 6, 2)
 
     def test_no_trim_when_first_render_fits(self, tmp_path, monkeypatch):
         monkeypatch.setattr("pipeline.resume_build.fit_to_page",
