@@ -1424,7 +1424,11 @@ def test_one_that_goes_by_itself(real, monkeypatch):
     own = real.tmp / "own.pdf"
     own.write_bytes(b"%PDF Pat's own")
     monkeypatch.setenv("RESUME_PATH", str(own))
-    url = real.job(questions=practice_employer.QUESTIONS[:5])
+    url = real.job(questions=practice_employer.QUESTIONS[:6], place="Springfield, IL")
+    real.settings.write_text("searches:\n  - {name: anywhere, location: United States}\n" + real.settings.read_text(encoding="utf-8"), encoding="utf-8")
+    (real.co / "reports").mkdir(exist_ok=True)
+    (real.co / "reports" / "1-x.md").write_text(
+        '# Evaluation\n\n## Machine Summary\n```yaml\nfinal_decision: "Apply"\nhard_stops: []\n```\n', encoding="utf-8")
     since = applications.set_auto({"on": True, "hold_minutes": 0, "min_score": 4, "hours": [0, 24]})["since"]
     app = apply_form.read_form(real.co, real.row())
     assert apply_form.needs_nobody(real.co, real.row(), app)
