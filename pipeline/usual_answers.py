@@ -63,7 +63,9 @@ FACTS = (
         Field("notice", "Notice you have to give there", "choice", (("0", "None"), *_WEEKS), need=False))),
     Fact("pay", "What pay do you ask for?", "Write it the way a form should get it, such as $90,000 to $110,000 a year. "
          "Outside the US, say which dollars, such as CAD 95,000.", (
-        Field("text", "Pay"),)),
+        Field("text", "Pay"),
+        Field("open", "Say “Negotiable” instead, unless the form asks for a number", "tick", need=False),
+        Field("year", "One amount for a year, such as 95000, for forms that take only a number", need=False))),
     Fact("start", "How soon after an offer can you start?", "", (
         Field("weeks", "", "choice", (("0", "Right away"), *_WEEKS)),)),
     Fact("adult", "Are you 18 or older?", "", (Field("yes", "Yes, I am", "tick"),)),
@@ -88,9 +90,16 @@ def _kept() -> dict:
     """Every fact as it was saved. Refused when the file can't be read."""
     path = applications.DIR / FILE
     got = (applications._read(path) or {}).get("facts", {})
-    if not isinstance(got, dict) or not all(isinstance(r, dict) and _whole(f, r.get("value")) for f, r in got.items()):
+    if not isinstance(got, dict) or not all(isinstance(r, dict) and _whole(f, _filled(f, r.get("value"))) for f, r in got.items()):
         raise applications._unreadable(path)
-    return got
+    return {f: {**r, "value": _filled(f, r.get("value"))} for f, r in got.items()}
+
+
+def _filled(fact_id: str, value):
+    """A saved value, with what wasn't asked yet when it was saved left empty."""
+    if not isinstance(value, dict) or fact_id not in _BY_ID:
+        return value
+    return {**{f.name: False if f.kind == "tick" else "" for f in _BY_ID[fact_id].fields if not f.need}, **value}
 
 
 def _whole(fact_id: str, value) -> bool:
@@ -134,8 +143,10 @@ def _as_facts(co: Path, values: dict) -> dict:
         # The résumé as it was then too: an employer taken off it since is one all the same.
         out["before"] = {"cv": "\n".join([read_text(co / "cv.md"), before.get("cv", "")]),
                          "also": "\n".join([before.get("also", ""), (now or {}).get("employer", "")])}
-    if "pay" in values:
-        out["pay"] = {"text": values["pay"]["text"], "country": values["pay"].get("in", "")}
+    if pay := values.get("pay"):
+        # A bare amount is a year's pay in the US. Elsewhere it may be a month's, so they have to say.
+        out["pay"] = {"text": pay["text"], "country": pay.get("in", ""), "open": pay["open"],
+                      "year": wordings.a_year(pay["year"] or (pay["text"] if pay.get("in") == "US" else ""))}
     if "start" in values:
         out["start"] = int(values["start"]["weeks"])
     return out
@@ -147,6 +158,8 @@ def _country(values: dict) -> str:
 
 
 def _said(fact: str, values: dict) -> str:
+    if fact == "pay":
+        return (f"{wordings.NEGOTIABLE}, or " if values[fact]["open"] else "") + values[fact]["text"]
     out = []
     for f in _BY_ID[fact].fields:
         if value := values[fact].get(f.name):
@@ -203,8 +216,10 @@ def save(career_ops, fact_id: str, value: dict | None) -> None:
 
 
 def _same(fact_id: str, was: dict, new: dict | None) -> bool:
-    """Would the two answer every question alike, as a corrected ZIP code does?"""
-    return bool(new) and fact_id == "home" and all(was.get(k) == new.get(k) for k in ("city", "state", "country"))
+    """Does what they approved before still go with this, as it does after a corrected ZIP
+    code, or once "Negotiable" is said where no amount is asked for?"""
+    what = {"home": ("city", "state", "country"), "pay": ("text", "year", "in")}.get(fact_id)
+    return bool(new and what) and all(was.get(k) == new.get(k) for k in what)
 
 
 def _checked(co: Path, fact: Fact, value: dict, values: dict) -> dict:
@@ -240,6 +255,8 @@ def _checked(co: Path, fact: Fact, value: dict, values: dict) -> dict:
         if value.get("in", code) != code:        # a page from before they moved asked about another
             raise Refused("Where you live has changed since this was asked. Close My answers and open it again.")
         out["in"] = code
+        if out.get("year") and not wordings.a_year(out["year"]):
+            raise Refused("Write one amount for a whole year there, such as 95000.")
     elif fact.id == "before":
         out["cv"] = read_text(co / "cv.md")
         if not out["cv"].strip():
