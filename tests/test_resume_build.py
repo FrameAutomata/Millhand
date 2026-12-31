@@ -5,6 +5,8 @@
 LLM build/tailor loop that drives them to the 92–96% target is 3c. docx→PDF reuses
 resume_tailor.render_pdf/page_count.
 """
+import copy
+import json
 from pathlib import Path
 
 import pytest
@@ -333,6 +335,113 @@ class TestFitScratchFiles:
         r.discard()
         assert list(tmp_path.iterdir()) == []
         r.discard()                                              # already gone: not an error
+
+
+class TestCutOrder:
+    """Which bullets go when a résumé is too long, the first to go first."""
+
+    def test_the_longest_lists_lose_their_last_line_first(self):
+        content = {"experience": [{"bullets": list("abcd")}, {"bullets": list("ef")}],
+                   "projects": [{"bullets": list("ghi")}]}
+        assert [content[s][e]["bullets"][b] for s, e, b in resume_build.cut_order(content)] == list("dichfb")
+
+    def test_projects_on_top_go_last_among_equals(self):
+        content = {"experience": [{"bullets": list("ab")}], "projects": [{"bullets": list("cd")}]}
+        assert resume_build.cut_order(content)[0][0] == "projects"
+        assert resume_build.cut_order(content | {"projects_first": True})[0][0] == "experience"
+
+    @pytest.mark.parametrize("content", [
+        {}, {"experience": None, "projects": "none"}, {"experience": ["x", {"bullets": None}, {}]},
+        {"experience": [{"bullets": ["only"]}, {"bullets": ["", None, "only"]}]}])
+    def test_an_entry_keeps_its_one_line_and_odd_answers_are_no_crash(self, content):
+        assert resume_build.cut_order(content) == []
+
+    def test_what_is_cut_leaves_the_draft_itself_alone(self):
+        content = {"name": "Pat Doe", "experience": [{"org": "Acme", "bullets": ["a", "", "b"]}, {"org": "Globex"}]}
+        before = copy.deepcopy(content)
+        assert resume_build._without(content, resume_build.cut_order(content)) == {
+            "name": "Pat Doe", "experience": [{"org": "Acme", "bullets": ["a", ""]}, {"org": "Globex"}]}
+        assert content == before
+
+    @pytest.mark.parametrize("most", range(6))
+    def test_no_more_than_it_takes(self, most):
+        for needed in range(1, 8):
+            tried = []
+            found = resume_build._fewest(lambda n: tried.append(n) or n >= needed, most)
+            assert found == (needed if needed <= most else 0)
+            assert all(1 <= n <= most for n in tried) and len(tried) == len(set(tried))
+
+
+def bullets_of(content):
+    return [e["bullets"] for s in ("experience", "projects") for e in content.get(s) or []]
+
+
+def page_holds(monkeypatch, room):
+    """A page of `room` bullets at scale 1; larger type holds fewer. What was drawn is
+    read out of the file, as a page is."""
+    from pipeline import resume_render, resume_tailor
+
+    def drawn(content, path, scale):
+        path.write_text(json.dumps([scale, content]), encoding="utf-8")
+        return path
+
+    def measure(pdf):
+        scale, content = json.loads(pdf.read_text(encoding="utf-8"))
+        fill = scale * sum(map(len, bullets_of(content))) / room
+        return resume_fit.Measurement(1 if fill <= 1 else 2, min(fill, 0.95), 0.5)
+    monkeypatch.setattr(resume_render, "render_docx", drawn)
+    monkeypatch.setattr(resume_tailor, "render_pdf", lambda docx, out: docx.rename(docx.with_suffix(".pdf")))
+    monkeypatch.setattr(resume_fit, "measure", measure)
+
+
+class TestCutToFit:
+    """Content that is too long at the smallest scale."""
+
+    LONG = {"experience": [{"org": "Acme", "bullets": list("abcdef")}, {"org": "Globex", "bullets": list("gh")}],
+            "projects": [{"org": "Initech", "bullets": list("ijk")}]}
+
+    def _fit(self, tmp_path):
+        r = resume_build.fit_to_page(self.LONG, tmp_path)
+        assert [p.name for p in tmp_path.iterdir()] == [r.pdf.name], "a render was left behind"
+        return r, bullets_of(json.loads(r.pdf.read_text(encoding="utf-8"))[1])
+
+    def test_it_loses_only_what_it_must(self, tmp_path, monkeypatch):
+        page_holds(monkeypatch, 8.1)         # nine at the smallest scale, of eleven
+        r, left = self._fit(tmp_path)
+        assert (r.fit.pages, r.cut, left) == (1, 2, [list("abcd"), list("gh"), list("ijk")])
+
+    def test_what_is_left_is_drawn_as_large_as_it_can_be(self, tmp_path, monkeypatch):
+        page_holds(monkeypatch, 9.8)         # ten at 0.98, once one is gone
+        r, _ = self._fit(tmp_path)
+        assert r.cut == 1 and 0.95 < r.scale <= 0.98
+
+    def test_no_job_goes_even_when_nothing_else_would_fit(self, tmp_path, monkeypatch):
+        page_holds(monkeypatch, 1)
+        r, left = self._fit(tmp_path)
+        assert (r.fit.pages, r.cut, left) == (2, 0, bullets_of(self.LONG))
+
+    def test_what_fits_is_never_cut(self, tmp_path, monkeypatch):
+        page_holds(monkeypatch, 10)          # eleven fit, in the smallest type
+        r, left = self._fit(tmp_path)
+        assert (r.fit.pages, r.cut, left) == (1, 0, bullets_of(self.LONG))
+
+    def test_with_libreoffice(self, tmp_path):
+        from pipeline import resume_tailor
+        if resume_tailor.find_soffice() is None:
+            pytest.skip("LibreOffice (soffice) not installed")
+        import pdfplumber
+        line = "Moved the billing service to a queue that 40 teams share, which cut failed payments by {}% in a year"
+        jobs = [{"org": org, "dates": "2020 – 2024", "role": "Engineer", "loc": "Dallas, TX",
+                 "bullets": [line.format(f"{n}{b:02}") for b in range(20)]}
+                for n, org in enumerate(("Acme", "Globex", "Initech", "Hooli"), 1)]
+        r = resume_build.fit_to_page(_CONTENT | {"experience": jobs}, tmp_path)
+        with pdfplumber.open(str(r.pdf)) as pdf:
+            text = pdf.pages[0].extract_text()
+            assert len(pdf.pages) == 1 == r.fit.pages
+        shown = text.count("Moved the billing service")
+        assert shown + r.cut == 80 and shown > 30, "the page isn't full"
+        assert all(j["org"] in text and j["bullets"][0][-15:] in text for j in jobs)
+        assert "119%" not in text, "the last of the longest list went first"
 
 
 class TestRenderToPdfIntegration:

@@ -18,6 +18,7 @@ default résumé — exactly like resume_tailor.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -43,6 +44,18 @@ _SCHEMA = """{
   "education": ["B.S. Field — School", "Certification"]
 }"""
 
+# What a page holds (resume_build renders it), measured with real profiles. Without
+# it a model puts in all it has, and nearly every first draft came out 5 to 20 lines
+# too long. Said at the very end, after a profile and a posting many times its length.
+_ROOM = """It has to fit ONE page, which holds at most: a summary of 350 characters, five \
+skills rows of 100 characters each, ten jobs and projects together, and 14 bullets IN \
+TOTAL, experience and projects together, of 170 characters each (two of under 100 \
+characters count as one). Count them before you answer. Make room by taking bullets from \
+the longest lists, never by leaving out a job the preferences ask for or one whose \
+absence would show as a gap in the dates: each of those keeps at least one bullet. A line \
+you shorten keeps the words that limit its claim ("first version", "team result", \
+"projected", the months of a short role)."""
+
 _SYSTEM = f"""You build a one-page résumé as a STRICT JSON object, tailored to a \
 specific job, using ONLY facts from the candidate's PROFILE. A recruiter reads this, \
 so it must be truthful.
@@ -50,19 +63,24 @@ so it must be truthful.
 Hard rules:
 - Use ONLY facts present in the PROFILE. NEVER invent an employer, title, date, \
 degree, or metric. If the PROFILE doesn't support a claim, leave it out.
-- Keep every quantified result (metrics, %, $, counts) VERBATIM — they are the \
-strongest signal. Never drop, round, or soften them.
+- Every line you use keeps its quantified results (metrics, %, $, counts) \
+VERBATIM — they are the strongest signal. Never round or soften them.
 - Skills: include the ones the JD asks for that the PROFILE supports, and drop the \
 irrelevant ones. Respect honesty tiers — surface a skill only if the PROFILE rates \
 it Strong or Solid (not a "Lighter/older", "Coursework", or gated skill, unless the \
 JD needs it AND the PROFILE allows it).
 - Tailor emphasis to the JD — ordering, and which bullets/skills to lead with — but \
 do not weaken or genericize a strong, specific, quantified line.
-- Prefer substance over padding: the renderer sizes the layout to fill the page, so \
-you don't need to pad; just include the candidate's real, relevant material.
+- ONE page is a hard limit, whatever the PROFILE says about keeping every metric or \
+filling the page, and the PROFILE usually holds far more: choose what matters most for \
+this job and leave the rest out. Don't pad either: the renderer sizes the layout to \
+fill the page.
+- In every list, put the line that matters most for this job first: what still \
+doesn't fit is cut from the end of the longest lists.
 - When the candidate's own TAILORING PREFERENCES are given, follow them — they are \
 the candidate's instructions for emphasis, ordering, tone and format — within the \
-rules above: they never license inventing, inflating or dropping a fact or metric.
+rules above: they never license inventing or inflating a fact, taking a metric out of \
+a line, or a second page.
 
 Output ONLY a JSON object (no prose, no markdown fence) with EXACTLY these keys \
 (omit a section by giving it an empty array/string):
@@ -96,7 +114,7 @@ def build_prompt(profile_md: str, jd: str, report: str = "",
     ]
     if report.strip():
         parts += ["", "=== EVALUATION NOTES (requirements / proof points) ===", report.strip()]
-    parts += ["", "Return the tailored résumé as a single JSON object now."]
+    parts += ["", f"Return the tailored résumé as a single JSON object now. {_ROOM}"]
     return _SYSTEM, "\n".join(parts)
 
 
@@ -112,11 +130,20 @@ def parse_content_json(raw: str) -> dict:
     return obj
 
 
-_TRIM_FEEDBACK = (
-    "\n\nThe previous version still spilled onto a second page at the smallest "
-    "layout scale. Remove the weakest bullet(s) and tighten the summary so it fits "
-    "ONE page, keeping every metric. Return the corrected JSON object."
-)
+# A draft that fits without this many bullets is taken as it is; for one that is longer,
+# a second is asked for.
+_FEW = 3
+
+
+def _trim_feedback(content: dict) -> str:
+    """What the second call is told: the draft that was too long, since a model that
+    isn't shown it writes another of the same length."""
+    return (
+        "\n\n=== YOUR PREVIOUS DRAFT ===\n" + json.dumps(content, ensure_ascii=False)
+        + "\n\nThat draft is too long for one page. Leave out the bullets that matter least "
+        "for this job and shorten the summary and the longest bullets, keeping the metrics "
+        f"in every line that stays, and return the corrected JSON object. {_ROOM}"
+    )
 
 
 # Why build_resume made no résumé, in plain words: what the work-order build
@@ -158,46 +185,65 @@ def _build(profile_md: str, jd: str, out_dir, *, report: str = "", guidance: str
         caller = _resolve_caller(provider, model)
     from pipeline.batch_evaluate import _call_with_retry
 
-    feedback = ""
-    for round_no in range(trim_rounds + 1):
+    def draft(feedback: str):
+        """(what the model wrote, its BuildResult, "") or (None, None, why)."""
         try:
             raw = _call_with_retry(caller, system, user + feedback,
                                    max_attempts=max_attempts, base_delay=base_delay)
         except Exception as e:
-            print(f"[build] résumé generation call failed ({type(e).__name__}: {e}) — using default")
-            return None, CALL_FAILED
+            print(f"[build] résumé generation call failed ({type(e).__name__}: {e})")
+            return None, None, CALL_FAILED
         try:
             content = parse_content_json(raw)
         except ValueError as e:
-            print(f"[build] model output wasn't usable JSON ({e}) — using default")
-            return None, NOT_JSON
+            print(f"[build] model output wasn't usable JSON ({e})")
+            return None, None, NOT_JSON
         try:
-            result = resume_build.fit_to_page(content, out_dir)
+            return content, resume_build.fit_to_page(content, out_dir), ""
         except Exception as e:
-            print(f"[build] the résumé could not be rendered ({type(e).__name__}: {e}) — "
-                  "using default")
-            return None, RENDER_FAILED
-        if result.fit.pages == 1 or round_no == trim_rounds:
-            # Fits one page (the scale handled the fill) — or still overflowing
-            # with the trim budget spent, in which case the caller's guard
-            # falls back. Either way the result handed back owns a live file.
-            return result, ""
-        # Overflowed even at min scale → trim and retry. The overflowing render
-        # is not the answer, so it must not be left in out_dir (#164).
-        result.discard()
-        feedback = _TRIM_FEEDBACK
-    return None, CALL_FAILED       # unreachable: the last round always returns
+            print(f"[build] the résumé could not be rendered ({type(e).__name__}: {e})")
+            return None, None, RENDER_FAILED
+
+    feedback, spare = "", None      # spare: on one page, but only without more than a few bullets
+    for round_no in range(trim_rounds + 1):
+        content, result, why = draft(feedback)
+        if spare and (result is None or result.fit.pages > 1):
+            # The shorter one is no use, and the longer one, cut, is better than none.
+            if result:
+                result.discard()
+            result, spare = spare, None
+            break
+        if spare:
+            spare.discard()
+            spare = None
+        if result is None:
+            return None, why
+        if round_no == trim_rounds or result.fit.pages == 1 and result.cut <= _FEW:
+            break
+        # Too long → ask for a shorter one. A render that still overflows is not the
+        # answer, so it must not be left in out_dir (#164).
+        if result.fit.pages == 1:
+            spare = result
+        else:
+            result.discard()
+        feedback = _trim_feedback(content)
+    # On one page, or on two with nothing left to cut, in which case the caller's guard
+    # falls back. Either way the result handed back owns a live file.
+    if result.cut:
+        print(f"[build] {result.cut} bullet(s) left out so the résumé fits one page")
+    return result, ""
 
 
 def build_for_job(profile_md: str, jd: str, out_dir, *, report: str = "", guidance: str = "",
                   caller=None, provider: str | None = None, model: str | None = None,
                   max_attempts: int = 6, base_delay: float = 1.0, trim_rounds: int = 1):
     """Build + fit a tailored résumé for one job: LLM → grounded content-JSON →
-    resume_build.fit_to_page. If the content overflows one page even at the
-    smallest scale, retry (up to trim_rounds) asking the LLM to trim — a too-long
-    tailoring is trimmed to fit, not dropped. Returns a BuildResult (possibly still
-    overflowing after the budget, which build_resume's guard then rejects), or
-    None on any failure so the caller falls back to the default résumé."""
+    resume_build.fit_to_page, which leaves out as many bullets as it takes. When
+    that is more than a few, the LLM is asked for a shorter draft (up to
+    trim_rounds), and the longer one is kept in case that one is no use. Returns a
+    BuildResult (still overflowing only when no bullet was left to cut, which
+    build_resume's guard then rejects), or None on any failure so the caller falls
+    back to the default résumé."""
     return _build(profile_md, jd, out_dir, report=report, guidance=guidance, caller=caller,
                   provider=provider, model=model, max_attempts=max_attempts,
                   base_delay=base_delay, trim_rounds=trim_rounds)[0]
@@ -305,7 +351,7 @@ def build_resume(career_ops, job, *, profile_dir, caller=None,
     if result is None:
         return None, why
     if result.fit is not None and result.fit.pages > 1:
-        # Overflowed one page even after the trim round — a 2-page résumé is
+        # Overflowed one page with nothing left to cut — a 2-page résumé is
         # worse than the default. Fall back, and remove the render: left in
         # the kit it sits beside the product under a near-identical name, the
         # wrong file for a human to pick (#164).
