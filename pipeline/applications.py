@@ -417,6 +417,15 @@ def withdraw(app: dict, why: str = "") -> dict:
     return save(app, READY, why) if app["state"] == APPROVED else app
 
 
+def hold_approved(why: str) -> None:
+    """Take back every yes that hasn't been sent."""
+    with changing:
+        for name in names():
+            with contextlib.suppress(Refused, OSError):
+                if (app := load(name)) and app["state"] == APPROVED and not sent_at(name):
+                    withdraw(app, why)
+
+
 def reopen(app: dict) -> dict:
     """Keep what the person has just changed. What was filled in or approved without it
     is to be filled in again."""

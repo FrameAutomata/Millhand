@@ -2242,12 +2242,14 @@ function showKitQuestion(box, item) {
   head.appendChild(kitEl("strong", "", item.label + (item.required ? " *" : "")));
   if (item.status === "draft") head.appendChild(kitEl("span", "kit-tag kit-unapproved", "Not approved"));
   if (item.status === "approved") head.appendChild(kitEl("span", "kit-tag kit-approved", "✓ Approved"));
+  if (item.status === "usual") head.appendChild(kitEl("span", "kit-tag kit-approved", "✓ From My answers"));
   box.appendChild(head);
   if (item.after) box.appendChild(kitEl("p", "hint", `About: ${item.after}`));
   if (item.hint) box.appendChild(kitEl("p", "hint", item.hint));
   if (item.answer) box.appendChild(kitEl("div", "kit-answer-text", item.answer));
   if (item.basis) box.appendChild(kitEl("p", "hint", `From your profile: “${item.basis}”`));
-  if (item.note) box.appendChild(kitEl("p", "hint", item.note));
+  const note = item.near ? item.near.text || "You can answer this once for every form, in My answers." : item.note;
+  if (note) box.appendChild(kitEl("p", "hint", note));
   const row = kitEl("div", "kit-row");
   if (item.answer) row.appendChild(kitCopyButton("Copy", item.answer));
   const button = (label, onClick) => {

@@ -109,7 +109,7 @@ from pipeline.tailoring_guidance import read_guidance
 # here: a copy bound here is one a test could redirect while the core wiped
 # the real .ui-cache.
 from pipeline import (application_card, applications, apply_form, apply_kit, form_answers, handoff, hosted,
-                      kit_files, notices, packets, recheck, state_sync)
+                      kit_files, notices, packets, recheck, state_sync, usual_answers)
 # The account's monthly Actions minutes ▶ Run now's confirmation weighs a run
 # against: the digest's own figure.
 from pipeline.daily_digest import MONTHLY_MINUTES
@@ -352,6 +352,7 @@ _OWNER_MUTABLE = frozenset({
     ("POST", "/api/application/code"),
     ("POST", "/api/application/withdraw"),
     ("POST", "/api/application/stop"),
+    ("POST", "/api/usual-answers"),
 })
 # The apply kit's reads: its state and its files.
 _KIT_READS = frozenset({
@@ -363,10 +364,12 @@ _PREP_READS = frozenset({
     "/api/skills/prep/{num}",
     "/api/skills/prep/{num}/file",
 })
-# An application's: every answer on the form, and its pictures and files.
+# An application's: every answer on the form, its pictures and files, and the
+# answers the person gives to every form.
 _APPLICATION_READS = frozenset({
     "/api/application/{num}",
     "/api/application/file/{ref}/{kind}",
+    "/api/usual-answers",
 })
 # A background task's progress (pipeline/app/tasks.py's poll route): a kit
 # build's, a prep's or an application's.
@@ -1540,6 +1543,7 @@ _CONTROL_ROUTES = {
     # So are an application's, and the switch in the toolbar that stops them all.
     "application-btn": ("POST", "/api/application/start"),
     "stop-btn": ("POST", "/api/application/stop"),
+    "answers-btn": ("POST", "/api/usual-answers"),
 }
 
 
@@ -4007,6 +4011,11 @@ class ApplicationStopRequest(BaseModel):
     stopped: bool
 
 
+class UsualAnswerRequest(BaseModel):
+    fact: str                        # one of usual_answers.FACTS, or "about": what they say of themselves
+    value: dict[str, str | bool] | None = None       # None forgets it
+
+
 def _application_row(req) -> tuple[dict, str]:
     """(the row, its application's name among this board's tasks)."""
     row = _resolve_row(req.num, req.company, req.role, req.url, req.req,
@@ -4260,6 +4269,31 @@ def application_stop(req: ApplicationStopRequest) -> JSONResponse:
     already gone to the employer's site, which nothing can call back."""
     on_its_way = applications.stop() if req.stopped else applications.resume()
     return JSONResponse({"stopped": applications.stopped(), "on_its_way": bool(on_its_way)})
+
+
+@app.get("/api/usual-answers")
+def usual_answers_page() -> JSONResponse:
+    """The questions form after form asks, with the person's answers
+    (pipeline/usual_answers.py), and what they say of themselves, which only
+    apply_form reads. Never cached, as an application isn't."""
+    try:
+        return JSONResponse({"facts": usual_answers.page(_career_ops_local()), "about": apply_form.about_you()},
+                            headers={"Cache-Control": "no-store"})
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+@app.post("/api/usual-answers")
+def usual_answers_save(req: UsualAnswerRequest) -> JSONResponse:
+    """Keep or forget one of them. No AI, and nothing about it in the log."""
+    try:
+        if req.fact == "about":
+            apply_form.save_about_you({name: str(value) for name, value in (req.value or {}).items()})
+        else:
+            usual_answers.save(_career_ops_local(), req.fact, req.value)
+    except applications.Refused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return usual_answers_page()
 
 
 # ── Interview prep ───────────────────────────────────────────────────────────

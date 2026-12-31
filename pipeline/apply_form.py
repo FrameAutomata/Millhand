@@ -4,19 +4,23 @@ when they say so.
     python -m pipeline.apply_form 123           the role numbered 123 on the board
     python -m pipeline.apply_form list          what was filled in and sent
     python -m pipeline.apply_form stop | resume the switch that holds everything
-    python -m pipeline.apply_form self-id 123   save answers to that form's
+    python -m pipeline.apply_form answers       your usual answers, used on every form
+    python -m pipeline.apply_form self-id 123   save answers to that form's own
                                                 self-identification questions
 
 This decides; pipeline/form_runner.py fills in, and pipeline/applications.py keeps the
-record. No AI runs here: answers come from the profile, from what the person has
-approved, and from the kit's drafts, which wait for their yes. Before anything is sent:
+record. No AI runs here: answers come from the profile, from the person's usual answers
+(pipeline/usual_answers.py), from what they have approved, and from the kit's drafts,
+which wait for their yes. Before anything is sent:
 
 - the employer is not on the never-apply list, which must be there and readable;
 - neither the posting nor the site's terms turn automation away;
-- every question that must be answered is, by an answer the person approved. What only
-  they can say (`form_answers.whose`) they say for this one application;
+- every question that must be answered is, by an answer the person gave or approved. What
+  only they can say (`form_answers.whose`) they say for this one application, unless it is
+  one of their usual answers;
 - every line that has them agree to something, on the form or in the posting, was shown
-  to them whole and got a yes of its own, and so did every reason to ask first;
+  to them whole and got a yes of its own, unless they said once that a privacy notice may
+  be accepted for them, and so did every reason to ask first;
 - the form is the one they approved, today's limit isn't reached, and the switch is on.
 
 A form that asks for a login, an identity number or a bot check to be solved is the
@@ -46,7 +50,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from pipeline import (applications, apply_kit, apply_mode, cover_letters, employer_posting, form_answers,
-                      form_runner, kit_files, never_apply, places, search_config, state_sync)
+                      form_runner, kit_files, never_apply, places, search_config, state_sync, usual_answers, wordings)
 from pipeline._batch_common import _employer_tokens, companies_match_ignoring_corporate_form, node_env
 from pipeline.applications import (APPLIED, APPROVED, ASK, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused, or_ask)
 from pipeline.app import data
@@ -181,6 +185,19 @@ _BY_APPLYING = re.compile(
 _SENTENCE = re.compile(r"(?<!\bInc\.)(?<!\bLtd\.)(?<!\bCorp\.)(?<!\bCo\.)(?<!\bNo\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<=[.!?])\s+(?=\W?[A-Z])|\n+")
 
 
+# The list on the U.S. government's own disability form, which many employers use as it is.
+_DISABILITIES = "Disabilities include, but are not limited to:"
+
+
+def _agrees(line: str) -> bool:
+    """Does this line have them agree to something? One too long to be read whole is
+    theirs to read."""
+    most = form_answers.TOO_LONG
+    if len(line) > most and not line.startswith(_DISABILITIES):
+        return True
+    return any(form_answers.whose("", line[at:at + most]) == form_answers.CONSENT for at in range(0, len(line), most // 2))
+
+
 def statements(words: list[str], questions: list[dict]) -> list[str]:
     """What a person agrees to by sending the form, and no question asks: the lines
     beside its button, and "By applying, you agree ..." in the posting."""
@@ -188,8 +205,7 @@ def statements(words: list[str], questions: list[dict]) -> list[str]:
     asked = {text for q in questions for text in (q["label"], q["hint"], *(q["options"] or [])) if text}
     for text in sorted(asked, key=len, reverse=True):
         form = re.sub(rf"(?<!\w){re.escape(text)}(?!\w)\s*\*?", "\n", form)
-    said = [s for s in _SENTENCE.split(form)     # one too long to be read whole is theirs to read
-            if len(s) > form_answers.TOO_LONG or form_answers.whose("", s) == form_answers.CONSENT]
+    said = [s for s in _SENTENCE.split(form) if _agrees(s)]
     said += [s for s in _SENTENCE.split("\n".join(posting)) if _BY_APPLYING.search(s)]
     return list(dict.fromkeys(s.strip() for s in said))
 
@@ -278,6 +294,7 @@ def _city(career_ops) -> dict | None:
     """What to type in a form's search for a city, and which of its choices will do."""
     from pipeline import handoff
     where = handoff._dsect(handoff._load_yaml_or_empty(Path(career_ops) / "config" / "profile.yml"), "location")
+    where = usual_answers.read(career_ops).facts.get("home") or where
     city, state, country = (str(where.get(k) or "").strip() for k in ("city", "state", "country"))
     if not (city and state and country):
         return None
@@ -285,9 +302,40 @@ def _city(career_ops) -> dict | None:
     return {"find": f"{city}, {state}", "accept": sorted(f"{city}, {s}, {c}" for s in states for c in countries)}
 
 
-def _self_id_answers() -> list[dict]:
-    got = (applications._read(applications.DIR / applications.SELF_ID) or {}).get("answers")
-    return [a for a in got if isinstance(a, dict)] if isinstance(got, list) else []
+def _self_id() -> tuple[list[dict], dict]:
+    """(their answers to the exact questions of forms, what they said once for every form)"""
+    kept = applications._read(applications.DIR / applications.SELF_ID) or {}
+    exact, once = kept.get("answers"), kept.get("usual")
+    return ([a for a in exact if isinstance(a, dict)] if isinstance(exact, list) else [],
+            {k: v for k, v in once.items() if isinstance(v, str)} if isinstance(once, dict) else {})
+
+
+def _exact(answers: list[dict], item: dict) -> dict | None:
+    return next((a for a in answers if form_answers._asks({"question": a.get("question") or "", "after": a.get("after") or ""}, item)), None)
+
+
+def about_you() -> list[dict]:
+    """What the page asks the person about themselves, with what they saved."""
+    _, once = _self_id()
+    return [{"name": name, "ask": ask, "choices": [list(c) for c in choices], "value": once.get(name, "")}
+            for name, (ask, choices) in wordings.SELF_ID_FIELDS.items()]
+
+
+def save_about_you(said: dict[str, str]) -> None:
+    """Keep what the person says of themselves, for every form that asks it. A changed
+    answer takes the place of the ones they gave to a form's own question about it."""
+    fields = wordings.SELF_ID_FIELDS
+    if any(name not in fields or value and value not in dict(fields[name][1]) for name, value in said.items()):
+        raise Refused("Choose one of the answers there.")
+    with applications.changing:
+        exact, once = _self_id()
+        changed = {name for name, value in said.items() if once.get(name) and once[name] != value}
+        changed |= {"race"} if "hispanic" in changed else set()          # "Ethnicity" may have been either
+        exact = [a for a in exact if wordings.self_id({"label": str(a.get("question") or ""), "hint": "", "options": ["", ""]}, {})[0] not in changed]
+        now = {name: value for name, value in {**once, **said}.items() if value}
+        applications._write(applications.DIR / applications.SELF_ID, {"answers": exact, "usual": now})
+        if now != once:
+            applications.hold_approved("You changed My answers after you approved this one. Look at it again first.")
 
 
 def _fits(answer: str, item: dict) -> str:
@@ -299,18 +347,18 @@ def sort_out(career_ops, job, app: dict) -> list[dict]:
     """The form's questions in order, each with its answer and a `state`: filled, blank
     (left alone), draft (the kit's, for them to approve), needed (theirs to answer) or
     stops (nothing the form filler may put there)."""
-    questions = _in_order(app)
+    questions, about = _in_order(app), app.get("about") or {}
     items = form_answers.on_form(career_ops, job, [
         {**q, "id": q["key"], "label": q["label"] or " / ".join(q["options"] or []), "options": q["options"] or [],
          "kind": "file" if q["kind"] == "file" else "text" if not q["options"] else "choices" if q["many"] else "choice"}
-        for q in questions])
-    saved = _self_id_answers()
+        for q in questions], {k: about[k] for k in ("company", "place") if about.get(k)})
+    exact, once = _self_id()
     for q, item in zip(questions, items):
         item.update(max=q["max"], lookup=q["lookup"], self_id=item["note"] == form_answers.SELF_ID)
         given = app["given"].get(item["id"]) or {}
         given = given if given.get("label") == item["label"] else {}
         status, answer = item["status"], item["answer"] or ""
-        state = {"approved": FILLED, "profile": FILLED, "draft": DRAFT}.get(status, NEEDED if q["required"] else BLANK)
+        state = {"approved": FILLED, "profile": FILLED, "usual": FILLED, "draft": DRAFT}.get(status, NEEDED if q["required"] else BLANK)
         if q["kind"] in ("secret", "unknown"):
             state = STOPS
         elif q["kind"] == "file":
@@ -319,21 +367,24 @@ def sort_out(career_ops, job, app: dict) -> list[dict]:
             answer = which if which in app["files"] else ""
             state = FILLED if answer else STOPS if q["required"] else BLANK
         elif q["lookup"]:
-            item["city"] = _city(career_ops) if status == "profile" else None
+            item["city"] = _city(career_ops) if status in ("profile", "usual") else None
             state = FILLED if item["city"] else STOPS if q["required"] else BLANK
         elif item["note"] == form_answers.IDENTITY:
             state = STOPS
         elif item["self_id"]:
-            mine = next((a for a in saved if form_answers._asks({"question": a.get("question"), "after": a.get("after")}, item)
-                         and _fits(str(a.get("answer") or ""), item)), None)
-            answer = _fits(mine["answer"], item) if mine else ""
-            state = FILLED if mine else STOPS if q["required"] else BLANK
+            mine = _exact(exact, item)           # "" when they want this one left blank
+            answer = mine and _fits(str(mine.get("answer") or ""), item)
+            if not answer and not (mine and not mine.get("answer")) and not item["after"]:
+                answer = wordings.self_id(item, once)[1]
+            state = FILLED if answer else STOPS if q["required"] else BLANK
         elif given:
-            answer = given["answer"]
+            answer, item["source"] = given["answer"], ""
             state = (FILLED if _fits(answer, item) else NEEDED) if answer else BLANK if not q["required"] else NEEDED
         if state == FILLED and item["max"] and len(answer) > item["max"]:
             state, item["note"] = NEEDED, f"The form takes {item['max']} characters, and this has {len(answer)}."
         item.update(state=state, answer=answer if state in (FILLED, DRAFT) else "")
+        if state in (FILLED, STOPS) or given:
+            item["near"] = None
     return items
 
 
@@ -359,9 +410,10 @@ def answer(career_ops, job, app: dict, item: dict, said: str) -> None:
         raise Refused(f"The form takes {item['max']} characters, and that has {len(said)}.")
     applications.refuse_if_sent(app["id"])
     app["given"].pop(item["id"], None)
-    if said and item["status"] not in (form_answers.YOURS, form_answers.PROFILE):
+    if said and item["status"] not in (form_answers.YOURS, form_answers.PROFILE, form_answers.USUAL):
+        about = {k: app["about"].get(k) or "" for k in ("company", "place")}
         try:
-            form_answers.save(job, item, said)
+            form_answers.save(job, item, said, wordings.country_of({**about, "asks_about": wordings.asks_about(_in_order(app))}))
         except form_answers.NotSaved as exc:
             raise Refused(str(exc)) from None
     else:
@@ -380,9 +432,9 @@ def agree(app: dict, text: str) -> None:
 
 def keep_self_id(app: dict, items: list[dict], said: dict[str, str]) -> int:
     """Save the person's own answers (by question id) to this form's self-identification
-    questions, for every form that asks the same; an empty one forgets it. How many are
-    kept now."""
-    kept = _self_id_answers()
+    questions, for every form that asks the same; an empty one forgets it, or has this
+    question left blank where their usual answer would fill it in. How many are kept now."""
+    kept, once = _self_id()
     for item in items:
         if not item["self_id"] or item["id"] not in said:
             continue
@@ -391,16 +443,17 @@ def keep_self_id(app: dict, items: list[dict], said: dict[str, str]) -> int:
             raise Refused("Choose one of the form's own answers.")
         if not given and not item["answer"]:     # one they have may not fit this form: they weren't shown it
             continue
-        kept = [a for a in kept if not form_answers._asks({"question": a.get("question"), "after": a.get("after")}, item)]
-        if given:
+        was = _exact(kept, item)
+        kept = [a for a in kept if a is not was]
+        if given != wordings.self_id(item, once)[1]:
             kept.append({"question": item["label"], "after": item["after"], "answer": given})
-    applications._write(applications.DIR / applications.SELF_ID, {"answers": kept})
+    applications._write(applications.DIR / applications.SELF_ID, {"answers": kept, "usual": once})
     if not applications.sent_at(app["id"]):
         if app["state"] == BY_HAND and app.get("only_self_id"):
             applications.save(app, OPEN)         # which was all that stood in the way
         else:
             applications.reopen(app)
-    return len(kept)
+    return sum(bool(a.get("answer")) for a in kept)
 
 
 def unanswered(app: dict, items: list[dict]) -> int:
@@ -674,7 +727,9 @@ def _copy_files(career_ops, row: dict, job, app: dict, *, owner: bool) -> None:
 
 
 def _take(app: dict, form: dict) -> None:
-    """Keep a form as it was just read."""
+    """Keep a form as it was just read. What was agreed to for them is looked at afresh."""
+    once = {a["text"] for a in app.get("asks") or [] if a.get("usual")}
+    app["agreed"] = [text for text in app["agreed"] if text not in once]
     app.update(form=form["questions"], extra=[], added=[], asks=[], seen=form["seen"], check=form["check"], words=form["words"],
                about={k: form.get(k) or "" for k in ("company", "title", "place")})
 
@@ -785,13 +840,26 @@ def _jd(co: Path, job) -> str:
     return cover_letters.jd_for_job(co, None, job, limit=None, fetch=False)[0]
 
 
+def accept_notices(career_ops, app: dict, asks: list[dict] | None = None) -> None:
+    """Agree to the privacy notices among the lines this form has them agree to (`asks`,
+    or the ones it had), when they said once that they may be, and take that back when
+    they did. Nothing is saved."""
+    once = {a["text"] for a in app["asks"] if a.get("usual")}
+    may, app["asks"] = usual_answers.read(career_ops).facts.get("privacy"), [dict(a) for a in (app["asks"] if asks is None else asks)]
+    for ask in app["asks"]:
+        ask["usual"] = bool(may) and ask["why"] == "agree" and wordings.privacy_notice(ask["text"], app["about"]["company"])
+    agreed = [a["text"] for a in app["asks"] if a["usual"] or a["text"] in app["agreed"] and a["text"] not in once]
+    if set(agreed) != set(app["agreed"]):
+        app["agreed"] = agreed
+
+
 def _look(co: Path, rules: Rules, job, app: dict) -> tuple[str, list[dict]]:
     """Put the form as it was last read to the rules. (why it is the person's to do by
     hand, or "", its questions sorted out). Nothing is saved. Before the kit is in, a
     file the form insists on is no reason, since the kit brings it, and nor is
     self-identification: they can still save answers for that."""
-    barred, app["asks"] = _checks(co, rules, job, _jd(co, job), app)
-    app["agreed"] = [t for t in app["agreed"] if t in [a["text"] for a in app["asks"]]]
+    barred, asks = _checks(co, rules, job, _jd(co, job), app)
+    accept_notices(co, app, asks)
     items = sort_out(co, job, app)
     stops = [i for i in items if i["state"] == STOPS and (app["kit"] or not (i["kind"] == "file" or i["self_id"]))]
     app["only_self_id"] = bool(stops) and not barred and all(i["self_id"] for i in stops)
@@ -1046,8 +1114,8 @@ def _put(item: dict, ask) -> str | None:
         print(f"  (about: {item['after']})")
     if item["hint"]:
         print(f"  {item['hint']}")
-    if item["note"]:
-        print(f"  {item['note']}")
+    if note := (item["near"] or {}).get("text") or item["note"]:
+        print(f"  {note}")
     for n, option in enumerate(item["options"], 1):
         print(f"  {n}. {option}")
     if item["state"] == DRAFT:
@@ -1111,9 +1179,10 @@ def _show(app: dict, items: list[dict]) -> None:
     if blank := [f"{item['label']} ({n})" for n, item in enumerate(items, 1) if item["id"] in app["blank"]]:
         print(f"\nLeft blank: {', '.join(blank)}")
         if any(i["self_id"] and i["id"] in app["blank"] for i in items):
-            print(f"  To have self-identification filled in: python -m pipeline.apply_form self-id {app['num']}")
+            print("  To have self-identification filled in: python -m pipeline.apply_form answers")
+    usual = {a["text"] for a in app["asks"] if a.get("usual")}
     for text in app["agreed"]:
-        print(f"\nYou said yes to: {text}")
+        print(f"\n{'Accepted for you, as you chose' if text in usual else 'You said yes to'}: {text}")
     for kept in attached(app):
         print(f"\n{kept['label']}: {(where / kept['path']).as_uri()}" + (f"\n  {kept['note']}" if kept["note"] else ""))
     print(f"\nThe form, filled in: {(where / 'filled.jpg').as_uri()}")
@@ -1237,9 +1306,68 @@ def save_self_id(career_ops, num: str, ask=input) -> int:
     return 0
 
 
+def _choice(ask, choices, now: str) -> str:
+    """One of `choices` ((value, words)...) by its number; "" for none of them, and what
+    was there when they press Enter."""
+    for n, (_, words) in enumerate(choices, 1):
+        print(f"  {n}. {words}")
+    while said := ask(f"  a number{f' [{dict(choices)[now]}]' if now in dict(choices) else ''}: ").strip():
+        if said == "-":
+            return ""
+        if said.isdigit() and 0 < int(said) <= len(choices):
+            return choices[int(said) - 1][0]
+        print("  Choose one of the numbers, or - for none.")
+    return now
+
+
+def usual(career_ops, ask=input) -> int:
+    """Go through the person's usual answers at the keyboard."""
+    print("Forms ask these again and again. Answer once and every form that asks gets your answer.\n"
+          "Enter keeps what is there, - empties it, and one you leave empty is asked on each form.")
+    missed = []
+    for n in range(len(usual_answers.FACTS)):
+        fact = usual_answers.page(career_ops)[n]             # what was just saved may word this one
+        print(f"\n{fact['ask']}" + (f"\n  {fact['note']}" if fact["note"] else ""))
+        if fact["first"]:
+            print(f"  {fact['first']}")
+            continue
+        if fact["suggested"]:
+            print("  What is there is from your setup. Enter saves it as your answer, - leaves it out.")
+        was, said = fact["value"] or fact["suggested"] or {}, {}
+        for f in fact["fields"]:
+            now, label = was.get(f["name"], ""), f["label"]
+            if f["kind"] == "choice":
+                print(f"  {label}:" if label else "", end="\n" if label else "")
+                said[f["name"]] = _choice(ask, f["choices"], now)
+            elif f["kind"] == "tick":
+                got = ask(f"  {label}? yes or no{' [yes]' if now else ''}: ").strip().lower()
+                said[f["name"]] = bool(now) if not got else got in ("y", "yes")
+            else:
+                got = ask(f"  {label}{f' [{now}]' if now else ''}: ").strip()
+                said[f["name"]] = now if not got else "" if got == "-" else got
+        try:
+            if any(said.values()):
+                if said != fact["value"]:
+                    usual_answers.save(career_ops, fact["id"], said)
+            elif fact["value"]:
+                usual_answers.save(career_ops, fact["id"], None)
+        except Refused as exc:
+            print(f"  Not saved. {exc}")
+            missed.append(fact["ask"])
+    print("\nSome employers ask these for their diversity records. They are never guessed and never shown to an AI.")
+    said = {}
+    for item in about_you():
+        print(f"\n{item['ask']}")
+        if (now := _choice(ask, item["choices"], item["value"])) != item["value"]:
+            said[item["name"]] = now
+    save_about_you(said)
+    print(f"\nSaved, except: {' '.join(missed)} Run this again to answer that." if missed else "\nSaved.")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", help="a role's number on the board, or list, stop, resume, self-id")
+    ap.add_argument("what", help="a role's number on the board, or list, stop, resume, answers, self-id")
     ap.add_argument("num", nargs="?", default="", help="the role's number, for self-id")
     args = ap.parse_args(argv)
     try:
@@ -1256,12 +1384,14 @@ def main(argv=None) -> int:
                 print(f"{(app.get('sent_at') or app['history'][-1]['at'])[:10]}  {app['state']:<12} {app['company']}: {app['role']}"
                       + (f"\n    {app['why']}" if app.get("why") else ""))
             print(f"{applications.sent_today()} sent today." + (" Applications are stopped." if applications.stopped() else ""))
+        elif args.what == "answers":
+            return usual(career_ops_dir())
         elif args.what == "self-id" and args.num.isdigit():
             return save_self_id(career_ops_dir(), args.num)
         elif args.what.isdigit():
             return apply_to(career_ops_dir(), args.what)
         else:
-            ap.error("give a role's number, or list, stop, resume, or self-id and a number")
+            ap.error("give a role's number, or list, stop, resume, answers, or self-id and a number")
     except Refused as exc:
         print(exc)
         return 1

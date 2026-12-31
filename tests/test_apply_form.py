@@ -993,7 +993,7 @@ def test_an_optional_block_is_left_blank_and_said(desk, capsys):
     desk.type_in("")
     assert filler.runs[-1][1]["blank"] == ["gender"]
     shown = capsys.readouterr().out
-    assert "Left blank: Gender (2)" in shown and "self-id 1" in shown
+    assert "Left blank: Gender (2)" in shown and "apply_form answers" in shown
 
 
 def test_a_required_one_is_the_persons_unless_they_saved_an_answer(desk, capsys):
@@ -1109,6 +1109,9 @@ def test_a_role_with_no_form_it_knows(desk, url):
     (["Name* I agree to the notice. Submit", "", ""], []),                   # a question's own words
     (["Name Submit", "", "You understand data. Work by applying rigor. We use AI tools."], []),
     (["Name Submit", "", "Great team.\nBy applying, the candidate consents to checks."], ["By applying, the candidate consents to checks."]),
+    (["Name\nDisabilities include, but are not limited to: " + "a made-up condition, " * 80, "", ""], []),
+    ([line := "Disabilities include, but are not limited to: " + "a made-up condition, " * 80 + "and I agree to the terms of Globex", "", ""], [line]),
+    ([line := "Our story: " + "we move data, " * 80 + "every day", "", ""], [line]),                     # too long to be sure
 ])
 def test_what_sending_agrees_to(words, said):
     assert apply_form.statements(words, [q("n", "Name"), q("a", "", "choice", options=["I agree to the notice."])]) == said
@@ -1394,10 +1397,10 @@ def test_saving_one_self_identification_answer_forgets_no_other(desk):
     app = desk.ready()
     items = apply_form.sort_out(desk.co, apply_form.job_for_row(desk.row()), app)
     apply_form.keep_self_id(app, items, {"gender": "", "veteran": "No"})
-    assert {a["question"]: a["answer"] for a in apply_form._self_id_answers()} == {"Gender": "Female", "Veteran status": "No"}
+    assert {a["question"]: a["answer"] for a in apply_form._self_id()[0]} == {"Gender": "Female", "Veteran status": "No"}
     items = apply_form.sort_out(desk.co, apply_form.job_for_row(desk.row()), app)
     apply_form.keep_self_id(applications.load(app["id"]), items, {"veteran": ""})      # shown, and cleared
-    assert [a["question"] for a in apply_form._self_id_answers()] == ["Gender"]
+    assert [a["question"] for a in apply_form._self_id()[0]] == ["Gender"]
 
 
 def test_a_posting_that_has_closed_is_not_said_to_want_only_self_identification(desk):

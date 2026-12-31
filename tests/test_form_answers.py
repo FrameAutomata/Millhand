@@ -36,7 +36,7 @@ def _q(name, label, kind="input_text", options=(), required=True, description=No
 GREENHOUSE = {"id": 77, "questions": [
     _q("first_name", "First Name"), _q("email", "Email"),
     _q("resume", "Resume/CV", "input_file"), _q("cover_letter", "Cover Letter", "input_file"),
-    _q("question_1", "Are you authorized to work in the US?", "multi_value_single_select", ["Yes", "No"]),
+    _q("question_1", "Have you used Python at work?", "multi_value_single_select", ["Yes", "No"]),
     _q("question_2", "Why Globex?", "textarea", description="&lt;p&gt;Two or three &lt;b&gt;sentences&lt;/b&gt;&lt;/p&gt;"),
     _q("question_3", "Which gender do you identify as?", "multi_value_single_select", ["A", "B"]),
     _q("question_4[]", "Which have you used?", "multi_value_multi_select", ["Python", "Kafka", "PostgreSQL"]),
@@ -107,11 +107,11 @@ class TestAFollowUpsAnswer:
         kit.file.write_text(json.dumps({"answers": [
             {"question": "If yes, please describe", "answer": "A 2009 matter.", "only": "", "on": "2026-12-27"},
             {"question": "What is your current compensation?", "answer": "$84,250", "only": "", "on": "2026-12-27"},
-            {"question": "Notice period", "answer": "Two weeks", "only": "", "on": "2026-12-27"}]}), encoding="utf-8")
+            {"question": "Which editor do you use?", "answer": "Two of them", "only": "", "on": "2026-12-27"}]}), encoding="utf-8")
         self.form(monkeypatch, "Used Epic?", "If yes, please describe", "What is your current compensation?")
         (_, user), = kit.make().sent
         assert self.shown(kit) == [("blank", ""), ("blank", ""), ("yours", "")]
-        assert "2009" not in user and "84,250" not in user and "Two weeks" in user
+        assert "2009" not in user and "84,250" not in user and "Two of them" in user
 
     @pytest.mark.parametrize("first,then", [
         ("Are you a U.S. citizen?", "If not, what is your immigration status?"),
@@ -264,7 +264,7 @@ class TestTheFormsQuestions:
     def test_in_order_with_the_resume_and_letter_left_to_their_sections(self, kit):
         items = kit.make().items
         assert list(items) == [
-            "First Name", "Email", "Are you authorized to work in the US?", "Why Globex?",
+            "First Name", "Email", "Have you used Python at work?", "Why Globex?",
             "Which gender do you identify as?", "Which have you used?", "How did you hear about us?", "Work sample",
             "Consent to how the employer keeps your data"]
         assert items["Why Globex?"]["hint"] == "Two or three sentences"
@@ -365,16 +365,16 @@ class TestTheFormsQuestions:
 
     def test_another_jobs_answer_is_not_this_ones(self, monkeypatch):
         monkeypatch.setattr(fa, "_get_json", lambda url: {**GREENHOUSE, "id": 78})
-        assert fa.published([FORM], "Globex") == ([], "")
+        assert fa.published([FORM], "Globex") == ([], "", "")
 
     def test_a_failed_read_falls_back_to_likely_questions(self, kit, monkeypatch):
         def broken(url):
             raise ValueError("HTTP 404")
         monkeypatch.setattr(fa, "_get_json", broken)
-        made = kit.make({"id": "likely-1", "question": "Are you authorized to work in the US?", "answer": "Yes.",
+        made = kit.make({"id": "likely-1", "question": "Have you used Python at work?", "answer": "Yes.",
                          "basis": [WORK]}, {"id": "likely-2", "question": "What is your gender?", "answer": "x"},
                         {"id": "likely-3", "question": "If yes, please describe", "answer": "x"})
-        assert kit.view()["from"] == fa.LIKELY and list(made.items) == ["Are you authorized to work in the US?"]
+        assert kit.view()["from"] == fa.LIKELY and list(made.items) == ["Have you used Python at work?"]
 
 
 class TestDrafts:
@@ -416,7 +416,7 @@ class TestDrafts:
     def test_a_choice_must_be_the_forms(self, kit):
         def pick(answer):
             return kit.make({"id": "question_1", "answer": answer, "basis": [WORK]}
-                            ).items["Are you authorized to work in the US?"]
+                            ).items["Have you used Python at work?"]
         assert pick("yes")["answer"] == "Yes"
         assert pick("Yes, always")["status"] == "blank"
 
@@ -472,9 +472,9 @@ class TestApproved:
 
     def test_an_approved_answer_is_used_again(self, kit):
         kit.make()
-        kit.approve("Are you authorized to work in the US?", "Yes")
+        kit.approve("Have you used Python at work?", "Yes")
         kit.make(job=self.OTHER)
-        item = next(i for i in kit.view(job=self.OTHER)["items"] if "authorized" in i["label"])
+        item = next(i for i in kit.view(job=self.OTHER)["items"] if "Python at work" in i["label"])
         assert (item["status"], item["answer"]) == ("approved", "Yes") and "whenever" in item["note"]
 
     def test_c_plus_plus_is_not_c_sharp(self, kit, monkeypatch):
@@ -493,7 +493,7 @@ class TestApproved:
             encoding="utf-8")
         monkeypatch.setattr(fa, "_get_json", lambda url: {"id": 77, "questions": [
             _q("q1", "Which of these describes you?", "multi_value_single_select", ["Woman", "Man", "Non-binary"]),
-            _q("q2", "Notice period")]})
+            _q("q2", "Which editor do you use?")]})
         (_, user), = kit.make().sent
         assert "Woman" not in user
 
@@ -511,15 +511,15 @@ class TestApproved:
 
     def test_it_survives_a_new_build_and_can_be_forgotten(self, kit):
         kit.make()
-        kit.approve("Are you authorized to work in the US?", "Yes")
-        assert kit.make().items["Are you authorized to work in the US?"]["status"] == "approved"
-        kit.approve("Are you authorized to work in the US?", "")
-        assert kit.make().items["Are you authorized to work in the US?"]["status"] == "blank"
+        kit.approve("Have you used Python at work?", "Yes")
+        assert kit.make().items["Have you used Python at work?"]["status"] == "approved"
+        kit.approve("Have you used Python at work?", "")
+        assert kit.make().items["Have you used Python at work?"]["status"] == "blank"
         assert json.loads(kit.file.read_text())["answers"] == []
 
     @pytest.mark.parametrize("label, answer", [
         ("Which gender do you identify as?", "A"), ("Consent to how the employer keeps your data", "Yes"),
-        ("First Name", "Sam"), ("Are you authorized to work in the US?", "Perhaps"), ("Why Globex?", "x" * 5000)])
+        ("First Name", "Sam"), ("Have you used Python at work?", "Perhaps"), ("Why Globex?", "x" * 5000)])
     def test_what_is_never_saved(self, kit, label, answer):
         kit.make()
         with pytest.raises(fa.NotSaved):
@@ -538,7 +538,7 @@ class TestApproved:
         kit.file.write_text(text, encoding="utf-8")
         assert all(i["status"] != "approved" for i in kit.view()["items"])
         with pytest.raises(fa.NotSaved):
-            kit.approve("Are you authorized to work in the US?", "Yes")
+            kit.approve("Have you used Python at work?", "Yes")
         assert kit.file.read_text(encoding="utf-8") == text
 
     @pytest.mark.parametrize("label,after", [("Which gender do you identify as?", ""), ("Please describe", "Were you ever convicted?")])
@@ -551,7 +551,7 @@ class TestApproved:
 
     def test_only_reusable_ones_are_sent_to_the_model(self, kit):
         kit.make()
-        kit.approve("Are you authorized to work in the US?", "Yes")
+        kit.approve("Have you used Python at work?", "Yes")
         kit.approve("Why Globex?", "A private reason.")
         (_, user), = kit.make().sent
         assert "APPROVED ANSWERS" in user and "A private reason" not in user
@@ -560,7 +560,7 @@ class TestApproved:
 @pytest.mark.parametrize("answer", [[], None, {"id": 77, "questions": 3}, {"id": 77, "questions": [7]}, {"id": 78}])
 def test_a_form_published_in_a_way_nobody_expects(monkeypatch, answer):
     monkeypatch.setattr(fa, "_get_json", lambda url: answer)
-    assert fa.published([FORM], "Globex") == ([], "") and fa.form_address([FORM], "Globex") == ""
+    assert fa.published([FORM], "Globex") == ([], "", "") and fa.form_address([FORM], "Globex") == ""
 
 
 def test_the_kit_key_is_the_files_folder(kit):

@@ -524,6 +524,24 @@ tbody tr.selected { background: #233047; }
 }
 .modal-head button:hover { color: var(--text); }
 
+.answers-fact { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding: 14px 0; }
+.answers-fact h3 { margin: 0; font-size: 14px; }
+.answers-fact label:not(.kit-tick) { display: flex; flex-direction: column; gap: 4px; }
+.answers-fact .kit-field { background: var(--bg); min-height: 38px; }
+.answers-fact button {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 6px; padding: 8px 14px; font-size: 13px; cursor: pointer;
+}
+.answers-fact button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.answers-fact button:disabled { opacity: 0.5; cursor: default; }
+#answers-body .hint { margin: 0; font-size: 12px; }
+#answers-body > .hint { margin-bottom: 12px; }
+/* It is long, so its ✕ stays in reach. */
+#answers-modal .modal-head { position: sticky; top: -24px; margin: -24px -24px 0; padding: 16px 24px; background: var(--panel); z-index: 1; flex-wrap: wrap; }
+#answers-modal h2:focus { outline: none; }
+#answers-code { flex-basis: 100%; }
+#answers-body .kit-good { font-size: 12px; }
+
 #add-job-form { display: flex; flex-direction: column; gap: 8px; }
 #add-job-form label { font-size: 13px; color: var(--muted); }
 #add-job-form input[type="url"],
@@ -741,7 +759,7 @@ tbody tr.selected { background: #233047; }
     min-height: 44px; font-size: 15px;
   }
   .kit-panel a.kit-go, .kit-download { display: inline-flex; align-items: center; }
-  .kit-panel input, .kit-panel textarea, .kit-panel select, .prep-panel textarea { font-size: 16px; }
+  .kit-panel input, .kit-panel textarea, .kit-panel select, .prep-panel textarea, .answers-fact .kit-field { font-size: 16px; }
   .kit-finish {
     position: sticky; bottom: 0; background: var(--bg);
     padding-bottom: calc(8px + env(safe-area-inset-bottom));

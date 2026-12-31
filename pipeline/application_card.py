@@ -122,10 +122,12 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
     state, sent = app["state"], applications.sent_at(app["id"])
     wanted_code = bool(sent) and applications.wanted_a_code(app)
     about = app.get("about") or {}
+    if state == OPEN and app.get("form"):
+        apply_form.accept_notices(co, app)       # they may have said so since it was read
     out = {"state": state, "why": app.get("why") or "", "url": app["url"], "sent_at": sent,
            **{k: about.get(k) or "" for k in ("company", "title", "place")},
            "again": not sent or wanted_code, "wanted_code": wanted_code, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
-           "asks": [{**a, "agreed": a["text"] in app["agreed"]} for a in app.get("asks") or []],
+           "asks": [{**a, "agreed": a["text"] in app["agreed"], "usual": bool(a.get("usual"))} for a in app.get("asks") or []],
            "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
            "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(co, row, app, apply_form.applied_to(co, apply_form._rows(co)))),
            "closed": (not sent or wanted_code) and bool(apply_kit._employer(co, job).get("closed")),
@@ -152,13 +154,15 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
 
 def _item(app: dict, item: dict) -> dict:
     out = {k: item[k] for k in ("id", "label", "hint", "after", "note", "kind", "options", "required", "max", "self_id",
-                                "status", "state", "answer", "basis")}
+                                "status", "state", "answer", "basis", "source", "near")}
     if item["self_id"]:
         out["note"] = ""
     elif item["status"] == form_answers.YOURS and item["state"] != apply_form.STOPS:
         out["note"] = ONLY_YOU
     out["fixed"] = FROM_KIT if item["kind"] == "file" else "" if not item["lookup"] else FROM_PROFILE if item.get("city") else NOT_FILLED
     out["changed"] = False
+    if app["state"] not in (OPEN, READY):        # nothing to change there now, and today's answers aren't what was sent
+        out.update(source="", near=None)
     if app["state"] in (OPEN, BY_HAND) and not app.get("sent_at"):
         if out["fixed"] and item["answer"]:
             out["shown"] = app["files"][item["answer"]]["name"] if item["kind"] == "file" else item["city"]["find"]

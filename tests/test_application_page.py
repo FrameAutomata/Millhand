@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("fastapi")
 import uvicorn  # noqa: E402
 
-from pipeline import applications, form_runner, kit_files  # noqa: E402
+from pipeline import applications, apply_form, form_runner, kit_files, usual_answers  # noqa: E402
 from tests.test_apply_form import desk, real, runs  # noqa: E402, F401 - fixtures
 from tests.test_form_runner import browser, practice  # noqa: E402, F401 - fixtures
 
@@ -149,6 +149,11 @@ def test_the_code_from_their_email(phone):
     phone.page.screenshot(path=f"{at}/9-strip.jpg", type="jpeg") if (at := os.environ.get("MILLHAND_LOOK")) else None
     strip.click()                                # and not under it, or this can't be pressed
     expect(box).to_be_visible()
+    phone.page.evaluate("openAnswers()")         # nor under My answers, which lies over the card as well
+    phone.page.screenshot(path=f"{at}/9b-over-answers.jpg", type="jpeg") if at else None
+    phone.page.locator("#answers-code").click()
+    expect(phone.page.locator("#answers-modal")).to_be_hidden()
+    expect(box).to_be_visible()
     expect(strip).to_be_hidden()
     phone.press("Send it with this code")
     expect(phone.card).to_contain_text("Enter the code first.")
@@ -206,3 +211,141 @@ def test_from_the_board_to_the_employer(phone):
     [sent] = phone.practice.applications(phone.url)
     assert sent["answers"]["question_3"].startswith("I have kept Python")
     assert phone.row()["status"] == "Applied" and phone.wrong == []
+
+
+def test_my_answers_from_the_keyboard_and_over_a_slow_line(phone):
+    """Where the focus is, what a save under way may lose, and what else on the page needs to know."""
+    from playwright.sync_api import expect
+    page, mine = phone.page, phone.page.locator("#answers-modal")
+    focused = "() => document.activeElement.textContent"
+    kit = kit_files.kit_dir(phone.co, phone.url, "Data Engineer") / kit_files.QUESTIONS_JSON
+    asks = json.loads(kit.read_text(encoding="utf-8"))
+    asks["questions"].append({**asks["questions"][0], "id": "y", "by": "", "answer": "", "basis": "", "label": "Are you at least 18 years old?",
+                              "kind": "choice", "options": ["Yes", "No"]})
+    kit.write_text(json.dumps(asks), encoding="utf-8")
+    page.reload()
+    page.click("#jobs tbody tr")
+    page.click("#kit-btn")
+    question = page.locator("#kit-panel .kit-question", has_text="at least 18")
+    expect(question).to_contain_text("You can answer this once for every form, in My answers.")
+    page.click("#application-btn")               # so the card is open too, for what is said there
+    page.click("#kit-btn")
+    page.evaluate("""() => { const at = window.fetch; window.slow = 0;
+        window.fetch = async (url, how) => { const r = at(url, how); if (how && how.method === "POST") await new Promise((go) => setTimeout(go, slow)); return r; }; }""")
+
+    page.evaluate("answersUi.btn.focus(); openAnswers()")
+    assert page.evaluate(focused) == "My answers"
+    adult = mine.locator(".answers-fact", has_text="Are you 18")
+    adult.get_by_role("checkbox").check()
+    page.evaluate("slow = 1500")
+    adult.get_by_role("button", name="Save").press("Enter")
+    expect(adult.get_by_role("checkbox")).to_be_disabled()        # what is typed now would not be kept
+    expect(adult).to_contain_text("✓ Saved")
+    assert page.evaluate(focused) == "Save"
+    mine.get_by_role("button", name="✕").press("Enter")
+    assert page.evaluate("() => document.activeElement.id") == "answers-btn"
+    expect(question).to_contain_text("✓ From My answers")
+
+    asked = []
+    said = lambda d: (asked.append(d.message), d.accept())
+    page.evaluate("openAnswers()")
+    adult.get_by_role("button", name="Clear").click()
+    page.once("dialog", said)
+    mine.get_by_role("button", name="✕").click()                  # before it is known to be cleared
+    assert asked == ["Close without saving what you changed?"]
+    expect(question).to_contain_text("You can answer this once for every form, in My answers.")
+
+    page.evaluate("openAnswers()")
+    home = mine.locator(".answers-fact", has_text="Where do you live?")
+    home.get_by_label("City").fill("Springfield")
+    home.get_by_label("Country").fill("Freedonia")
+    home.get_by_role("button", name="Save").click()
+    page.once("dialog", said)
+    mine.get_by_role("button", name="✕").click()                  # before it is known to be refused
+    assert len(asked) == 2
+    expect(page.locator("#action-msg")).to_contain_text("My answers: not saved.")
+
+    page.evaluate("slow = 0; openAnswers()")
+    home.get_by_label("State").fill("IL")
+    home.get_by_role("button", name="Save").click()
+    can = mine.locator(".answers-fact", has_text="Can you work in the United States?")
+    can.get_by_role("combobox").select_option("any")
+    usual_answers.save(phone.co, "home", {**usual_answers.read(phone.co).facts["home"], "city": "Toronto", "state": "Ontario", "country": "Canada"})
+    can.get_by_role("button", name="Save").click()                # it was asked about the United States
+    expect(can).to_contain_text("Where you live has changed since this was asked.")
+    you = mine.locator(".answers-fact", has_text="About you")
+    you.get_by_label("gender").select_option("man")
+    apply_form.save_about_you({"veteran": "never"})               # from another window meanwhile
+    you.get_by_role("button", name="Save").click()
+    expect(you).to_contain_text("✓ Saved")
+    assert [i["name"] for i in apply_form.about_you() if i["value"]] == ["gender", "veteran"]
+    you.get_by_label("veteran", exact=False).or_(you.get_by_label("military")).first.select_option("decline")
+    apply_form.save_about_you({"gender": ""})
+    you.get_by_role("button", name="Save").click()
+    expect(you).to_contain_text("✓ Saved")
+    assert [i["name"] for i in apply_form.about_you() if i["value"]] == ["veteran"]
+    assert [w for w in phone.wrong if "409" not in w] == []
+
+
+def test_my_answers_fill_in_what_every_form_asks(phone):
+    """Answered once, from the card of a form that asks: what they cover needs nothing more."""
+    from playwright.sync_api import expect
+    page, mine = phone.page, phone.page.locator("#answers-modal")
+    phone.practice.jobs["1000"].update(place="Springfield, IL", small_print="By applying, you acknowledge that you have read our Privacy Policy.")
+    phone.practice.jobs["1000"]["questions"][7].update(label="Are you legally authorized to work in the United States?", hint="")
+    phone.open_role()
+    phone.press("Fill in the form")
+    expect(phone.card).to_contain_text("Needs your answers")
+    work = phone.card.locator(".kit-question", has_text="authorized to work")
+    expect(work).to_contain_text("You can answer this once for every form, in My answers.")
+    _look(phone, "20-near")
+    phone.press("🗂 Answer once, in My answers")
+
+    def fact(title):
+        return mine.locator(".answers-fact", has=page.get_by_role("heading", name=title))
+
+    home = fact("Where do you live?")
+    expect(home).to_contain_text("This is from your setup. Save it if it's right.")
+    expect(fact("Can you work in")).to_contain_text("Save where you live first.")
+    page.screenshot(path=f"{at}/21-answers.jpg", type="jpeg") if (at := os.environ.get("MILLHAND_LOOK")) else None
+    adult = fact("Are you 18")
+    adult.get_by_role("checkbox").check()        # and what is typed elsewhere survives a save here
+    expect(adult).to_contain_text("Not saved yet")
+    home.get_by_label("State").fill("Ilinois")
+    home.get_by_role("button", name="Save").click()
+    expect(home).to_contain_text("Not saved. We don't know that state.")
+    home.get_by_label("State").fill("IL")
+    home.get_by_role("button", name="Save").click()
+    expect(home).to_contain_text("✓ Saved")
+    expect(adult.get_by_role("checkbox")).to_be_checked()
+    can = fact("Can you work in the United States?")
+    can.get_by_role("combobox").select_option("any")
+    can.get_by_role("button", name="Save").click()
+    expect(can).to_contain_text("✓ Saved")
+    notices = fact("privacy notice")
+    notices.get_by_role("checkbox").check()
+    notices.get_by_role("button", name="Save").click()
+    expect(notices).to_contain_text("✓ Saved")
+    you = fact("About you")
+    you.get_by_label("gender").select_option("man")
+    you.get_by_role("button", name="Save").click()
+    expect(you).to_contain_text("✓ Saved")
+    if at:
+        page.screenshot(path=f"{at}/22-about-you.jpg", type="jpeg")
+    asked = []
+    page.once("dialog", lambda d: (asked.append(d.message), d.accept()))         # the box ticked and never saved
+    mine.get_by_role("button", name="✕").click()
+    expect(mine).to_be_hidden()
+    assert asked == ["Close without saving what you changed?"]
+    expect(work).to_contain_text("From My answers.")
+    phone.press("☑ Tick this")
+    phone.press("✓ Approve")
+    _look(phone, "23-covered")
+    phone.press("Fill in the form")
+    expect(phone.card).to_contain_text("Ready to send")
+    expect(phone.card).to_contain_text("Accepted for you, as you chose in My answers")
+    phone.press("Approve and send")
+    expect(phone.card).to_contain_text("Sent ✓")
+    [sent] = phone.practice.applications(phone.url)
+    assert (sent["answers"]["question_1"], sent["answers"]["gender"]) == (["Yes"], ["Male"])
+    assert [w for w in phone.wrong if "409" not in w] == []

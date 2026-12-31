@@ -8,6 +8,9 @@ form or sends one.
 Who answers is decided by code, before anything reaches a model:
 
 - contact details, and where the job was found, are filled in from what is known;
+- what form after form asks (where they live, whether they may work there, pay, a start
+  date) is answered from their usual answers (pipeline/usual_answers.py) or by them, and
+  never drafted;
 - self-identification, identity numbers, anything to certify, sign or consent to,
   what a current employer's agreements allow, what they are paid now, whether they may
   be contacted, and other people's details are the person's alone (`yours`): never
@@ -26,16 +29,17 @@ import html
 import json
 import re
 import threading
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from pipeline import handoff, kit_files
+from pipeline import handoff, kit_files, usual_answers, wordings
 from pipeline._batch_common import atomic_write_text, job_description_block, one_line, parse_json_loose
 
 APPROVED = "approved-answers.json"
 FORM, LIKELY = "form", "likely"
 YOURS, PROFILE, DRAFT = "yours", "profile", "draft"
+USUAL = "usual"                  # from the person's usual answers
 
 ANSWER_CHARS = 4000              # what a person may save
 DRAFT_CHARS = 1500
@@ -47,17 +51,22 @@ MAX_OPTIONS = 300
 
 SELF_ID = "Self-identification is yours to answer, or decline, on the form."
 ATTACH = "Attach this one on the form."
+ONLY_YOU = "Only you know this for certain."
+AGE = "Your age is yours to give."
+LEGAL = "This one has legal weight, so it is yours."
 CONSENT = "Read this one in full on the form and answer it yourself."
 IDENTITY = "Identity details are yours to give, on the form only."
 _YOURS = [(re.compile(p, re.I), why) for p, why in (
     (r"\b(?:gender|sex|race(?! condition)|racial|ethnic\w*|hispanic|latin[oax]|veteran|military|disab\w+|sexual orientation|"
-     r"transgender|lgbt\w*|pronouns?|religio\w*|marital|pregnan\w*|national origin|self[- ]?(?:identif|describ)\w*|"
-     r"equal (?:employment )?opportunity)\b", SELF_ID),
+     r"transgender|(?:2s)?lgb\w*|bipoc|armed forces|pronouns?|religio\w*|marital|pregnan\w*|national origin|self[- ]?(?:identif|describ)\w*|"
+     r"equal (?:employment )?opportunity|sexuality|trans|neuro-?(?:divergent|diverse|divergence|diversity)|"
+     r"(?:person|people|woman|women) of colou?r|under-?represented|(?:visible|ethnic|racial) minorit\w*|first[- ]generation|"
+     r"indigenous|aboriginal|torres strait|caste|chronic (?:illness|condition)|i identify (?:as|with))\b", SELF_ID),
     (r"\bdo you identify(?=\W*$|\W*\?| as\b)", SELF_ID),
     (r"\b(?:social security|ssn|birth ?(?:date|day|place|year|month)|(?:date|month|year|city|town|state|place|country) of birth|born|dob|"
      r"passport|driver'?s? licen[cs]e|(?:government|state)[- ]issued|(?:your|photo|valid|government|national) id|id number|"
      r"tax(?:payer)? id\w*)\b", IDENTITY),
-    (r"\b(?:age|years? old|(?:18|21) or (?:older|over)|(?:at least|over) (?:18|21)(?=\W*$|\W*\?| and\b))\b", "Your age is yours to give."),
+    (r"\b(?:age|years? old|(?:18|21) or (?:older|over)|(?:at least|over) (?:18|21)(?=\W*$|\W*\?| and\b))\b", AGE),
     (r"\b(?:non-?compete\w*|non-?solicit\w*|restrictive|post-?employment|post-?government|employment agreements?|"
      r"contractual\w*|confidentiality|conflicts? of interest|outside (?:business|employment)|relatives?|"
      r"family members?|related to (?:an?|any\w*|some\w*)\b.*\b(?:employ\w*|works?))\b",
@@ -68,10 +77,10 @@ _YOURS = [(re.compile(p, re.I), why) for p, why in (
      r"\bknow any(?:one|body)\b|\bbound by\b|"
      r"\bhave you\b.*\b(?:applied|interviewed)(?=\W*$|\W*\?| (?:to|for|with|within the (?:last|past)|at|here|before|previously|in the (?:past|last))\b)|"
      r"\b(?:current|former|past|previous) (?:or (?:current|former|past|previous) )?(?:[\w&.]+ ){0,3}employee\b",
-     "Only you know this for certain."),
+     ONLY_YOU),
     (r"\b(?:criminal\w*|convict\w*|felon\w*|misdemeanou?rs?|background check|drug (?:test|screen)\w*|clearance|"
      r"u\.?s\.? person|itar|export (?:control\w*|licen[cs]e)|citizen\w*|nationality|(?:government|public) officials?|"
-     r"iran|north korea|sanction\w*|embargo\w*)\b", "This one has legal weight, so it is yours."),
+     r"iran|north korea|sanction\w*|embargo\w*)\b", LEGAL),
     (r"\b(?:references?(?! (?:number|id|code|architecture|implementation|data))|referees?|referred(?! to as)|supervisors?|"
      r"(?:name|e-?mail|phone|contact)\b[^?]{0,30}\b(?:colleague|co-?worker)s?|"
      r"(?:colleague|co-?worker)s?\b[^?]{0,20}\b(?:name|e-?mail|phone|vouch|refer)|emergency contact|"
@@ -111,10 +120,12 @@ _YOURS_IN_FULL = [(re.compile(p, re.I), why) for p, why in (
 )]
 # What a choice says about its question: "Work authorization" may be asking for a citizenship.
 _YOURS_BY_CHOICE = [(re.compile(p, re.I), why) for p, why in (
-    (r"\bcitizen\w*\b", "This one has legal weight, so it is yours."),
-    (r"\bnever worked (?:for|at)\b", "Only you know this for certain."),
+    (r"\bcitizen\w*\b", LEGAL),
+    (r"\bnever worked (?:for|at)\b", ONLY_YOU),
     (r"\b(?:non-?binary|self-?(?:identify|describe))\b", SELF_ID),
 )]
+_MAY_DECLINE = re.compile(r"\b(?:(?:do not|don't|prefer not|rather not|choose not)(?: \w+)? to (?:answer|say|disclose|share|respond|"
+                          r"specify|state|self)|decline to)\b", re.I)
 # "If yes, please describe" is about the question before it, whatever words it uses.
 _IF_YES = re.compile(r"(?<!\band )(?<!\band, )\bif\W+(?:(?:yes|so)\b|no(?=\W*$|\W*[,;:]|\W+(?:please|explain|why)\b)|"
                      r"(?:not|you (?:do|did|are|were|have)(?: not)?),|applicable, (?:when|where|which|what|who|how|why)\b|"
@@ -145,10 +156,12 @@ def whose(label: str, hint: str = "", options=()) -> str:
     """Why the person must answer this one themselves, or "" when it may be drafted."""
     long = max(len(label), len(hint)) > TOO_LONG
     label, hint = (text[:TOO_LONG].replace("’", "'") for text in (label, hint))
-    whole, choices = f"{label} {hint}", "\n".join(options)
-    return next((why for text, rules in ((label, _YOURS), (whole, _YOURS_IN_FULL),
-                                         (choices, [*_YOURS_IN_FULL[:1], *_YOURS_BY_CHOICE]))
-                 for pattern, why in rules if pattern.search(text)), CONSENT if long else "")
+    whole, choices = f"{label} {hint}", "\n".join(options).replace("’", "'")
+    why = next((why for text, rules in ((label, _YOURS), (whole, _YOURS_IN_FULL),
+                                        (choices, [*_YOURS_IN_FULL[:1], *_YOURS_BY_CHOICE]))
+                for pattern, why in rules if pattern.search(text)), CONSENT if long else "")
+    # A question that offers not to be answered asks who they are.
+    return why or (SELF_ID if _MAY_DECLINE.search(choices) and not wordings.topic(label) else "")
 
 
 # A posting that asks for answers written without AI.
@@ -238,34 +251,34 @@ def _from_greenhouse(job: dict) -> list[dict]:
 
 
 def _published(url: str, company: str):
-    """(the form's address on Greenhouse, the questions it publishes) for each form
-    `url` may mean. Never raises."""
+    """(the form's address on Greenhouse, the questions it publishes, where the job is)
+    for each form `url` may mean. Never raises."""
     for host, board, job_id in _greenhouse(url, company):
         try:
             job = _get_json(f"https://{host}/v1/boards/{board}/jobs/{job_id}?questions=true")
             if str(job.get("id")) != job_id:
                 continue
-            asked = _from_greenhouse(job)
+            asked, place = _from_greenhouse(job), str((job.get("location") or {}).get("name") or "")
         except Exception as exc:                 # requests' own errors among them
             print(f"[kit] the form's questions were not read ({type(exc).__name__})")
             continue
-        yield f"https://{host.replace('boards-api', 'job-boards')}/{board}/jobs/{job_id}", asked
+        yield f"https://{host.replace('boards-api', 'job-boards')}/{board}/jobs/{job_id}", asked, place
 
 
-def published(urls, company: str) -> tuple[list[dict], str]:
-    """(the form's questions in order, the link they were read for), or ([], "") when
-    none of `urls` is a form that publishes them. Never raises."""
+def published(urls, company: str) -> tuple[list[dict], str, str]:
+    """(the form's questions in order, the link they were read for, where the job is), or
+    ([], "", "") when none of `urls` is a form that publishes them. Never raises."""
     for url in filter(None, urls):
-        for _, asked in _published(url, company):
+        for _, asked, place in _published(url, company):
             if asked:
-                return asked, url
-    return [], ""
+                return asked, url, place
+    return [], "", ""
 
 
 def form_address(urls, company: str) -> str:
     """Where the form of the first of `urls` that has one on Greenhouse is, for a posting
     shown on the employer's own site too, or ""."""
-    return next((at for url in filter(None, urls) for at, _ in _published(url, company)), "")
+    return next((at for url in filter(None, urls) for at, *_ in _published(url, company)), "")
 
 
 # ── what is known without asking anybody ─────────────────────────────────────
@@ -276,7 +289,7 @@ _HEARD = r"\b(?:how|where) did you (?:first |initially )?(?:hear|learn|find)\b"
 # reference", "Location preference", "Portfolio password".
 _CONTACT_WORDS = frozenset("""
     a account add address and any applicable are area at available based be best blog can cell city code confirm contact
-    country current currently d different do e email enter etc family first from full github given handle have home id if in
+    country current currently d different do e email enter etc family first from full github gitlab given handle have home id if in
     include including insert is it last legal like link linkedin list live located location mail mobile my name number of
     online optional or other page paste personal phone please portfolio postal prefer preferred primary profil profile
     professional provide public reach reached region required reside residence s share site state submit surname telephone
@@ -299,6 +312,7 @@ def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
     details and where the job was found."""
     profile = handoff._load_yaml_or_empty(co / "config" / "profile.yml")
     cand = handoff._dsect(profile, "candidate")
+    home = usual_answers.read(co).facts.get("home")          # newer than the profile's, once they gave it
 
     def get(*keys):
         return next((str(cand[k]).strip() for k in keys if str(cand.get(k) or "").strip()), "")
@@ -313,8 +327,9 @@ def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
         (r"\blinked ?in\b(?!.*\bhear)", get("linkedin")), (r"\bgit ?hub\b", get("github")),
         (r"\b(?:website|portfolio)\b", get("portfolio_url", "website", "github")),
         (r"^(?!.*\b(?:prefer\w*|like)\b)(?:(?:current )?(?:location|city)\b|.*\bcity and state\b|.*where (?:are you|do you) (?:currently )?(?:based|live|located))",
-         get("location")),
-        (r"^country(?: code)?$|\bcountry of residence\b", str(handoff._dsect(profile, "location").get("country") or "").strip()),
+         ", ".join(filter(None, (home["city"], home["state"]))) if home else get("location")),
+        (r"^country(?: code)?$|\bcountry of residence\b",
+         str((home or handoff._dsect(profile, "location")).get("country") or "").strip()),
     ]
     said_otherwise = [
         (r"name you(?:'d| would) prefer", name[0] if name else ""),
@@ -445,9 +460,10 @@ Return only JSON: {"answers": [{"id": "...", "question": "...", "answer": "...",
 
 _ASK_FORM = "Answer each of these questions from the form. Keep each id."
 _ASK_LIKELY = (f"The form's questions aren't published. Write up to {MAX_LIKELY} questions this application is likely "
-               "to ask, the likeliest first, and answer each. Base them on the posting: work authorization, "
-               "sponsorship, years with a tool it names, pay, start date, or why this role. Leave out contact "
-               "details, the résumé, self-identification, references and anything to certify or consent to. "
+               "to ask, the likeliest first, and answer each. Base them on the posting: years with a tool it "
+               "names, experience of a duty it lists, or why this role. Leave out work authorization, sponsorship, "
+               "pay, start date, location, contact details, the résumé, self-identification, references and "
+               "anything to certify or consent to. "
                "Use ids likely-1, likely-2 and so on.")
 
 
@@ -525,6 +541,11 @@ def profile_mark(profile: str) -> str:
     return hashlib.sha256(profile.encode("utf-8")).hexdigest()[:16]
 
 
+def _usual(label: str, after: str = "") -> bool:
+    """Is this, or the question it follows, one their usual answers are about?"""
+    return bool(wordings.fact_of(label) or after and wordings.fact_of(after))
+
+
 def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
     """Read or suggest the form's questions, draft what may be drafted, keep the result in
     the role's kit (questions.json) and return it. `caller` None drafts nothing, for a
@@ -532,19 +553,19 @@ def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
     the questions a form published are kept all the same."""
     co = Path(career_ops)
     known = _known(co, job)
-    asked, source = published(urls, job.company)
+    asked, source, place = published(urls, job.company)
     items = _sorted(asked, known)
     barred = bars_ai(jd) or bars_ai("\n".join(f"{i['label']}\n{i['hint']}" for i in asked))
-    record = {"role": job.role, "from": FORM if asked else LIKELY, "source": source, "barred": barred,
+    record = {"role": job.role, "from": FORM if asked else LIKELY, "source": source, "place": place, "barred": barred,
               "tried": [u for u in urls if u],
               "profile": profile_mark(profile), "drafted": False, "failed": False,
               "made_at": datetime.now().isoformat(timespec="seconds")}
-    todo = [i for i in items if not i["by"]]
+    todo = [i for i in items if not i["by"] and not _usual(i["label"], i["after"])]
     if barred:
         record["drafted"] = True                 # there is nothing more a build would do
     elif caller is not None and (todo or not asked):
         theirs = {_key(i["label"]) for i in items if i["by"] == YOURS}
-        saved = [a for a in _read_approved() if not a["only"] and _key(a["question"]) not in theirs]
+        saved = [a for a in _read_approved() if not a["only"] and _key(a["question"]) not in theirs and not _usual(a["question"], a["after"])]
         try:
             from pipeline.batch_evaluate import _call_with_retry
             got = _answers(_call_with_retry(caller, *_prompt(job, todo, profile, saved, jd),
@@ -562,7 +583,7 @@ def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
             else:
                 for n, raw in enumerate(got[:MAX_LIKELY], 1):
                     label = one_line(str(raw.get("question") or ""))[:300]
-                    if not label or whose(label) or _follows(label):
+                    if not label or whose(label) or _follows(label) or _usual(label):
                         continue
                     [item] = _sorted([{"id": f"likely-{n}", "label": label, "hint": "", "kind": "long",
                                        "options": [], "required": False}], known)
@@ -605,7 +626,7 @@ def status(career_ops, job, *, profile: str, urls=()) -> str:
 
 _lock = threading.Lock()
 # About this employer or role, so its answer is no use to another.
-_THIS_ONE = re.compile(r"\b(?:why|interest\w*|excit\w*|(?-i:us)|our|we|here|"
+_THIS_ONE = re.compile(r"\b(?:why|interest\w*|excit\w*|commut\w*|(?-i:us)|our|we|here|"
                        r"this (?:role|position|job|company|team|opportunity|opening))\b", re.I)
 
 
@@ -621,8 +642,13 @@ def _load_approved() -> list[dict]:
     got = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(got, dict) or not isinstance(got.get("answers"), list):
         raise ValueError("no list of answers in it")
-    return [{k: str(a.get(k) or "") for k in ("question", "after", "answer", "only", "on")}
+    return [{k: str(a.get(k) or "") for k in ("question", "after", "answer", "only", "on", "country")}
             for a in got["answers"] if isinstance(a, dict) and a.get("question") and a.get("answer")]
+
+
+def _of_themselves(question: str) -> bool:
+    """Does this ask who they are? Its choices aren't kept, so its words have to say so."""
+    return whose(question) == SELF_ID or bool(wordings.self_id({"label": question, "hint": "", "options": ["", ""]}, {})[0])
 
 
 def _read_approved() -> list[dict]:
@@ -631,7 +657,7 @@ def _read_approved() -> list[dict]:
     (`after`). An unreadable file is said and approves nothing."""
     try:
         return [a for a in _load_approved() if not whose(a["question"]) and not whose(a["after"])
-                and (a["after"] or not _follows(a["question"]))]
+                and not _of_themselves(a["question"]) and (a["after"] or not _follows(a["question"]))]
     except (OSError, ValueError) as exc:
         print(f"[kit] {APPROVED} could not be read ({type(exc).__name__}); no answer counts as approved")
         return []
@@ -646,9 +672,19 @@ def _asks(entry: dict, item: dict) -> bool:
     return (_key(entry["question"]), _key(entry["after"])) == (_key(item["label"]), _key(item["after"]))
 
 
-def _approval(item: dict, approved: list[dict], kit: str) -> dict | None:
+def _where(item: dict, country: str | None) -> str | None:
+    """The country an answer to this question is about, when it is about the job's and
+    doesn't name it ("Are you authorized to work where this job is?", "Expected pay"), else
+    "". None when it is of use to this role alone: nobody can say which country that is, or
+    it is about moving to where the job is."""
+    fact = "" if re.search(r"_[A-Z]{2}_", wordings._norm(item["label"])) else wordings.fact_of(item["label"])
+    return None if fact == "move" else country or None if fact == "work" else country if fact == "pay" else ""
+
+
+def _approval(item: dict, approved: list[dict], kit: str, country: str | None) -> dict | None:
     """The approved answer that fits this question: this posting's own first."""
-    fits = [a for a in approved if _asks(a, item) and a["only"] in ("", kit)
+    where = _where(item, country)
+    fits = [a for a in approved if _asks(a, item) and (a["only"] == kit or not a["only"] and a["country"] == where)
             and (not item["options"] or _chosen(a["answer"], item))]
     return max(fits, key=lambda a: bool(a["only"]), default=None)
 
@@ -667,24 +703,52 @@ def view(career_ops, job, *, profile: str, urls=()) -> dict:
         return {"state": "none", "from": "", "barred": "", "failed": False, "items": []}
     return {"state": status(career_ops, job, profile=profile, urls=urls) or "none", "from": record.get("from") or "",
             "barred": record.get("barred") or "", "failed": bool(record.get("failed")),
-            "items": _shown(job, _by_todays_rules(career_ops, job, record))}
+            "items": _shown(career_ops, job, _by_todays_rules(career_ops, job, record), {"place": record.get("place") or ""})}
 
 
-def _shown(job, items: list[dict]) -> list[dict]:
-    kit, approved, out = kit_files.kit_key(job.url, job.role), _read_approved(), []
+# The questions that are theirs alone, and that a usual answer may be to.
+_SAID_ONCE = {"before": ONLY_YOU, "adult": AGE, "work": LEGAL, "privacy": CONSENT}
+
+
+def _about(job, items: list[dict], about: dict | None) -> dict:
+    return {"company": job.company, "place": "", **(about or {}), "asks_about": wordings.asks_about(items)}
+
+
+def _shown(career_ops, job, items: list[dict], about: dict | None = None) -> list[dict]:
+    """The items with what the person has said: `status` approved (to this very question)
+    or usual, whichever is the newer, and before both one approved for this role. A
+    question one of their usual answers is about, and doesn't settle, says so (`near`)."""
+    kit, approved, sheet, out = kit_files.kit_key(job.url, job.role), _read_approved(), usual_answers.read(career_ops), []
+    about = _about(job, items, about)
+    country = wordings.country_of(about)
     for item in items:
         shown = {k: item.get(k) for k in ("id", "label", "after", "hint", "kind", "options", "required", "answer", "basis", "note")}
-        shown.update(status=item.get("by") or "blank", basis=_quoted(item.get("basis")))
-        if shown["status"] in ("blank", DRAFT) and (a := _approval(item, approved, kit)):
+        by = item.get("by") or ""
+        shown.update(status=by or "blank", basis=_quoted(item.get("basis")), source="", near=None)
+        usual = wordings.match(item, sheet.facts, about)
+        if usual and by == YOURS and item["note"] != _SAID_ONCE.get(usual.fact):
+            usual = None
+        a = _approval(item, approved, kit, country) if by in ("", DRAFT) else None
+        if a and usual and not a["only"] and a["on"] < (sheet.on[usual.fact] if usual.answer else sheet.replaced.get(usual.fact, "")):
+            a = None
+        if a:
             shown.update(status="approved", answer=a["answer"], basis="",
-                         note=f"Approved {a['on']}" + (" for this role." if a["only"] else ". Used whenever a form asks this."))
+                         note=f"Approved {a['on'][:10]}" + (" for this role." if a["only"] else ". Used whenever a form asks this."))
+        elif usual and usual.answer:
+            shown.update(status=USUAL, answer=usual.answer, basis="", note="", source=usual.fact)
+        elif usual and (usual.why == "empty" or usual.fact in sheet.words):
+            shown["near"] = {"fact": usual.fact, "text": "" if usual.why == "empty" else
+                             f"Your usual answer is “{sheet.words[usual.fact]}”, but {usual.why}, so this one is yours to answer."}
+        if shown["status"] == DRAFT and (usual or _usual(item["label"], item["after"])):
+            shown.update(status="blank", answer="", basis="")        # drafted before these stopped being
         out.append(shown)
     return out
 
 
-def on_form(career_ops, job, questions: list[dict]) -> list[dict]:
+def on_form(career_ops, job, questions: list[dict], about: dict | None = None) -> list[dict]:
     """`view`'s items for the questions of a form as a browser read them, each with the
-    kit's draft when it was drafted for the same question."""
+    kit's draft when it was drafted for the same question. `about` is whose form it is:
+    {"company", "place"}."""
     record = _read(career_ops, job)
     drafts = [q for q in (_by_todays_rules(career_ops, job, record) if record else []) if q.get("by") == DRAFT]
     items = _sorted(questions, _known(Path(career_ops), job))
@@ -697,7 +761,7 @@ def on_form(career_ops, job, questions: list[dict]) -> list[dict]:
             if _asks(asked, item) and answer:
                 item.update(by=DRAFT, answer=answer, basis=q["basis"])
                 break
-    return _shown(job, items)
+    return _shown(career_ops, job, items, about)
 
 
 def _by_todays_rules(career_ops, job, record: dict) -> list[dict]:
@@ -725,12 +789,13 @@ def approve(career_ops, job, *, id: str, label: str, answer: str) -> None:
         raise NotSaved("That question isn't in this kit any more. Open the kit again.")
     if answer.strip() and item["by"] in (YOURS, PROFILE):
         raise NotSaved("That one isn't saved here: answer it on the form.")
-    save(job, item, answer)
+    save(job, item, answer, wordings.country_of(_about(job, items, {"place": record.get("place") or ""})))
 
 
-def save(job, item: dict, answer: str) -> None:
+def save(job, item: dict, answer: str, country: str | None = None) -> None:
     """Keep the person's answer to `item`, for every form that asks the same or, when it
-    is about this employer, for this role. A blank one forgets it. NotSaved as `approve`."""
+    is about this employer, for this role. `country` is the job's (`wordings.country_of`).
+    A blank answer forgets it. NotSaved as `approve`."""
     answer = answer.strip()
     if answer and (whose(item["label"], item["hint"], item["options"]) or whose(item["after"])):
         raise NotSaved("That one isn't saved here: answer it on the form.")
@@ -741,14 +806,16 @@ def save(job, item: dict, answer: str) -> None:
     kit = kit_files.kit_key(job.url, job.role)
     company = _key(job.company)
     asked = f"{item['after']} {item['label']}"
-    only = kit if (_THIS_ONE.search(asked) or (company and company in _key(f"{asked} {answer}"))) else ""
+    where = _where(item, country)
+    only = kit if where is None or _THIS_ONE.search(asked) or (company and company in _key(f"{asked} {answer}")) else ""
     with _lock:
         try:
             kept = _load_approved()
         except (OSError, ValueError) as exc:
             raise NotSaved("Your approved answers file can't be read, so nothing was saved over it.") from exc
-        kept = [a for a in kept if not (_asks(a, item) and a["only"] in ("", kit))]
+        kept = [a for a in kept if not (_asks(a, item) and (a["only"] == kit or not a["only"] and a["country"] == (where or "")))
+                and not _of_themselves(a["question"])]     # saved before it was known for one
         if answer:
             kept.append({"question": item["label"], "after": item["after"], "answer": answer, "only": only,
-                         "on": date.today().isoformat()})
+                         "country": "" if only else where, "on": datetime.now().isoformat(timespec="seconds")})
         atomic_write_text(_approved_path(), json.dumps({"answers": kept}, ensure_ascii=False, indent=1) + "\n")
