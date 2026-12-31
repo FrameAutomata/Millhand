@@ -457,9 +457,9 @@ is no longer asked to draft answers to these questions.
 
 It sends nothing to an employer on your never-apply list (the list has to be in
 `config/search.yml`, even if it is empty: `never_apply: []`), nothing when the posting or
-the site's terms turn automation away, nothing twice, and at most 5 a day. If the form
-has changed since you approved it, you see it again first. A role counts as applied
-only once the employer's confirmation page appears.
+the site's terms turn automation away, nothing twice, and at most 5 a day unless you set
+another number. If the form has changed since you approved it, you see it again first. A
+role counts as applied only once the employer's confirmation page appears.
 
 **Have them filled in every day.** Put this in `config/search.yml`, and run
 `python -m pipeline.packets` from a timer (see "A few ready each day" below):
@@ -522,10 +522,14 @@ One goes by itself only when all of this is so:
   and it isn't one you approved that then didn't go.
 
 You set the score, the most in a day (3) and in 7 days (10), the hours it may send in (9
-to 21) and how long you get to look first (2 hours; 0 sends at once). With Discord set up,
-you get a message when that time starts and another once it was sent. **Don't send this
-one**, on its card, keeps it back. An application whose card you have just opened is left
-alone for 10 minutes.
+to 21) and how long you get to look first (2 hours; 0 sends at once). The ones you sent
+yourself count too, and a number above 5 lets you send that many yourself, whether or not
+Auto is on. If your search settings have a `per_day`, no more than that go in a day,
+whatever you set here.
+
+With Discord set up, you get a message when that time starts and another once it was
+sent. **Don't send this one**, on its card, keeps it back. An application whose card you
+have just opened is left alone for 10 minutes.
 
 It stops until the next day if an employer's emailed code isn't entered in time, or if
 three in a row don't go. **⏸ Stop applications** stops it at once. What was ready before

@@ -322,9 +322,20 @@ def test_the_more_cautious_of_two_settings_files_counts(desk):
     desk.settings.write_text(SETTINGS + "  per_day: 3\n", encoding="utf-8")
     (desk.tmp / "config" / "search.local.yml").write_text(
         "filter: {never_apply: Hooli}\napplications: {per_day: 2, hidden_check: stop}\n", encoding="utf-8")
-    assert apply_form.read_rules() == apply_form.Rules(("Initech", "Hooli"), 2, False)
+    assert apply_form.read_rules() == apply_form.Rules(("Initech", "Hooli"), 2, False, 2)
     desk.settings.write_text("filter: {never_apply: []}\n", encoding="utf-8")
     assert apply_form.read_rules().never == ("Hooli",)
+
+
+@pytest.mark.parametrize("config,asked,most,places", [("", {}, 5, 5), ("", {"per_day": 12}, 12, 5), ("", {"per_day": 12, "on": True}, 12, 5),
+                                                      ("", {"per_day": 1, "on": True}, 5, 5), ("  per_day: 3\n", {"per_day": 12, "on": True}, 3, 3),
+                                                      ("  per_day: 8\n", {"per_day": 2, "on": True}, 8, 8), ("  per_day: 0\n", {"per_day": 12}, 0, 0)])
+def test_more_a_day_can_be_asked_for_on_the_board(desk, config, asked, most, places):
+    """A number the person put in the search config stays the most. The standard one makes way."""
+    desk.settings.write_text(SETTINGS + config, encoding="utf-8")
+    applications.set_auto(asked)
+    rules = apply_form.read_rules()
+    assert (rules.per_day, rules.places) == (most, places)
 
 
 def test_an_unknown_question_waits_for_the_person(desk):
@@ -429,7 +440,7 @@ def test_the_days_limit(desk):
     desk.send(desk.ready())
     filler.form["company"] = "Hooli"
     app = desk.ready("2")
-    with pytest.raises(Refused, match="limit of 1"):
+    with pytest.raises(Refused, match="1 application was sent today, and the most in a day is 1."):
         desk.send(app)
     assert filler.sent == 1 and applications.load("greenhouse-78")["state"] == READY
 

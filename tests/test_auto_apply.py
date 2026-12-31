@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import (application_card, applications, apply_form, auto_apply, employer_posting, form_answers, form_runner, notices,
+from pipeline import (application_card, applications, apply_form, auto_apply, employer_posting, form_answers, form_runner, notices, packets,
                       usual_answers)
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, UNCONFIRMED, Refused
 from pipeline.app import data, reset
@@ -611,7 +611,7 @@ def test_one_that_did_not_go_is_tried_once_more_the_next_day_and_no_more(auto, w
 
 @pytest.mark.parametrize("why", [apply_form.TOOK_BACK, applications.HELD_BACK, applications.ANSWERS_CHANGED, applications.AUTO_OFF, "",
                                  applications.BUSY, applications.LOST, applications.PAUSED + "3 went today.",
-                                 "3 applications were sent today, which is your limit of 3."])
+                                 "3 applications were sent today, and the most in a day is 3."])
 def test_what_says_nothing_of_the_application_is_not_held_against_it(auto, why):
     auto.ready()
     _ended(auto, why, why)
@@ -774,6 +774,18 @@ def test_no_more_are_told_of_than_the_week_has_room_for(auto):
     _sent_already(1, 2)(auto)
     auto.tick()
     assert len(auto.told) == 1
+
+
+def test_discord_is_told_of_a_few_at_a_time(auto):
+    """It turns away more than about five at once, and nothing more is said for an hour then."""
+    auto.on(hold_minutes=60, per_day=20, per_week=50)
+    for n in range(1, 8):
+        auto.ready(n)
+    auto.tick()
+    assert len(auto.told) == 4
+    auto.later(minutes=1)
+    auto.tick()
+    assert len(auto.told) == 7
 
 
 @pytest.mark.parametrize("hold,hours", [(1440, [9, 21]), (120, [9, 11])])
@@ -1157,6 +1169,27 @@ def test_the_forms_opened_in_a_day_have_an_end(auto):
         auto.d.role(n, None, NAME, RESUME, WORK)
     auto.d.run()
     assert sum(len(form.runs) for form in auto.d.forms.values()) == 4
+
+
+@pytest.mark.parametrize("config,sent", [("", 7), ("  per_day: 6\n", 6)])
+def test_as_many_go_in_a_day_as_they_ask_for_on_the_board(auto, config, sent):
+    """Past the standard five, got ready by one daily run, while no more than five wait for them."""
+    auto.d.desk.settings.write_text(ON + config, encoding="utf-8")
+    auto.on(per_day=7, per_week=50)
+    for n in range(1, 8):
+        auto.d.role(n, None, NAME, RESUME, WORK)
+    for n in range(11, 21):
+        auto.d.role(n)
+    auto.d.run(limit=1)
+    waiting = [app for app in applications.everything() if app["state"] == OPEN and not app["parked"]]
+    assert len(waiting) == (6 if config else 5)
+    for _ in range(12):
+        auto.tick()
+        auto.later(minutes=1)
+    assert auto.d.sent() == sent and f"the most in a day is {sent}" in auto_apply.halted(applications.auto())
+    page = auto_apply.page(auto.co)
+    assert (page["today"], page["day_limit"]) == (sent, sent)
+    assert packets.Day(forms=5, auto={"per_week": 100}, daily=25, read=20).room      # one run can look for more than 20
 
 
 def test_no_more_are_opened_once_enough_go(auto):

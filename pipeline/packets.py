@@ -11,8 +11,8 @@ first. Each becomes one of two things:
   applied builds nothing new.
 - **An application**, its employer's form filled in and waiting for the person's
   yes (pipeline/apply_form.py), where the search config says `applications:
-  prepare: true`, or Auto is on, and the form filler knows the form. As many wait
-  at once as may be sent in a day (`per_day`). **Nothing is ever sent from here**:
+  prepare: true`, or Auto is on, and the form filler knows the form. At most
+  `per_day` of them (5) wait at once. **Nothing is ever sent from here**:
   what Auto sends goes from the board's server (pipeline/auto_apply.py). Those
   already waiting come first: one that was cut short, or that an answer given
   since or a new résumé has moved on, is filled in again. A form that can't be
@@ -113,6 +113,7 @@ class Day:
     last: set[str] = field(default_factory=set)          # and in the last run, if they were enough to stop it
     rested: bool = False     # did a form that would have been opened sit this run out?
     auto: dict = field(default_factory=dict)             # Auto's settings, while it is on and may send any
+    daily: int = 0           # how many go by themselves in a day
     going: list[str] = field(default_factory=list)       # applications that go by themselves
     runs: int = 1            # how many of these runs one of those is under way for, with the time to look at it first
 
@@ -129,9 +130,9 @@ class Day:
     def room(self) -> bool:
         """May one more form be opened? With Auto on, until as many go by themselves as may
         in a day and the rest have filled the places."""
-        alone = min(self.runs * min(self.auto["per_day"], self.forms), self.auto["per_week"]) if self.auto else 0
-        return (min(len(self.waiting) + self.others, self.forms) + len(self.going) < self.forms + alone
-                and self.read < (4 if self.auto else 2) * self.forms)
+        alone = min(self.runs * self.daily, self.auto["per_week"]) if self.auto else 0
+        return (self.forms > 0 and min(len(self.waiting) + self.others, self.forms) + len(self.going) < self.forms + alone
+                and self.read < 2 * (self.forms + (max(self.forms, self.daily) if self.auto else 0)))
 
     def fills(self, form: str) -> bool:
         """Is this form to be tried today?"""
@@ -247,7 +248,7 @@ def _forms(co: Path, root: Path, *, owner: bool) -> tuple[int, str]:
     if gap:
         print(f"[form] {gap.message}")
         return 0, "" if gap.limit else BLOCKED   # a hosted board has nowhere to do it, and nobody there can help that
-    return (0 if trouble == BLOCKED else apply_form.read_rules().per_day), trouble
+    return (0 if trouble == BLOCKED else apply_form.read_rules().places), trouble
 
 
 def _in_hand(rows: list[dict], never) -> list[tuple[dict, dict]]:
@@ -521,8 +522,8 @@ def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool) -> Day:
     auto = applications.auto()
     never, taken = [*never_apply.listed(root=search_config.ROOT), *auto["never"]], _Taken()
     pairs = [(row, job) for row, job in pairs if not never_apply.matches(job.company, never)]
-    if auto["on"] and min(auto["per_day"], auto["per_week"], day.forms):
-        day.auto, now = auto, applications._now()
+    if auto["on"] and day.forms and min(daily := auto_apply._day(auto), auto["per_week"]):
+        day.auto, day.daily, now = auto, daily, applications._now()
         told = auto_apply._opening(now, auto["hours"])
         day.runs += (auto_apply._opening(told + timedelta(minutes=auto["hold_minutes"]), auto["hours"]) - now).days
         apply_kit._render_base(root)             # their own résumé, where it is a Markdown file: no kit does it here

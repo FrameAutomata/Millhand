@@ -96,6 +96,7 @@ class Rules:
     never: tuple[str, ...]
     per_day: int = PER_DAY
     hidden_check: bool = False   # may a form that checks for bots out of sight be sent?
+    places: int = PER_DAY        # how many may wait for the person at once
 
 
 def _settings(root: Path | None) -> list[Path]:
@@ -141,8 +142,9 @@ def read_rules(root: Path | None = None) -> Rules:
     effect, the more cautious where two differ. The employers the person added on the board
     (`applications.auto`) are on the list too, whether or not Auto is on. Refused when one
     can't be read or has no never-apply list to go by: nothing is sent on a guess that there
-    is none."""
-    never, days, hidden = None, [], []
+    is none. With no `per_day` in either, more than the standard may go in a day if the
+    person asked for more in Auto's settings, though no more wait for them at once."""
+    never, days, hidden, own_auto = None, [], [], applications.auto()
     for path, names, own in settings(root):
         limit, check = own.get("per_day"), own.get("hidden_check")
         if names is not None:
@@ -157,8 +159,8 @@ def read_rules(root: Path | None = None) -> Rules:
             hidden.append(check == "send")
     if never is None:
         raise Refused(_NO_LIST_HOSTED if owner_mode() else _NO_LIST)
-    never = [*never, *applications.auto()["never"]]
-    return Rules(tuple(dict.fromkeys(never)), min(days, default=PER_DAY), bool(hidden) and all(hidden))
+    never, places = [*never, *own_auto["never"]], min(days, default=PER_DAY)
+    return Rules(tuple(dict.fromkeys(never)), places if days else max(places, own_auto["per_day"]), bool(hidden) and all(hidden), places)
 
 
 def leaves_to_them(root: Path | None = None) -> list[str]:

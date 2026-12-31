@@ -329,7 +329,8 @@ def say_yes(career_ops, app_id: str) -> dict:
 def say_holds(career_ops, settings: dict, *, urlopen=None) -> str:
     """Tell the person of each one that goes by itself, for as many as may go today and
     this week, and return what kept that from working, or "". Its time to be looked at
-    starts once Discord has the message. Only within the hours: nobody is woken by it."""
+    starts once Discord has the message. Only within the hours: nobody is woken by it. A few
+    at each look, as Discord takes about five at once and turns the rest away."""
     global _not_taken
     now = applications._now()
     if not settings["on"] or not _tells(settings) or halted(settings, full=False) or _opening(now, settings["hours"]) > now:
@@ -342,7 +343,7 @@ def say_holds(career_ops, settings: dict, *, urlopen=None) -> str:
     due = [then.date() for _, then in going if then]     # told of already: each takes a place on the day it goes
     room = min(_day(settings) - due.count(at.date()) - (applications.sent_today() if at.date() == now.astimezone().date() else 0),
                settings["per_week"] - applications.sent_in(7) - len(due))
-    for app in [app for app, then in going if then is None][:max(0, room)]:
+    for app in [app for app, then in going if then is None][:max(0, min(room, 4))]:
         what = f"{notices.GOES}{_ready_at(app)} {now.isoformat(timespec='seconds')}\n{notices.last_said(app)}"
         if not notices.tell(app["id"], what, GOES.format(when=_when(at, now)), app["ref"], urlopen=urlopen):
             _not_taken = now
