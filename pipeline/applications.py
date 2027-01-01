@@ -75,6 +75,8 @@ LOST = "It wasn't sent: the board stopped before its turn came. Approve it again
 TOOK_BACK = "You took it back before it was sent."
 ANSWERS_CHANGED = "You changed My answers before it was sent. Look at it again first."
 AUTO_OFF = "Auto was switched off before it was sent."
+UNREAD = "Part of it was written by AI, and you haven't read it."
+AI_OFF = "Sending AI writing was switched off before it was sent."
 PAUSED = "Auto is waiting. "       # what follows holds up every one of Auto's, and says nothing of this one
 AT_LIMIT = "and the most in a day is"
 ASK = " Ask whoever runs this server."
@@ -202,8 +204,10 @@ def save(app: dict, state: str = "", why: str = "") -> dict:
             raise Refused("This application was started again in another window. Look at it there.")
         if state:
             app.update(state=state, why=why)
-            by = {"by": app["by"]} if state == APPROVED and app.get("by") else {}
-            app.setdefault("history", []).append({"at": _now().isoformat(timespec="seconds"), "state": state, "why": why, **by})
+            more = {"by": app["by"]} if state == APPROVED and app.get("by") else {}
+            if state == READY:                   # which `waited` goes by
+                more = {"auto": app.get("auto") or "", "with_ai": app.get("with_ai") or ""}
+            app.setdefault("history", []).append({"at": _now().isoformat(timespec="seconds"), "state": state, "why": why, **more})
         rev = app.get("rev", 0) + 1
         _write(folder(app["id"]) / RECORD, {**app, "rev": rev})
         app["rev"] = rev
@@ -437,6 +441,8 @@ _SETTINGS = {
     "min_score": (4.5, lambda v: type(v) in (int, float) and 0 <= v <= 5, "The score is a number from 0 to 5."),
     "hours": ([9, 21], lambda v: isinstance(v, list) and len(v) == 2 and all(_whole(h, 24) for h in v) and v[0] < v[1],
               "The hours are two whole numbers from 0 to 24, the earlier one first."),
+    "ai_writing": (False, lambda v: type(v) is bool, "Sending AI writing unread is either on or off."),
+    "ai_since": ("", lambda v: isinstance(v, str), ""),
     "never": ([], lambda v: isinstance(v, list) and len(v) <= 200 and all(
         isinstance(n, str) and len(n) <= 100 and any(c.isalnum() for c in n) for n in v),
               "Write one employer's name to a line: at most 200 of them, each at most 100 letters long."),
@@ -457,16 +463,21 @@ def _checked(settings: dict) -> dict:
 
 
 def auto() -> dict:
-    """Auto's settings: `on`, `since` (which switch-on this is), `hold_minutes`, `per_day`,
+    """Auto's settings: `on`, `since` (which switch-on this is), `ai_writing` (may what an AI
+    wrote go unread?), `ai_since` (and which tick that was), `hold_minutes`, `per_day`,
     `per_week`, `min_score`, `hours` and `never`, the employers the person added to the
     never-apply list there. Those count for every application, so when this can't be read
     none is sent, a yes of the person's own included."""
     try:
         settings = _checked(_read(DIR / AUTO) or {})
-        return {**settings, "on": settings["on"] and bool(settings["since"])}     # on by hand is no switch-on
+        return {**settings, "on": settings["on"] and bool(settings["since"]),     # on by hand is no switch-on
+                "ai_writing": settings["ai_writing"] and bool(settings["ai_since"])}
     except Refused:
         raise Refused(f"Auto's settings ({_named(DIR / AUTO)}) can't be read, so nothing is sent, by Auto or by you, "
                       "until they are put right." + or_ask("")) from None
+
+
+STAMPS = ("since", "ai_since")                   # no setting of theirs, and not shown on the page
 
 
 def _since() -> str:
@@ -476,9 +487,10 @@ def _since() -> str:
 
 def set_auto(changes: dict) -> dict:
     """Keep the settings the person changed. Switching Auto on starts afresh: what was got
-    ready before is not Auto's to send. Switching it off takes back each yes of its own that
-    hasn't gone. Refused, with nothing kept, when a value won't do."""
-    if set(changes) - (set(_SETTINGS) - {"since"}):
+    ready before is not Auto's to send. So does ticking `ai_writing`, for what holds AI
+    writing. Switching either off takes back each yes of Auto's that hasn't gone. Refused,
+    with nothing kept, when a value won't do."""
+    if set(changes) - (set(_SETTINGS) - {*STAMPS}):
         raise Refused("This page is out of date. Reload it first.")
     with changing:
         was = auto()
@@ -487,9 +499,13 @@ def set_auto(changes: dict) -> dict:
             now["since"] = _since()
         elif not now["on"]:
             now["since"] = ""
+        if now["ai_writing"] != was["ai_writing"]:
+            now["ai_since"] = _since() if now["ai_writing"] else ""
         _write(DIR / AUTO, now)
         if was["on"] and not now["on"]:
             hold_approved(AUTO_OFF, by=BY_AUTO)
+        elif was["ai_writing"] and not now["ai_writing"]:
+            hold_approved(AI_OFF, by=BY_AUTO)
     return now
 
 
@@ -501,6 +517,26 @@ def digest(app: dict) -> str:
     return hashlib.sha256(json.dumps(covered, sort_keys=True).encode()).hexdigest()
 
 
+def unread(app: dict) -> list[str]:
+    """The questions of a filled-in form, by their ids, whose answer or file an AI wrote and the
+    person hasn't read: none once they have approved the form as it is now. A file whose record
+    doesn't say who wrote it counts as the AI's."""
+    if app.get("read") == digest(app):
+        return []
+    files, texts = app.get("files") or {}, app.get("unread") or []
+    return [key for key, said in app["answers"].items()
+            if key in texts or "file" in said and (files.get(said["file"]) or {}).get("ai", True)]
+
+
+def waited(app: dict, settings: dict) -> bool:
+    """Was it filled in once to wait for the person's yes, or held back since by switching Auto,
+    or the tick for AI writing, off? Then it is theirs for good. The history says it, whatever
+    has been cleared in the record, and one from before that was kept goes by what is there."""
+    return any(was["state"] == READY and (
+        not (stamp := was.get("auto", app.get("auto"))) or stamp != settings["since"]
+        or bool(tick := was.get("with_ai", app.get("with_ai"))) and tick != settings["ai_since"]) for was in app.get("history") or [])
+
+
 def approve(app: dict, shown: str, by: str = "") -> dict:
     """The person's yes to what they were shown (`digest` as it was then), or Auto's, with
     `by` saying so."""
@@ -509,7 +545,7 @@ def approve(app: dict, shown: str, by: str = "") -> dict:
     if app["state"] == APPROVED:                 # the same yes again, which may be on its way already
         return app
     app.pop("by", None)
-    app.update(approved=shown, **({"by": by} if by else {}))
+    app.update(approved=shown, **({"by": by} if by else {"read": shown}))
     return save(app, APPROVED)
 
 

@@ -590,6 +590,18 @@ function appQuestion(card, item) {
 }
 
 const APP_NEEDS = ["needed", "draft"];
+const appUnreadTag = (card) => `Written by AI, ${card.sent_at ? "sent without your reading it" : "not read by you"}`;
+
+// What of it that is, before anything else, and what to do about it.
+function appUnread(card, panel) {
+  const texts = card.items.filter((item) => item.unread && item.kind !== "file").length;
+  const parts = card.files.filter((file) => file.unread).map((file) => (file.which === "cover" ? "the cover letter" : "your résumé"));
+  if (texts) parts.push(texts === 1 ? "an answer" : `${texts} answers`);
+  if (!parts.length) return;
+  const last = parts.pop();
+  panel.appendChild(kitEl("p", "kit-warn", `${appUnreadTag(card)}: ${parts.length ? `${parts.join(", ")} and ` : ""}${last}. Marked below. `
+    + (card.sent_at ? "Read it before you talk to them." : "A mark goes once you change that answer, or approve the application yourself.")));
+}
 
 function showAppQuestion(card, box, item) {
   box.textContent = "";
@@ -604,6 +616,7 @@ function showAppQuestion(card, box, item) {
   const words = kitEl("div", "application-words");
   const label = kitEl("strong", "", item.label + (item.required ? " *" : ""));
   if (item.state === "draft") label.appendChild(kitEl("span", "kit-tag kit-unapproved", "Not approved"));
+  if (item.unread) label.appendChild(kitEl("span", "kit-tag kit-unapproved", appUnreadTag(card)));
   words.appendChild(label);
   line.appendChild(words);
   box.appendChild(line);
@@ -615,7 +628,7 @@ function showAppQuestion(card, box, item) {
   if (only && item.state && ![item.label, value].includes(only)) words.appendChild(kitEl("div", "kit-answer-text", only));
   if (value) words.appendChild(kitEl("div", "kit-answer-text", value));
   else if (item.state === "blank") words.appendChild(kitEl("div", "hint", "Left blank"));
-  if (item.state === "draft" && item.basis) box.appendChild(kitEl("p", "hint", `From your profile: “${item.basis}”`));
+  if ((item.state === "draft" || item.unread && !item.changed) && item.basis) box.appendChild(kitEl("p", "hint", `From your profile: “${item.basis}”`));
   if (item.changed) {
     box.appendChild(kitEl("p", "kit-warn",
       "Your answer to this has changed since the form was filled in. Fill it in again to use the new one."));
@@ -810,7 +823,8 @@ function appFiles(card, panel) {
       "Your résumé, letter or profile has changed since these went in. Start again to use the new ones."));
   }
   for (const file of card.files) {
-    const row = appRow(kitEl("span", "", `${file.label}: ${file.name}`), appLink(file.url, "⬇ Download"));
+    const row = appRow(kitEl("span", "", `${file.label}: ${file.name}`), file.unread ? kitEl("span", "kit-tag kit-unapproved", appUnreadTag(card)) : null,
+                       appLink(file.url, "⬇ Download"));
     section.appendChild(row);
     if (file.note) section.appendChild(kitEl("p", "kit-warn", file.note));
     if (file.text) section.appendChild(kitEl("div", "kit-letter", file.text));
@@ -880,7 +894,8 @@ function drawOpen(card, panel) {
   else section.appendChild(appRow(appButton("Fill in the form", () => runApplication("fill"), { primary: true })));
   section.appendChild(appRow(startAgain(card), skipButton(card)));
   if (card.auto.later) section.appendChild(appRow(takeBackButton()));
-  section.appendChild(kitEl("p", "hint", card.auto.later ? "Once it is filled in it goes by itself, unless something in it needs you."
+  section.appendChild(kitEl("p", "hint", card.auto.daily ? "Once nothing in it needs you, the next daily run fills it in. It then goes by itself, or waits for your yes. If you fill it in here, you approve it yourself."
+    : card.auto.later ? "Once it is filled in it goes by itself, unless something in it needs you."
     : "Nothing is sent until you have looked it over and approved it."));
   panel.appendChild(section);
 }
@@ -911,6 +926,7 @@ function appAuto(card, panel) {
 
 function drawReady(card, panel) {
   const goes = appAuto(card, panel);
+  appUnread(card, panel);
   appFacts(card, panel);
   appForm(card, panel);
   appAsks(card, panel);
@@ -1017,6 +1033,7 @@ function appWhatWent(card) {
 
 // What went, folded away, and the last page the employer's site showed.
 function appSent(card, panel) {
+  appUnread(card, panel);
   const picture = appPicture(card.pictures.sent, "The employer's site afterwards");
   if (picture) panel.appendChild(picture);
   const details = kitEl("details", "");

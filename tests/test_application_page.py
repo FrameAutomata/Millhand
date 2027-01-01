@@ -238,7 +238,7 @@ def test_auto_sends_one_with_no_tap_and_keeps_another_back(phone, monkeypatch):
         row = phone.row(num)
         app = apply_form.read_form(phone.co, row)
         assert apply_form.needs_nobody(phone.co, row, app)
-        return apply_form.fill_in(phone.co, apply_form.with_own_resume(phone.co, row, app, applications.auto()["since"]))
+        return apply_form.fill_in(phone.co, apply_form.for_auto(phone.co, row, app, applications.auto()["since"]))
 
     def save():
         panel.get_by_role("button", name="Save").click()

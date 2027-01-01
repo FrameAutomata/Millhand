@@ -38,13 +38,14 @@ the kit route refuses a missing key or profile on. FastAPI-free.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import os
 import re
 from pathlib import Path
 
 from pipeline import (
-    apply_mode, cover_letters, employer_posting, form_answers, handoff, kit_files, net_guard, never_apply,
+    ai_check, apply_mode, cover_letters, employer_posting, form_answers, handoff, kit_files, net_guard, never_apply,
     report_facts, resume_content, resume_tailor, search_config,
 )
 from pipeline._batch_common import (
@@ -556,6 +557,7 @@ STEP_EMPLOYER = "Looking for the employer's own posting"
 STEP_RESUME = "Getting your résumé ready"
 STEP_COVER = "Writing your cover letter"
 STEP_QUESTIONS = "Drafting answers to the form's questions"
+STEP_CHECK = "Checking what was written against your profile"
 STEP_SAVE = "Saving the kit"
 
 
@@ -597,8 +599,47 @@ def _plan(co: Path, job, row: dict, *, profile_dir, force_resume: bool, force_co
             force_cover or resume_blind or cover_blind or _questions_status(co, job) != "ready")
 
 
-def would_spend(career_ops, row, *, force_resume: bool = False, force_cover: bool = False,
-                tailor_below_line: bool = False) -> bool:
+def _file_entry(which: str, content: bytes) -> dict:
+    """The kit's letter or tailored résumé as the check is asked about it."""
+    return {"question": {"cover": "Cover letter", "resume": "Résumé"}[which], "answer": content}
+
+
+def _unchecked(co: Path, job, row: dict, tailor_below_line: bool) -> list[tuple[str, dict]]:
+    """What an AI wrote in this kit that the check has yet to be asked about, each with the
+    part of the kit it is in: its drafts, and its letter and tailored résumé where current."""
+    if (row.get("skip_decided") or _below(row, tailor_line())) and not tailor_below_line:
+        return []
+    folder, out = kit_files.kit_dir(co, job.url, job.role), [("answers", e) for e in form_answers.to_check(co, job)]
+    with contextlib.suppress(OSError):           # gone meanwhile
+        if cover_letters.letter_status(co, job)[0] == "ready":
+            out.append(("cover", _file_entry("cover", (folder / kit_files.COVER_MD).read_bytes())))
+        if resume_content.resume_status(co, job, profile_dir=profile_path().parent)[0] == "tailored":
+            out.append(("resume", _file_entry("resume", (folder / kit_files.RESUME_PDF).read_bytes())))
+    new = ai_check.unchecked(folder, [entry for _, entry in out], _profile_text())
+    return [(part, entry) for part, entry in out if entry in new]
+
+
+def unsound(career_ops, job, which: str, content: bytes) -> str:
+    """Why this letter or tailored résumé of the kit's may not go unread, or ""."""
+    return ai_check.doubt(kit_files.kit_dir(career_ops, job.url, job.role), _file_entry(which, content), _profile_text())
+
+
+def due(career_ops, row, *, force_resume: bool = False, force_cover: bool = False,
+        tailor_below_line: bool = False, check: bool = False) -> set[str]:
+    """The parts of this row's kit ("resume", "cover", "answers") that a build would ask an
+    AI for now: to write them, or with `check` to check them."""
+    job = job_for_row(row)
+    if job is None:
+        return set()
+    co = Path(career_ops)
+    resume, cover, answers = _plan(co, job, row, profile_dir=profile_path().parent, force_resume=force_resume,
+                                   force_cover=force_cover, tailor_below_line=tailor_below_line)
+    parts = {"cover": cover, "answers": answers, "resume": resume and not resume_content.render_tools_missing()}
+    return {part for part, missing in parts.items() if missing} | {
+        part for part, _ in (_unchecked(co, job, row, tailor_below_line) if check else ())}
+
+
+def would_spend(career_ops, row, **how) -> bool:
     """Whether building this row's kit now would call the AI: a letter to
     write, or a résumé to tailor on a machine that can render one
     (build_resume asks before it calls). The kit route refuses a blocking gap
@@ -606,19 +647,13 @@ def would_spend(career_ops, row, *, force_resume: bool = False, force_cover: boo
     nothing (all of it current, or a held-back role's own résumé and answers)
     needs no key, and with no profile its build stops at the first step with
     features.profile_gap's sentence. Read, nothing written; PROFILE.md as it
-    is now."""
-    job = job_for_row(row)
-    if job is None:
-        return False
-    resume, cover, answers = _plan(Path(career_ops), job, row, profile_dir=profile_path().parent,
-                          force_resume=force_resume, force_cover=force_cover,
-                          tailor_below_line=tailor_below_line)
-    return cover or answers or (resume and not resume_content.render_tools_missing())
+    is now. `how` is what the build would be given (`due`)."""
+    return bool(due(career_ops, row, **how))
 
 
 def build(career_ops, root, row, *, force_resume: bool = False, force_cover: bool = False,
           tailor_below_line: bool = False, hosted: bool = False, public_only: bool = False,
-          on_step=None, spend=None) -> dict:
+          check: bool = False, on_step=None, spend=None) -> dict:
     """Build one row's kit: {"built", "resume", "cover", "notes", "jd_source"}
     — whether the kit was saved (False only when the build stopped at the
     profile), what it now holds ("tailored"/"untailored"/"none",
@@ -636,8 +671,9 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
     for kit_state to word. A current résumé or letter is kept unless
     `force_resume` / `force_cover` (`_plan`). `public_only` sends a fetch
     through net_guard (a hosted owner's). `spend(provider, model, calls)` is
-    told what each AI caller sent, even when a step fails. ValueError when the
-    row names no posting."""
+    told what each AI caller sent, even when a step fails. `check` has a second
+    call look over what was written, for an application that may go unread
+    (pipeline/ai_check.py). ValueError when the row names no posting."""
     from pipeline.app import features
 
     co, root = Path(career_ops), Path(root)
@@ -730,7 +766,10 @@ def build(career_ops, root, row, *, force_resume: bool = False, force_cover: boo
             held = (row.get("skip_decided") or _below(row, tailor_line())) and not tailor_below_line
             form_answers.make(co, job, urls=_form_links(co, job), profile=_profile_text(),
                               jd=jd or kit_files.read_jd(co, job.url, job.role)[:cover_letters._JD_MAX],
-                              caller=None if held else cover_caller)
+                              caller=None if held else cover_caller, unread=check)
+        if check and (new := _unchecked(co, job, row, tailor_below_line)):
+            step(STEP_CHECK)
+            ai_check.check(folder, [entry for _, entry in new], _profile_text(), job, cover_caller)
     finally:
         if spend is not None:
             for spent in (resume_spent, cover_spent):

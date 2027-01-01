@@ -26,6 +26,7 @@ GOES = "goes "                   # that one goes by itself (pipeline/auto_apply.
 RECENT = 2 * 86400               # seconds after which it is no news that one went by itself
 FILLED_IN = "An application is filled in. Look it over, and approve it if it is right."
 WENT = "An application went by itself, and the employer confirmed it. Don't apply to it again elsewhere."
+READ_IT = "Open it to read what was sent."
 NOT_SENT = "An application wasn't sent after all. Open it to see why."
 CODE_WANTED = ("The employer's site has emailed you a code, and one of your applications waits for it. "
                "Enter it on your board within {minutes} minutes.")
@@ -83,7 +84,7 @@ def about(app: dict, left: int | None = None) -> tuple[str, str]:
         text = CLOSED if app.get("why") == form_runner.WHY["closed"] else NO_CODE if applications.wanted_a_code(app) else (
             AFTER_A_YES.get(BY_HAND if app["state"] == BY_HAND else was["state"], ""))
     elif app["state"] == APPLIED and app.get("by") == BY_AUTO and applications.age(app) < RECENT:
-        what, text = f"{APPLIED} {app['sent_at']}", WENT
+        what, text = f"{APPLIED} {app['sent_at']}", WENT + (f" {applications.UNREAD} {READ_IT}" if applications.unread(app) else "")
     elif left is not None and not said and waits(app, left):
         what = WAITING
         text = FILLED_IN if app["state"] == READY else (

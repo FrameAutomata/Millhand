@@ -50,6 +50,7 @@ JD_TXT = "jd.txt"                     # the opening's description, kept
 KIT_JSON = "kit.json"                 # what the last build did, said for the page
 EMPLOYER_JSON = "employer.json"        # the employer's own posting (pipeline/employer_posting.py)
 QUESTIONS_JSON = "questions.json"      # the form's questions, and a draft for each (pipeline/form_answers.py)
+CHECKED_JSON = "checked.json"          # what a second AI call said of its drafts, letter and résumé (pipeline/ai_check.py)
 SECOND_LOOK_JSON = "second-look.json"  # a second judgement of the role (pipeline/second_look.py)
 SECOND_LOOK_MARKER = "second-look.json.role"  # which role (and evaluation) it was compared with
 

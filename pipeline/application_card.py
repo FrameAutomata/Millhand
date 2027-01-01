@@ -152,17 +152,18 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
            "last": "" if _why(app) else notices.ended(app).get("why", "")}
     if app.get("form"):
         items = apply_form.sort_out(co, job, app)
-        out["items"] = [_item(app, item) for item in items]
+        unread = _unread(app, items)
+        out["items"] = [_item(app, item, item["id"] in unread) for item in items]
         out["waiting"] = bool(apply_form.unanswered(app, items))
         out["outdated"] = state in (OPEN, READY) and out["kit"] and apply_form.outdated(co, row, job, app)
         which = [a["file"] for a in app["answers"].values() if "file" in a] if state not in (OPEN, BY_HAND) else (
             [i["answer"] for i in items if i["kind"] == "file" and i["answer"]])
-        out["files"] = [_file(app, w) for w in which]
+        out["files"] = [{**_file(app, w), "unread": any(i["answer"] == w and i["id"] in unread for i in items if i["kind"] == "file")} for w in which]
     if state in (APPROVED, CODE):                # a terminal may be sending it
         out["held"] = applications.held_elsewhere()
     if state == CODE:
         out["code"] = app["code"]
-    out.update(parked=state == OPEN and bool(app.get("parked")), own_resume=bool(app.get("auto")))
+    out.update(parked=state == OPEN and bool(app.get("parked")), own_resume=bool(app.get("auto")) and not app.get("with_ai"))
     if state in (READY, APPROVED):
         out.update(shown=applications.digest(app), later=bool(app.get("later")))
     for kind in ("filled",) if state in (READY, APPROVED) else PICTURES if sent else ():
@@ -171,7 +172,17 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
     return out
 
 
-def _item(app: dict, item: dict) -> dict:
+def _unread(app: dict, items: list[dict]) -> set[str]:
+    """The questions of one that may go by itself whose answer or file an AI wrote and the
+    person hasn't read, for the card to mark. Any other waits for them to read it anyway."""
+    if not app.get("with_ai"):
+        return set()
+    if app["state"] != OPEN:
+        return set(applications.unread(app))
+    return {i["id"] for i in items if i["unread"]}
+
+
+def _item(app: dict, item: dict, unread: bool = False) -> dict:
     out = {k: item[k] for k in ("id", "label", "hint", "after", "note", "kind", "options", "required", "max", "self_id",
                                 "status", "state", "answer", "basis", "source", "near")}
     if item["self_id"]:
@@ -179,10 +190,11 @@ def _item(app: dict, item: dict) -> dict:
     elif item["status"] == form_answers.YOURS and item["state"] != apply_form.STOPS:
         out["note"] = ONLY_YOU
     if item["kind"] == "file":
-        out["fixed"] = OWN_RESUME if app.get("auto") else FROM_KIT
+        made = (app["files"].get(item["answer"]) or {}).get("ai", bool(app.get("with_ai")))
+        out["fixed"] = FROM_KIT if made or not app.get("auto") else OWN_RESUME
     else:
         out["fixed"] = "" if not item["lookup"] else FROM_PROFILE if item.get("city") else NOT_FILLED
-    out["changed"] = False
+    out.update(changed=False, unread=unread)
     if app["state"] not in (OPEN, READY):        # nothing to change there now, and today's answers aren't what was sent
         out.update(source="", near=None)
     if app["state"] in (OPEN, BY_HAND) and not app.get("sent_at"):

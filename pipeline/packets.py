@@ -25,7 +25,9 @@ first. Each becomes one of two things:
 leaves nothing to the person goes by itself: it is filled in with their own résumé,
 needs no AI, and takes no place of those that wait for them (`going`). One that needs
 them while as many as may wait already do is `parked`: a packet until there is room, if
-its score and its employer still let it in then.
+its score and its employer still let it in then. Where the person lets what an AI
+wrote go unread (`ai_writing`), one that only needs something written gets its kit,
+checked (pipeline/ai_check.py), and goes with that.
 
 Left out: a posting that has closed, a recruiter's posting that names no employer
 (counted as waiting for the person's decision), a third role at one employer (or as
@@ -79,6 +81,7 @@ RUN_FOR = 2 * 3600           # seconds after which a run takes on nothing new: a
 OWN_MESSAGES = 5             # applications that wait which get a message of their own in a run; the day's counts them all
 MAX_FAILURES = 3             # in a row: the AI, or the browser, is down, and the next would fail too
 MOST_WASTED = 6              # in a row: whatever the AI writes can't be used, and it costs all the same
+SPARE = 3                    # kits in a run for applications that were to go by themselves and then can't
 LOOKUPS = 20                 # roles whose employer is looked up in a day, before its applications are picked
 MOST_LOOKUPS = 60            # and with a higher limit, at most: they are all asked in one go, which has a time limit
 # Seconds to wait while the board is filling in or sending: as long as a send there does,
@@ -184,6 +187,7 @@ class Day:
     auto: dict = field(default_factory=dict)             # Auto's settings, while it is on and may send any
     daily: int = 0           # how many go by themselves in a day
     going: list[str] = field(default_factory=list)       # applications that go by themselves
+    written: int = 0         # kits built today for one that may go by itself
     runs: int = 1            # how many of these runs one of those is under way for, with the time to look at it first
     began: float = field(default_factory=lambda: time.monotonic())
     left: bool = False       # were roles left for the next run, for want of time?
@@ -202,11 +206,21 @@ class Day:
         return len(self.waiting) + self.others < self.forms
 
     @property
+    def alone(self) -> int:
+        """How many that go by themselves may be under way at once."""
+        return min(self.runs * self.daily, self.auto["per_week"]) if self.auto else 0
+
+    @property
+    def writes(self) -> bool:
+        """May an AI write for one more that goes by itself? A few over, for those whose
+        writing turns out to need the person after all."""
+        return len(self.going) < self.alone and self.written < self.alone + SPARE
+
+    @property
     def room(self) -> bool:
         """May one more form be opened? With Auto on, until as many go by themselves as may
         in a day and the rest have filled the places."""
-        alone = min(self.runs * self.daily, self.auto["per_week"]) if self.auto else 0
-        return (self.forms > 0 and min(len(self.waiting) + self.others, self.forms) + len(self.going) < self.forms + alone
+        return (self.forms > 0 and min(len(self.waiting) + self.others, self.forms) + len(self.going) < self.forms + self.alone
                 and self.read < 2 * (self.forms + (max(self.forms, self.daily) if self.auto else 0)))
 
     def could(self, form: str) -> bool:
@@ -435,14 +449,15 @@ def _changed(co: Path, row: dict, app: dict, day: Day) -> bool:
     return apply_form.outdated(co, row, apply_form.job_for_row(row), app, only_files=True)
 
 
-def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool, opened: bool = False, since: str = "") -> dict:
+def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool, opened: bool = False, since: str = "", ai: str = "") -> dict:
     """Put the kit in and fill the form in, as far as that goes without the person. The
     kit is current. One somebody else has just changed is left as they have it. `opened`
     is whether its form was read just now, which shows that the form filler works. `since`
-    is the stamp of one that is to go by itself, with the person's own résumé and no kit."""
+    is the stamp of one that is to go by itself, with the person's own résumé and no kit, or
+    with `ai`, the stamp of the person's tick for it, with what an AI wrote."""
     try:
-        if not app["kit"] or _changed(co, row, app, day):
-            app = (apply_form.with_own_resume(co, row, app, since, owner=owner, wait=TURN) if since else
+        if not app["kit"] or bool(app.get("with_ai")) != bool(ai) or _changed(co, row, app, day):
+            app = (apply_form.for_auto(co, row, app, since, ai, owner=owner, wait=TURN) if since else
                    apply_form.with_kit(co, row, app, owner=owner, wait=TURN))
         if app["state"] == OPEN and not _left(co, row, app):
             app, opened = apply_form.fill_in(co, app, wait=TURN), True
@@ -458,17 +473,37 @@ def _fill(co: Path, row: dict, app: dict, day: Day, *, owner: bool, opened: bool
     return app
 
 
-def _alone(co: Path, row: dict, app: dict, day: Day, *, owner: bool) -> bool:
+def _alone(co: Path, row: dict, app: dict, day: Day, *, owner: bool, **ai) -> bool:
     """May this one go by itself once it is filled in? With Auto on, when neither the role
-    nor anything in the form is left to the person, and it isn't one they started."""
-    if not day.auto or any(app.get(k) for k in ("yours", "theirs", "tries")) or auto_apply.unfit(co, app, row, day.auto):
+    nor anything in the form is left to the person, and it isn't one they started, nor one
+    that waited for them. (One that was held back and still has its old stamp is done again
+    under that, and is held back by it.)"""
+    if (not day.auto or any(app.get(k) for k in ("yours", "theirs", "tries")) or not app.get("auto") and applications.waited(app, day.auto)
+            or auto_apply.unfit(co, app, row, day.auto)):
         return False
     with contextlib.suppress(Refused):           # which filling it in says too
-        return apply_form.needs_nobody(co, row, app, owner=owner)
+        return apply_form.needs_nobody(co, row, app, owner=owner, **ai)
     return False
 
 
-def _by_itself(co: Path, row: dict, app: dict, day: Day, *, owner: bool, stuck: bool, opened: bool = False) -> tuple[dict, bool]:
+def _for_an_ai(co: Path, row: dict, app: dict, day: Day, *, owner: bool) -> bool:
+    """Might this one go by itself with what an AI wrote, or would once there is a kit,
+    which costs?"""
+    return bool(day.auto) and day.auto["ai_writing"] and _alone(co, row, app, day, owner=owner, ai=True,
+                                                                due=apply_kit.due(co, row, check=True))
+
+
+def _park(app: dict) -> dict:
+    """Leave one that was read for another day, with nothing in it."""
+    if not app.get("parked"):
+        app.update(kit=False, auto="", with_ai="", parked=True)
+        with contextlib.suppress(Refused):       # somebody else has just changed it
+            applications.save(app, OPEN)
+    return app
+
+
+def _by_itself(co: Path, root: Path, row: dict, app: dict, key: str, day: Day, *, owner: bool, stuck: bool,
+               opened: bool = False) -> tuple[dict, bool]:
     """Auto's part of getting one ready. (the application, whether it is now to be got ready
     with its kit, as one that needs the person is). One that needs nobody is filled in here,
     with no kit. One that needs them is `parked` while there is no place for it to wait, or
@@ -476,22 +511,30 @@ def _by_itself(co: Path, row: dict, app: dict, day: Day, *, owner: bool, stuck: 
     again, so an old one still waits for the person after Auto was switched off and on, and
     keeps their own résumé when they keep it for themselves."""
     stamp = app.get("auto")
-    if not stamp and (app["kit"] or not day.auto):
+    if not stamp and (not day.auto or app["kit"] and not auto_apply.may_take(app, day.auto)):
         return app, True
     if stamp and app.get("yours"):
+        if app.get("with_ai"):                   # theirs to read, so with a new kit once it is out of date
+            return app, _changed(co, row, app, day)
         return _fill(co, row, app, day, owner=owner, since=stamp), False
     if app["state"] == FILLED_IN and not _changed(co, row, app, day):
         return app, False
+    if day.writes and not stuck and not _stuck(co, row, key, day, first=True, check=True) and _for_an_ai(co, row, app, day, owner=owner):
+        day.written += apply_kit.would_spend(co, row, check=True)
+        stuck = not _kit(co, root, row, key, day, owner=owner, check=True) and apply_kit.would_spend(co, row)
+        if _alone(co, row, app, day, owner=owner, ai=True):
+            app = _fill(co, row, app, day, owner=owner, opened=opened, since=stamp or day.auto["since"],
+                        ai=app.get("with_ai") or day.auto["ai_since"])
+            if app["state"] != OPEN or not _left(co, row, app):
+                return app, False
+    if app["kit"] and not stamp and not app.get("auto"):
+        return app, True
     if _alone(co, row, app, day, owner=owner):
         app = _fill(co, row, app, day, owner=owner, opened=opened, since=stamp or day.auto["since"])
         if app["state"] != OPEN or not _left(co, row, app):
             return app, False
     if day.auto and (stuck or not day.place):
-        if not app.get("parked"):
-            app.update(kit=False, auto="", parked=True)
-            with contextlib.suppress(Refused):   # somebody else has just changed it
-                applications.save(app, OPEN)
-        return app, False
+        return _park(app), False
     return {**app, "kit": False}, True
 
 
@@ -510,7 +553,8 @@ def _finish(co: Path, root: Path, hand: list[tuple[dict, dict]], taken: _Taken, 
             print(f"── {app['company']} — {app['role']} ({app['id']}, {app['state']})")
             ours = app["state"] in (OPEN, FILLED_IN) and (app["kit"] or app.get("parked") or applications.age(app) > CUT_SHORT)
             out = not app.get("theirs") and (job.score < line or taken.full(app["company"]))
-            if app.get("parked") and (out or not day.place and not _alone(co, row, app, day, owner=owner)):
+            if app.get("parked") and (out or not day.place and not _alone(co, row, app, day, owner=owner)
+                                          and not (day.writes and _for_an_ai(co, row, app, day, owner=owner))):
                 continue                         # it stays where it is, and its posting needn't be asked for
             if day.forms and app["state"] in (OPEN, FILLED_IN) and _closed(co, job):
                 day.closed += 1
@@ -518,7 +562,7 @@ def _finish(co: Path, root: Path, hand: list[tuple[dict, dict]], taken: _Taken, 
                 continue
             if ours and day.fills(app["id"]):
                 stuck = _stuck(co, row, key, day)
-                app, kit = _by_itself(co, row, app, day, owner=owner, stuck=stuck)
+                app, kit = _by_itself(co, root, row, app, key, day, owner=owner, stuck=stuck)
                 if kit and not stuck and _kit(co, root, row, key, day, owner=owner):
                     app = _fill(co, row, app, day, owner=owner)
             elif ours and day.late and day.could(app["id"]):
@@ -569,32 +613,37 @@ def _load(co: Path) -> dict:
     return saved if isinstance(saved, dict) else {}
 
 
-def _stuck(co: Path, row: dict, key: str, day: Day, *, first: bool = False) -> bool:
+def _stuck(co: Path, row: dict, key: str, day: Day, *, first: bool = False, check: bool = False) -> bool:
     """Does this role need a kit that isn't to be tried now? The AI is down, it was paid
     for today already, there is no time left today, or nothing it writes can be used. Or it was one of those that stopped
     the last run, which is no reason once the others have had their turn, or for one that
     goes `first` all the same."""
     return ((day.broke or day.wasted >= MOST_WASTED or day.late or key in day.unbuilt or key in day.last and not first)
-            and apply_kit.would_spend(co, row))
+            and apply_kit.would_spend(co, row, check=check))
 
 
-def _kit(co: Path, root: Path, row: dict, key: str, day: Day, *, owner: bool) -> bool:
+def _kit(co: Path, root: Path, row: dict, key: str, day: Day, *, owner: bool, check: bool = False) -> bool:
     """Build this role's kit unless it is current. Whether it is complete now. A résumé that
-    came out too long, say, says nothing of the next role's: the AI did answer."""
-    answered = False
+    came out too long, say, says nothing of the next role's: the AI did answer. `check`
+    has what was written checked as well, for one that may go unread. A kit that lacks
+    only that is none that failed."""
+    written = answered = False
     try:
-        if not apply_kit.would_spend(co, row):
+        if not apply_kit.would_spend(co, row, check=check):
             return True
-        apply_kit.build(co, root, row, hosted=owner, public_only=owner,
+        if key in day.unbuilt:                   # paid for today already
+            return False
+        apply_kit.build(co, root, row, hosted=owner, public_only=owner, check=check,
                         spend=lambda *paid: print("[spend] feature=packets", *paid))
-        done = not apply_kit.would_spend(co, row)
-        answered = done or bool(apply_kit.unusable(co, key))
+        done = not apply_kit.would_spend(co, row, check=check)
+        written = done or check and not apply_kit.would_spend(co, row)
+        answered = written or bool(apply_kit.unusable(co, key))
     except Exception:                            # noqa: BLE001 - counted, and the next role goes on
         traceback.print_exc()
         done = False
     day.in_a_row = 0 if answered else day.in_a_row + 1
-    day.wasted = 0 if done else day.wasted + answered
-    if not done:
+    day.wasted = 0 if written else day.wasted + answered
+    if not written:
         day.failed += 1
         day.unbuilt.add(key)
     return done
@@ -722,8 +771,9 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
         return
     by_hand = not try_form or app is None or app["state"] == BY_HAND
     if day.auto and not by_hand:
-        app, kit = _by_itself(co, row, app, day, owner=owner, stuck=stuck, opened=True)
+        app, kit = _by_itself(co, root, row, app, key, day, owner=owner, stuck=stuck, opened=True)
         if not kit and _counted(co, row, app, day, new=True):
+            day.held.add(key)
             taken.add(job.company, job.role, app["id"])
             return
         by_hand = not kit

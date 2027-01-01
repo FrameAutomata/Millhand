@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from pipeline import (applications, apply_kit, apply_mode, cover_letters, employer_posting, form_answers,
+from pipeline import (ai_check, applications, apply_kit, apply_mode, cover_letters, employer_posting, form_answers,
                       form_runner, kit_files, never_apply, places, search_config, state_sync, usual_answers, wordings)
 from pipeline._batch_common import _employer_tokens, companies_match_ignoring_corporate_form, node_env
 from pipeline.applications import (APPLIED, APPROVED, ASK, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused, or_ask)
@@ -280,8 +280,12 @@ def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[
     system = apply_mode.system_of(app["url"])
     if system and system.quote:
         return f"{system.name}'s terms turn automation away: “{system.quote}”", []
-    if said := apply_mode.bars_agents(jd) or apply_mode.bars_agents("\n".join(app["words"])):
+    asked = "\n".join(f"{q['label']}\n{q['hint']}" for q in _in_order(app))
+    if said := apply_mode.bars_agents(jd) or apply_mode.bars_agents("\n".join(app["words"])) or (
+            app.get("with_ai") and apply_mode.bars_agents(asked)):
         return f"The posting says: “{said}”", []
+    if app.get("with_ai") and (said := ai_check.NO_AI.search(apply_mode._plain("\n".join([jd, *app["words"], asked])))):
+        return f"The posting doesn't seem to want what an AI wrote: “{said[0]}”", []
     if app["check"] != "off" and not rules.hidden_check:
         return form_runner.WHY["hidden_check"], []
     first = [apply_mode.ask_first(job.company, job.role, jd, rules.never),
@@ -386,13 +390,14 @@ def _fits(answer: str, item: dict) -> str:
 def sort_out(career_ops, job, app: dict) -> list[dict]:
     """The form's questions in order, each with its answer and a `state`: filled, blank
     (left alone), draft (the kit's, for them to approve), needed (theirs to answer) or
-    stops (nothing the form filler may put there). One got ready to go by itself
-    (`with_own_resume`) has no drafts."""
+    stops (nothing the form filler may put there). One got ready to go by itself has no
+    drafts, or is filled in with the ones that may go unread (`for_auto`). `unread` is
+    whether what goes there, a file included, is an AI's that nobody has read."""
     questions, about = _in_order(app), app.get("about") or {}
     items = form_answers.on_form(career_ops, job, [
         {**q, "id": q["key"], "label": q["label"] or " / ".join(q["options"] or []), "options": q["options"] or [],
          "kind": "file" if q["kind"] == "file" else "text" if not q["options"] else "choices" if q["many"] else "choice"}
-        for q in questions], {k: about[k] for k in ("company", "place") if about.get(k)})
+        for q in questions], {k: about[k] for k in ("company", "place") if about.get(k)}, profile=apply_kit._profile_text())
     exact, once = _self_id()
     for q, item in zip(questions, items):
         item.update(max=q["max"], lookup=q["lookup"], self_id=item["note"] == form_answers.SELF_ID)
@@ -401,7 +406,9 @@ def sort_out(career_ops, job, app: dict) -> list[dict]:
         status, answer = item["status"], item["answer"] or ""
         if app.get("auto") and item.get("elsewhere") and not item["options"] and len(answer.split()) > SHORT:
             status, item["note"] = "", ""        # written on another employer's form, and nobody looks at this one
-        state = {"approved": FILLED, "profile": FILLED, "usual": FILLED, "draft": "" if app.get("auto") else DRAFT}.get(status)
+        drafted = DRAFT if not app.get("auto") or app.get("with_ai") and q["required"] else ""
+        state = {"approved": FILLED, "profile": FILLED, "usual": FILLED,
+                 "draft": FILLED if app.get("with_ai") and item["sure"] else drafted}.get(status)
         state = state or (NEEDED if q["required"] else BLANK)
         if q["kind"] in ("secret", "unknown"):
             state = STOPS
@@ -426,7 +433,9 @@ def sort_out(career_ops, job, app: dict) -> list[dict]:
             state = (FILLED if _fits(answer, item) else NEEDED) if answer else BLANK if not q["required"] else NEEDED
         if state == FILLED and item["max"] and len(answer) > item["max"]:
             state, item["note"] = NEEDED, f"The form takes {item['max']} characters, and this has {len(answer)}."
-        item.update(state=state, answer=answer if state in (FILLED, DRAFT) else "")
+        item.update(state=state, answer=answer if state in (FILLED, DRAFT) else "",
+                    unread=state == FILLED and (app["files"][answer].get("ai", True) if q["kind"] == "file" else
+                                                status == "draft" and answer == item["answer"] and not given))
         if state in (FILLED, STOPS) or given:
             item["near"] = None
     return items
@@ -440,14 +449,16 @@ def _for_runner(item: dict) -> dict:
     return {"pick": item["answer"].split("\n")} if item["options"] else {"text": item["answer"]}
 
 
-def _filled(items: list[dict]) -> tuple[dict, list[str]]:
-    """What the form filler is given: (each answer by its question, the questions left blank)."""
-    return {i["id"]: _for_runner(i) for i in items if i["state"] == FILLED}, [i["id"] for i in items if i["state"] == BLANK]
+def _filled(items: list[dict]) -> tuple[dict, list[str], list[str]]:
+    """What the form filler is given: (each answer by its question, the questions left blank),
+    and which of the answers are an AI's that nobody has read."""
+    return ({i["id"]: _for_runner(i) for i in items if i["state"] == FILLED}, [i["id"] for i in items if i["state"] == BLANK],
+            [i["id"] for i in items if i["unread"]])
 
 
 def fits(app: dict, items: list[dict]) -> bool:
     """Do today's answers come to what the form was filled in with?"""
-    return _filled(items) == (app["answers"], app["blank"])
+    return _filled(items)[:2] == (app["answers"], app["blank"])
 
 
 def answer(career_ops, job, app: dict, item: dict, said: str) -> None:
@@ -759,14 +770,27 @@ def _kit_files(career_ops, row: dict, job, *, owner: bool):
             yield which, kit[which], media, name, path.read_bytes()
 
 
+OWN_GOES = "Your own résumé goes. The check held back the one made for this role: {why}"
+
+
 def _files(career_ops, row: dict, job, app: dict, *, owner: bool):
-    """What goes in this application now, as `_kit_files` gives it: the kit's files, or the
-    person's own résumé alone in one that may go by itself."""
+    """What goes in this application now, as `_kit_files` gives it: the kit's files. In one
+    that may go by itself it is the person's own résumé alone, or, `with_ai`, each of the
+    kit's that is current and says nothing their profile doesn't (`apply_kit.unsound`)."""
     if not app.get("auto"):
-        return _kit_files(career_ops, row, job, owner=owner)
+        return [(which, {**kit, "note": kit["note"] or ai_check.finding(apply_kit.unsound(career_ops, job, which, rest[-1]))}, *rest)
+                for which, kit, *rest in _kit_files(career_ops, row, job, owner=owner)]
     own = apply_kit.own_resume(career_ops, ROOT, owner=owner)
-    return [("resume", {"state": "untailored", "note": "", "label": "Your résumé (not tailored)"},
-             own[1], own[2], own[0].read_bytes())] if own else []
+    files = {"resume": ("resume", {"state": "untailored", "note": "", "label": "Your résumé (not tailored)"},
+                        own[1], own[2], own[0].read_bytes())} if own else {}
+    for which, kit, *rest in _kit_files(career_ops, row, job, owner=owner) if app.get("with_ai") else ():
+        if kit["state"] not in ("tailored", "ready"):
+            continue
+        if not (fault := apply_kit.unsound(career_ops, job, which, rest[-1])):
+            files[which] = (which, {**kit, "note": ""}, *rest)
+        elif which in files:
+            files[which][1]["note"] = OWN_GOES.format(why=fault)
+    return list(files.values())
 
 
 def outdated(career_ops, row: dict, job, app: dict, *, only_files: bool = False) -> bool:
@@ -844,7 +868,7 @@ def started_elsewhere(rows: list[dict], app: dict, row: dict) -> dict | None:
 def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0, again: bool = False, theirs: bool = False) -> dict:
     """Open this role's application and read its form, with no AI and nothing filled in.
     The record comes back `open`, or `by hand` when the form or its page rules it out, and
-    it isn't Auto's to send unless the daily run says so again (`with_own_resume`).
+    it isn't Auto's to send unless the daily run says so again (`for_auto`).
     `owner` is a hosted board's: a link of theirs is not followed onto its network.
     `again` is the person asking for one that `applications.wanted_a_code` once more, and
     `theirs` whether it is the person who starts it, which Auto then leaves to them."""
@@ -868,7 +892,7 @@ def read_form(career_ops, row: dict, *, owner: bool = False, wait: float = 0, ag
         if app.get("rev") and (other := started_elsewhere(_rows(co), app, row)):
             raise Refused(f"This is the same job as role {other['num']} on your board, and its application is there.")
         app.update(url=url, num=job.num, company=job.company, role=job.role, found=job.url, answers={}, blank=[],
-                   approved="", listed=bool(app["kit"] or app.get("listed")), kit=False, only_self_id=False, auto="", parked=False,
+                   approved="", listed=bool(app["kit"] or app.get("listed")), kit=False, only_self_id=False, auto="", with_ai="", parked=False,
                    theirs=theirs or bool(app.get("theirs")))
         events = _run(app, "read")
         if app.get("sent_at"):
@@ -905,24 +929,32 @@ def with_kit(career_ops, row: dict, app: dict, *, owner: bool = False, wait: flo
     return _put_in(career_ops, row, app, "", owner=owner, wait=wait)
 
 
-def with_own_resume(career_ops, row: dict, app: dict, since: str, *, owner: bool = False, wait: float = 0) -> dict:
+def for_auto(career_ops, row: dict, app: dict, since: str, tick: str = "", *, owner: bool = False, wait: float = 0) -> dict:
     """`with_kit` for one that may go by itself (`needs_nobody`): the person's own résumé,
     no letter and none of the kit's drafts, so nothing in it was written by an AI but answers
-    they approved, and there need be no kit. `since` is its stamp, the switch-on of Auto it
-    was got ready under (`applications.auto`): only the daily run gives one, and nothing goes
-    by itself without. One that was sent before and turned away gets none."""
-    return _put_in(career_ops, row, app, "" if app.get("tries") else since, owner=owner, wait=wait)
+    they approved, and there need be no kit. With a `tick` (`ai_since`, which of the person's
+    ticks for AI writing it is under) the kit's files go, and its drafts, all marked
+    (`applications.unread`); none is kept when nothing of an AI's goes after all. `since` is
+    its stamp, the switch-on of Auto it was got ready under (`applications.auto`): only the
+    daily run gives one, and nothing goes by itself without. One that was sent before and
+    turned away gets neither."""
+    if app.get("tries"):
+        since = tick = ""
+    return _put_in(career_ops, row, app, since, ai=tick, owner=owner, wait=wait)
 
 
-def _put_in(career_ops, row: dict, app: dict, since: str, *, owner: bool, wait: float) -> dict:
+def _put_in(career_ops, row: dict, app: dict, since: str, *, owner: bool, wait: float, ai: str = "") -> dict:
     co = Path(career_ops)
     with applications.one_at_a_time(wait):
         rules = read_rules()
         applications.refuse_if_sent(app["id"])
         job = _role(rules, _on_board(_rows(co), app))
-        app.update(auto=since, parked=False)
+        app.update(auto=since, with_ai=ai, parked=False)
         _copy_files(co, row, job, app, owner=owner)
-        return _judged(app, _look(co, rules, job, app)[0])
+        barred, items = _look(co, rules, job, app)
+        if ai and not any(i["unread"] for i in items):
+            app.update(with_ai="", files={which: kept for which, kept in app["files"].items() if not kept["ai"]})
+        return _judged(app, barred)
 
 
 def prepare(career_ops, row: dict, *, wait: float = 0, on_step=None, **how) -> dict:
@@ -968,12 +1000,16 @@ def _look(co: Path, rules: Rules, job, app: dict) -> tuple[str, list[dict]]:
     return barred, items
 
 
-def needs_nobody(career_ops, row: dict, app: dict, *, owner: bool = False) -> bool:
+def needs_nobody(career_ops, row: dict, app: dict, *, ai: bool = False, due=(), owner: bool = False) -> bool:
     """Would a form that was read leave nothing to the person, with their own résumé, no
-    letter and no drafts? Asked before anything is put in it, and nothing is saved."""
-    job, trial = job_for_row(row), {**app, "auto": "asked", "kit": True}
-    trial["files"] = {which: {} for which, *_ in _files(career_ops, row, job, trial, owner=owner)}
+    letter and no drafts, or with `ai` the kit's? `due` is the parts of the kit still to come,
+    which cost (`apply_kit.due`): each counts as there, and every question an AI may answer as
+    answered. Asked before anything is put in it, and nothing is saved."""
+    job, trial = job_for_row(row), {**app, "auto": "asked", "with_ai": ai, "kit": True}
+    trial["files"] = {which: {} for which in {which for which, *_ in _files(career_ops, row, job, trial, owner=owner)} | ({*due} - {"answers"})}
     barred, items = _look(Path(career_ops), read_rules(), job, trial)
+    if "answers" in due:
+        items = [i for i in items if not (i["state"] in (NEEDED, DRAFT) and form_answers.may_draft(i))]
     return any(i["kind"] == "file" and i["answer"] == "resume" for i in items) and not barred and not unanswered(trial, items)
 
 
@@ -984,7 +1020,8 @@ def look_again(career_ops, row: dict, app: dict) -> tuple[str, str, bool]:
     co, job, now = Path(career_ops), job_for_row(row), {**app}
     barred, items = _look(co, read_rules(), job, now)
     left = next((a["text"] for a in now["asks"] if a["text"] not in now["agreed"]),
-                next((f"It asks “{i['label']}”, which needs an answer from you." for i in items if i["state"] in (NEEDED, DRAFT)), ""))
+                next((f"It asks “{i['label']}”, which needs an answer from you." for i in items
+                     if i["state"] == NEEDED or i["state"] == DRAFT and not app.get("with_ai")), ""))     # that one is written and checked again
     return barred, left, (bool(barred or left) or applications.digest(now) != applications.digest(app) or not fits(app, items)
                           or outdated(co, row, job, app, only_files=True))
 
@@ -1025,7 +1062,7 @@ def fill_in(career_ops, app: dict, *, wait: float = 0) -> dict:
             barred, items = _look(co, rules, job, app)
             if barred or unanswered(app, items):
                 return _judged(app, barred)
-            app["answers"], app["blank"] = _filled(items)
+            app["answers"], app["blank"], app["unread"] = _filled(items)
             events = _run(app, "prepare", answers=app["answers"], blank=app["blank"])
             done, form = events["done"], events.get("form")
             if form and form["seen"] != app["seen"]:
@@ -1055,7 +1092,7 @@ def no_fault(why: str) -> bool:
     """Did a yes come to nothing for a reason that says nothing of the application: the
     person's own hand (which gives none when they changed an answer), its turn or the day's
     room that wasn't there, or the form filler?"""
-    return (why in ("", *THEIR_HAND, applications.ANSWERS_CHANGED, applications.AUTO_OFF, applications.BUSY, applications.LOST)
+    return (why in ("", *THEIR_HAND, applications.ANSWERS_CHANGED, applications.AUTO_OFF, applications.AI_OFF, applications.BUSY, applications.LOST)
             or why.startswith(applications.PAUSED) or applications.AT_LIMIT in why or filler_down(why))
 
 
@@ -1305,13 +1342,16 @@ def attached(app: dict) -> list[dict]:
     return [app["files"][a["file"]] for a in app["answers"].values() if "file" in a]
 
 
+UNREAD = " (written by AI, not read by you)"
+
+
 def _show(app: dict, items: list[dict]) -> None:
     where = applications.folder(app["id"])
-    about = app["about"]
+    about, unread = app["about"], applications.unread(app) if app.get("with_ai") else []
     print(f"\n{about['title']} at {about['company']}{', ' if about['place'] else ''}{about['place']}\n{app['url']}\n")
     for n, item in enumerate(items, 1):
         if held := as_sent(app, item):
-            print(f"{n:4}. {item['label']}\n      {held}")
+            print(f"{n:4}. {item['label']}{UNREAD if item['id'] in unread else ''}\n      {held}")
     if blank := [f"{item['label']} ({n})" for n, item in enumerate(items, 1) if item["id"] in app["blank"]]:
         print(f"\nLeft blank: {', '.join(blank)}")
         if any(i["self_id"] and i["id"] in app["blank"] for i in items):

@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from pipeline import handoff, kit_files, never_apply, usual_answers, wordings
+from pipeline import ai_check, handoff, kit_files, never_apply, usual_answers, wordings
 from pipeline._batch_common import atomic_write_text, job_description_block, one_line, parse_json_loose
 
 APPROVED = "approved-answers.json"
@@ -441,7 +441,11 @@ def _judge(item: dict, raw: dict, facts: str, about: str, jd: str) -> None:
 
 # ── drafting ─────────────────────────────────────────────────────────────────
 
-_SYSTEM = """You draft answers for a job application. The candidate reads every one before using it.
+_READ = "The candidate reads every one before using it."
+_UNREAD = ("One may be sent without anybody reading it first, and a claim the profile doesn't make is a false statement in the "
+           "candidate's name. Asked why, say what you have done that fits what the posting asks for, and claim no feeling, motive "
+           "or plan. Never say where you live, when you can start or how you would work unless that is the question.")
+_SYSTEM = f"""You draft answers for a job application. {_READ}""" + """
 
 Rules:
 - Use only facts in CANDIDATE PROFILE and APPROVED ANSWERS. Never invent, stretch or infer experience, dates, \
@@ -537,6 +541,28 @@ def _sorted(asked, known) -> list[dict]:
     return items
 
 
+def may_draft(item: dict) -> bool:
+    """Might a kit yet give this one an answer that may go unread?"""
+    return item["status"] in ("blank", DRAFT) and not item["note"] and not item["near"] and not _usual(item["label"], item["after"]) and ai_check.may_ask(item)
+
+
+def _entry(draft: dict) -> dict:
+    """A kit's draft as the check is asked about it."""
+    return {"question": draft["label"], "help": draft["hint"], "choices": draft["options"],
+            "answer": draft["answer"].split("\n") if draft["options"] else draft["answer"]}
+
+
+def _drafts(career_ops, job, record: dict | None) -> list[dict]:
+    """The kit's drafts that are still nobody's but the AI's to answer."""
+    return [q for q in (_by_todays_rules(career_ops, job, record) if record else []) if q.get("by") == DRAFT]
+
+
+def to_check(career_ops, job) -> list[dict]:
+    """The kit's drafts that may go unread once they are checked (pipeline/ai_check.py)."""
+    return [_entry(q) for q in _drafts(career_ops, job, _read(career_ops, job))
+            if not _usual(q["label"], q["after"]) and ai_check.may_ask(q, q["answer"])]
+
+
 def profile_mark(profile: str) -> str:
     return hashlib.sha256(profile.encode("utf-8")).hexdigest()[:16]
 
@@ -546,11 +572,12 @@ def _usual(label: str, after: str = "") -> bool:
     return bool(wordings.fact_of(label) or after and wordings.fact_of(after))
 
 
-def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
+def make(career_ops, job, *, urls, profile: str, jd: str, caller=None, unread: bool = False) -> dict:
     """Read or suggest the form's questions, draft what may be drafted, keep the result in
     the role's kit (questions.json) and return it. `caller` None drafts nothing, for a
-    role held back from anything that costs. An AI failure is recorded (`failed`), and
-    the questions a form published are kept all the same."""
+    role held back from anything that costs. `unread` is whether they may go without the
+    person reading them. An AI failure is recorded (`failed`), and the questions a form
+    published are kept all the same."""
     co = Path(career_ops)
     known = _known(co, job)
     asked, source, place = published(urls, job.company)
@@ -568,7 +595,8 @@ def make(career_ops, job, *, urls, profile: str, jd: str, caller=None) -> dict:
         saved = [a for a in _read_approved() if not a["only"] and _key(a["question"]) not in theirs and not _usual(a["question"], a["after"])]
         try:
             from pipeline.batch_evaluate import _call_with_retry
-            got = _answers(_call_with_retry(caller, *_prompt(job, todo, profile, saved, jd),
+            system, user = _prompt(job, todo, profile, saved, jd)
+            got = _answers(_call_with_retry(caller, system.replace(_READ, _UNREAD) if unread else system, user,
                                             max_attempts=4, base_delay=1.0))
         except Exception as exc:
             print(f"[kit] no answers were drafted ({type(exc).__name__}: {exc})")
@@ -734,7 +762,7 @@ def _shown(career_ops, job, items: list[dict], about: dict | None = None) -> lis
     for item in items:
         shown = {k: item.get(k) for k in ("id", "label", "after", "hint", "kind", "options", "required", "answer", "basis", "note")}
         by = item.get("by") or ""
-        shown.update(status=by or "blank", basis=_quoted(item.get("basis")), source="", near=None)
+        shown.update(status=by or "blank", basis=_quoted(item.get("basis")), source="", near=None, sure=bool(item.get("sure")))
         usual = wordings.match(item, sheet.facts, about)
         if usual and by == YOURS and item["note"] != _SAID_ONCE.get(usual.fact):
             usual = None
@@ -755,12 +783,13 @@ def _shown(career_ops, job, items: list[dict], about: dict | None = None) -> lis
     return out
 
 
-def on_form(career_ops, job, questions: list[dict], about: dict | None = None) -> list[dict]:
+def on_form(career_ops, job, questions: list[dict], about: dict | None = None, *, profile: str = "") -> list[dict]:
     """`view`'s items for the questions of a form as a browser read them, each with the
     kit's draft when it was drafted for the same question. `about` is whose form it is:
-    {"company", "place"}."""
+    {"company", "place"}. With `profile`, as it is today, a draft is `sure` when it may go
+    to this form with nobody having read it."""
     record = _read(career_ops, job)
-    drafts = [q for q in (_by_todays_rules(career_ops, job, record) if record else []) if q.get("by") == DRAFT]
+    drafts = _drafts(career_ops, job, record)
     items = _sorted(questions, _known(Path(career_ops), job))
     for item in items:
         if item["by"]:
@@ -770,6 +799,12 @@ def on_form(career_ops, job, questions: list[dict], about: dict | None = None) -
             answer = _chosen(q["answer"], item) if item["options"] else q["answer"]
             if _asks(asked, item) and answer:
                 item.update(by=DRAFT, answer=answer, basis=q["basis"])
+                doubt = ai_check.doubt(kit_files.kit_dir(career_ops, job.url, job.role), _entry(q), profile)
+                item["note"] = ai_check.finding(doubt)
+                # The check read the kit's own help text and choices, so the form may say no more there, nor ask twice.
+                item["sure"] = bool(not doubt and record.get("profile") == profile_mark(profile) and _key(item["hint"]) in _key(q["hint"])
+                                    and [*map(_key, item["options"])] == [*map(_key, q["options"])]
+                                    and sum(_asks(asked, i) for i in items) == 1 and ai_check.may_ask(item, answer))
                 break
     return _shown(career_ops, job, items, about)
 

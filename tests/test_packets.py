@@ -47,7 +47,7 @@ def day(tmp_path, monkeypatch):
             return
         h.current.add(r["num"])
     monkeypatch.setattr(apply_kit, "build", build)
-    monkeypatch.setattr(apply_kit, "would_spend", lambda co_, r: r["num"] not in h.current)
+    monkeypatch.setattr(apply_kit, "would_spend", lambda co_, r, **_: r["num"] not in h.current)
     monkeypatch.setattr(features, "kit_gaps", lambda co_, hosted: [])
 
     def classify(jobs, url_of, **kw):
@@ -435,4 +435,4 @@ def test_an_owners_board_fetches_through_the_guard(day, tmp_path):
     day.row(1, "Acme")
     (day.co / "data" / "applications.md").write_text(HEAD + "".join(day.rows), encoding="utf-8")
     packets.run(day.co, tmp_path, limit=1, owner=True, notify=False)
-    assert day.how == {"hosted": True, "public_only": True}
+    assert day.how == {"hosted": True, "public_only": True, "check": False}
