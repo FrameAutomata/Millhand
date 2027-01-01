@@ -68,6 +68,24 @@ FACTS = (
         Field("year", "One amount for a year, such as 95000, for forms that take only a number", need=False))),
     Fact("start", "How soon after an offer can you start?", "", (
         Field("weeks", "", "choice", (("0", "Right away"), *_WEEKS)),)),
+    Fact("bound", "Does any agreement with an employer, now or past, still bind you?",
+         "Forms ask whether a non-compete, a non-solicitation agreement or anything like it would limit your work for them. Read what "
+         "you signed first, with a staffing agency too: a No is a statement the employer may rely on. Choose “Only confidentiality” if "
+         "none of them is a non-compete or a non-solicitation agreement, and none limits where you can work.", (
+             Field("status", "", "choice", (
+                 (wordings.FREE, "No, none"), (wordings.SOME, "Only confidentiality or the like"),
+                 (wordings.TIED, "Yes, or I'm not sure: ask me"))),)),
+    Fact("family", "Does a relative or your partner work for a company you might apply to?",
+         "Or did one before? Forms are told No unless this list names the company.", (
+             Field("also", "Companies where one of them works, or has worked", "long", need=False),
+             Field("all", "That is every one I know of", "tick"))),
+    Fact("check", "Would you agree to a background check?", "Only whether you'd agree to one. A form that has you sign for the check "
+         "itself is still shown to you.", (Field("status", "", "choice", (
+             ("drug", "Yes, and to a drug test"), ("check", "Yes, but ask me about a drug test"))),)),
+    Fact("record", "May your interviews be recorded?", "Some employers record them for their own notes, and ask first. Anything more, "
+         "such as using them for training, is still shown to you.", (Field("status", "", "choice", (("yes", "Yes"), ("no", "No"))),)),
+    Fact("texts", "May employers text you about an application?", "By SMS or WhatsApp, at the phone number you gave them.", (
+        Field("status", "", "choice", (("yes", "Yes"), ("no", "No"))),)),
     Fact("adult", "Are you 18 or older?", "", (Field("yes", "Yes, I am", "tick"),)),
     Fact("privacy", "May forms be told that you accept the employer's privacy notice?",
          "Many forms have a box saying you have read it, and won't go without a tick. This ticks that box, and says yes to "
@@ -147,6 +165,10 @@ def _as_facts(co: Path, values: dict) -> dict:
         # A bare amount is a year's pay in the US. Elsewhere it may be a month's, so they have to say.
         out["pay"] = {"text": pay["text"], "country": pay.get("in", ""), "open": pay["open"],
                       "year": wordings.a_year(pay["year"] or (pay["text"] if pay.get("in") == "US" else ""))}
+    out.update({f: values[f]["status"] for f in ("bound", "check") if f in values})
+    out.update({f: values[f]["status"] == "yes" for f in ("record", "texts") if f in values})
+    if "family" in values:
+        out["family"] = values["family"]["also"]
     if "start" in values:
         out["start"] = int(values["start"]["weeks"])
     return out

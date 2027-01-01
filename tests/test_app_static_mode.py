@@ -2173,6 +2173,10 @@ class TestTheReadyList:
         assert self._rows("""JOBS[0].application = "open"; JOBS[1].application = "by hand"; JOBS[2].application = "ready";
                              __out.push(nums());""", "#ready") == [[3, 1, 2, 4]]
 
+    def test_one_that_goes_by_itself_comes_after_those_that_wait_for_a_yes(self):
+        assert self._rows("""for (const j of JOBS.slice(0, 4)) j.application = "ready";
+                             JOBS[1].application_goes = true; __out.push(nums());""", "#ready") == [[3, 4, 1, 2]]
+
     @pytest.mark.parametrize("state,opens", [("by hand", "kit"), ("", "kit"), ("ready", "card")])
     def test_and_opens_on_its_kit(self, state, opens):
         opened = _js_function("openReport")
@@ -4386,9 +4390,11 @@ class TestTheApplicationCard:
           __out.push(["ready", "not sent", "open", "approved", "sending", "unconfirmed", "", "whatever"].map(
             (application) => applicationTag(row({ application })).replace(/<[^>]*>/g, "").trim()));
           __out.push(applicationOf(row({ application: "ready", status_canonical: "SKIP" })));
+          const goes = row({ application: "ready", application_goes: true });
+          __out.push(applicationTag(goes).replace(/<[^>]*>/g, "").trim());
         """)
-        assert got == [["✍ Ready to send", "✍ Not sent", "✍ Not finished", "✍ Being sent", "✍ Being sent",
-                        "✍ May have been sent", "", ""], ""]
+        assert got == [["✍ Waiting for your OK", "✍ Not sent", "✍ Not finished", "✍ Being sent", "✍ Being sent",
+                        "✍ May have been sent", "", ""], "", "✍ Goes by itself"]
 
     def test_where_there_is_nowhere_to_fill_in_a_form_nothing_is_offered(self):
         got = _application("""
@@ -4486,7 +4492,7 @@ class TestTheApplicationCard:
           __out.push([row({}), row({ application: "ready" }), row({ status_canonical: "Applied" }), row({ sent_already: false })].map(
             (j) => applicationTag(j).replace(/<[^>]*>/g, "").trim()));
         """)
-        assert got == [["Sent already?", "✍ Ready to send", "", ""]]
+        assert got == [["Sent already?", "✍ Waiting for your OK", "", ""]]
 
     @pytest.mark.parametrize("script", ["application.js", "answers.js", "auto.js", "ready.js"])
     def test_every_element_it_looks_up_is_on_the_page_before_it(self, script):

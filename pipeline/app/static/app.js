@@ -137,10 +137,10 @@ function packetOf(j) {
 }
 
 // The day's list: a form that only needs their yes, then the ones that need an answer
-// from them, then those to apply to by hand, and last the ones to decide on.
+// from them or go by themselves, then those to apply to by hand, and last the ones to decide on.
 function readyRank(j) {
   const state = applicationOf(j);
-  if (state && state !== "by hand") return state === "ready" || state === "not sent" ? 0 : 1;
+  if (state && state !== "by hand") return (state === "ready" && !j.application_goes) || state === "not sent" ? 0 : 1;
   return state || packetOf(j) === "ready" ? 2 : 3;
 }
 

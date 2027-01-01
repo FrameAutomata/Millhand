@@ -327,6 +327,37 @@ def test_one_from_before_countries_were_kept_is_asked_again_where_the_country_is
 
 # ── what stays theirs, and out of a prompt ───────────────────────────────────
 
+AGREED = [                       # the fact, what they said, a question, its answer on the form
+    ("bound", {"status": "some"}, "Are you currently subject to a non-compete agreement?", "No"),
+    ("bound", {"status": "none"}, "Are you currently bound by any agreements with a former employer that may restrict your ability to work for Globex?", "No"),
+    ("family", {"also": "Vandelay Industries", "all": True}, "Do you have any relatives currently employed by Globex?", "No"),
+    ("check", {"status": "check"}, "Are you willing to submit to a background check?", "Yes"),
+    ("record", {"status": "no"}, "I consent to my interview being recorded.", "No"),
+    ("texts", {"status": "yes"}, "By selecting YES, I consent to receive SMS messages from Globex at the phone number provided on my job application.", "Yes"),
+]
+
+
+@pytest.mark.parametrize("fact, said, label, answer", AGREED)
+def test_what_is_theirs_alone_to_agree_to_is_answered_once_they_did(sheet, fact, said, label, answer):
+    asked = q("asked", label, **YES_NO)
+    app, items = sheet.items(asked)
+    assert (items["asked"]["state"], items["asked"]["answer"]) == ("needed", "")
+    sheet.save(**{fact: said})
+    items = {i["id"]: i for i in apply_form.sort_out(sheet.co, sheet.job(), app)}
+    assert (items["asked"]["state"], items["asked"]["answer"], items["asked"]["source"]) == ("filled", answer, fact)
+
+
+def test_what_ties_them_or_a_relative_there_is_asked_each_time(sheet):
+    sheet.save(bound={"status": "tied"}, family={"also": "Globex", "all": True})
+    _, items = sheet.items(q("bound", AGREED[0][2], **YES_NO), q("family", AGREED[2][2], **YES_NO))
+    assert _what(items, "bound", "family") == [("needed", "")] * 2
+
+
+def test_a_list_of_relatives_counts_only_once_it_is_all_of_them(sheet):
+    with pytest.raises(applications.Refused):
+        sheet.save(family={"also": "Vandelay Industries"})
+
+
 def test_nothing_the_sheet_is_about_is_drafted_or_shown_to_the_ai(sheet, monkeypatch):
     sheet.save(home=HOME, work={"status": "later"}, pay={"text": "$91,234"})
     _say(sheet, "sponsor", "Yes", SPONSOR)

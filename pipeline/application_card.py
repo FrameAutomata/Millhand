@@ -293,9 +293,13 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
     """Set `application` on each row still waiting for one: open, ready, not sent (it was
     approved, and something kept it), approved, sending, code, unconfirmed, by hand, or "". `working`
     says whether this board is filling in or sending a row's. And, whatever the row's
-    status, `application_ref`, by which a message's link finds it. `sent_already` is on a
-    row that looks like the same job as one sent from another row."""
+    status, `application_ref`, by which a message's link finds it. `application_goes` is on
+    a ready one that Auto sends, where the others wait for the person's yes. `sent_already`
+    is on a row that looks like the same job as one sent from another row."""
     co, tags, sent, applied = Path(career_ops), {}, set(), None
+    settings = {"on": False}
+    with contextlib.suppress(Refused):           # Auto's panel says so when they can't be read
+        settings = applications.auto()
     for name in _names():
         if got := _summary(applications.folder(name) / applications.RECORD):
             whose, tag, ref, title = got
@@ -303,7 +307,7 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
             sent |= {name, title} if title else set()
     for row in rows:
         row["application"] = row["application_ref"] = ""
-        row["sent_already"] = False
+        row["sent_already"] = row["application_goes"] = False
         if not tags:
             continue
         name, tag, row["application_ref"] = tags.get(
@@ -316,7 +320,17 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
                 with contextlib.suppress(Refused):
                     tag = BY_HAND if _still_theirs(co, row, applications.load(name), applied) else ""
             row["application"] = tag
+            row["application_goes"] = tag == READY and _goes(co, name, rows, settings)
             row["sent_already"] = bool(sent) and not name and _was_sent(row, sent)
+
+
+def _goes(co: Path, name: str, rows: list[dict], settings: dict) -> bool:
+    """Does Auto send this one? The list is read all the time, so it is never what fails."""
+    try:
+        with apply_form.one_reading({co: rows}):
+            return settings["on"] and auto_apply.will_go(co, applications.load(name), settings)
+    except Exception:                            # noqa: BLE001
+        return False
 
 
 def _was_sent(row: dict, sent: set[str]) -> bool:

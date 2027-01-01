@@ -827,10 +827,11 @@ _reading = threading.local()
 
 
 @contextlib.contextmanager
-def one_reading():
+def one_reading(rows: dict | None = None):
     """The board is read once for all that this thread asks in here, which takes a moment each
-    time. For looking many applications over, never for the last word on one."""
-    _reading.rows = {}
+    time, or not at all where `rows` has it. For looking many applications over, never for the
+    last word on one."""
+    _reading.rows = dict(rows or {})
     try:
         yield
     finally:

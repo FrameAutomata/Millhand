@@ -38,10 +38,11 @@ const APPLICATION_WATCH_MS = 90 * 60 * 1000;
 const APPLICATION_SETTLE_MS = 600;
 const AUTO_REREAD_MS = 60 * 1000;
 const APPLICATION_TAGS = {
-  "ready": "Ready to send", "not sent": "Not sent", "open": "Not finished",
+  "ready": "Waiting for your OK", "not sent": "Not sent", "open": "Not finished",
   "approved": "Being sent", "sending": "Being sent", "code": "Needs the code from your email", "unconfirmed": "May have been sent",
   "by hand": "Yours to do by hand",
 };
+const GOES = "Goes by itself";
 const APPLICATION_RUNS = {
   start: (t) => `Getting it ready for ${t}. This can take a few minutes, and nothing is sent.`,
   fill: (t) => `Filling in the form for ${t}. Nothing is sent.`,
@@ -66,8 +67,9 @@ function applicationTag(j) {
   }
   if (!state) return "";
   const good = state === "ready" ? " application-ready" : "";
+  const says = state === "ready" && j.application_goes ? GOES : APPLICATION_TAGS[state];
   return ` <span class="skip-tag application-tag${good}" title="${escapeAttr(
-    "This role's application form. Open the role to see it.")}">✍ ${escapeHtml(APPLICATION_TAGS[state])}</span>`;
+    "This role's application form. Open the role to see it.")}">✍ ${escapeHtml(says)}</span>`;
 }
 
 // ── the button and the switch ──
@@ -460,7 +462,7 @@ function appRow(...parts) {
 }
 
 const APPLICATION_HEADS = {
-  "": "Not started", "open": "Not finished", "ready": "Ready to send", "approved": "Approved", "sending": "Being sent",
+  "": "Not started", "open": "Not finished", "ready": "Waiting for your OK", "approved": "Approved", "sending": "Being sent",
   "code": "Needs the code from your email", "applied": "Sent ✓", "unconfirmed": "May have been sent", "by hand": "Yours to do by hand",
 };
 
@@ -473,7 +475,7 @@ function showApplication(card) {
   const head = kitEl("div", "kit-head");
   head.appendChild(kitEl("strong", "", "✍ Application"));
   head.appendChild(kitEl("span", "hint", card.state === "open" && card.waiting && !card.refused ? "Needs your answers"
-    : card.state === "approved" && byAuto(card) ? "Goes by itself" : APPLICATION_HEADS[card.state] || card.state));
+    : card.state === "approved" && byAuto(card) || autoSends(card) ? GOES : APPLICATION_HEADS[card.state] || card.state));
   panel.appendChild(head);
   if (card.stopped) {
     panel.appendChild(kitEl("p", "kit-warn", "Applications are stopped. Switch them back on at the top of the board."));
@@ -493,13 +495,17 @@ function showApplication(card) {
   }
 }
 
+// Auto sends this one, now or once something is over, and it needs no yes of theirs.
+const autoSends = (card) => card.state === "ready" && !card.stopped && !card.refused && Boolean(card.auto && (card.auto.goes || card.auto.later));
+
 // The list goes by the row, so it is told what the card has just learned.
 function tagApplication(card) {
   const held = (card.state === "ready" && card.why) || (card.state === "approved" && !card.task && !card.held);
   const elsewhere = card.state === "code" && !card.task && !card.held;      // this job's other row is the one to open
   const tag = elsewhere ? "" : held ? "not sent" : APPLICATION_TAGS[card.state] && (card.state !== "by hand" || card.listed) ? card.state : "";
-  if ((appUi.job.application || "") === tag) return;
-  appUi.job.application = tag;
+  const goes = tag === "ready" && autoSends(card);
+  if ((appUi.job.application || "") === tag && Boolean(appUi.job.application_goes) === goes) return;
+  Object.assign(appUi.job, { application: tag, application_goes: goes });
   render();
 }
 

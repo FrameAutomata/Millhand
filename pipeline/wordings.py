@@ -1,11 +1,13 @@
 """Which of a form's questions the person's usual answers settle, and the answer as that
 form takes it. Code only; nothing here reads or writes a file.
 
-A fact answers a question only when the WHOLE sentence is one of the patterns below, any
-other sentence beside it is one known to change nothing (or, for pay, says how to write it),
-and the choice it takes says just that. One word more ("spouse", "affiliates", "and able to travel") and the question is the
-person's, with what they said shown beside it. Add a pattern only for a sentence somebody
-has read on a real form.
+A fact answers a question only when the WHOLE sentence has been read, any other sentence
+beside it is one known to change nothing (or, for pay, says how to write it), and the choice
+it takes says just that. A sentence is read either by a pattern for all of it, or by its
+shape and its words: it starts as such a question does, names what it must, and every other
+word is in that reader's list. One word more ("spouse", "affiliates", "and able to travel")
+and the question is the person's, with what they said shown beside it. Add a pattern or a
+word only for a sentence somebody has read on a real form.
 
 Labels, help texts and choices are written by strangers, so every pattern is held to a
 length (`_is`), and every list in one that may repeat holds single words, a few times over."""
@@ -19,6 +21,9 @@ from functools import lru_cache
 from pipeline import places
 from pipeline._batch_common import has_non_latin_letter, name_form
 
+# Agreements with an employer that still bind them: none; some, and none that limits where
+# they work; or one that may.
+FREE, SOME, TIED = "none", "some", "tied"
 # What the person says about working in the country they live in: for any employer; yes, but
 # they will need a sponsor later; or they need one now.
 ANY, LATER, NEEDS = "any", "later", "needs"
@@ -39,11 +44,13 @@ class Match:
 _SPLIT = re.compile(r"(?<=[?!])\W{0,5}\s(?=\S)|(?<=\.)\s(?=[A-Z])")
 _IF_YES = re.compile(r"if (?:yes|so) (?:please )?(?:provide|describe|explain|specify|give|list|share|tell|who|when|what|which|how)"
                      r"(?: (?:us|me|your|the|a|an|any|more|further|additional|brief|details?|information|explanation|below|above|here|in"
-                     r"|few|words|sentences|type|kind|visa|status|expiration|dates?|of|and|or|for|who|what|when|did|do|were|was|is|it"
+                     r"|few|words|sentences|one|type|kind|visa|status|expiration|dates?|of|and|or|for|who|what|when|did|do|were|was|is|it"
                      r"|you|report|to|role|position|title|job|manager|name|team|department|office|long|reason|leaving|need|require"
-                     r"|employment|work|worked)){0,12}")
-_VISAS = frozenset("""h1b h1 1b h b tn e3 e 3 o1 o 1 l1 l f1 f j1 j opt cpt green card visa visas status petition etc or and other
-    sponsorship employment based immigration case""".split())
+                     r"|employment|work|worked|following|family|members?|relatives?|relationship|known|if)){0,24}")
+_AFTER_YES = re.compile(r"if yes please (?:(?:apply|proceed) (?:via|with|through) (?:our|the) internal job board"
+                        r"|disclose this to the hiring team as soon as possible)")
+_VISAS = frozenset("""h1b h1 1b h b tn e3 e 3 o1 o 1 l1 l f1 f j1 j h1b1 1b1 b1 h4 4 j2 2 stem opt cpt green card visa visas status petition
+    etc or and other type transfers including sponsorship employment based immigration case""".split())
 _CITIZEN = "you are a citizen you have a visa etc"
 
 
@@ -97,11 +104,26 @@ def _no_suffix(name: str) -> str:
                   r"|s\.?a|n\.?v|b\.?v|pty)\.?$", "", name)
 
 
+def _short_name(name: str) -> str:
+    """What is left of an employer's name without what it does: "Globex" of "Globex Health"
+    and of "Globex.io". "" when that is no name: "Open" of "Open Labs", "United"."""
+    words = re.sub(r"\.(?:com|io|ai|co)$", "", _no_suffix(name)).split()
+    while len(words) > 1 and words[-1].casefold() in _TRADES:
+        words.pop()
+    said = " ".join(words)
+    place = places.country_code(said) or any(said.casefold() in places._country(c).regions for c in ("US", "CA"))       # "Texas Health"
+    return said if len(said) > 3 and not place and not all(w.casefold() in _NO_NAME for w in words) else ""
+
+
 @lru_cache(maxsize=16)
 def _called(company: str) -> re.Pattern:
     """The employer's name, as a sentence may write it."""
     whole = _bare(_plain(company))[:_CHOICE].strip()
-    return re.compile(rf"(?i)(?<!\w)(?:{re.escape(whole)}|{re.escape(_no_suffix(whole) or whole)})(?!\w)" if whole else r"(?!)")
+    bare = re.sub(r"\s*\([^()]*\)$", "", whole)             # "Globex (Retail)"
+    names = [re.escape(n) for n in sorted({whole, bare, _no_suffix(bare)} - {""}, key=len, reverse=True)]
+    if short := _short_name(bare):
+        names.append(rf"(?-i:{re.escape(short)})")           # as a name: "later" is no "Later"
+    return re.compile(rf"(?i)(?<!\w)(?:{'|'.join(names)})(?!\w)(?:,? (?:inc|llc|ltd|corp)\b\.?)?" if names else r"(?!)")
 
 
 def _norm(text, company="") -> str:
@@ -118,53 +140,192 @@ def _is(pattern, text: str, most: int = _SENTENCE):
     return re.fullmatch(pattern, text) if len(text) <= most else None
 
 
-# ── the sentences ────────────────────────────────────────────────────────────
+# ── reading a question ───────────────────────────────────────────────────────
+# Each of these takes a sentence of one shape, and looks at every other word in it. One
+# that isn't in its list ("spouse", "affiliates", "relocation") makes it another question,
+# and that one is asked. So a list holds only words that can't change what is asked.
+
+def _set(*lists) -> frozenset:
+    return frozenset(" ".join(" ".join(x) if isinstance(x, frozenset) else x for x in lists).split())
+
+
+def _all_in(text: str, words) -> bool:
+    return all(w in words for w in text.split())
+
 
 _ROLE = r"(?:role|job|position|opportunity)"
-_JOBS = (rf"(?:this country|the country (?:(?:where|in which) (?:(?:this|the) {_ROLE}|the job you're applying for) is (?:based|located)"
-         rf"|(?:in|for|to) which you (?:are applying|applied|have applied)(?: (?:for|to|in))?(?: a position)?"
-         rf"|(?:where )?you are applying(?: (?:to|for|in))?|of this {_ROLE}))")
-_THERE = (rf"in (?:_(?P<c>[A-Z]{{2}})_|(?P<job>{_JOBS}|this location|the stated location of this {_ROLE}"
-          rf"|the location associated with this job posting)"
-          r"|(?P<own>the country (?:(?:where|in which) )?you (?:currently )?(?:reside|live)(?: in)?))")
-_F = (r"(?:in the (?:near |foreseeable )?future|ever|at any (?:point|time)(?: in the future)?"
-      r"|within the next \d{1,3} (?:months|years)|later)")
-_WHEN = rf"(?:(?:either )?(?:now|currently)(?: or (?:will you )?{_F})?|{_F})"
-_KIND = r"(?: (?:any|a|an|type|form|kind|of|visa|employer|employment|company|immigration|work|authori[sz]ation|_co_ 's)){0,4}"
-_GET = r"(?:obtain|maintain|extend|retain|continue)"
-_WORK = (r"(?:in order )?to (?:legally |lawfully )?(?:work|continue working|continue to work|be employed)(?: legally"
-         r"| lawfully)?(?: (?:for|at) _co_)?")
-_FOR = (r"(?: for (?:(?:an? )?(?:employment |work |immigration )?(?:visa status|visa|authori[sz]ation|authori[sz]ation status)"
-        r"|employment|(?P<here>a visa to remain in your current location)))?"
-        rf"(?: to {_GET}(?:(?: or)? {_GET}){{0,3}} (?:your )?(?:work |employment )?authori[sz]ation(?: status)?)?(?: {_WORK})?")
-_SPONSOR = re.compile(rf"(?:do|will|would) you(?: (?P<w1>{_WHEN}))? (?:require"
-                      rf"|need)(?:{_KIND} sponsorship(?: or other employer assistance)?"
-                      rf"| _co_ to commence sponsor an immigration case in order to employ you)(?: "
-                      rf"(?P<w2>{_WHEN}))?{_FOR}(?: {_THERE})?(?: (?P<w3>{_WHEN}))?")
-_LAW = r"(?:currently|presently|legally|lawfully)"
-_OKAY = (rf"(?:are your?(?: {_LAW}){{0,2}} (?:work )?(?:authori[sz]ed|eligible|allowed|permitted"
-         rf"|entitled) to(?: {_LAW})? work(?: {_LAW})?"
-         rf"|do you(?: {_LAW}){{0,2}} have (?:the )?(?:legal )?(?:right|authori[sz]ation|permission) to(?: {_LAW})? work"
-         rf"|can you (?:legally|lawfully) work)")
-_RIGHT = re.compile(rf"{_OKAY}(?: {_THERE}(?P<us> for (?:_co_|our company))?)?(?: (?P<free>for any employer"
-                    rf"|without (?:any )?restrictions?))?")
-_WITHOUT = re.compile(rf"(?:{_OKAY}|are you able to work"
-                      rf"|can you work)(?: {_THERE})? without(?: (?:needing|requiring|the need for|need for))?"
-                      rf"{_KIND} sponsorship(?: (?P<w1>{_WHEN}))?")
+_SOON = re.compile(r"within the next \d{1,3} (?:months|years)")
+_WHEN = _set("now currently presently already either also or in the near foreseeable future ever at any point time later")
+# Where the job is, in the words postings use: "the country in which this role is based",
+# "the location listed on the job description". It ends on one of `_ENDS`.
+_ENDS = (r"(?:based|located|posted|listed|advertised|open|applying|applied|apply|for|to|in|role|job|position|opportunity|posting"
+         r"|description)")
+_THE_JOBS = (rf"(?:(?:this|that) (?:country|location)|the (?:(?:stated|specified|primary|office|work) ){{0,3}}(?:country|location)(?: s)?"
+             rf"(?: (?:{_ENDS}|where|which|that|of|the|this|our|your|you|you're|is|are|being|have|a|currently|on|with|associated"
+             rf"|outlined|stated|specified))* {_ENDS})")
+_ITS_COUNTRY = _THE_JOBS.replace("(?:country|location)", "country")       # where "location" may be the office
+_PLACE = re.compile(rf" (?:in|for|within) (?:_(?P<c>[A-Z]{{2}})_|(?P<here>your current location)|(?P<own>your country of residence"
+                    rf"|the country (?:(?:where|in which) )?you (?:currently )?(?:reside|live)(?: in)?(?! and))|(?P<job>{_THE_JOBS}))(?= |$)")
 
-_AS = r"(?:(?:an? )?(?:(?:full|part) time )?(?:employee|contractor|consultant|intern|temp|temporary worker))"
-_EVER = r"(?:ever|previously|formerly|in the past|before)"
-_BEFORE = re.compile(
-    rf"(?:have you(?: {_EVER}){{0,2}} (?:been employed|worked|been {_AS})(?: at or consulted)?|were you(?: {_EVER})? employed"
-    rf"|are you (?:currently|{_EVER}) employed"
-    rf"|(?:do|are) you currently or have you(?: {_EVER})? worked) (?:at|for|by|of) _co_(?: {_EVER})?(?: for any length of time"
-    rf"| in any capacity| as {_AS}(?:(?: or)? {_AS}){{0,4}})?"
-    rf"|are you (?:an? )?(?:current or former|former or current|former|current) (?:{_AS} (?:of|at) _co_|_co_ {_AS})")
-_NOW_AT = re.compile(r"(?:(?:who|what) is |please provide |(?:what is|please provide) the name of )?(?:your )?"
-                     r"(?P<when>current|present|most recent|current or (?:most recent|last|previous)"
-                     r"|most recent or current) (?P<what>company|employer|job title|title|employer name|company name)")
-_ADULT = re.compile(r"(?:at the time of (?:your )?application )?are you (?:at least )?18(?: years?(?: of age| old)?)?(?: (?:or"
+
+def _placed(q: str) -> tuple[str, dict]:
+    """A question without the one place it names, and that place."""
+    m = _PLACE.search(q)
+    return (q[:m.start()] + q[m.end():], m.groupdict()) if m else (q, {})
+
+
+_SPONSORED = _set(_WHEN, _VISAS, """will would do you require need a an type form kind of visa visas employer employers employment company
+    immigration work authorization authorisation status permit sponsorship sponsor support assistance other from by on our the this that
+    your my us for to order legally lawfully working continue continuing be remain employed employ eligible eligibility obtain maintain
+    retain extend attain with and as such e g eg example role position job based benefit related commence case petition provide _co_ 's""") - {"transfers"}
+_NEEDS = re.compile(rf"(?:do|will|would) you(?: (?:{'|'.join(_WHEN)}|do|will|would|you))*? (?:require|need) (?P<x>.+)")
+# What they need isn't a sponsor alone: "a visa or sponsorship", "sponsorship or any other support". Or
+# the employer has a town's name: "to work in London".
+_OR_MORE = re.compile(r"\bvisa(?: status)? (?:and |or )+sponsor|\b(?:permit|authori[sz]ation) (?:and |or )+(?:\w+ )?sponsor|\ban? (?:\w+ ){0,2}(?:visa|permit|authori[sz]ation) (?:or|and)\b"
+                      r"|\bsponsor(?:ship)? (?:and |or )+(?:an? )?(?:\w+ ){0,2}(?:visa|permit|authori[sz]ation)\b(?! sponsor)|\bin _co_"
+                      r"|\b(?:any|other|or|and) (?:support|assistance)\b(?! .*\b(?:visa|immigration|authori[sz]ation)\b)")
+# A visa by its name, unless it is only an example: a yes would say which one they need.
+_BY_NAME = _VISAS - frozenset("visa visas status petition etc or and other type transfers including sponsorship employment based immigration case".split())
+_SUCH_AS = re.compile(r"\b(?:e g|eg|such as|example|including|like)\b.*")
+_LAW = r"(?:currently|presently|legally|lawfully|now|already)"
+_OKAY = (rf"(?:are your?(?: {_LAW}){{0,2}} (?:work )?(?:authori[sz]ed|eligible|allowed|permitted|entitled) to(?: {_LAW})? work"
+         rf"|do you(?: {_LAW}){{0,2}} (?:have|hold)(?: (?:the|a|an|any|valid|applicable|legal|unrestricted)){{0,3}} (?:right|authori[sz]ation"
+         rf"|permission) to(?: {_LAW})? work|do you(?: {_LAW}){{0,2}} have(?: (?:a|the|valid|legal)){{0,2}}(?: _(?P<its>[A-Z]{{2}})_)? work "
+         rf"(?:authori[sz]ation|permission)|can you (?:legally|lawfully) work)")
+_MAY_WORK = re.compile(rf"{_OKAY}(?P<x>(?: .+)?)")
+_CAN_WORK = re.compile(r"(?:are you able to|can you) work(?P<x>(?: .+)?)")           # says it only of working without a sponsor
+_NOT_NEEDED = (_SPONSORED | {"needing", "requiring", "both"}) - set("will would do you require".split())       # "without sponsorship, and will you…"
+_WORKING = _set("""for any employer employers our this the a an company us _co_ role position job legally lawfully currently presently now
+    on full time basis unrestricted""")
+
+
+def _sponsor(q: str) -> dict | None:
+    """A question whether they need a sponsor: where, and whether later counts."""
+    rest, place = _placed(re.sub(r" or (?:an? )?visa transfer\b", "", _SOON.sub("in the near future", q)))
+    m = _NEEDS.fullmatch(rest)
+    if not m or not _all_in(m["x"], _SPONSORED):
+        return None
+    what = re.search(r"\bsponsor(?:ship)?\b|\bcommence an immigration case\b", m["x"])
+    if not what or _OR_MORE.search(m["x"]):
+        return None
+    return {**place, "kind": "sponsor", "later": _later(rest), "named": bool(set(_SUCH_AS.sub("", m["x"]).split()) & _BY_NAME)}
+
+
+def _later(text: str) -> bool:
+    return bool(re.search(r"\b(?:future|ever|later|at any (?:point|time))\b", text)) and "near" not in text.split()
+
+
+def _right(q: str) -> dict | None:
+    """A question whether they may work: where, for whom (`free`: anybody, `us`: this one
+    employer), and whether without a sponsor."""
+    rest, place = _placed(_SOON.sub("in the near future", q))
+    rest, _, without = rest.partition(" without ")
+    sponsor = (bool(without) and _all_in(without, _NOT_NEEDED) and "sponsorship" in without.split() and not _OR_MORE.search(without))
+    unbound = bool(re.fullmatch(r"(?:any )?restrictions?", without))
+    m = _MAY_WORK.fullmatch(rest) or sponsor and _CAN_WORK.fullmatch(rest)
+    if not m or not _all_in(m["x"], _WORKING) or without and not sponsor and not unbound:
+        return None
+    if its := m.groupdict().get("its"):
+        place = {} if place else {"c": its}
+        if not place:
+            return None
+    return {**place, "kind": "without" if sponsor else "right", "later": _later(without),
+            "free": (free := unbound or bool(re.search(r"\bany (?:employers?|company)\b|\bunrestricted\b", rest))),
+            "us": not free and bool({"_co_", "us", "company", "employer", "employers"} & set(m["x"].split()))}
+
+
+def _permission(q: str) -> dict | None:
+    return _sponsor(q) or _right(q) if len(q) <= _SENTENCE else None
+
+
+_JOBS_THERE = (r"(?:employee|contractor|consultant|intern|temp|(?:temporary|contingent|agency) worker)")
+_A_JOB = re.compile(r"\b(?:work|worked|working|employed|hired|consulted|contracted|employee|contractor|consultant|intern|temp|worker)\b")
+# Work for somebody else beside them: "for a former employee of Globex", "for Globex or any other agency", "in retail".
+_ELSEWHERE_TOO = re.compile(r"\b(?:for|at|by|of|in) (?!_co_|or\b|any (?:other )?(?:time|length|capacity)\b|the (?:past|last)\b|last\b|time\b)"
+                            r"|\bother (?!time|capacity|basis)|\bagency (?!worker)")
+_WORKED = _set("""have were are do did you i am been be a an or and at for by of as in the ever previously formerly before currently presently
+    now past previous former current either any other time length capacity full part basis freelance hired employed worked work working
+    consulted contracted employee employees contractor consultant intern temp temporary contingent agency worker retail corporate _co_
+    e g i eg ie etc within last months years""")
+
+
+def _worked_there(q: str) -> bool:
+    """A question whether they have worked for this employer, or do. Only a no is ever
+    answered, and it goes for any part of the time."""
+    q = re.sub(r"\b(for|at|by|of) (?:us|our company)\b", r"\1 _co_", q)
+    return (bool(re.match(r"(?:have|were|are|do|did) you\b|i (?:am|have|was)\b", q)) and len(q) <= _SENTENCE
+            and not _ELSEWHERE_TOO.search(q) and not any(
+                _A_JOB.search(part) and not re.search(r"_co_|\b(?:for|at|by)(?: or)? $", part)          # "Do you work for, or have you worked for…"
+                for part in re.split(r"\b(?:have|were|are|do|did) you\b", q)[1:])
+            and all(w in _WORKED or re.fullmatch(r"\d{1,2}", w) for w in q.split())
+            and bool(_A_JOB.search(q)) and bool(re.search(rf"\b(?:at|for|by|of) _co_(?: |$)|\b_co_ {_JOBS_THERE}\b", q)))
+
+
+_NOW_AT = re.compile(r"(?:(?:who|what) is |please (?:provide|list) |(?:what is|please provide) the name of )?(?:your )?"
+                     r"(?P<when>current|present|most recent|current or (?:most recent|more recent|last|previous)"
+                     r"|most recent (?:or )?current) (?P<what>company|employer|job title|title|employer name|company name)"
+                     r"(?P<or> or most recent)?(?: here)?")
+_ADULT = re.compile(r"(?:at the time of (?:(?:your )?application|applying) )?are you (?:at least )?18(?: years?(?: of age| old)?)?(?: (?:or"
                     r"|and) (?:older|above|over))?")
+
+_STOPS = r"\b(?:impact|affect|prohibit|restrict|limit|prevent|interfere|conflict)\b"
+_TIES = _set("""a an any other similar such as or and non compete competition solicit solicitation disclosure confidentiality restrictive
+    covenant covenants agreement agreements employment post customers to with of your current former prior previous past
+    employer employers third party that which would may might could will potentially currently in effect impact affect prohibit restrict
+    limit prevent interfere conflict you from ability being able be employed hired work working perform performing the duties functions
+    responsibilities associated for at by _co_ us this role position job are is applying accepting offer if subject""")
+_TIE = r"\b(?:agreements?|covenants?|compete|competition|solicit|solicitation|disclosure|confidentiality)\b"
+_NOT_TO = r"non (?:compete|competition|solicit|solicitation)"
+# One with this employer, one that is over, or a second question.
+_ANOTHER_TIE = re.compile(r"\bagreements? with _co_|\b(?:past|prior|previous|former)\b(?! (?:or (?:current|past|prior|previous|former) )?employers?\b)|\b(?:are|will|would|could|can|do) you\b")
+_LIKE = _set(_TIES, "includes but is not limited like customer facing roles contractual obligations activities")     # "This includes …"
+
+
+def _tied_to(q: str) -> dict | None:
+    """A question whether an agreement with an employer binds them: whether only a
+    non-compete or the like is meant (`only`), and only if it would limit this job."""
+    q = re.sub(r"\bagreement not to solicit\b", "non solicit agreement", q)
+    q = re.sub(r"\b(?:post employment|similar) restrictions\b", "similar covenants", q)           # any others may be a visa's
+    m = re.fullmatch(r"(?:are you (?:currently )?(?:subject to|bound by)|do you (?:currently )?have) (?P<x>.+)", q) if len(q) <= _SENTENCE else None
+    if not m or not _all_in(m["x"], _TIES) or _ANOTHER_TIE.search(m["x"]):
+        return None
+    what, *then = re.split(_STOPS, m["x"], maxsplit=1)
+    limits = bool(then) and not re.search(_TIE, then[0])         # "… that would limit you, or any other agreement"
+    if re.search(r"(?<!\bpost )\bemployment\b(?! agreements?\b)|\b(?:job|position|role|offer)\b", what):       # another job, too
+        return None
+    hard = bool(re.search(r"\b(?:compete|competition|solicit|solicitation)\b", what))
+    if not hard and (q.startswith("do you") or not re.search(r"\b(?:agreements?|covenants?)\b", what)
+                     or not limits and "employer" not in what):
+        return None
+    alone = re.sub(rf"\b{_NOT_TO}(?:(?: or| and)* {_NOT_TO})*(?: agreements?)?", "", what)
+    return {"limits": limits, "only": hard and not then[1:] and (limits or not then) and not re.search(rf"{_TIE}|employment|other|similar", alone)}
+
+
+_KIN = _set("""have any a an or and immediate close family member members relative relatives spouse partner partners domestic who that is are
+    currently presently previously work works working employed employee employees for at by of _co_""")
+
+
+def _kin_there(q: str) -> bool:
+    """A question whether a relative or their partner works for this employer, or has."""
+    q = re.sub(r"\b(for|at|by|of) (?:us|our company)$", r"\1 _co_", q)
+    m = re.fullmatch(r"do you (?:currently )?(?P<x>have .+)", q) if len(q) <= _SENTENCE else None
+    return bool(m and _all_in(m["x"], _KIN) and re.search(r"\b(?:family|relatives?|spouse|partners?)\b", m["x"])
+                and re.search(r"\b(?:(?:works?|working|employed) (?:for|at|by)|employees? (?:of|at)) _co_$"
+                              r"|\b_co_ employees?$", m["x"]))
+
+
+_MAY_RECORD = re.compile(r"_co_ may record and transcribe your interviews(?: using ai note taking tools)?(?: to help our interviewers focus on the "
+                         r"conversation(?: and assess candidates fairly)?)?")
+_RECORDED = re.compile(r"(?:(?:i|do you) consent|(?:do you|i) agree) to (?:my|your) interviews? being recorded(?: via \w+(?: inc)?(?: _US_)?)?"
+                       r"(?: to assist in our recruiting efforts)?")
+_BY_TEXT = re.compile(r"opt in to receive text message updates about your application|(?:by selecting yes )?i consent to receive (?:recruiting )?(?:sms|text) messages from _co_ at the phone number provided"
+                      r" (?:above|on my (?:job )?application)|can _co_ send updates regarding your job application and candidacy via text"
+                      r"|please confirm if you want to receive text messages on application updates and reminders"
+                      r"|would you like to receive communications via (?:sms|text)(?: and or whatsapp)? to the number provided"
+                      r" (?:on your application|above or during the application process about your application process)")
+_CHECKED = re.compile(r"(?:are|would) you (?:be )?willing(?: and able)? to (?:submit to|undergo|complete) (?:a )?(?:background check"
+                      r"|(?P<more>pre employment screening including a background check))(?P<drug>(?: and)?(?: a)? drug (?:test|screen|screening"
+                      r"|and alcohol screening))?(?: and employment verification)?")
 
 _LIVE = r"(?:live|reside|living|residing|located|based)"
 _NOW = r"(?:(?:currently|presently|primarily|physically) )?"
@@ -185,7 +346,7 @@ _ME = [(re.compile(p), what) for p, what in (
      rf"|where {_DO}(?: city state)?", "city state"),
     (rf"where {_DO} city state country", "city state country"),
     (r"(?:what is )?(?:your )?(?:current )?(?:mailing|home) address", "address"),
-    (r"(?:what is )?(?:your )?(?:current )?time ?zone"
+    (r"(?:what is )?(?:your )?(?:current )?time ?zone|what is the time zone you most commonly operate in"
      r"|(?:which|what) time ?zone (?:do you live in|are you (?:currently )?(?:(?:located|based) )?in)", "zone"),
 )]
 _IN = re.compile(rf"(?:{_DO}|are you (?P<resident>a resident)) (?:in|within|of) (?:either )?(?:the state of )?(?P<x>.+)")
@@ -198,7 +359,7 @@ _ONE_OF_THESE = re.compile(rf"are you {_NOW}(?:living|located|based) in(?P<work>
                            rf"|states|locations)")
 _FROM = re.compile(r"(?:from )?where (?:do|will) you (?:intend|plan|expect) to (?:work|be working|be based)(?: from)?")
 _MOVE = re.compile(rf"(?:are|would) you (?:be )?(?:willing|open|able|willing and able) to relocat(?:e|ing|ion)(?: for this {_ROLE})?")
-_PAY = re.compile(r"(?:(?:(?:what (?:is|are)|please provide) )?your )?(?:(?:desired|expected|target)(?: (?:annual|base|yearly|gross)){0,2}"
+_PAY = re.compile(r"(?:(?:(?:what (?:is|are)|please (?:provide|share)) )?your )?(?:(?:desired|expected|target)(?: (?:annual|base|yearly|gross)){0,2}"
                   r" (?:salary|compensation|pay)(?: range| overall compensation package)?"
                   rf"|(?:(?:annual|base|gross) ){{0,2}}(?:salary|compensation|pay)(?: range)? (?:expectations?"
                   rf"|requirements?))(?: for this {_ROLE})?(?P<how>(?: [\w'$]+){{1,20}})?"
@@ -218,27 +379,53 @@ _START = re.compile(rf"(?:if you were offered (?:a|the|this) {_ROLE} )?(?:how (?
                     rf"|would) you (?:be (?:able|available) to )?start(?: work| working)?"
                     r"|(?:what is )?(?:your )?earliest (?:possible )?(?:start date|availability(?: to start)?|available start date)")
 
+_STARTS = _set("""what what's is your you the a new preferred desired ideal expected anticipated earliest soonest possible available availability
+    date start starting begin join us _co_ our team for in this role position job when how soon quickly can could would will are be able to if
+    offered were selected hired looking work working""")
+
+
+def _when_free(q: str) -> bool:
+    """A question when they could start, or want to."""
+    return bool(len(q) <= _SENTENCE and re.match(r"(?:what|what's|when|how soon|how quickly|preferred|desired|ideal|earliest|available)\b", q)
+                and _all_in(q, _STARTS) and re.search(r"\b(?:start|starting|begin|join)\b", q)
+                and re.search(r"\b(?:you|your|preferred|desired|ideal|earliest|available)\b", q)
+                and re.search(r"\b(?:when|how|date|availability|available|earliest|soonest)\b", q) and not re.search(r"^when were|^what .* when\b|\bstart looking\b", q))
+
+
 _ELSEWHERE = (r"if you intended to apply for employment in another country where we are hiring please return to our careers page and "
               r"apply to the correct country's job post for this role")
 # Sentences that may stand beside a question about that fact and change no answer to it.
+_NAME_IT = r"(?:company|employer|job title|title)"
 _BESIDE = {fact: re.compile("|".join(lines)) for fact, lines in {
     "work": (r"please note we (?:are unable to|do not|cannot) (?:offer|provide) (?:visa )?sponsorship for this role",
+             r"(?:at this time )?_co_ is unable to provide employment sponsorship|however we are not able to sponsor visas",
+             r"if so you will be asked to provide documentation|if not please type no",
+             r"note if hired a right to work check such as _US_ form i 9 employment eligibility verification must be completed at the "
+             r"start of employment|(?:also please note )?this employer participates in e verify",
+             r"in compliance with federal law all persons hired will be required to verify identity and eligibility to work in _US_ and "
+             r"to complete the required employment eligibility verification form upon hire",
+             r"\w+ is interested in every qualified candidate who is eligible to work in _US_",
              r"please note you must (?:reside|legally be able to work) in the country for which you are applying to be considered for "
              r"this position",
              r"we are not currently (?:able to provide|providing) (?:immigration|relocation) support for this role",
              r"(?:note )?upon hire all employees are required to submit proof of legal right to work consistent with applicable law",
              r"_co_ (?:also )?participates in the e verify program",
              r"this is sometimes called sponsorship for an employment based visa status",
-             r"if you'll require this employer to commence i e sponsor an immigration or work permit case in order to employ you "
-             r"either now or at some point in the future then you should answer yes",
              r"an example of an immigration or work permit case that may require sponsorship now or in the future would be an h 1b or "
              r"other employment based work permit sponsorship",
              r"for clarity please note sponsorship includes any employer supported visa such as h 1b tn e 3 opt or green card "
              r"sponsorship", r"if you are unsure please select unsure",
              _ELSEWHERE),
-    "before": (r"this could include but is not limited to a full time employee intern apprentice or contingent worker",
+    "sponsor": (r"(?:please )?mark (?:yes if you will|no if you will not) require visa sponsorship now or in the future",     # the other way
+                r"if you will require the company to sponsor an immigration or work permit case in order to employ you either now or "    # round
+                r"at some point in the future then you should select yes|otherwise select no",             # for "can you work without one?"
+                r"if you'll require this employer to commence i e sponsor an immigration or work permit case in order to employ you "
+                r"either now or at some point in the future then you should answer yes"),
+    "before": (r"if yes please apply via our internal job board", r"this could include but is not limited to a full time employee intern apprentice or contingent worker",
                r"note that providing false or misleading information may result in disqualification from the hiring process"),
-    "now": (r"note if you're currently employed at _co_ please submit your application via our internal job board",),
+    "now": (r"if applicable", rf"please (?:enter|share|add here) the name of (?:the|your) (?:current |most recent )?{_NAME_IT}(?: you are employed by)?"
+            r"(?: where available| or n a if currently unemployed)?", r"if you are not currently employed enter n a",
+            r"if you are currently studying or this is your first job please add n a", r"note if you're currently employed at _co_ please submit your application via our internal job board",),
     "home": (r"our team is regionally dispersed", r"location requirement",
              r"please select _US_ state where you currently live and primarily work from",
              r"if you don't see your country in the list please select other",
@@ -247,9 +434,40 @@ _BESIDE = {fact: re.compile("|".join(lines)) for fact, lines in {
              r"this role does require someone to work remotely from _[A-Z]{2}_",
              r"please note you must reside in the country for which you are applying to be considered for this position",
              r"we are not currently providing relocation support for this role", _ELSEWHERE),
+    "bound": (r"if yes you may be asked to provide a copy for review",
+              r"please note answering yes will not disqualify your application from consideration",
+              r"this includes but is not limited to non compete agreements non solicitation agreements confidentiality or non disclosure "
+              r"agreements or any other contractual obligations that could limit your employment activities"),
+    "family": (r"_co_ values transparency and fair hiring practices",
+               r"disclosure of a family relationship does not automatically disqualify you from employment",
+               r"this information helps us comply with our internal policies on conflicts of interest and reporting structures"),
+    "record": (r"more information about \w+(?: inc)?(?: _US_)? here",),
+    "texts": (r"by opting in you will only receive general updates about your application and interview reminders",
+              r"(?:message|msg)(?: and)? data rates may apply(?: depending on your mobile phone service plan)?(?: and message frequency may vary)?",
+              r"message frequency (?:may vary|varies)", r"reply help for help or stop to opt out", r"opt out at any time by replying stop",
+              r"at any time you can get more help by replying help to these texts or you can opt out completely by replying stop",
+              r"if you select yes and change your mind you can always reply stop to opt out",
+              r"if you select no we will only communicate with you via email and or telephone calls",
+              r"by checking yes to this question you agree to receive mobile messages from us in relation to this job application",
+              r"(?:job applicant )?sms terms(?: and conditions)?(?: terms of service)?|privacy policy sms terms",
+              r"view our privacy sms policy(?: https?(?: \w+){1,8})?"),
     "city state": (r"city state(?: country)?",),              # beside the questions that ask for those alone
     "from": (r"please list city and state(?: ie san francisco ca)?",),
 }.items()}
+
+_EFFECT = _set("""automatically necessarily be been used in to assess assessing evaluate evaluating determine your you candidacy qualifications
+    eligibility for any a the this role position positions job disqualify preclude eliminate exclude affect impact influence application
+    from consideration being considered employment hiring decision decisions process or and way our""")
+_ASKS_ONLY = re.compile(r"(?:please )?(?:note )?(?:that )?(?:(?:answering|responding|selecting|choosing|indicating) (?:yes|no)"
+                        r"|an? (?:yes|no)(?: answer| response)?|(?:this|your) (?:information|answer|response))(?: to this question)? "
+                        r"(?:will|does|would) not (?P<x>.+)")
+
+
+def _changes_nothing(s: str) -> bool:
+    """"Answering yes does not automatically disqualify your candidacy.\""""
+    m = _is(_ASKS_ONLY, s)
+    return bool(m and _all_in(m["x"], _EFFECT))
+
 
 # What a question is about, when no sentence takes it: it is asked with their usual answer
 # beside it, and is never the AI's to draft. Never used to answer one.
@@ -278,6 +496,12 @@ _TOPICS = [(fact, re.compile(p)) for fact, p in (
      r"(?:start|join|begin|available)\b(?! using)(?= (?:to|from|by|work\w*|with|at|in|on|as|for|if|full|part|this)\b|(?: [\w']+){0,3}$)"
      r"|(?<!'s )\bstart date\b(?! (?:month|year))"
      r"|\bearliest (?:\w+ )?(?:availability|date)\b"),
+    ("bound", r"\bnon ?(?:compete|competition|solicit\w*)\b|\brestrictive covenants?\b|\bpost employment restrictions?\b"),
+    ("family", r"\bhave (?:any |an? )?(?:\w+ ){0,5}(?:relatives?|family members?) (?:\w+ ){0,5}(?:work\w*|employed)\b"
+     r"|\brelated to (?:\w+ ){0,4}(?:employees?|works?|employed)\b"),
+    ("record", r"\binterviews? (?:\w+ ){0,3}record\w*\b|\brecord\w* (?:\w+ ){0,5}interviews?\b"),
+    ("texts", r"\b(?:sms|text messages?|via text)\b"),
+    ("check", r"\b(?:submit to|undergo|complete|consent to) (?:\w+ ){0,5}(?:background|drug) (?:check|screen\w*|test\w*)\b"),
     ("adult", r"\b18 (?:years? (?:of age|old|or)|or (?:older|over|above)|and (?:older|over|above))\b|\bage of 18\b"
      r"|\b(?:over|under|least) 18(?: years?)?(?= (?:or|and|by|at|when|as)\b|$)|\blegal working age\b"),
     ("privacy", r"\b(?:acknowledge|agree|consent|accept|read|confirm)\b.{0,200}(?<!\ba )(?<!\bany )(?<!\bevery )\bprivacy (?:notice|policy"
@@ -299,23 +523,48 @@ def topic(label: str) -> str:
 
 # ── a form's own choices ─────────────────────────────────────────────────────
 
-_OR_LATER = r"(?: now or in the (?:near |foreseeable )?future)"
-_NEED = rf"(?:require|need){_KIND} sponsorship{_OR_LATER}?(?: {_WORK})?(?: {_THERE})?"
 _SAYS = {                        # a longer choice that says exactly a yes or a no to that fact
-    ("sponsor", False): rf"no i (?:do not and will not|will not|do not){_OR_LATER}? {_NEED}",
-    ("sponsor", True): rf"yes i (?:will|do){_OR_LATER}? {_NEED}",
-    ("later", True): rf"yes i (?:will|(?:do|will){_OR_LATER}) {_NEED}",          # and don't today
-    ("right", True): rf"yes i am(?: {_LAW}){{0,2}} (?:authori[sz]ed|eligible) to work {_THERE}",
-    ("home", True): rf"yes i (?:live|reside) in (?P<job>the country for which i am applying|{_JOBS})",
-    ("before", False): rf"(?:no )?i have (?:never|not)(?: {_EVER})? (?:been employed|worked) (?:at|by|for) _co_(?: before)?",
+    ("home", True): rf"yes i (?:live|reside) in (?P<job>the country for which i am applying|{_ITS_COUNTRY})",
     ("adult", True): r"yes i am (?:at least )?18(?: years?(?: of age| old)?)?(?: or (?:older|above|over))?",
 }
+_WILL = re.compile(r"(?:yes )?i (?P<how>will|do|currently) (?P<x>.+)")
+_WONT = re.compile(r"(?:no )?i (?:do not and will not|will not and do not|do not|will not|don't|won't) (?P<x>.+)")
+
+
+def _says(kind: str, yes: bool, r: str) -> dict | None:
+    """What a longer choice says, when it is that yes or no and nothing more."""
+    if len(r) > _CHOICE:
+        return None
+    if (kind, yes) in _SAYS:
+        m = re.fullmatch(_SAYS[kind, yes], r)
+        return m.groupdict() if m else None
+    if kind == "before" and not yes:
+        m = re.fullmatch(r"(?:no )?i have (?:never|not) (?P<x>.+)", r)
+        return {} if m and _worked_there(f"have you {m['x']}") else None
+    if kind == "right" and yes:
+        got = _i_may_work(r)
+        return got if got and not got["free"] and not got["us"] else None
+    if kind == "sponsor" or kind == "later" and yes:
+        m = (_WILL if yes else _WONT).fullmatch(r)
+        got = _sponsor(f"will you {m['x']}") if m else None
+        if got and yes and got["named"]:
+            return None
+        if got and kind == "later" and not got["later"] and (m["how"] != "will" or re.search(r"\b(?:now|currently)\b", m["x"])):
+            return None                          # a yes for today
+        return got
+    return None
+
+
+def _i_may_work(r: str) -> dict | None:
+    m = re.fullmatch(r"(?:yes )?i am (?P<x>.+)", r) if len(r) <= _CHOICE else None
+    got = _right(f"are you {m['x']}") if m else None
+    return got if got and got["kind"] == "right" else None
+
+
 # What a yes to having worked there may say and still be about them and that one employer.
 _AS_WHAT = frozenset("""yes i currently current previously previous former formerly have was am been work worked employed at for by of
     _co_ as in the an a or and role capacity position full part time employee contractor consultant intern apprentice temp temporary
     contingent worker vendor""".split())
-_FOR_ANYONE = re.compile(rf"(?=.* for any employer)(?:yes )?i am(?: {_LAW}){{0,2}} (?:authori[sz]ed|eligible) to work"
-                         rf"(?: for any employer)? {_THERE}(?: for any employer)?")
 _UNSURE = re.compile(r"n a|not applicable|(?:i'm |i am )?(?:not sure|unsure)|unknown|i (?:don't|do not) know")
 _DECLINES = re.compile(r"(?:i )?(?:(?:do not|don't|would not|wouldn't) (?:wish|want|care|like)"
                        r"|(?:would )?(?:prefer|rather|choose|chose|elect|wish) not|decline)(?: to)?"
@@ -421,7 +670,11 @@ def _towns() -> dict[str, set]:
 
 
 _NOWHERE = frozenset("""remote remotely remote-friendly hybrid home based home-based office onsite on-site on site located anywhere
-    within in the only select multiple locations location distributed or no not""".split())
+    within in the only select multiple locations location distributed or no not any office bay area""".split())
+# Cities that a posting names alone, and that are big nowhere else.
+_US_CITIES = frozenset("""atlanta|austin|boston|charlotte|chicago|dallas|denver|detroit|houston|los angeles|miami|minneapolis|nashville
+    |new york|new york city|nyc|philadelphia|phoenix|pittsburgh|salt lake city|san diego|san francisco|seattle|washington dc
+    |washington d c""".replace("\n    ", "").split("|"))
 
 
 def _reads_in(code: str, parts: list[str]) -> bool:
@@ -461,8 +714,11 @@ def _reads_in(code: str, parts: list[str]) -> bool:
 
 def _spots(place: str) -> list[list[str]]:
     """Each place a posting names, in its parts, without the words that name none."""
-    out = []
-    for spot in re.split(r"[;|/\u2022\u00b7():&\n]| - |[\u2013\u2014]|,? (?:or|and) ", _plain(place)[:_LABEL]):
+    if re.search(r"(?i)\b(?:not|except|excluding|outside|but|non[- ]?us|no (?:usa?|united states))\b", str(place or "")[:_LABEL]):      # "Remote (not US)"
+        return [["?"]]
+    out, place = [], re.sub(r"\bUS-([A-Z]{2})-(?=\w)", r"US; \1; ", str(place or ""))         # "US-CA-Campbell-254"
+    place = re.sub(r"(?<=\b[A-Z]{2}) \d{5}\b", "", place)
+    for spot in re.split(r"[;|/\u2022\u00b7():&\n]| - |[\u2013\u2014]|(?<=\w)- |,? (?:or|and) ", _plain(place)[:_LABEL]):
         parts = []
         for part in spot.split(","):         # "ON" is Ontario at the end of one, and a word in "ON SITE"
             each = part.split()
@@ -480,7 +736,14 @@ def _countries_of(place: str) -> set[str] | None:
     return None if None in out else out
 
 
+def _open_in(about, code: str | None) -> bool:
+    """Is that country one of those this job is open in? Then it is where they'd work."""
+    return bool(code) and code in {_country_of_one(parts) for parts in _spots(about.get("place") or "")}
+
+
 def _country_of_one(parts: list[str]) -> str | None:
+    if parts[0].casefold() in _US_CITIES and len(parts) == 1:
+        return "US"
     named = {places.country_code(p) for p in parts}
     named |= {c for c in ("US", "CA") for p in parts if p.lower() in places._country(c).regions}
     fits = [c for c in named - {None} if _reads_in(c, parts)]
@@ -496,7 +759,7 @@ def job_is_in(place: str, code: str) -> bool | None:
 def asks_about(questions) -> set[str]:
     """The countries this form's own permission questions name."""
     asked = (_norm(s) for q in questions for s in _SPLIT.split(_said(q["label"])[:_LABEL]))
-    return {m["c"] for s in asked for p in (_RIGHT, _WITHOUT, _SPONSOR) if (m := _is(p, s)) and m["c"]}
+    return {got["c"] for s in asked if (got := _permission(s)) and got.get("c")}
 
 
 def country_of(about) -> str | None:
@@ -518,6 +781,8 @@ class _Asked:
 
     def __init__(self, item, facts, about):
         self.item, self.facts, self.about, self.company = item, facts, about, about.get("company") or ""
+        home = (facts.get("home") or {}).get("code")
+        self.there = country_of(about) or (home if _open_in(about, home) else "")
         said = [s for s in _SPLIT.split(_said(item["label"])) if _ANYTHING.search(s)]
         wants = [s for s in said if _is(_IF_YES, _norm(s))]          # "If yes, please explain."
         self.details, said = bool(wants), [s for s in said if s not in wants]
@@ -531,19 +796,21 @@ class _Asked:
 
     def say(self, fact, answer, also=""):
         """This answer, unless something stands beside the question that isn't known to change nothing."""
-        if any(not any(k in _BESIDE and _is(_BESIDE[k], s) for k in (fact, also)) for s in self.beside):
+        if any(not _changes_nothing(s) and not any(k in _BESIDE and _is(_BESIDE[k], s) for k in (fact, also)) for s in self.beside):
             return self.theirs(fact, "it says more than the question")
         return Match(fact, answer) if answer else self.theirs(fact, "none of its choices says just that")
 
-    def country(self, m):
-        """The country a sentence means, by what its pattern took: "" when it names none."""
-        g, home = m.groupdict(), self.facts.get("home") or {}
-        return g.get("c") or (country_of(self.about) or "?" if g.get("job") else home.get("code") if g.get("own") else "")
+    def country(self, g):
+        """The country a sentence means, by the place it names: "" when it names none."""
+        home = self.facts.get("home") or {}
+        return g.get("c") or (self.there or "?" if g.get("job") else home.get("code") if g.get("own") else "")
 
-    def yes_or_no(self, fact, yes, kind="", there="", strict=False):
+    def yes_or_no(self, fact, yes, kind="", there="", strict=False, also=""):
         if yes and self.details:
             return self.theirs(fact, "it wants details with a yes")
-        return self.say(fact, self.choose(yes, kind or fact, there, strict))
+        if not yes:                              # which a no doesn't need
+            self.beside = [s for s in self.beside if not _is(_AFTER_YES, s)]
+        return self.say(fact, self.choose(yes, kind or fact, there, strict), also)
 
     def choose(self, yes, kind, there, strict) -> str:
         """The one choice that says this yes or no and nothing more, of the same country, or
@@ -553,8 +820,8 @@ class _Asked:
         if not options:
             return word.capitalize()
         read = [_norm(o, self.company) for o in options]
-        says = [_is(_SAYS[kind, yes], r, _CHOICE) if (kind, yes) in _SAYS else None for r in read]
-        plain = [r == word or bool(m) and self.country(m) in ("", there) for r, m in zip(read, says)]
+        says = [_says(kind, yes, r) for r in read]
+        plain = [r == word or got is not None and self.country(got) in ("", there) for r, got in zip(read, says)]
         for r, fits in zip(read, plain):
             if kind == "before":                 # "Yes, at Hooli, a Globex company" says more than whether they did
                 words = set(re.sub(r"\w+ alumni$", "", r).split())
@@ -573,7 +840,7 @@ def match(item, facts, about) -> Match | None:
         return None
     got = _privacy(item, facts, about.get("company") or "")
     if not got and item["kind"] != "choices" and len(item["options"]) != 1 and len(item["hint"]) <= _LABEL:
-        asked, each = _Asked(item, facts, about), (_work, _before, _now, _home, _move, _pay, _start, _adult)
+        asked, each = _Asked(item, facts, about), (_work, _before, _now, _home, _move, _pay, _start, _adult, _bound, _family, _consents)
         got = next(filter(None, (settle(asked) for settle in each)), None) if asked.q else None
     if not got and (fact := topic(item["label"])):           # saying it once would not settle this one either
         return Match(fact, why="it isn't worded in a way we know")
@@ -581,42 +848,48 @@ def match(item, facts, about) -> Match | None:
 
 
 def _work(a) -> Match | None:
-    sponsor, without, right = _is(_SPONSOR, a.q), _is(_WITHOUT, a.q), _is(_RIGHT, a.q)
-    status, home, choices = a.facts.get("work"), a.facts.get("home"), a.item["options"]
-    if not (m := sponsor or without or right) and not (a.q == "work authorization" and choices):
+    got, choices = _permission(a.q), a.item["options"]
+    status, home = a.facts.get("work"), a.facts.get("home")
+    if not got and not (a.q == "work authorization" and choices):
         return None
     if not status or not home:
         return a.theirs("work", "empty")
-    g = m.groupdict() if m else {}
-    when = " ".join(filter(None, (g.get(w) for w in ("w1", "w2", "w3"))))
-    later = re.search(r"future|ever|any|later", when) and not re.search(r"near|within", when)
-    needs = {ANY: False, NEEDS: True, LATER: True if later else None}[status]
-    if sponsor and g["here"]:
+    g = got or {"kind": "", "later": False, "free": False, "us": False}
+    needs = {ANY: False, NEEDS: True, LATER: True if g["later"] else None}[status]
+    if needs and g.get("named"):
+        return a.theirs("work", "it names a kind of visa")
+    if g["kind"] == "sponsor" and g.get("here"):
         yes = False if status == ANY else None
-    elif sponsor or without:
-        yes = needs if sponsor or needs is None else not needs
+    elif g["kind"] in ("sponsor", "without"):
+        yes = needs if g["kind"] == "sponsor" or needs is None else not needs
     else:                                        # one a sponsored job allows may be a yes too
-        yes = True if status == ANY or status == LATER and m and not (g["free"] or g["us"]) else None
+        yes = True if status == ANY or status == LATER and got and not (g["free"] or g["us"]) else None
     if yes is None:
         return a.theirs("work", "your answer there doesn't settle this one")
     there = home["code"]
     if not (g.get("own") or g.get("here")):
-        there = g.get("c") or country_of(a.about)
+        there = g.get("c") or a.there
         if not there or there != home["code"]:
             return a.theirs("work", "it is about another country" if there else "nothing says which country the job is in")
-    if m is right and status == ANY and (best := _one(choices, lambda o: (f := _FOR_ANYONE.fullmatch(_norm(o, a.company)))
-                                                      and a.country(f) == there)):
+    if g["kind"] in ("right", "") and status == ANY and (best := _one(choices, lambda o: (f := _i_may_work(_norm(o, a.company))) and f["free"]
+                                                                and a.country(f) == there)):
         return a.say("work", best)               # nothing beside it can be truer
-    if m is None or m is right and status == LATER and a.beside:
+    if not got or g["kind"] == "right" and status == LATER and a.beside:
         return a.theirs("work", "none of its choices says just that")
-    kind = "right" if m is right else "without" if not sponsor else "later" if status == LATER else "sponsor"
-    return a.yes_or_no("work", yes, kind, there, strict=status == LATER)
+    kind = "later" if g["kind"] == "sponsor" and status == LATER else g["kind"]
+    return a.yes_or_no("work", yes, kind, there, strict=status == LATER, also="sponsor" if g["kind"] == "sponsor" else "")
 
 
 _SMALL = frozenset("and of the for n de".split())
 _COMMON = _SMALL | frozenset("""an inc llc llp ltd corp co com company group holdings bank consulting health technologies technology
     tech software labs lab systems solutions services service data digital global international media partners capital ventures ai
     cloud open core trading networks studio studios new first""".split())
+
+
+_TRADES = _COMMON | frozenset("""motors financial insurance robotics therapeutics pharma entertainment foods energy space bancorp
+    industries""".split())
+_NO_NAME = _TRADES | frozenset("""american united national general north south east west northern southern eastern western central
+    great pacific atlantic us usa the our this your""".split())
 
 
 def _alike(word: str) -> str:
@@ -697,7 +970,7 @@ def _short_for(short: str, words: list[str]) -> bool:
 
 
 def _before(a) -> Match | None:
-    if not _is(_BEFORE, a.q):
+    if not _worked_there(a.q):
         return None
     mine = a.facts.get("before") or {}
     cv, also = str(mine.get("cv") or ""), f"{mine.get('also') or ''}\n{(a.facts.get('now') or {}).get('employer') or ''}"
@@ -711,7 +984,8 @@ def _before(a) -> Match | None:
 def _now(a) -> Match | None:
     now = a.facts.get("now") or {}
     if m := _is(_NOW_AT, a.q):
-        if now and not now["still"] and not re.search(r"recent|last|previous", m["when"]):
+        if now and not now["still"] and (not m["or"] and not re.search(r"recent|last|previous", m["when"])
+                                         or any(re.search(r"\bn a\b|\bcurrently\b", s) for s in a.beside)):
             return a.theirs("now", "you don't work there now")
         said = now.get("title" if "title" in m["what"] else "employer")
         if a.item["options"] or not said:
@@ -773,7 +1047,7 @@ def _in_there(a, home) -> Match:
         listed = [n for s in a.beside if (n := _is(_OPEN_TO, s))]
         m, a.beside = listed[0] if len(listed) == 1 else None, [s for s in a.beside if not _OPEN_TO.fullmatch(s)]
     x = m["x"] if m else ""
-    if re.fullmatch(_JOBS, x):
+    if re.fullmatch(_ITS_COUNTRY, x):
         there, mine = country_of(a.about), home["code"]
         if (not there or moving and there != mine or there in _WITHIN.get(mine, ()) or mine in _WITHIN.get(there, ())
                 or any(re.search(r"_[A-Z]{2}_", s) for s in a.beside)):            # "...from Spain. Do you live in this country?"
@@ -844,7 +1118,8 @@ def _pay(a) -> Match | None:
             return a.say("pay", said)
     if options:
         return a.theirs("pay", "it gives choices")
-    if country_of(a.about) not in ("", pay.get("country")) or "usd" in how and pay.get("country") != "US":
+    where = country_of(a.about)
+    if (a.there or where) not in ("", pay.get("country")) or "usd" in how and pay.get("country") != "US":
         return a.theirs("pay", "it may be paid in another country's money")
     text = pay.get("text") or ""
     a_years = "year" in how or re.search(r"\b(?:annual|yearly)\b", a.q)
@@ -856,7 +1131,7 @@ def _pay(a) -> Match | None:
 
 
 def _start(a) -> Match | None:
-    return _in_weeks(a, "start", a.facts.get("start"), "Right away", " after an offer") if _is(_START, a.q) else None
+    return _in_weeks(a, "start", a.facts.get("start"), "Right away", " after an offer") if _is(_START, a.q) or _when_free(a.q) else None
 
 
 def _in_weeks(a, fact, weeks, none, after) -> Match:
@@ -881,18 +1156,53 @@ def _adult(a) -> Match | None:
     return a.yes_or_no("adult", True) if _is(_ADULT, a.q) else None
 
 
+def _bound(a) -> Match | None:
+    if not (got := _tied_to(a.q)):
+        return None
+    status, says = a.facts.get("bound"), [s for s in a.beside if re.match(r"(?:this|which) includes\b", s)]
+    a.beside = [s for s in a.beside if not (s in says and _all_in(s[5:], _LIKE))]
+    wider = any(not got["limits"] or re.search(r"confiden|disclos", s) and not re.search(_STOPS, s) for s in says)
+    if status == FREE or status == SOME and not wider and (got["limits"] or got["only"]):
+        return a.yes_or_no("bound", False)
+    return a.theirs("bound", "your answer there doesn't settle this one" if status else "empty")
+
+
+def _family(a) -> Match | None:
+    if not _kin_there(a.q):
+        return None
+    if (kin := a.facts.get("family")) is None or not re.search(r"\w", a.company):
+        return a.theirs("family", "empty")
+    if re.search(r"\w", kin) and _may_name(a.company, kin, all_names=True):
+        return a.theirs("family", "something you listed looks like that name")
+    return a.yes_or_no("family", False)
+
+
+def _consents(a) -> Match | None:
+    """What they may be asked to allow: each of these is a yes or a no of theirs."""
+    if a.q == "do you consent to this" and len(what := [s for s in a.beside if _is(_MAY_RECORD, s)]) == 1:
+        a.q, a.beside = "i consent to my interview being recorded", [s for s in a.beside if s not in what]
+    for fact, pattern in (("record", _RECORDED), ("texts", _BY_TEXT), ("check", _CHECKED)):
+        if m := _is(pattern, a.q):
+            said = a.facts.get(fact)
+            if said is None or fact == "check" and (m["drug"] or m["more"]) and said != "drug":
+                return a.theirs(fact, "empty" if said is None else "it may ask for a drug test too")
+            return a.yes_or_no(fact, bool(said))
+    return None
+
+
 # ── the employer's privacy notice ────────────────────────────────────────────
 
-_DOC = (r"(?:(?:_co_|'s|our|the|this) ){0,3}(?:(?:global|job|applicant|candidate|recruitment|and|data) ){0,5}privacy (?:notice"
+_DOC = (r"(?:(?:_co_|'s|our|the|this) ){0,3}(?:(?:global|job|applicant|candidate|recruitment|and|data) ){0,5}privacy (?:notices?"
         r"|policy|statement)")
 _DOCS = rf"{_DOC}(?: and {_DOC})?"
 _BY = (r"(?:by(?: (?:selecting|clicking|checking|submitting|applying|on|for|the|this|my|your|i|agree|acknowledge|accept|submit"
        r"|application|job|button|box|below|and)){1,9} )?")
 _I = r"(?:i|you|the candidate)"
+_HAVE_READ = rf"(?:{_I} have|you've) read"
 _ACK = rf"(?:{_I}|please) (?:acknowledges?|confirm|understand|agree)(?: and agrees?)?(?: that)?"
 _ACCEPTS = re.compile("|".join((                 # having read the notice, or a yes to the application being processed
-    rf"{_BY}(?:{_ACK} )?{_I} have read(?: and (?:understood|understand|agree to|consent to))? (?:the terms of )?{_DOCS}"
-    r"(?: and understand how your data will be processed to evaluate your candidacy"
+    rf"{_BY}(?:{_ACK} )?{_HAVE_READ}(?: and (?:understood|understand|agree to|consent to))? (?:the terms of )?{_DOCS}"
+    r"(?: regarding the collection use and sharing of my personal information for recruitment and hiring purposes| and understand how your data will be processed to evaluate your candidacy"
     r"| and consent to the use of your personal information as described)?",
     rf"{_BY}(?:{_I}|please review and) (?:acknowledge|accept|agree to|consent to)(?: receipt of)? {_DOCS}(?: linked below)?",
     rf"{_BY}{_ACK} (?:_co_ processes data|(?:my application|the information i have provided as part of this job application"
@@ -907,8 +1217,8 @@ _ACCEPTS = re.compile("|".join((                 # having read the notice, or a 
 _NOTICES = re.compile("|".join((                 # and what stands beside it, which asks for nothing
     rf"{_DOC}(?: (?:and )?{_DOC})?(?: _(?:US|CA)_)?(?: politique de confidentialite des candidats de _co_ quebec)?(?: additional "
     rf"information for california residents here)?",
-    rf"(?:read|please click here to read|to read|for additional details please see) {_DOC}(?: please click this link here"
-    rf"| linked below)?",
+    rf"(?:read|(?:please )?click here to (?:read|review)|to read|for additional details please see) {_DOC}(?: please click this link here"
+    rf"| linked below)?|{_DOC} here|to learn more about {_DOC} you can read our statement here",
     r"please review the linked document|veuillez consulter le document lie"
     r"|before submitting your application please review the points below|processing of personal data",
     r"this privacy notice is not a contract express or implied and it does not set terms or conditions of employment",

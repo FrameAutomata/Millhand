@@ -205,12 +205,12 @@ def test_from_the_board_to_the_employer(phone):
     expect(phone.card).not_to_contain_text("needs you")
     _look(phone, "4-answered")
     phone.press("Fill in the form")
-    expect(phone.card).to_contain_text("Ready to send")
+    expect(phone.card).to_contain_text("Waiting for your OK")
     _look(phone, "5-ready")
     assert phone.practice.applications(phone.url) == []
     [name] = applications.names()                # the link of a message, on a page nobody has open
     phone.page.goto(f"{phone.page.url.split('?')[0]}?application={applications.load(name)['ref']}")
-    expect(phone.card).to_contain_text("Ready to send")
+    expect(phone.card).to_contain_text("Waiting for your OK")
     phone.press("Approve and send")
     expect(phone.card).to_contain_text("Sent ✓")
     _look(phone, "6-sent")
@@ -440,7 +440,7 @@ def test_my_answers_fill_in_what_every_form_asks(phone):
     phone.press("✓ Approve")
     _look(phone, "23-covered")
     phone.press("Fill in the form")
-    expect(phone.card).to_contain_text("Ready to send")
+    expect(phone.card).to_contain_text("Waiting for your OK")
     expect(phone.card).to_contain_text("Accepted for you, as you chose in My answers")
     phone.press("Approve and send")
     expect(phone.card).to_contain_text("Sent ✓")

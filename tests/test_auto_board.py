@@ -493,6 +493,31 @@ def test_the_card_says_what_auto_makes_of_it(board):
     assert (board.card()["by"], board.card()["auto"]) == ("", auto_apply.NOTHING)
 
 
+def test_the_list_says_which_go_by_themselves_and_which_wait_for_a_yes(board):
+    def goes():
+        return {r["company"]: r["application_goes"] for r in board.client.get("/api/jobs").json()["rows"] if r["application"] == READY}
+    for n in (1, 2):
+        board.ready(n)
+    board.save(on=False)
+    assert goes() == {"Co 1": False, "Co 2": False}
+    board.save(on=True)                          # from before that, so they wait for the person
+    assert goes() == {"Co 1": False, "Co 2": False}
+    board.ready(3)
+    assert goes() == {"Co 1": False, "Co 2": False, "Co 3": True}
+    board.on(per_day=0)                          # it goes once that is over
+    assert goes()["Co 3"] is True
+    with board.patch.context() as patch:
+        patch.setattr(auto_apply, "why_not", lambda *a: 1 / 0)
+        assert goes()["Co 3"] is False
+    [row] = [line for line in board.d.desk.tracker.read_text(encoding="utf-8").splitlines(True) if "| Co 3 |" in line]
+    board.edit(row, row + row.replace("| 3 |", "| 9 |", 1))         # two rows for it, so it is never sent
+    assert goes()["Co 3"] is False and "has 2 roles for this posting" in board.card(3)["auto"]["why"] and not board.card(3)["auto"]["later"]
+    board.edit(row + row.replace("| 3 |", "| 9 |", 1), row)
+    assert goes()["Co 3"] is True
+    applications.stop()
+    assert goes() == {"Co 1": False, "Co 2": False, "Co 3": False}
+
+
 def test_one_the_person_started_is_never_sent_by_itself(board):
     """Its card says that it goes only when they approve it. The kit then failed."""
     form = board.d.role(1)

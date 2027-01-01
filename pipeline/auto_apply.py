@@ -196,13 +196,20 @@ def unfit(career_ops, app: dict, row: dict, settings: dict) -> str:
 def why_not(career_ops, app: dict, row: dict, settings: dict) -> str:
     """Why this one, filled in, waits for the person's own yes, or "". By today's rules,
     answers and files, and nothing is changed."""
-    if why := _not_for_auto(career_ops, app, row, settings):
+    if (why := _not_for_auto(career_ops, app, row, settings)) and why != TRIED:
         return why
     try:
         barred, left, changed = apply_form.look_again(career_ops, row, app)
     except Refused as exc:
         return str(exc)
-    return barred or left or (CHANGED if changed else "")
+    return barred or left or (CHANGED if changed else why)
+
+
+def will_go(career_ops, app: dict, settings: dict) -> bool:
+    """Does this one, filled in, go by itself, be it only once what holds them all up is over?
+    Refused when the board no longer has one row for it."""
+    row = apply_form._on_board(apply_form._rows(Path(career_ops)), app)
+    return settings["on"] and not applications.stopped() and why_not(career_ops, app, row, settings) in ("", *_FOR_NOW)
 
 
 def may_take(app: dict, settings: dict) -> bool:
@@ -233,8 +240,6 @@ def _not_for_auto(career_ops, app: dict, row: dict, settings: dict) -> str:
     tried = [end["at"][:10] for _, end in _yeses(app) if end and end["state"] != APPLIED and not apply_form.no_fault(end["why"])]
     if len(tried) > 1:
         return "It was tried and didn't go, more than once."
-    if today in tried:
-        return TRIED
     if any(other["num"] != row["num"]
            and (other["status_canonical"] == "SKIP" or other["status_canonical"] == "Discarded" and not closed_by_recheck(other["notes"]))
            and (apply_form.same_job(other, app) or (its := apply_form.job_for_row(other))
@@ -247,7 +252,9 @@ def _not_for_auto(career_ops, app: dict, row: dict, settings: dict) -> str:
         job = apply_form._role(apply_form.read_rules(), row)
     except Refused as exc:
         return str(exc)
-    return "The posting has closed." if apply_kit._employer(Path(career_ops), job).get("closed") else ""
+    if apply_kit._employer(Path(career_ops), job).get("closed"):
+        return "The posting has closed."
+    return TRIED if today in tried else ""       # last, since what is above it lasts longer than a day
 
 
 def _opening(at: datetime, hours: list[int]) -> datetime:
@@ -381,6 +388,10 @@ def outlook(career_ops, app: dict, row: dict, settings: dict | None = None) -> d
         why = _not_for_auto(career_ops, {**app, "auto": settings["since"]} if daily else app, row, settings)
         later = not applications.stopped() and why in ("", *_FOR_NOW)
         return {**out, "later": later, **({"daily": True} if later and daily else {})}
+    try:
+        apply_form._on_board(apply_form._rows(Path(career_ops)), app)
+    except Refused as exc:                       # two rows for it, so it is never sent
+        return {**out, "why": str(exc)}
     if why := why_not(career_ops, app, row, settings):
         return {**out, "why": why, "later": why in _FOR_NOW}
     if why := halted(settings):                  # switched back on, what was ready before is no longer Auto's
