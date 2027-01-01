@@ -63,8 +63,9 @@ function drawAuto(auto, saved) {
   const { body } = autoUi;
   body.textContent = "";
   body.appendChild(kitEl("p", "hint",
-    "Auto sends an application by itself when nothing in it needs you. It uses only your profile, your usual answers and answers "
-    + "you approved, with your own résumé. Anything else waits for you, as now."));
+    "Auto sends an application by itself when nothing in it needs you. " + (auto.settings.ai_writing
+      ? "It uses your profile, your usual answers and answers you approved, and what an AI wrote for the role. "
+      : "It uses only your profile, your usual answers and answers you approved, with your own résumé. ") + "Anything else waits for you, as now."));
   body.appendChild(autoForm(auto, saved));
   body.appendChild(autoNow(auto));
   if ((auto.goes || []).length) body.appendChild(autoSent(auto.goes, "Ready to go by itself"));
@@ -110,6 +111,19 @@ function autoForm(auto, saved) {
                kitEl("span", "", `o'clock (the board's clock says ${auto.clock})`));
   form.appendChild(hours);
   reads.hours = () => [readFrom(), readTo()];
+  const ai = kitEl("input", "");
+  Object.assign(ai, { type: "checkbox", checked: settings.ai_writing });
+  const risk = kitEl("label", "kit-tick");
+  risk.append(ai, kitEl("span", "", "Also send what an AI wrote, without my reading it first"));
+  form.appendChild(risk);
+  for (const words of [
+    "That is a résumé made for the role, a cover letter and answers to the form's own questions. They may use only what your profile "
+      + "says, and a second request to the AI checks them against it. It can still miss something, such as “led” where you helped, and it goes out in your name.",
+    "Questions about work permission, pay, where and when you can work, and who you are aren't for the AI. Those come from My answers, "
+      + "or wait for you, and the check turns down an answer to one that slips through. An answer that comes to a No waits for you too.",
+    "Those that still have to be filled in go too, after the next daily run. Ones that wait for your yes stay yours to approve.",
+    `Each one costs 4 or 5 requests to ${hostedMode() ? "this board's" : "your"} AI.`]) form.appendChild(kitEl("p", "hint", words));
+  reads.ai_writing = () => ai.checked;
   const never = kitEl("textarea", "kit-field");
   Object.assign(never, { rows: 3, value: settings.never.join("\n") });
   if (auto.listed) {
@@ -207,6 +221,10 @@ function autoNow(auto) {
       : `${auto.going} are ready and go by themselves.`));
   }
   const warn = (text) => box.appendChild(kitEl("p", "kit-warn", text));
+  if (auto.unread) {
+    box.appendChild(kitEl("p", "", auto.unread === 1 ? "One that is filled in has AI writing you haven't read, so it waits for you."
+      : `${auto.unread} that are filled in have AI writing you haven't read, so they wait for you.`));
+  }
   if (auto.halted) warn(settings.on ? `It is waiting. ${auto.halted}` : auto.halted);
   else if (settings.on && look.wrong) warn(`It couldn't send at its last look (${look.at.slice(11, 16)}). ${look.wrong}`);
   if (settings.on && auto.prepares === false) {
@@ -214,6 +232,7 @@ function autoNow(auto) {
       ? "To have them got ready here, ask whoever runs this server."
       : "applications: prepare: true, in your search settings, lets the daily run do it."));
   }
+  if (settings.on && settings.ai_writing && auto.no_ai) warn(`Nothing can be written by AI here. ${auto.no_ai}`);
   if (settings.on && !auto.resume) warn("Your own résumé wasn't found, so none will be got ready to go by itself.");
   if (auto.hidden_check === false) {
     warn("Most forms check for bots out of sight, and your settings leave those to you, so few go by themselves. " + (hostedMode()
@@ -244,7 +263,7 @@ function autoSent(sent, title) {
     const job = rowOfSent(one);                          // none: its role is gone from the board
     const item = kitEl(job ? "button" : "p", "auto-sent", `${one.company} · ${one.role}`);
     if (one.at) item.appendChild(kitEl("span", "hint", ` ${/^\d/.test(one.at) ? one.at.slice(0, 16).replace("T", " ") : one.at}`
-      + (one.state === "unconfirmed" ? " (not confirmed)" : "")));
+      + (one.state === "unconfirmed" ? " (not confirmed)" : "") + (one.ai ? " (with AI writing you hadn't read)" : "")));
     if (job) {
       item.type = "button";
       item.addEventListener("click", () => { if (closeAuto()) openRoleAndCard(job); });

@@ -514,7 +514,7 @@ One goes by itself only when all of this is so:
   answer. Optional questions they don't cover are left blank. A text you wrote on another
   employer's form doesn't count, as it may be about them. An answer of up to six words does.
 - It uses your own résumé, with no letter. Nothing in it was written by an AI, apart from
-  answers you have read and approved.
+  answers you have read and approved. (You can [change that](#let-auto-send-what-an-ai-wrote).)
 - It doesn't ask you to agree to anything, apart from a privacy notice if you ticked that
   box in **My answers**.
 - The role scores 4.5 or more, its evaluation says to apply, names nothing that may rule
@@ -543,6 +543,26 @@ you switched it off, or stopped it, waits for your yes when you switch it back o
 - Names you add under **Also never** count like your never-apply list, on that board.
 - If you use other copies, set `PUSH_ON_REFRESH=true` where it runs, so they learn what
   was applied to.
+
+#### Let Auto send what an AI wrote
+
+**Also send what an AI wrote, without my reading it first** is a box on Auto's panel, off
+until you tick it. Auto then also sends the résumé made for the role, the cover letter, and
+drafted answers to the form's own questions.
+
+They may use only what your profile says. A second request to your AI checks each of them
+against it. A résumé that doesn't pass is replaced by your own. A letter or an answer is
+left out, or waits for you if the form insists on it. **The check can still miss
+something**, such as "led" where you helped, and it goes out in your name. In a test with
+168 false claims it let 7 through on Claude Sonnet 5.5 and 3 on Claude Haiku 5.5, which
+also turned down more of what was true.
+
+- Questions about work permission, pay, where and when you can work, and who you are aren't
+  for the AI. Those come from **My answers**, or wait for you, and the check turns down an
+  answer to one that slips through. An answer that comes to a No waits for you too.
+- It stays out where the posting or the form says it wants nothing written by AI.
+- Everything you haven't read is marked on the card, before and after it goes.
+- Untick the box and what is ready waits for you. Ticking it again doesn't send those.
 
 ### What happens at the Submit button — your call
 

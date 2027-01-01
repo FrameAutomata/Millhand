@@ -4439,7 +4439,8 @@ class AutoRequest(BaseModel):
 def auto_page() -> JSONResponse:
     """Auto's settings, what it has sent and what holds it up (auto_apply.page), and what
     of this server matters to it: whether the person can be sent a message, whether
-    Applied is passed on to their other copies, and how the last look ended."""
+    Applied is passed on to their other copies, what an AI needs before it can write
+    (`no_ai`), and how the last look ended."""
     try:
         page = auto_apply.page(_career_ops_local())
     except applications.Refused as exc:
@@ -4449,7 +4450,9 @@ def auto_page() -> JSONResponse:
     with contextlib.suppress(applications.Refused):
         prepares = apply_form.prepares()
     resume = bool(apply_kit._resume_on_file(ROOT, hosted=hosted.owner_mode()))
-    return JSONResponse({**page, "prepares": prepares, "resume": resume, "messages": notices.set_up(), "pushes": _sends_on_refresh(), "look": _auto_look},
+    gap = features.first_blocker(features.kit_gaps(_career_ops_local(), hosted=hosted.owner_mode()))
+    return JSONResponse({**page, "no_ai": gap.message if gap else "", "prepares": prepares, "resume": resume, "messages": notices.set_up(),
+                         "pushes": _sends_on_refresh(), "look": _auto_look},
                         headers={"Cache-Control": "no-store"})
 
 

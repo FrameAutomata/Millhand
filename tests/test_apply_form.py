@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import (applications, apply_form, apply_kit, apply_mode, auto_apply, employer_posting, form_answers, form_runner, kit_files,
+from pipeline import (ai_check, applications, apply_form, apply_kit, apply_mode, auto_apply, employer_posting, form_answers, form_runner, kit_files,
                       notices, search_config, state_sync)
 from pipeline.app import data, reset
 from pipeline.applications import APPLIED, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused
@@ -1443,7 +1443,7 @@ def test_one_that_goes_by_itself(real, monkeypatch):
     since = applications.set_auto({"on": True, "hold_minutes": 0, "min_score": 4, "hours": [0, 24]})["since"]
     app = apply_form.read_form(real.co, real.row())
     assert apply_form.needs_nobody(real.co, real.row(), app)
-    app = apply_form.fill_in(real.co, apply_form.with_own_resume(real.co, real.row(), app, since))
+    app = apply_form.fill_in(real.co, apply_form.for_auto(real.co, real.row(), app, since))
     assert app["state"] == READY
     auto_apply.say_yes(real.co, app["id"])
 
@@ -1517,3 +1517,35 @@ def test_a_reason_from_a_newer_form_filler_is_not_held_against_the_form(desk):
     desk.filler(read={"outcome": "not_sent", "why": "something_new"})
     with pytest.raises(Refused, match="Nothing was sent. Try again."):
         apply_form.read_form(desk.co, desk.row())
+
+
+def test_what_an_ai_wrote_goes_unread_once_it_is_checked(real, monkeypatch):
+    line, said = "Built nightly loads in Python and SQL for 40 reports", "I built nightly loads in Python for 40 reports at Initech."
+    url = real.job(questions=[{"key": "first_name", "type": "text", "label": "First Name", "required": True},
+                              {"key": "resume", "type": "file", "label": "Resume/CV", "required": True},
+                              {"key": "question_2[]", "type": "list", "label": "Which tools have you used?", "many": True, "required": True,
+                               "options": ["Python", "Go", "Rust"]},
+                              {"key": "question_3", "type": "textarea", "label": "Why Globex?", "required": True}])
+    own, profile = real.tmp / "own.pdf", real.tmp / "handoff" / "PROFILE.md"
+    own.write_bytes(b"%PDF Pat's own")
+    monkeypatch.setenv("RESUME_PATH", str(own))
+    profile.parent.mkdir(exist_ok=True)
+    profile.write_text(f"# Pat Doe\n### Data Engineer — Initech\n- {line}\n", encoding="utf-8")
+    settings = applications.set_auto({"on": True, "ai_writing": True})
+    row = real.row()
+    job, text = apply_form.job_for_row(row), apply_kit._profile_text()
+    folder = kit_files.kit_dir(real.co, job.url, job.role)
+    folder.mkdir(parents=True, exist_ok=True)
+    draft = {"after": "", "note": "", "hint": "", "required": True, "by": form_answers.DRAFT, "basis": line}
+    (folder / kit_files.QUESTIONS_JSON).write_text(json.dumps({"role": job.role, "drafted": True, "profile": form_answers.profile_mark(text), "questions": [
+        {**draft, "id": "a", "label": "Which tools have you used?", "kind": "choices", "options": ["Python", "Go", "Rust"], "answer": "Python"},
+        {**draft, "id": "b", "label": "Why Globex?", "kind": "text", "options": [], "answer": said}]}), encoding="utf-8")
+    ai_check.check(folder, form_answers.to_check(real.co, job), text, job, lambda system, user: json.dumps(
+        {"checked": [{"id": r["id"], "ok": True} for r in json.loads(user.split("=== TO CHECK ===\n")[1])]}))
+    app = apply_form.for_auto(real.co, row, apply_form.read_form(real.co, row), settings["since"], settings["ai_since"])
+    app = apply_form.fill_in(real.co, app)
+    assert app["state"] == READY and len(applications.unread(app)) == 2
+    monkeypatch.setattr(auto_apply, "refuse", lambda *_, **__: None)
+    app = apply_form.send(real.co, auto_apply.say_yes(real.co, app["id"])["id"])
+    [sent] = real.practice.applications(url)
+    assert app["state"] == APPLIED and sent["answers"]["question_3"] == said and len(applications.unread(app)) == 2

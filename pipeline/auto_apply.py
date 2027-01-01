@@ -6,8 +6,9 @@ about sending changes: pipeline/apply_form.py puts it to every rule it puts thei
 `applications.begin` still sends each one once.
 
 The daily run (pipeline/packets.py) gets such a one ready with the person's own résumé, so
-nothing in it was written by an AI but answers they approved, and stamps it. The board's
-server sends it. `refuse` is the one test, asked when one is picked (`next_one`), when it is
+nothing in it was written by an AI but answers they approved, and stamps it. Once they have
+ticked `ai_writing`, what an AI wrote may be in it too, checked by a second AI call
+(pipeline/ai_check.py), and it says so wherever it is shown. The board's server sends it. `refuse` is the one test, asked when one is picked (`next_one`), when it is
 given its yes (`say_yes`) and when it is filled in and about to go (`apply_form.send`'s
 `last_look`). It never counts the yes it is asked about.
 
@@ -35,6 +36,7 @@ from pipeline.work_location import MODE_REMOTE, work_location_from_notes
 OFF = "It is switched off."
 NOT_TAKEN = "Discord hasn't taken the message about it yet, and it waits for that."
 TOLD_FIRST = "You are sent a message about it first."
+WAITED = "It was ready before you last changed whether AI writing may go."
 CHANGED = "Something has changed since it was filled in, so the daily run fills it in again first."
 OTHERS_FIRST = "Others go first, and there is no room for this one yet."
 TRIED = "It was tried and didn't go today. It is tried once more tomorrow."
@@ -203,6 +205,13 @@ def why_not(career_ops, app: dict, row: dict, settings: dict) -> str:
     return barred or left or (CHANGED if changed else "")
 
 
+def may_take(app: dict, settings: dict) -> bool:
+    """One the daily run got ready for the person, who hasn't taken it in hand: with AI writing
+    allowed to go unread it may go by itself too, where that was all it waited for."""
+    return (settings["on"] and settings["ai_writing"] and app["state"] == OPEN and bool(app["kit"]) and not app.get("auto")
+            and not app.get("theirs", True) and not app.get("yours") and not app.get("tries"))
+
+
 def _not_for_auto(career_ops, app: dict, row: dict, settings: dict) -> str:
     """The part of `why_not` that holds for one that isn't filled in yet as well."""
     if app.get("yours"):
@@ -215,8 +224,11 @@ def _not_for_auto(career_ops, app: dict, row: dict, settings: dict) -> str:
         return "It was got ready before Auto was last switched on."
     if (yes := [was for was in app["history"] if was["state"] == APPROVED]) and not yes[-1].get("by"):
         return "You approved this one yourself, and it didn't go."
-    if any(kept.get("ai", True) for kept in app["files"].values()):
-        return "Part of it was written by AI, and you haven't read it."
+    waited = applications.waited(app, settings)
+    if applications.unread(app) and (waited or not (settings["ai_writing"] and app.get("with_ai") == settings["ai_since"])):
+        return applications.UNREAD
+    if waited:
+        return WAITED
     today = applications._now().date().isoformat()
     tried = [end["at"][:10] for _, end in _yeses(app) if end and end["state"] != APPLIED and not apply_form.no_fault(end["why"])]
     if len(tried) > 1:
@@ -349,7 +361,8 @@ def say_holds(career_ops, settings: dict, *, urlopen=None) -> str:
                settings["per_week"] - applications.sent_in(7) - len(due))
     for app in [app for app, then in going if then is None][:max(0, min(room, 4))]:
         what = f"{notices.GOES}{_ready_at(app)} {now.isoformat(timespec='seconds')}\n{notices.last_said(app)}"
-        if not notices.tell(app["id"], what, GOES.format(when=_when(at, now)), app["ref"], urlopen=urlopen):
+        text = GOES.format(when=_when(at, now)) + (f" {applications.UNREAD}" if applications.unread(app) else "")
+        if not notices.tell(app["id"], what, text, app["ref"], urlopen=urlopen):
             _not_taken = now
             return NOT_TAKEN
     return ""
@@ -358,13 +371,16 @@ def say_holds(career_ops, settings: dict, *, urlopen=None) -> str:
 def outlook(career_ops, app: dict, row: dict, settings: dict | None = None) -> dict:
     """What the card, which is being opened now, says of this one: `goes`, when it goes by
     itself ("" when that isn't known), `why` it doesn't, and `later`, whether it still does
-    once that is over, or once an open one is filled in. All blank while Auto is off."""
+    once that is over, or once an open one is filled in, by the `daily` run where that is
+    there. All blank while Auto is off."""
     out, settings = dict(NOTHING), settings or applications.auto()
     if not settings["on"] or app["state"] not in (OPEN, READY):
         return out
     if app["state"] == OPEN:
-        why = _not_for_auto(career_ops, app, row, settings)
-        return {**out, "later": not applications.stopped() and why in ("", *_FOR_NOW)}
+        daily = may_take(app, settings)
+        why = _not_for_auto(career_ops, {**app, "auto": settings["since"]} if daily else app, row, settings)
+        later = not applications.stopped() and why in ("", *_FOR_NOW)
+        return {**out, "later": later, **({"daily": True} if later and daily else {})}
     if why := why_not(career_ops, app, row, settings):
         return {**out, "why": why, "later": why in _FOR_NOW}
     if why := halted(settings):                  # switched back on, what was ready before is no longer Auto's
@@ -384,8 +400,9 @@ def page(career_ops) -> dict:
     days. When something can't be read, that is what holds them up, and what isn't known is
     None: Auto can still be switched off. Refused only when its own settings can't be read."""
     settings, now = applications.auto(), applications._now()
-    out = {"settings": {name: value for name, value in settings.items() if name != "since"}, "clock": f"{now:%H:%M}", "halted": "",
-           "goes": [], "today": None, "week": None, "day_limit": None, "hidden_check": None, "listed": None, "going": None, "sent": []}
+    out = {"settings": {name: value for name, value in settings.items() if name not in applications.STAMPS}, "clock": f"{now:%H:%M}", "halted": "",
+           "goes": [], "today": None, "week": None, "day_limit": None, "hidden_check": None, "listed": None, "going": None, "sent": [],
+           "unread": None}
     try:
         rules = apply_form.read_rules()
         out.update(hidden_check=rules.hidden_check, day_limit=_day(settings), today=applications.sent_today(), week=applications.sent_in(7),
@@ -393,8 +410,11 @@ def page(career_ops) -> dict:
         first = (now.date() - timedelta(days=6)).isoformat()
         sent = [app for app in applications.everything()
                 if app.get("by") == BY_AUTO and app["state"] in (APPLIED, UNCONFIRMED) and app["sent_at"] >= first]
-        out["sent"] = [{**{k: app[k] for k in ("company", "role", "ref", "state")}, "at": app["sent_at"]}
+        out["sent"] = [{**{k: app[k] for k in ("company", "role", "ref", "state")}, "at": app["sent_at"], "ai": bool(applications.unread(app))}
                        for app in sorted(sent, key=lambda app: app["sent_at"], reverse=True)]
+        out.update(unread=sum(app["state"] == READY and bool(app.get("with_ai")) and not app.get("yours") and bool(applications.unread(app))
+                              and not (settings["ai_writing"] and app["with_ai"] == settings["ai_since"])
+                              for app in applications.everything()))
         if settings["on"]:
             going = [] if applications.stopped() else in_line(career_ops, settings, now)[0]
             out.update(halted=halted(settings), going=len(going), goes=[{k: app[k] for k in ("company", "role", "ref")} for app, _ in going])

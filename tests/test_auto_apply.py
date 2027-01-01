@@ -109,7 +109,7 @@ def auto(daily, monkeypatch):  # noqa: F811
 
 def test_it_is_off_until_the_person_switches_it_on():
     assert applications.auto() == {"on": False, "since": "", "hold_minutes": 120, "per_day": 3, "per_week": 10,
-                                   "min_score": 4.5, "hours": [9, 21], "never": []}
+                                   "min_score": 4.5, "hours": [9, 21], "ai_writing": False, "ai_since": "", "never": []}
     assert not (applications.DIR / applications.AUTO).exists()
 
 
@@ -118,14 +118,14 @@ def test_it_is_off_until_the_person_switches_it_on():
     ("per_week", [-1, 201, None]), ("min_score", [-0.1, 5.1, "4", True, float("nan")]),
     ("hours", [[21, 9], [9, 9], [9], [9, 25], [-1, 9], [9.5, 12], "9-21", [9, 12, 15]]),
     ("never", ["Globex", [7], ["x" * 101], [f"Co {n}" for n in range(201)], ["-"], [["Globex"]]]),
-    ("since", ["mine"]), ("per_month", [3])])
+    ("ai_writing", [1, "true", None]), ("since", ["mine"]), ("ai_since", ["mine"]), ("per_month", [3])])
 def test_what_will_not_do_is_refused_and_nothing_is_kept(name, values):
     before = applications.set_auto({"on": True, "per_day": 2})
     for value in values:
         with pytest.raises(Refused):
             applications.set_auto({"per_week": 5, name: value})
         assert applications.auto() == before
-    if name in before and name != "since":       # nor when it was put there by hand
+    if name in before and name not in applications.STAMPS:       # nor when it was put there by hand
         for value in values:
             applications._write(applications.DIR / applications.AUTO, {**before, name: value})
             with pytest.raises(Refused, match="nothing is sent, by Auto or by you"):
@@ -656,7 +656,7 @@ def test_one_tried_again_after_a_code_is_never_sent_by_itself(auto):
     auto.go(code=lambda app: "")
     app = apply_form.read_form(auto.co, auto.d.row(1), again=True)
     assert app["auto"] == "" and app["tries"]
-    app = apply_form.with_own_resume(auto.co, auto.d.row(1), app, applications.auto()["since"])
+    app = apply_form.for_auto(auto.co, auto.d.row(1), app, applications.auto()["since"])
     assert app["auto"] == ""
 
 
@@ -1030,11 +1030,11 @@ def test_the_panel_says_what_is_set_used_waiting_and_sent(auto):
     auto.go(1)
     auto.d.desk.settings.write_text(ON + "  per_day: 5\n", encoding="utf-8")
     page = auto_apply.page(auto.co)
-    assert "since" not in page["settings"] and page["settings"]["never"] == ["Hooli"]
+    assert not {"since", "ai_since"} & set(page["settings"]) and page["settings"]["never"] == ["Hooli"]
     assert {k: page[k] for k in ("clock", "halted", "today", "week", "day_limit", "hidden_check", "listed", "going")} == {
         "clock": "12:10", "halted": "", "today": 3, "week": 5, "day_limit": 5, "hidden_check": True, "listed": ["Initech"], "going": 1}
     app = auto.d.app(1)
-    assert page["sent"] == [{"company": "Co 1", "role": "Data Engineer", "ref": app["ref"], "state": APPLIED, "at": app["sent_at"]}]
+    assert page["sent"] == [{"company": "Co 1", "role": "Data Engineer", "ref": app["ref"], "state": APPLIED, "at": app["sent_at"], "ai": False}]
     auto.later(days=6)
     assert [one["company"] for one in auto_apply.page(auto.co)["sent"]] == ["Co 1"]
     auto.later(days=1)

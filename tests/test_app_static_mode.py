@@ -4730,7 +4730,7 @@ class TestHowMuchIsKeptReady:
 # ── Auto's panel, run under node ─────────────────────────────────────────────
 
 _AUTO = {
-    "settings": {"on": True, "hold_minutes": 0, "per_day": 3, "per_week": 10, "min_score": 4.0, "hours": [9, 21], "never": []},
+    "settings": {"on": True, "hold_minutes": 0, "per_day": 3, "per_week": 10, "min_score": 4.0, "hours": [9, 21], "ai_writing": False, "never": []},
     "clock": "14:05", "halted": "", "today": 2, "week": 6, "day_limit": 3, "hidden_check": True, "listed": ["Globex", "Initech"],
     "going": 0, "goes": [], "sent": [], "messages": True, "pushes": True, "prepares": True, "resume": True, "look": {"at": "2026-12-29T14:04:10-06:00", "wrong": ""}}
 
@@ -4770,7 +4770,7 @@ class TestAutosPanel:
         text, values, button = _auto("""
           __out.push(__shown(), [...__in("input"), ...__in("textarea")].map((n) => (n.type === "checkbox" ? n.checked : n.value)), autoUi.btn.textContent);
         """)
-        assert values == [True, "0", "3", "10", "4", "9", "21", ""] and button == "Auto: on"
+        assert values == [True, "0", "3", "10", "4", "9", "21", False, ""] and button == "Auto: on"
         for words in ("the board's clock says 14:05", "Never sent to: Globex, Initech.", "Today 2 of 3. Last 7 days 6 of 10.",
                       "None is ready to go by itself.", "It sends only while this board is running."):
             assert words in text
@@ -5004,7 +5004,7 @@ class TestAutosPanel:
         from pipeline import applications
         js = (STATIC / "auto.js").read_text(encoding="utf-8")
         named = set(re.findall(r"^  reads\.(\w+) =", js, re.M)) | set(re.findall(r'\["(\w+)", "[A-Z]', js))
-        assert named == set(applications._SETTINGS) - {"since"}
+        assert named == set(applications._SETTINGS) - {*applications.STAMPS}
 
 
 # ── "Open posting", run under node (#256) ────────────────────────────────────
