@@ -281,6 +281,31 @@ class TestTheFormsQuestions:
         (_, user), = made.sent
         assert "Why Globex?" in user and "gender" not in user and "pat@example.com" not in user
 
+    @pytest.mark.parametrize("options, choice", [
+        (["Search engine", "LinkedIn", "LinkedIn Recruiter"], "LinkedIn"), (["Linkedin Job Posting", "Linkedin post by an employee"], "Linkedin Job Posting"),
+        (["Marketing - LinkedIn Job Post", "A friend"], "Marketing - LinkedIn Job Post"), (["Job Board", "Indeed"], "Job Board"),
+        (["LinkedIn message from a recruiter", "Other"], ""), (["LinkedIn company page", "Job board"], ""),
+        *(([choice, "A friend"], "") for choice in (
+            "LinkedIn ad", "LinkedIn Post", "Contacted on LinkedIn", "I was contacted via LinkedIn", "Former coworker on LinkedIn",
+            "Someone in my network on LinkedIn", "LinkedIn Headhunter", "LinkedIn Recruiter", "LinkedIn event", "LinkedIn Ads", "Not LinkedIn")),
+        (["Job Site (Indeed, Zip, LinkedIn)", "A friend"], "Job Site (Indeed, Zip, LinkedIn)"),
+        (["Social media (Facebook, LinkedIn, Twitter)", "A friend"], "Social media (Facebook, LinkedIn, Twitter)"), (["Job board", "Other job site"], ""), (["A friend", "Other"], "")])
+    def test_where_they_found_it_is_the_job_board_itself_or_asked(self, options, choice):
+        assert fa._found_at("LinkedIn", options) == choice
+
+    @pytest.mark.parametrize("label, about", [
+        ("How did you hear about us?", True), ("Where did you first hear about Globex?", True), ("How did you find this position?", True),
+        ("How did you learn about this job opening?", True), ("How did you first learn about Globex as an employer?", True),
+        ("How did you find out about the Support Engineer role?", True), ("How did you hear about opportunities at Globex?", True),
+        ("How did you learn Python?", False), ("Where did you find your last job?", False), ("How did you hear about our product?", False),
+        ("Tell us about an outage you debugged. What broke, how did you find it, and what did you change?", False),
+        ("Before applying, how did you hear about Globex?", True), ("If you selected 'Other', how did you first hear about us?", True),
+        ("Describe a customer problem you solved. How did you find the opportunity?", False),
+        ("How did you find the interview process for this role?", False), ("How did you hear about this role, and why do you want it?", False),
+        ("How did you find the cause?", False), ("How did you learn about Kubernetes?", False)])
+    def test_only_how_they_found_this_job_is_answered_with_the_job_board(self, label, about):
+        assert bool(re.search(fa._HEARD, label, re.I)) is about
+
     @pytest.mark.parametrize("label, answer", [
         ("Email address", "pat@example.com"), ("Phone", "555-0100"), ("Mobile phone number (with country code)", "555-0100"),
         ("Location (City)", "Dallas, TX"), ("Where are you currently based?", "Dallas, TX"),
@@ -294,7 +319,7 @@ class TestTheFormsQuestions:
         ("Location (which office are you applying to?)", ""), ("Location (where would you like to work?)", ""),
         ("Location preference", ""), ("City where you'd like to work", ""), ("City and state where you would like to be based", ""),
         ("In what city and state do you live?", "Dallas, TX"), ("Phone screen availability", ""),
-        ("Email preferences", ""), ("First name of your team lead", ""), ("Portfolio password, if applicable", ""),
+        ("Preferred Last Name", "Doe"), ("Preferred First Name", "Pat"), ("Email preferences", ""), ("First name of your team lead", ""), ("Portfolio password, if applicable", ""),
         ("Do you have experience with GitHub Actions?", ""), ("Which of our portfolio companies do you know?", ""),
         ("Share a GitHub repo or website you built with AI", ""), ("Do you follow us on LinkedIn?", "")])
     def test_a_contact_detail_only_where_nothing_else_is_asked(self, kit, monkeypatch, label, answer):

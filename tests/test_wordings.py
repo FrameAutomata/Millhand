@@ -22,7 +22,8 @@ def person(city="Dallas", state="TX", country="United States", zone="Central", w
     home = w.home_of({"street": "12 Elm Street", "city": city, "state": state, "zip": "75201", "country": country, "zone": zone})
     return {"home": home, "work": work, "move": move, "before": {"cv": CV, "also": ""}, "start": 2, "adult": True, "privacy": True,
             "now": {"employer": "Initech", "title": "Support Engineer", "still": True, "notice": 3},
-            "pay": {"text": PAY, "country": home["code"]}, **more}
+            "pay": {"text": PAY, "country": home["code"]}, "bound": w.SOME, "family": "Vandelay Industries", "check": "check",
+            "record": True, "texts": True, **more}
 
 
 PEOPLE = {
@@ -76,6 +77,31 @@ WORK = rows("""
     Y-- | Are you legally authorized to work in the United States for our Company?
     Y-- | Are you authorized to work lawfully in the United States for Globex?
     Y-- | Are you currently eligible to work in the country where this position is located for any employer?
+    YY- | Are you currently eligible to work in the country to which you are applying?
+    Y-- | Are you currently eligible to work in the country to which you are applying? If so, you will be asked to provide documentation.
+    YY- | Are you currently eligible to work in the country(s) where the job is posted? | Are you legally authorized to work within the United States?
+    YY- | Are you legally authorised to work in the country this role is advertised in? | Do you hold the applicable right to work in the country where the role is located?
+    YY- | Are you authorized to work lawfully in the location posted for this position? | Do you currently have legal US work authorization?
+    YY- | Do you currently have legal work authorization for the country of the position you are applying for?
+    YY- | Are you currently eligible to work in your country of residence?
+    Y-- | Are you authorized to work in the U.S. on a full-time basis for any employer? | Are you authorized to work for any employer in the United States?
+    Y-- | Are you currently authorized to work on a full-time, unrestricted basis for any employer in the country where this position is located?
+    Y-- | Are you legally authorized to work for any employer in the United States without any restrictions?
+    Y-- | Are you authorized to lawfully work for Globex in the country to which you are applying?
+    Y-- | Are you now authorized to work for Globex in the country where this position is located?
+    NYY | Will you ever require visa sponsorship from Globex? | Will you now or in the future require visa sponsorship for employment at Globex?
+    N-- | Would you require sponsorship to work at Globex now or in the future? If so, which one? If not, please type no.
+    NYY | At this time, Globex is unable to provide employment sponsorship. Will you now, or in the future, require Globex to provide employment sponsorship for the country in which you are applying? (for example, H-1B, or other employment-based visa)
+    NYY | Will you now or in the future require sponsorship for an immigration-related employment benefit, such as H-1B, E-3, TN, etc.?
+    NYY | Will you now or in the future require Globex to commence an immigration case in order to employ you?
+    NYY | Do you currently need, or will you require in the future, Globex to sponsor or support a work authorization visa for you to work in the country where this role is based?
+    NYY | Will you now or in the future require any Visa sponsorship or Visa transfer to continue working in the country where this role is located?
+    NYY | Do you now or in the future require immigration support or visa sponsorship to continue working in the United States?
+    NYY | Will you now or in the future require our company to sponsor your employment visa? | Do you now, or will you, require sponsorship in the future to work in the US?
+    NYY | Will you now or in the future require sponsorship to maintain that work authorization (e.g., H-1B status)? Note: Responding “Yes” to this question will not preclude you from consideration for employment.
+    NYY | Will you now or in the future require sponsorship for work authorization? (This information will not be used in assessing your qualifications for any position.)
+    NYY | Do you now or will you in the future require sponsorship to work in the United States? (e.g. H-1B, H-1B1, TN, E-3, F-1 CPT, F-1 OPT/STEM OPT, H-4, J-2, or other visa type)*
+    N-Y | Do you now, or will you, require sponsorship to work in the US? | Will you require immigration sponsorship to work in the primary office location for this position?
     YNN | Do you have the right to work in the United States without needing visa sponsorship, now or in the future? Please note we are unable to offer sponsorship for this role.
     YNN | Can you work in the United States without requiring sponsorship now or in the future?
     Y-N | Are you legally authorized to work in the United States (without sponsorship)?
@@ -153,6 +179,14 @@ PLACED = [                   # who, the question, the job's place, what is answe
     ("mover", "Are you willing to relocate?", "", ""),
     ("dallas", "Are you willing to relocate?", "Dallas, TX", ""),
     ("dallas", "Are you willing to relocate?", "Springfield", ""),
+    ("dallas", "Do you require sponsorship?", "New York, NY; London", "No"),          # open in both, and they'd work in theirs
+    ("toronto", "Do you require sponsorship?", "New York, NY; Toronto, ON", "No"),
+    ("dallas", "Do you require sponsorship?", "Hybrid- Salem, OR", "No"),
+    ("dallas", "Do you require sponsorship?", "US-CA-Campbell-254", "No"),
+    ("dallas", "Do you require sponsorship?", "3 Main Way, Riverside, CA 92508", ""),
+    ("dallas", "Do you require sponsorship?", "Riverside, CA 92508", "No"),
+    ("dallas", "Do you require sponsorship?", "Chicago", "No"),
+    ("dallas", "Do you require sponsorship?", "Birmingham", ""),
     ("dallas", "Do you require sponsorship?", "US, CA", ""),              # two countries, or California
     ("dallas", "Do you require sponsorship?", "US, IN", ""),
     ("dallas", "Do you require sponsorship?", "Remote OR Hybrid", ""),    # not Oregon
@@ -216,6 +250,27 @@ SAID = rows(f"""
     No  | Have you ever worked for Globex before, as an employee or a contractor/consultant?
     No  | Have you ever worked for Globex as an employee, intern or contractor? Note that providing false or misleading information may result in disqualification from the hiring process.
     No  | Are you currently or have you ever worked for Globex in any capacity? This could include, but is not limited to, a full-time employee, intern, apprentice, or contingent worker.
+    No  | Have you previously worked for us? | Have you ever worked for our company before? | Are you currently working at Globex?
+    No  | Have you worked at Globex within the last 12 months? | Have you worked for Globex at any other time previously?
+    No  | Are you now or have you ever been employed by Globex? | Are you currently or have you ever been a Globex Employee?
+    No  | I am a former employee of Globex. | I am a currently an employee or contractor of Globex. | Have you been previously employed by Globex?
+    No  | Have you previously worked at Globex (employee or contractor)? | Are you a current Globex employee? If yes, please apply via our Internal Job Board.
+    No  | Do you have any relatives or domestic partners currently working for Globex? | Do you have a relative who currently works for Globex?
+    No  | Do you have any immediate family members currently or previously employed by Globex? | Do you have any relatives employed by us?
+    No  | Do you have any family members or relatives currently employed by Globex? If yes, please provide the following information: Name of the family member, Relationship to you, and Department or role (if known)
+    No  | Are you subject to a non-compete agreement? | Do you have a non-compete that is currently in effect?
+    No  | Are you currently subject to any non-compete or non-solicitation agreement that would impact your ability to work at Globex or prevent you from accepting a job offer from Globex?
+    No  | Are you subject to a non-compete or any other agreements that may prohibit or restrict your employment with Globex?
+    No  | Are you currently subject to a non-compete agreement or an agreement not to solicit customers with your current or prior employer which may prevent you from performing the job for which you are applying?
+    No  | Are you currently subject to any agreement with a former employer/third party (such as a non-solicitation or non-compete agreement) that may potentially limit your ability to perform the duties of the position you are applying for? If yes, you may be asked to provide a copy for review. Please note answering "yes" will not disqualify your application from consideration.
+    No  | Are you subject to a non-compete agreement, non-disclosure agreement, confidentiality agreement, or other similar restrictive covenant agreement that could prohibit your being able to perform the duties associated with the position you are applying for?
+    No  | Are you currently bound by any agreements with a current or former employer that may restrict your ability to work for Globex or perform the duties of the position for which you are applying? This includes, but is not limited to, non-compete agreements, confidentiality agreements, or any other contractual obligations that could limit your employment activities.
+    Yes | I consent to my interview being recorded via Vandelay, Inc. (United States) to assist in our recruiting efforts.
+    Yes | Globex may record and transcribe your interviews (using AI note-taking tools) to help our interviewers focus on the conversation and assess candidates fairly. Do you consent to this?
+    Yes | By selecting YES, I consent to receive recruiting SMS messages from Globex at the phone number provided above.
+    Yes | Can Globex send updates regarding your job application and candidacy via text?
+    Yes | Please confirm if you want to receive text messages on application updates and reminders. Opt-out at any time by replying STOP. Msg & data rates may apply.
+    Yes | Are you willing to submit to a background check? | At the time of applying, are you 18 years of age or older?
     No  | Are you a current or former Globex employee? | Are you a former employee of Globex?
     Dallas, TX | Where are you currently located? | Please confirm the city AND state you currently reside in:
     Dallas, TX | If located in the US, in what city and state do you reside? | From where do you intend to work?
@@ -233,16 +288,20 @@ SAID = rows(f"""
     United States | Please choose the country in which you are located. | Please select the country where you currently reside.
     United States | Please select your country of residence from the list below. Globex typically requires employees to work and reside in the country of their employment. Certain geographies may also have provincial requirements.
     United States | This role does require someone to work remotely from Spain. What is your current country of residence?
-    Central Time | What is your current time zone?
+    Central Time | What is your current time zone? | What is the Time Zone you most commonly operate in?
     Initech | Current Company | Current Employer | Most recent employer | Who is your current employer?
     Initech | Who is your current or previous employer? | What is the name of your current or most recent employer?
+    Initech | Current Company (or most recent) | Who is your most recent/current employer? | Please list your most recent Employer here.
     Initech | Please provide the name of your current (or most recent) company
     Support Engineer | Current Title | Current Job Title | What is your current or previous job title?
-    Support Engineer | What is your current or most recent job title?
+    Support Engineer | What is your current or most recent job title? | What is your current or more recent job title?
     3 weeks | What is your current notice period? | How much notice do you need to give your current employer?
     {PAY} | Desired salary | What salary range are you expecting? | What are your salary expectations for this role?
     {PAY} | What are your compensation expectations? | What are your base salary expectations in USD?
     {PAY} | What is your desired salary/overall compensation package?
+    2 weeks after an offer | What is the soonest you would be able to start? | When is the earliest you could start in this role?
+    2 weeks after an offer | What’s your availability to start, if offered the role? | When are you looking to start a new position?
+    2 weeks after an offer | Preferred Start Date | What’s your ideal start date for this position? | How soon are you available to start working?
     2 weeks after an offer | When can you start? | How soon can you start? | Earliest start date
     2 weeks after an offer | What is your earliest availability to start? | If you were offered a role, how quickly could you start?
 """)
@@ -259,7 +318,7 @@ ASKED = lines("""
     Will you not require sponsorship now or in the future? | I will not require sponsorship now or in the future.
     Do you NOT require sponsorship? | Are you unable to work in the US without sponsorship?
     Are you authorized to work in the U.S. and will you not require sponsorship?
-    Are you authorized to work in the U.S. on a full-time basis for any employer? | Are you a U.S. citizen or permanent resident?
+    Are you a U.S. citizen or permanent resident?
     Are you a U.S. person as defined by ITAR? | Are you legally authorized to work in the US or Canada?
     Are you legally authorized to work in the U.S. now and in the future?
     Are you legally authorized to work in the US, and over 18 years old?
@@ -280,7 +339,7 @@ ASKED = lines("""
     Do you have the right to work from home? | Do you have the right to work in the US without telling your employer?
     Can you work in the United States? | Is your spouse authorized to work in the US? | Will your spouse require visa sponsorship?
     Will you now or in the future require sponsorship? (Answer No if you hold a green card)
-    Will you ever require visa sponsorship from Globex? | Do you require sponsorship for a security clearance?
+    Do you require sponsorship for a security clearance?
     Do you require H-1B sponsorship transfer? | Do you require sponsorship? Note: No means you will need it.
     Do you require sponsorship? If not, what is your status? | Do you require sponsorship? Which visa do you have?
     Do you require sponsorship to work in New Mexico? | Do you currently require, or have you ever required, visa sponsorship?
@@ -303,7 +362,8 @@ ASKED = lines("""
     Have you ever interviewed or worked at Globex? | Have you ever worked for or been a customer of Globex?
     Have you previously worked at Globex or any of its subsidiaries? | Have you previously worked at Globex Europe?
     Have you previously worked at Globex (formerly Vandelay)? | Have you previously worked at Vandelay?
-    Have you previously worked for us? | Have you worked at Globex within the last 12 months?
+    Have you worked for a company of Globex? | Have you worked for a former employee of Globex? | Have you worked with us before?
+    Have you been employed by Globex or any company that Globex has acquired? | Have you worked for Globex or another employer in this field?
     Have you worked for a competitor of Globex? | Have you been terminated by Globex? | Has anyone in your family worked for Globex?
     Do you know anyone who has worked at Globex? | Do you currently work with a vendor employed by Globex?
     What is your current salary? | What is your expected hourly rate? | What are your salary expectations in EUR?
@@ -313,6 +373,26 @@ ASKED = lines("""
     When would you be available to work weekends? | When can you start an interview process? | Earliest start date (MM/DD/YYYY)
     What is the earliest you could start, and what is your notice period? | Are you <18 years of age? | Are you under 18 years of age?
     Are you at least 21 years of age? | Are you over 18 and able to lift 50 pounds?
+    Do you require a visa or sponsorship? | Will you require a work permit or sponsorship to work in the US? | Will you require US work authorization?
+    Do you require sponsorship for your spouse? | Do you require sponsorship to work in the location you selected?
+    Do you require sponsorship to work in the country where you were born? | Do you require sponsorship in the country where you live and work?
+    Do you not require sponsorship? | Would you take this job without sponsorship? | Do you require H-1B sponsorship transfers?
+    Are you authorized to work in the United States for your current employer only? | Are you authorized to work in the United States on a visa?
+    Are you authorized to work in the US or Canada? | Are you authorized to work in the country where you have a visa? | Are you able to work in the US?
+    Can you work in the United States without a visa? | Are you authorized to work in the US without a sponsor's approval?
+    Are you currently authorized to work for any employer in either the US or Canada? | In what countries do you have the unrestricted right to work?
+    Are you subject to any agreements with Globex? | Are you subject to any employment restrictions? | Are you subject to any employment agreement?
+    Are you subject to a non-compete that would not limit your ability to work at Globex? | Have you signed a non-compete with your current employer?
+    Do you have any agreements with your current employer? | Are you subject to a non-compete, a court order or a visa restriction?
+    Are you subject to any employment agreements and/or post-employment restrictions with your current employer or a past employer?
+    Do you have any relatives or friends who work at Globex? | Do you have a relative who works with Globex?
+    Do you have any family members employed by Globex's auditors? | Do you have any relatives who work at Globex or its suppliers?
+    Do you have a close personal relationship with anyone employed by Globex? | Do you have any relatives who are government officials?
+    Do you consent to this? | I consent to my interview being recorded via Zoom to train our models. | I consent to my interview being recorded and shared.
+    I consent to receive recruiting and marketing SMS messages from Globex at the phone number provided above.
+    Are you willing to submit to a background check and drug screening? | Are you willing to submit to a credit check?
+    What is your current start date? | What is your ideal start time? | When would you like to join us for a call? | Start date
+    When are you available to start your interviews? | What is the start date for this role?
     Do you require sponsorship (i.e. H-1B)? | Do you require sponsorship (i.e. a green card)?
     Do you require sponsorship? If yes, what is your spouse's status? | Do you require sponsorship? If yes, please select no.
     Have you previously worked at Globex? If yes, are you eligible for rehire?
@@ -448,12 +528,139 @@ def test_what_only_some_countries_have():
 
 
 def test_pay_is_said_only_for_a_job_in_their_own_country():
-    places = {REMOTE_US: PAY, "Remote": PAY, "": PAY, "Berlin, Germany": "", "London": "", "New York, NY; Toronto, ON": ""}
+    places = {REMOTE_US: PAY, "Remote": PAY, "": PAY, "Berlin, Germany": "", "London": "", "New York, NY; Toronto, ON": PAY,
+              "Berlin, Germany; Toronto, ON": ""}
     assert {p: ask("dallas", "What are your salary expectations?", place=p) for p in places} == places
     assert ask("toronto", "What are your base salary expectations in USD?", place="Toronto, ON") == ""
 
 
 GROSS = "Please provide your annual gross salary expectation (in local currency and numerical format without special characters)"
+
+
+US_NOW, NEEDS_ONE = {"bound": w.FREE}, {"bound": w.FREE, "work": w.NEEDS}
+OVER = lines("""
+    Do you currently live in the location where this role is based? | Are you located in the office location for this role?
+    Are you currently located in or willing to relocate to this location?
+    Do you require a visa and/or sponsorship to work in the United States? | Will you require a work permit or visa sponsorship to work in the US?
+    Are you authorized to work in the US without a visa or sponsorship? | Can you work in the US without a work permit or visa sponsorship?
+    Are you authorized to work in the US without sponsorship, and will you require sponsorship in the future?
+    Are you authorized to work in the US without sponsorship or will you need sponsorship?
+    Do you require sponsorship or any other support? | Do you require any assistance or sponsorship?
+    Do you require sponsorship or a visa to work in the United States? | Do you require sponsorship or a work permit to work in the US?
+    Will you now or in the future require sponsorship or work authorization?
+    Are you authorized to work in the US without sponsorship or a visa? | Are you authorized to work in the US without sponsorship or work authorization?
+    Do you have any other employment or non-compete agreement that would interfere with this job?
+    Do you have any current employment or non-compete agreement that would conflict with this position?
+    Do you have any other job or non-compete that would conflict with this position?
+    Do you have a non-compete agreement, and would you be able to perform the duties of this job?
+    Do you have a non-compete agreement, or would you be able to work for us?
+    Have you worked for Globex before, and are you currently employed? | Have you ever been employed by Globex, or are you currently a contractor?
+    What is your preferred position when you start?
+    Are you currently employed, or have you ever worked at Globex? | Have you worked for Globex or any other agency?
+    Have you ever worked in retail or for Globex? | Have you ever worked for a Globex contractor?
+    Do you have a non-compete, and are you currently employed? | Do you have a non-compete, or are you able to work for Globex?
+    Do you have any current or past non-compete agreements? | Do you have any previous non-compete agreements?
+    Are you subject to any agreements or restrictions that may limit your ability to work at Globex?
+    Do you have any non-compete or other restrictions that would prevent you from working for us?
+    What role are you looking to start? | When were you hired to start this job? | How soon can you start looking for a new job?
+""")
+
+
+@pytest.mark.parametrize("label", OVER)
+def test_words_we_know_in_an_order_that_asks_something_else(label):
+    """Every word of these is in some list. Nobody said that much, whatever they said."""
+    for more in ({}, US_NOW, NEEDS_ONE, {"work": w.LATER}):
+        assert ask(person(**more), label, YES_NO) == ask(person(**more), label) == ""
+
+
+MORE_THAN_SAID = [               # who, the question, its choices, the help text under it
+    ({}, "Do you currently live in the country where this job is based?", ["Yes, I live in the location where this role is based", "No"], ""),
+    *(({"work": w.LATER}, f"Are you legally authorized to work for {whom} in the United States?", YES_NO, "")
+      for whom in ("any company", "this employer", "an employer", "a company", "our company")),
+    ({"work": w.LATER}, "Are you authorized to work in the United States?", ["Yes, I am authorized to work in the US for any company", "No"], ""),
+    *(({"work": status}, label, YES_NO, "") for status in (w.LATER, w.NEEDS) for label in (
+        "Will you now or in the future require H-1B visa sponsorship?", "Will you now or in the future require employment-based green card sponsorship?")),
+    ({"work": w.NEEDS}, "Do you require TN visa sponsorship?", YES_NO, ""),
+    ({"work": w.NEEDS}, "Do you require sponsorship?", ["Yes, I will require H-1B sponsorship", "No"], ""),
+    *(({}, label, YES_NO, hint) for label, hint in (       # theirs is a confidentiality agreement
+        ("Do you have a non-compete or any agreement with a former employer?", ""),
+        ("Do you have any non-compete agreements, or agreements with a previous employer?", ""),
+        ("Do you have a non-compete that would restrict your employment with Globex or any non-disclosure agreement with a current employer?", ""),
+        ("Are you subject to a non-compete agreement?", "This includes confidentiality agreements."),
+        ("Are you subject to a non-compete agreement? This includes confidentiality agreements.", ""),
+        ("Are you subject to any agreements that may restrict your ability to work at Globex?", "This includes confidentiality agreements."))),
+    ({}, "Have you ever worked at Globex?", YES_NO,
+     "If yes, please apply via our internal job board, and if you worked for a subsidiary of ours select Yes too."),
+    ({}, "Are you willing to complete pre-employment screening, including a background check?", YES_NO, ""),
+    ({}, "I consent to my interview being recorded.", YES_NO, "More information about training AI models on recordings here"),
+    *(({"work": status}, "Are you authorized to work in the US without sponsorship?", YES_NO,
+       "Mark yes if you will require visa sponsorship now or in the future.") for status in (w.ANY, w.NEEDS)),
+    *(({}, label, YES_NO, "If you'll require this employer to commence (i.e. sponsor) an immigration or work permit case in order to employ you, "
+       "either now or at some point in the future, then you should answer yes.") for label in (
+           "Are you legally authorized to work in the United States?", "Are you authorized to work in the US without sponsorship?")),
+    ({}, "Do you require sponsorship?", ["Yes", "No, I do not require sponsorship or a work permit"], ""),
+]
+
+
+@pytest.mark.parametrize("more, label, options, hint", MORE_THAN_SAID)
+def test_what_would_say_more_than_they_did_is_asked(more, label, options, hint):
+    assert ask(person(**more), label, options, hint) == ""
+
+
+def test_what_they_did_say_still_answers_the_nearest_to_those():
+    for label in ("Will you now or in the future require H-1B visa sponsorship?", "Will you now or in the future require sponsorship (e.g. H-1B)?",
+                  "Do you require sponsorship for, or assistance with, an employment visa?"):
+        assert ask("dallas", label, YES_NO) == "No"
+    assert ask(person(work=w.NEEDS), "Will you now or in the future require sponsorship (e.g. H-1B)?", YES_NO) == "Yes"
+    assert ask("dallas", "Are you legally authorized to work for any company in the United States?", YES_NO) == "Yes"
+    assert ask("dallas", "Do you currently work for, or have you previously worked for, Globex?", YES_NO) == "No"
+    assert ask(person(**US_NOW), "Do you have a non-compete or any agreement with a former employer?", YES_NO) == "No"
+    assert ask(person(check="drug"), "Are you willing to complete pre-employment screening, including a background check?", YES_NO) == "Yes"
+
+
+def test_a_form_that_wants_na_from_somebody_between_jobs():
+    left = person(now={"employer": "Initech", "title": "Clerk", "still": False, "notice": None})
+    hint = "Please share the name of the current company you are employed by or N/A if currently unemployed"
+    assert ask(left, "Most recent employer") == "Initech" and ask(left, "Most recent employer", hint=hint) == ""
+
+
+def test_a_place_the_job_is_not_in():
+    for place in ("Canada; not US", "Remote (not US)", "Remote, outside the US", "Anywhere but US", "Canada (no US)", "Remote (no US)"):
+        assert ask("dallas", "Do you require sponsorship?", YES_NO, place=place) == ""
+
+
+def test_an_employer_named_after_a_place():
+    for name, label in (("Canada Foods", "Will you require sponsorship to work in Canada?"), ("Mexico Health", "Do you live in Mexico?"),
+                        ("Texas Health", "Have you ever worked in Texas?")):
+        assert ask("dallas", label, YES_NO, company=name) == ("No" if "live" in label else "")
+    for name, place in (("London Health", "London; New York, NY"), ("Toronto Foods", REMOTE_US)):
+        assert ask("dallas", f"Will you require sponsorship to work in {name.split()[0]}?", YES_NO, company=name, place=place) == ""
+
+
+def test_what_binds_them_says_what_they_can_answer():
+    bare, limiting = "Are you subject to a non-compete agreement?", "Are you subject to any agreements that may restrict your ability to work at Globex?"
+    broad = "Are you subject to any employment agreements or post-employment restrictions with a past employer?"
+    got = {s: [ask(person(bound=s), label, YES_NO) for label in (bare, limiting, broad)] for s in (w.FREE, w.SOME, w.TIED)}
+    assert got == {w.FREE: ["No"] * 3, w.SOME: ["No", "No", ""], w.TIED: [""] * 3}
+    for label in ("Are you subject to any employment agreement?", "Are you subject to any employment restrictions?",      # a visa's, say
+                  "Are you subject to any agreements with Globex that may restrict your ability to work?"):
+        assert ask(person(bound=w.FREE), label, YES_NO) == ""
+
+
+def test_a_relative_there_is_never_denied():
+    asks = "Do you have any relatives currently employed by Vandelay?"
+    assert ask("dallas", asks, YES_NO, company="Vandelay") == ask("dallas", asks, company="Vandelay, Inc.") == ""
+    assert ask(person(family=""), asks, YES_NO, company="Vandelay") == "No"
+    assert ask(person(family="my brother is at V&H"), asks.replace("Vandelay", "Vandelay Hooli"), YES_NO, company="Vandelay Hooli") == ""
+
+
+def test_what_they_allow_is_their_own_yes_or_no():
+    drug = "Are you willing and able to complete pre-employment screening, including a background check, drug and alcohol screening, and employment verification?"
+    assert ask(person(check="drug"), drug, YES_NO) == "Yes" and ask("dallas", drug, YES_NO) == ""
+    for fact, label in (("record", "I consent to my interview being recorded."),
+                        ("texts", "By selecting YES, I consent to receive SMS messages from Globex at the phone number provided on my job application.")):
+        assert [ask(person(**{fact: said}), label, YES_NO) for said in (True, False)] == ["Yes", "No"]
+        assert ask(person(**{fact: True}), label, YES_NO, hint="Recordings may be used to train our models.") == ""
 
 
 def test_a_form_that_takes_only_a_number_gets_one():
@@ -593,6 +800,10 @@ def test_the_employers_name_in_the_question():
     assert ask("dallas", "Have you ever worked at Scale?", YES_NO, company="Scale") == "No"
     assert ask("dallas", "Have you ever worked at scale?", YES_NO, company="Scale") == ""
     assert ask("dallas", "Have you ever worked at a startup?", YES_NO, company="A Startup") == ""
+    for company in ("Globex Health", "Globex Motors, Inc.", "Globex (Retail)", "Globex.io", "Globex"):        # as a form shortens it
+        assert ask("dallas", "Are you currently employed by Globex?", YES_NO, company=company) == "No"
+    assert ask("dallas", "Have you ever worked at Open?", YES_NO, company="Open Labs") == ""
+    assert ask("dallas", "Have you ever worked at Globex?", YES_NO, company="Globex Initech") == ""
     assert ask("dallas", "Have you ever worked at vandelay?", YES_NO, company="vandelay") == "No"
     for company in ("Globex LLP", "GLOBEX, INC.", "Globex S.A."):
         assert ask("dallas", "Have you ever worked for Globex?", YES_NO, company=company) == "No"
@@ -603,6 +814,7 @@ def test_the_employers_name_in_the_question():
 @pytest.mark.parametrize("place, want", [
     ("Remote (United States)", "US"), ("New York, NY", "US"), ("Vancouver, WA", "US"), ("Los Angeles, CA", "US"), ("US", "US"),
     ("San Francisco, CA; Remote - US", "US"), ("Remote - California", "US"), ("Toronto, Ontario", "CA"), ("Toronto, ON, Canada", "CA"),
+    ("New York City", "US"), ("San Francisco Bay Area", "US"), ("Hybrid- Fremont, CA", "US"), ("Birmingham", None), ("San Jose", None),
     ("London, UK", "GB"), ("Berlin, Germany", "DE"), ("Remote", ""), ("", ""), ("Hybrid", ""),
     ("London", None), ("CA", None), ("Georgia", None), ("Ontario, CA", None), ("IN, CA, DE", None), ("Remote (CA, DE)", None),
     ("Toronto; New York, NY", None), ("Canada or US", None), ("Narnia", None), ("EMEA", None),

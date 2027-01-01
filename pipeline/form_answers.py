@@ -49,6 +49,8 @@ MAX_OPTIONS = 300
 
 # ── whose question is it? ────────────────────────────────────────────────────
 
+AGREED = "Only you know what you have agreed to."
+CONTACT = "Whether they may contact you is yours to choose."
 SELF_ID = "Self-identification is yours to answer, or decline, on the form."
 ATTACH = "Attach this one on the form."
 ONLY_YOU = "Only you know this for certain."
@@ -70,7 +72,7 @@ _YOURS = [(re.compile(p, re.I), why) for p, why in (
     (r"\b(?:non-?compete\w*|non-?solicit\w*|restrictive|post-?employment|post-?government|employment agreements?|"
      r"contractual\w*|confidentiality|conflicts? of interest|outside (?:business|employment)|relatives?|"
      r"family members?|related to (?:an?|any\w*|some\w*)\b.*\b(?:employ\w*|works?))\b",
-     "Only you know what you have agreed to."),
+     AGREED),
     (r"\b(?:(?:ever|previously|currently|before)\b.*\b(?:work|employ|consult|contract)|have you\b.*\b(?:work|employ))\w*\b"
      r".*\b(?:for|at|by)\b(?! (?:\d|a |an |at |least|more|over|scale))|"
      r"\bemployed\b[^?]{0,30}\b(?:by|with)\b|\bemployee of\b|\b(?:ever|have you)\b.*\bworked (?:here|with us)\b|"
@@ -99,7 +101,7 @@ _YOURS = [(re.compile(p, re.I), why) for p, why in (
      r"(?:may|can|could) we (?:keep|retain|store)|stay up to date|"
      r"(?:receive|like to get|want to get|sign up (?:to|for)|send (?:me|you))\b.*\b(?:messages?|e?mails|texts|news\w*|alerts?|updates)|"
      r"subscribe|our newsletter|(?:notified|informed|contacted) (?:about|of|for|when|if)|talent (?:community|pool|network)|on file)\b",
-     "Whether they may contact you is yours to choose."),
+     CONTACT),
 )]
 _AI = r"\b(?-i:AI|A\.I\.|LLMs?)\b|\b(?:artificial intelligence|chatgpt|generative)\b"
 _WRITTEN = (r"\b(?:(?:your|this|these|the|my|job|any) (?:\w+ ){0,2}(?:application|answers?|responses?|submission)|"
@@ -283,7 +285,10 @@ def form_address(urls, company: str) -> str:
 
 # ── what is known without asking anybody ─────────────────────────────────────
 
-_HEARD = r"\b(?:how|where) did you (?:first |initially )?(?:hear|learn|find)\b"
+# The whole question, about this job or employer: not "How did you learn Python?", nor "how did you find the cause?" at the end of another.
+_THIS_JOB = r"(?:(?!interview|process|for\b|in\b)\w+ ){0,4}(?:jobs?|roles?|positions?|postings?|openings?|vacanc(?:y|ies)|listing|opportunit(?:y|ies)|company|team)\b"
+_HEARD = (rf"^\W*(?:(?:before applying|other|if [^?.]{{0,40}})\W+)?(?!.*\b(?:and|,) (?:why|what|how)\b)(?:how|where) did you (?:first |initially )?(?:hear (?:about|of)\b(?! (?:the|our|your|an?) (?!{_THIS_JOB}))"
+          rf"|(?:learn (?:about|of)|find(?: out about)?) (?:(?:this|the|our|an?) {_THIS_JOB}|us\b|opportunities\b|.{{1,80}} as an? (?:employer|company)\b))")
 # A label that asks for a contact detail and for nothing else says it in these words.
 # One more word makes it another question: "City of birth", "Phone number of a
 # reference", "Location preference", "Portfolio password".
@@ -321,7 +326,7 @@ def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
     known = [
         (r"^(?:legal )?first (?:name )?(?:and|&) last name|^(?:your )?(?:full |legal )?name$", " ".join(name)),
         (r"^(?:legal )?first name", name[0] if name else ""),
-        (r"^(?:legal )?(?:last|family) name|^surname", name[-1] if len(name) > 1 else ""),
+        (r"^(?:legal )?(?:last|family) name|^surname|preferred last name", name[-1] if len(name) > 1 else ""),
         (r"preferred (?:first )?name", name[0] if name else ""),
         (r"^e-?mail", get("email")), (r"^(?:mobile |cell )?phone", get("phone")),
         (r"\blinked ?in\b(?!.*\bhear)", get("linkedin")), (r"\bgit ?hub\b", get("github")),
@@ -337,6 +342,28 @@ def _known(co: Path, job) -> list[tuple[re.Pattern, str, bool]]:
     ]
     return [(re.compile(p, re.I), value, only) for rules, only in ((known, True), (said_otherwise, False))
             for p, value in rules if value]
+
+
+_SITES = frozenset("""job jobs post posting postings search site sites website board boards platform platforms career careers online social
+    media facebook twitter x instagram indeed linkedin zip ziprecruiter glassdoor builtin built in handshake monster dice google etc
+    or and other on via ad company marketing""".split())
+_MAYBE_MORE = frozenset("post ad company marketing".split())         # "LinkedIn post", unless it says that it's the job's
+_JOB_POST = re.compile(r"\bjobs?\b|\bpostings?\b")
+
+
+def _found_at(board: str, options: list[str]) -> str:
+    """The choice that says a role was found on this job board, or "". "LinkedIn" itself, its
+    job posts, the one choice that names it among other sites, or, when none has it, the one
+    that says some other job board. Never one that says more: a person there, its ads."""
+    read = [" ".join(re.findall(r"[^\W_]+", o.casefold())).replace("zip recruiter", "ziprecruiter") for o in options]
+    board = board.casefold()
+    named = [r for r in read if board in r]
+    for fits in (lambda r: r == board, lambda r: re.fullmatch(rf"{board} jobs?(?: (?:post|posting|ad|board|search|listing)s?)?", r),
+                 lambda r: named == [r] and set(r.split()) - {board} <= _SITES and (_JOB_POST.search(r) or not _MAYBE_MORE & set(r.split())),
+                 lambda r: not named and re.fullmatch(r"(?:(?:an)?other |external |online ){0,2}job (?:board|site)s?(?: other)?", r)):
+        if len(hit := [o for o, r in zip(options, read) if fits(r)]) == 1:
+            return hit[0]
+    return ""
 
 
 def _option(answer: str, options: list[str]) -> str:
@@ -510,7 +537,9 @@ def _sort_out(item: dict, known) -> dict:
         label = item["label"].replace("’", "'")
         for pattern, value, only in known:
             if pattern.search(label) and (not only or _contact_only(label, item["hint"])):
-                if item["options"]:
+                if item["options"] and re.search(_HEARD, label, re.I):
+                    value = _found_at(value, item["options"])
+                elif item["options"]:
                     named = [o for o in item["options"] if _norm(value) in _norm(o)]
                     value = _option(value, item["options"]) or (named[0] if len(named) == 1 else "")
                 if value:
@@ -745,7 +774,8 @@ def view(career_ops, job, *, profile: str, urls=()) -> dict:
 
 
 # The questions that are theirs alone, and that a usual answer may be to.
-_SAID_ONCE = {"before": ONLY_YOU, "adult": AGE, "work": LEGAL, "privacy": CONSENT}
+_SAID_ONCE = {"before": (ONLY_YOU,), "adult": (AGE,), "work": (LEGAL, ONLY_YOU), "privacy": (CONSENT,), "bound": (AGREED, ONLY_YOU),
+              "family": (AGREED, ONLY_YOU), "check": (LEGAL,), "record": (CONSENT,), "texts": (CONTACT, CONSENT)}
 
 
 def _about(job, items: list[dict], about: dict | None) -> dict:
@@ -764,7 +794,7 @@ def _shown(career_ops, job, items: list[dict], about: dict | None = None) -> lis
         by = item.get("by") or ""
         shown.update(status=by or "blank", basis=_quoted(item.get("basis")), source="", near=None, sure=bool(item.get("sure")))
         usual = wordings.match(item, sheet.facts, about)
-        if usual and by == YOURS and item["note"] != _SAID_ONCE.get(usual.fact):
+        if usual and by == YOURS and item["note"] not in _SAID_ONCE.get(usual.fact, ()):
             usual = None
         a = _approval(item, approved, kit, country) if by in ("", DRAFT) else None
         if a and usual and not a["only"] and a["on"] < (sheet.on[usual.fact] if usual.answer else sheet.replaced.get(usual.fact, "")):

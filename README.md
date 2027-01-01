@@ -435,7 +435,9 @@ data and LibreOffice are. Building the kit first can use a few AI calls.
 
 **Answer the usual questions once.** Most forms ask the same things: whether you can work
 in the country and need a visa, where you live, whether you'd move, whether you worked
-there before, what pay you want and when you could start. Press **🗂 My answers** at the
+there before, what pay you want and when you could start. Also whether a non-compete binds
+you, a relative works or has worked there, you'd agree to a background check, and
+interviews may be recorded or texts sent. Press **🗂 My answers** at the
 top of the board, or run `python -m pipeline.apply_form answers`, and answer them once.
 Every form that asks then gets your answer, worded the way that form wants it.
 
@@ -443,6 +445,8 @@ Every form that asks then gets your answer, worded the way that form wants it.
   sponsorship question on a job in another country, is still yours, and the card says why.
 - For pay, tick **Say “Negotiable” instead** and a form gets your figure only when it asks
   for one. Some take only a number, so give one yearly amount for those too.
+- Read what you signed before you say that no agreement binds you: an employer may rely on
+  it. If one might limit where you work, choose that, and you are asked each time.
 - Anything you leave empty is asked on each form, as before. Changing an answer on one
   application changes it there alone. Changing it in **My answers** holds back any
   application you had approved and that hasn't gone yet, so you can look at it again.
@@ -515,8 +519,8 @@ One goes by itself only when all of this is so:
   employer's form doesn't count, as it may be about them. An answer of up to six words does.
 - It uses your own résumé, with no letter. Nothing in it was written by an AI, apart from
   answers you have read and approved. (You can [change that](#let-auto-send-what-an-ai-wrote).)
-- It doesn't ask you to agree to anything, apart from a privacy notice if you ticked that
-  box in **My answers**.
+- It doesn't ask you to agree to anything, apart from what you said yes to in
+  **My answers**: a privacy notice, interviews being recorded, or texts.
 - The role scores 4.5 or more, its evaluation says to apply, names nothing that may rule
   it out and doesn't find the posting suspicious, and it is clearly somewhere you can work.
 - You didn't start it yourself, keep it back, or skip the same job elsewhere on the board,
@@ -691,7 +695,7 @@ role). Nothing is sent anywhere: you copy each answer into the form yourself.
 - ID details, anything to sign or consent to, agreements with an employer, criminal
   record, citizenship, your current pay, whether they may contact you and other
   people's details are never drafted or stored. You answer those on the form, except
-  an employer's privacy notice if you chose in **🗂 My answers** to accept it.
+  the ones you answered once for every form in **🗂 My answers**.
 - Self-identification is never drafted or shown to an AI, and is kept only if you
   save an answer to it yourself (**About you** in **🗂 My answers**).
 - If the posting or the form asks applicants not to use AI, nothing is drafted
