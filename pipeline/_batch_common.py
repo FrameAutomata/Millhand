@@ -1772,7 +1772,7 @@ def notes_urls(notes: str) -> set[str]:
 # that our own `req <id>` is there. re.ASCII for JS's ASCII `\b`; JS's `\s` is
 # the wider one, so a non-ASCII space between a label and its id is the one
 # spelling the two read differently. `tests/test_merge_tracker_contract.py`
-# holds the two patterns together, wherever the checkout defines it.
+# holds the pattern, and the answers, to the checkout's.
 TRACKER_REQ_RE = re.compile(
     r"\b(?:job\s*id|posting\s*id"
     r"|(?:requisition|req|job|posting|ref(?:erence)?)\s*"
@@ -1783,11 +1783,30 @@ TRACKER_REQ_RE = re.compile(
     r"[\s:#_-]*([a-z][a-z0-9-]*\d[a-z0-9-]*|\d[a-z0-9-]*)\b", re.I | re.A)
 
 
+# A date, or a count ("Posting 3 days old", "job 2 of 3"), is no id (career-ops#9506)
+# unless the label says that it is one ("Job ID 12 days"). The three patterns are that
+# file's COUNT_NOUN_RE, EXPLICIT_ID_LABEL_RE and OUTER_ID_LABEL_RE, the last for the
+# label before an id that has one of its own ("Req ID: REQ-1311").
+_REQ_COUNT_RE = re.compile(r"(?:\s+|-)(?:days?|weeks?|months?|years?|hours?|rounds?|interviews?|contacts?)(?!\w|-[a-z0-9-]*\d)|(?:\s+|-)of\b", re.I | re.A)
+_REQ_LABEL_RE = re.compile(r"id\b|number\b|no\s*[.:#]|#|^(?:jr|r_)", re.I | re.A)
+_REQ_OUTER_RE = re.compile(r"\b(?:requisition|req|job|posting|ref(?:erence)?)\s*(?:id|number|no(?=\s*[.:#]))[\s.:#_-]{0,10}\Z", re.I | re.A)
+
+
 def tracker_req_id(notes: str) -> str:
     """The req id a tracker Notes cell carries, as merge-tracker's
-    `extractReqNumber` reads it — the first match, uppercased — or ""."""
-    m = TRACKER_REQ_RE.search(notes or "")
-    return m.group(1).upper() if m else ""
+    `extractReqNumber` reads it — the first that is no date or count,
+    uppercased — or ""."""
+    notes = notes or ""
+    for m in TRACKER_REQ_RE.finditer(notes):
+        found = m.group(1)
+        outer = _REQ_OUTER_RE.search(notes[max(0, m.start() - 40):m.start()])
+        label = (outer.group() if outer else "").strip() or notes[m.start():m.start(1)].strip()
+        count = re.match(r"[0-9]+", found)
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", found) or not _REQ_LABEL_RE.search(label) and count and _REQ_COUNT_RE.match(
+                found[count.end():] + notes[m.end():]):
+            continue
+        return found.upper()
+    return ""
 
 
 def _prepend_to_notes(tracker_tsv: str, text: str, already_present) -> str:

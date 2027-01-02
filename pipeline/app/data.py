@@ -410,8 +410,8 @@ def _two_openings(url_a: str, req_a: str, url_b: str, req_b: str) -> bool:
     `row_locator`, `_same_target`).
 
     The posting wins because the req id is read out of Notes a model wrote
-    (`tracker_req_id`, merge-tracker's REQ_NUMBER_RE), where "job 2 of 3" or
-    "posting 30+ days old" reads as one: two evaluations of one posting, the
+    (`tracker_req_id`, merge-tracker's own reading), where "posting 30+ days
+    old" or "job 2/3" reads as one: two evaluations of one posting, the
     board's and the daily's, can carry two such ids by accident; read as two
     openings, the board's row was kept beside the cloud's as a second card
     for the posting, and a status set on it was never carried. The board's

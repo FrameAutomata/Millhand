@@ -875,7 +875,7 @@ class TestLocalOnlyRows:
 
     # One posting, evaluated by an Add-Job here and by the daily, whose Notes
     # merge-tracker's req pattern happens to read two ids out of ("posting
-    # 30+ days old", "job 2 of 3"). The posting both name is one role, and
+    # 30+ days old", "job 2/3"). The posting both name is one role, and
     # the Add-Job's link is the one the person pasted, as pasted, where the
     # daily's is the canonical one JobSpy builds.
     DAILY = "https://www.linkedin.com/jobs/view/4012345678"
@@ -887,7 +887,7 @@ class TestLocalOnlyRows:
 
     @staticmethod
     def _in_cloud(url):
-        return f"{url} — good match, job 2 of 3 openings"
+        return f"{url} — good match, job 2/3 openings"
 
     @pytest.mark.parametrize("pasted", PASTED, ids=["canonical", "trailing-slash", "tracking"])
     def test_one_posting_read_as_two_reqs_is_one_role_at_the_pull(self, board, pasted):

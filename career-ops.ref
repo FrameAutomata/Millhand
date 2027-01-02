@@ -12,7 +12,7 @@
 #   (cd /tmp/co && npm install --ignore-scripts)
 #   MILLHAND_REQUIRE_CONTRACT=1 CAREER_OPS_PATH=/tmp/co .venv/bin/python -m pytest \
 #       tests/test_merge_tracker_contract.py tests/test_batch_runner_contract.py \
-#       tests/test_career_ops_map_contract.py
+#       tests/test_career_ops_map_contract.py tests/test_employer_posting_contract.py
 #   sha=$(git -C /tmp/co rev-parse HEAD)          # the new CAREER_OPS_COMMIT
 #   git -C /tmp/co fetch --depth 1 --no-tags "$CAREER_OPS_URL" "$sha"
 # That last line is the daily's own mechanism, rehearsed before the value ships:
@@ -34,5 +34,9 @@ CAREER_OPS_BRANCH=main
 # rows still exits 0: the evaluations are lost with a warning only in that run's
 # log, and the digest cannot show a row that never reached the tracker. So the
 # daily runs a commit someone has checked, not whatever main is at 12:00 UTC.
-# Moving it: the procedure at the top of this file, which is the whole of it.
-CAREER_OPS_COMMIT=9f657a7a14e95df7462d3cc645533befdd6a2f8d
+# Moving it: the procedure at the top of this file, and a read of what changed,
+# since the tests can't know what is new. Not yet to e7ef7945 (2026-12-29) or
+# later, though they pass: it adds the statuses Timeout and Offline, for after an
+# application, and a card at either isn't one applied to for Millhand yet, so
+# the same job could be applied to twice.
+CAREER_OPS_COMMIT=8f85975be6e8d3e85ba5eaa7d6d68b774a9f610f
