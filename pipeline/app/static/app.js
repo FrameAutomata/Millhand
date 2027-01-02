@@ -229,7 +229,7 @@ function gated(j) {
 function areaTag(j) {
   if (!gated(j)) return "";
   return ` <span class="area-tag" title="${escapeAttr(
-    "Needs someone on site outside your search area: " + j.area
+    "Outside the places you search: " + j.area
   )}">\u26a0 ${escapeHtml(j.area)}</span>`;
 }
 

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pipeline import career_ops_map, cover_letters, kit_files, screen
+from pipeline import career_ops_map, countries, cover_letters, kit_files, screen
 from pipeline import employer_posting as ep
 
 TEXT = " ".join(f"We need someone who can keep system {n} running and explain it to people." for n in range(30))
@@ -49,6 +49,43 @@ class TestTheSameJob:
 
     def test_offices_listed_on_a_remote_role_do_not_rule_it_out(self):
         assert decide(found(listed("San Francisco · New York · London"))).status == ep.CONFIRMED
+
+
+class TestWhereItIs:
+    """The page a job board's posting links to is the same job. Where it is, is kept."""
+
+    def _linked(self, location, text="", verdict="employer_url"):
+        return decide({"verdict": verdict, "match": "origin", "live": "open", "jobs": [listed(location, text=TEXT + " " + text, title="")]})
+
+    @pytest.mark.parametrize("verdict", ["employer_url", "found"])
+    @pytest.mark.parametrize("place", ["Bangalore, India", "Remote, Canada", "Dallas, TX", "Toronto, Canada | Austin, TX", ""])
+    def test_a_linked_page_is_the_same_job_wherever_it_is(self, verdict, place):
+        posting = self._linked(f" {place} ", verdict=verdict)
+        assert (posting.status, posting.url, posting.place) == (ep.CONFIRMED, LINK, place)
+
+    @pytest.mark.parametrize("location, text, kept, offers", [
+        ("Remote, Canada", "This role is open to candidates residing in the US or Canada.", "Remote, Canada", "CA US"),
+        ("Remote, Canada", "You can live and work anywhere.", "Remote, Canada", "*"),
+        ("Remote, Canada", "You will work with teams based in the US.", "Remote, Canada", ""),
+        ("", "You can live and work anywhere.", "", ""), ("Canada " * 60, "", "", ""), ("Canada\x07", "", "", ""),
+    ])
+    def test_whom_its_text_offers_it_to_is_kept_beside_it(self, location, text, kept, offers):
+        posting = self._linked(location, text)
+        assert (posting.status, posting.place, posting.offers) == (ep.CONFIRMED, kept, offers)
+
+    @pytest.mark.parametrize("location", ["Toronto, ON", "Bengaluru", "Munich", "Mexico City", "Toronto, Canada"])
+    def test_one_found_by_its_name_for_another_country_is_not_this_job(self, location):
+        """However its place is written. The role stays on the board, and isn't marked."""
+        assert decide(found(listed(location))).status == ep.UNSURE
+
+    def test_nor_is_its_place_kept_when_it_is(self):
+        for text in ("", " We are open to candidates in the US and Canada."):
+            posting = decide(found(listed("Toronto, ON" if text else "Dallas, TX", text=TEXT + text)))
+            assert (posting.status, posting.place, posting.offers) == (ep.CONFIRMED, "", "")
+
+    def test_one_open_in_two_countries_is_not_abroad(self):
+        assert decide(found(listed("US, Canada"))).status == ep.CONFIRMED
+        assert decide(found(listed("Toronto, Canada"))).status == ep.UNSURE
 
 
 class TestNotCertain:
@@ -209,7 +246,7 @@ class TestKeepingWhatTheDailyFound:
         return json.loads((tmp_path / "co" / kit_files.KITS_DIR / self.KEY / "employer.json").read_text())
 
     def test_the_newer_answer_wins(self, tmp_path):
-        assert self._keep(tmp_path) and self._kept(tmp_path) == self.NEW
+        assert self._keep(tmp_path) and self._kept(tmp_path) == {**self.NEW, "place": "", "offers": ""}     # a daily from before there was one
         assert not self._keep(tmp_path, reason="The same day's again.")
         assert not self._keep(tmp_path, checked="2026-12-01T10:00:00+00:00")
         assert self._keep(tmp_path, status=ep.CLOSED, url="", checked="2026-12-03T10:00:00+00:00")
@@ -221,6 +258,7 @@ class TestKeepingWhatTheDailyFound:
         {"url": "https://a.example/" + "x" * ep.MAX_LINK}, {"url": ""},
         {"status": ep.UNSURE}, {"status": ep.UNSURE, "url": "", "maybe": "javascript:x"},
         {"status": "great"}, {"status": ep.NOT_CHECKED, "url": ""}, {"reason": "x" * (ep.MAX_REASON + 1)},
+        {"place": "x" * (countries.MOST + 1)}, {"place": "Canada\n| x"}, {"offers": "US; rm"}, {"offers": "US " * 301},
         {"checked": "2999-01-01T00:00:00+00:00"}, {"checked": "2026-12-02T10:00:00"}, {"checked": ""}])
     def test_what_this_module_would_not_have_saved_is_refused(self, tmp_path, bad):
         assert not self._keep(tmp_path, **bad) and not (tmp_path / "co").exists()

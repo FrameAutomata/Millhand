@@ -440,6 +440,8 @@ STOPS = {
     "discarded elsewhere": (_twin("Discarded"), "skipped this job on another row"),
     "skipped by its form": (_same_form("SKIP"), "skipped this job on another row"),
     "discarded by its form": (_same_form("Discarded"), "skipped this job on another row"),
+    "out of area by its form": (lambda a: (_same_form("Evaluated")(a), a.patch.setattr(data, "commutable_area", lambda *_: ["Dallas, TX"]),
+                                           a.edit("gh_src=abc |", "gh_src=abc — Work location: On-site Chicago, IL |")), "outside the places you search"),
     "skipped by its kit's form": (_same_form_by_its_kit("SKIP"), "skipped this job on another row"),
     "never, with its Inc.": (_settings(never=["Co 1, Inc."]), "never-apply"),
     "it may be far away": (lambda a: a.edit("jobs/1 |", "jobs/1 — Work location: On-site London |"), "you can work where it is: Dallas, TX; London."),
@@ -534,6 +536,7 @@ MONTREAL, BERLIN = (HERE.replace("distance", f"country_indeed: {country}, distan
     ("On-site", "Remote - US", REMOTE_ONLY, False), ("", "Remote - US", REMOTE_ONLY, True), ("", "Remote - US: Select locations", REMOTE_ONLY, False),
     ("On-site", "Plano, TX; New York, NY", None, True), ("On-site Dallas, TX", "Dallas; New York, NY", None, True), ("", "Dallas", None, True),
     ("Remote", "Remote-Friendly, Germany", BERLIN, True), ("Remote", "Remote - Quebec, Canada", MONTREAL, True), ("Remote", "Montreal", MONTREAL, True),
+    *(("Remote", town, HERE.replace("distance", f"country_indeed: {land}, distance") % town, False) for town, land in (("Bangalore", "India"), ("Copenhagen", "Denmark"))),
     ("Remote", "Canada - Remote (ON, AB, BC, or NS Only)", MONTREAL, False), ("Remote", "Chicago", MONTREAL, False),
     # On site in a town of a familiar name.
     ("On-site London", "London", HERE % "United States", False), ("On-site Berlin", "Berlin", HERE % "United States", False),

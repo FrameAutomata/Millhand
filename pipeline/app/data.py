@@ -45,7 +45,7 @@ from pipeline._batch_common import (
     skip_decided,
     tracker_req_id,
 )
-from pipeline import never_apply, tracker_layout
+from pipeline import countries, never_apply, tracker_layout
 # Standard library only at import time (its fetches import `requests` inside
 # the call), so this module still imports in the daily digest's UI-free venv.
 from pipeline.screen import board_posting_key, posting_key
@@ -1595,18 +1595,22 @@ def parse_applications(applications_md: Path, *, commutable=None) -> list[dict]:
     `posting_url` (`extract_url` of its Notes, "" when none), an
     `easy_apply` bool (that URL is in the sibling easy-apply-urls.txt), an
     `area` string — the out-of-area label (#180) when the row's recorded work
-    location is outside the candidate's commutable metros, "" otherwise — and a
+    location is outside the candidate's commutable metros, or the country the
+    employer's own posting is for when they don't search there
+    (`countries.mark`), "" otherwise — and a
     `skip_decided` bool, the evaluator's own Skip (#183) read off the row's
     `Decision: Skip` mark (`_batch_common.skip_decided`).
     Returns [] if the file is missing or has no data rows."""
     if not applications_md.exists():
         return []
-    return parse_applications_text(
+    rows = parse_applications_text(
         applications_md.read_text(encoding="utf-8"),
         easy_apply_urls=load_easy_apply_urls(applications_md.parent),
         commutable=commutable_area() if commutable is None else commutable,
         never=never_apply.listed(),
     )
+    countries.mark(applications_md.parent.parent, rows)
+    return rows
 
 
 def _derive_fields(row: dict, *, easy_apply_urls: set[str], commutable, never=(),
@@ -1987,6 +1991,7 @@ def parse_tracker_additions(tracker_dir: Path) -> list[dict]:
         for row in _addition_records(read_addition(f)):
             rows.append(_derive_fields(row, easy_apply_urls=easy_apply_urls,
                                        commutable=commutable, never=never, vocabulary=vocabulary))
+    countries.mark(tracker_dir.parent.parent, rows)
     rows.sort(key=lambda r: _safe_int(r.get("num")))
     return rows
 

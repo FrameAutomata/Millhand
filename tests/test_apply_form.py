@@ -493,6 +493,21 @@ def test_what_it_asks_about_first(desk, how, why):
 
 # ── never twice ──────────────────────────────────────────────────────────────
 
+REMOTE_US = "searches:\n  - {name: r, is_remote: true, location: United States, country_indeed: USA}\n"
+
+
+@pytest.mark.parametrize("searches, place, text, asks", [
+    (REMOTE_US, "Remote, Canada", "", True), (REMOTE_US, "Remote, US", "", False), (REMOTE_US, "London", "", False),
+    (REMOTE_US, "Remote, Canada", "This role is open to candidates residing in the US or Canada.", False),
+    (REMOTE_US + "  - {name: c, country_indeed: Canada}\n", "Remote, Canada", "", False), ("", "Remote, Canada", "", False)])
+def test_a_form_for_people_in_another_country_is_asked_about_first(desk, searches, place, text, asks):
+    desk.settings.write_text(searches + SETTINGS, encoding="utf-8")
+    desk.filler(place=place, words=["Apply for this job", JD, *filter(None, [text])])
+    app = desk.ready()
+    assert [a["text"] for a in app["asks"]] == ["It is outside the places you search: Canada."] * asks
+    assert app["state"] == (OPEN if asks else READY)
+
+
 def test_one_posting_found_on_two_boards_is_one_application(desk):
     desk.board(("Globex", "Data Engineer", FORM, "Evaluated"), ("Globex Inc.", "Data Engineer", f"{FORM}?gh_src=x", "Evaluated"))
     filler = desk.filler()

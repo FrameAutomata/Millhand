@@ -13,6 +13,10 @@ This module decides, and only ever says CONFIRMED when all of these hold:
 - it is not open only in another country, and when the employer lists the title
   several times, exactly one is somewhere the person searches.
 
+The page a job board's own posting links to is the same job, wherever it is. Where that
+says the job is (`place`), and whom its text offers it to (`offers`), are kept, and
+countries.py marks a role that turns out to be for people in another country.
+
 Anything else is said as what it is, and a person applies to it by hand. The answer
 is kept in the posting's kit (employer.json) for FRESH_DAYS."""
 from __future__ import annotations
@@ -28,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pipeline import cover_letters, kit_files, places, screen
+from pipeline import countries, cover_letters, kit_files, places, screen
 from pipeline._batch_common import atomic_write_text, extract_req_id
 from pipeline.career_ops_map import _env
 
@@ -60,6 +64,8 @@ class Posting:
     reason: str = ""
     maybe: str = ""                  # a link worth a look when it is not confirmed
     checked: str = ""
+    place: str = ""                  # where the employer says the job its own link leads to is
+    offers: str = ""                 # countries.offers of its text, when it has a place
 
 
 # ── is it the same job? ──────────────────────────────────────────────────────
@@ -93,7 +99,8 @@ def abroad(location: str, areas) -> bool:
     """Is every place it names outside every country the person searches?"""
     parts = _parts(location)
     codes = {a.code for a in areas}
-    return bool(parts and codes) and all(
+    said = {places.country_code(w) for p in parts for w in map(str.strip, p.split(",")) if len(w) > 2 or w in ("US", "UK")}
+    return bool(parts and codes) and not said & codes and all(      # "US, Canada"
         places.centre("", code, 0).judge(p) == places.FAR for code in codes for p in parts)
 
 
@@ -105,6 +112,20 @@ def in_reach(location: str, areas) -> bool:
         if any(area.centre.judge(p) == places.NEAR for p in parts) or (area.remote and not parts):
             return True
     return False
+
+
+def _where(job: dict) -> dict:
+    """A Posting's `place` and `offers`, for the job a link of the role's own leads to."""
+    place = " ".join(str(job.get("location") or "").split())
+    if not place or len(place) > countries.MOST or not place.isprintable():
+        return {}
+    return {"place": place, "offers": " ".join(sorted(countries.offers(job.get("text") or "")))}
+
+
+def _only_abroad(job: dict, areas) -> bool:
+    """Is a job that was found by its name for another country?"""
+    where, codes = job.get("location") or "", {a.code for a in areas}
+    return abroad(where, areas) or bool(countries.elsewhere(where, codes)) and not countries.open_to(countries.offers(job.get("text") or ""), codes)
 
 
 def decide(title: str, jd: str, answer: dict, areas=()) -> Posting:
@@ -122,7 +143,7 @@ def decide(title: str, jd: str, answer: dict, areas=()) -> Posting:
     if answer.get("live") == "closed" or all(j.get("closed") for j in jobs):
         return Posting(CLOSED, maybe=first, reason="The employer's site says it is closed.")
     if verdict == "employer_url":
-        return Posting(CONFIRMED, url=first, reason="The role was found on the employer's own site.")
+        return Posting(CONFIRMED, url=first, reason="The role was found on the employer's own site.", **_where(jobs[0]))
 
     def unsure(why: str, link: str = first) -> Posting:
         return Posting(UNSURE, maybe=link, reason=why)
@@ -144,7 +165,7 @@ def decide(title: str, jd: str, answer: dict, areas=()) -> Posting:
     same = [j for j in same if not (req and (theirs := extract_req_id(j["text"])) and theirs != req)]
     if not same:
         return unsure("The two postings state different requisition numbers.")
-    home = [j for j in same if not abroad(j.get("location") or "", areas)]
+    home = same if answer["match"] == "origin" else [j for j in same if not _only_abroad(j, areas)]
     if not home:
         return unsure("The employer lists it for another country.", same[0]["url"])
     if several:
@@ -152,7 +173,7 @@ def decide(title: str, jd: str, answer: dict, areas=()) -> Posting:
         if len(home) != 1:
             return unsure(f"The employer lists this title {len(titled)} times, and it isn't clear which is yours.")
     return Posting(CONFIRMED, url=home[0]["url"],
-                   reason="Same title and description on the employer's own site.")
+                   reason="Same title and description on the employer's own site.", **(_where(home[0]) if answer["match"] == "origin" else {}))
 
 
 # ── what is kept ─────────────────────────────────────────────────────────────
@@ -161,7 +182,8 @@ def _read(path: Path, now: datetime | None = None) -> tuple[Posting, timedelta] 
     """(the answer in a file, its age), or None."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        kept = Posting(**{k: str(raw[k]) for k in Posting.__dataclass_fields__})
+        later = {"place", "offers"}              # which an older answer doesn't have
+        kept = Posting(**{k: str(raw.get(k, "") if k in later else raw[k]) for k in Posting.__dataclass_fields__})
         return kept, (now or datetime.now(timezone.utc)) - datetime.fromisoformat(kept.checked)
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -202,6 +224,7 @@ def keep(career_ops, key: str, path: Path) -> bool:
         return False
     posting, age = found
     if (posting.status not in SAVED or age < timedelta(0) or len(posting.reason) > MAX_REASON
+            or len(posting.place) > countries.MOST or not posting.place.isprintable() or not re.fullmatch(r"(?:(?:\*|[A-Z]{2})(?: |$)){0,300}", posting.offers)
             or not all(_web_link(u) for u in (posting.url, posting.maybe) if u)
             or bool(posting.url) != (posting.status == CONFIRMED)):
         return False

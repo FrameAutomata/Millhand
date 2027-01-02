@@ -26,7 +26,7 @@ from datetime import datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from pipeline import (applications, apply_form, apply_kit, career_ops_map, employer_posting, form_runner, notices, places, search_config,
+from pipeline import (applications, apply_form, apply_kit, career_ops_map, countries, employer_posting, form_runner, notices, places, search_config,
                       wordings)
 from pipeline._batch_common import closed_by_recheck, parse_machine_summary
 from pipeline.applications import APPLIED, APPROVED, BY_AUTO, CODE, OPEN, PAUSED, READY, SENDING, UNCONFIRMED, Refused
@@ -91,34 +91,9 @@ def halted(settings: dict, *, full: bool = True) -> str:
     return ""
 
 
-_REMOTE_DASH = re.compile(r"(?<=\bremote)-(?!friendly\b)|-(?=remote\b)", re.I)      # "US-Remote"
-
-
 @lru_cache(maxsize=4)
 def _areas(passes: str) -> list:
     return career_ops_map.areas(json.loads(passes))
-
-
-# Towns that need no state beside them. Places.tsv.gz has every US and Canadian village, so any
-# other name it has there alone may be a word or a place abroad: "Friendly", "North", "Yorkshire".
-_WELL_KNOWN = {
-    **dict.fromkeys("""atlanta,austin,baltimore,boston,chicago,cincinnati,dallas,denver,detroit,fort worth,honolulu,houston,indianapolis,\
-kansas city,las vegas,los angeles,miami,milwaukee,minneapolis,nashville,new orleans,new york city,oklahoma city,omaha,philadelphia,\
-phoenix,pittsburgh,sacramento,salt lake city,san antonio,san diego,san francisco,seattle,tampa,tucson""".split(","), "US"),
-    **dict.fromkeys("calgary,edmonton,montreal,ottawa,winnipeg".split(","), "CA")}
-
-
-def _places(text: str):
-    """Each place it names, in its parts. A country alone says where those beside it are:
-    "Remote - US (Ohio)" is one place, and so is "UK - North"."""
-    for one in re.split(r"[;|\u2022\n]", _REMOTE_DASH.sub(" - ", text)):
-        spots = wordings._spots(one)
-        lands = [s for s in spots if len(s) == 1 and places.country_code(s[0]) and s[0].lower() not in _regions()]
-        yield from [s + lands[0] for s in spots if s != lands[0]] if len(lands) == 1 and len(spots) > 1 else spots
-
-
-def _regions() -> dict:
-    return {**places._country("CA").regions, **places._country("US").regions}
 
 
 def _is_home(parts: list[str], codes: set, states: set | None) -> bool | None:
@@ -127,11 +102,12 @@ def _is_home(parts: list[str], codes: set, states: set | None) -> bool | None:
     `states`, the ones they search, a state alone that isn't one of them isn't certain
     either: "Remote, Ohio" may be for people living there."""
     code, names = wordings._country_of_one(parts), [p.lower() for p in parts]
-    regions = _regions()
+    regions = countries.regions()
     said = [n for n in names if n in regions]
     if code is None and len(names) == 1 and not said and not places.country_code(names[0]):
         found = set(wordings._towns().get(names[0], ()))
-        code = _WELL_KNOWN.get(names[0]) or (next(iter(found)) if len(found) == 1 and not found & {"US", "CA"} else None)
+        known = countries._WELL_KNOWN.get(names[0])
+        code = known if known in ("US", "CA") else (next(iter(found)) if len(found) == 1 and not found & {"US", "CA"} else None)
     if code is None:
         return None
     if states is not None and said and all(n in said or places.country_code(n) for n in names):
@@ -152,7 +128,7 @@ def unsure_of_place(app: dict, row: dict) -> str:
     named = [p for p in (place, ", ".join(filter(None, (at.metro, at.state if at.state not in at.metro else "")))) if p]
     remote, codes = at.mode == MODE_REMOTE, {a.code for a in areas}
     states = {a.centre.region for a in areas} if remote else None
-    home = [[(_is_home(parts, codes, states), parts) for parts in _places(p)] for p in named]
+    home = [[(_is_home(parts, codes, states), parts) for parts in countries.spots(p)] for p in named]
     if remote:
         sure = all(not each or any(h for h, _ in each) for each in home)
     else:
@@ -240,12 +216,14 @@ def _not_for_auto(career_ops, app: dict, row: dict, settings: dict) -> str:
     tried = [end["at"][:10] for _, end in _yeses(app) if end and end["state"] != APPLIED and not apply_form.no_fault(end["why"])]
     if len(tried) > 1:
         return "It was tried and didn't go, more than once."
-    if any(other["num"] != row["num"]
-           and (other["status_canonical"] == "SKIP" or other["status_canonical"] == "Discarded" and not closed_by_recheck(other["notes"]))
-           and (apply_form.same_job(other, app) or (its := apply_form.job_for_row(other))
-                and app["id"] in [apply_form.id_in(link, its.company) for link in apply_form._links(career_ops, its)])
-           for other in apply_form._rows(Path(career_ops))):
-        return "You skipped this job on another row of your board."
+    for other in apply_form._rows(Path(career_ops)):
+        skipped = other["status_canonical"] == "SKIP" or other["status_canonical"] == "Discarded" and not closed_by_recheck(other["notes"])
+        away = other["status_canonical"] == "Evaluated" and bool(other.get("area"))
+        if other["num"] == row["num"] or not (skipped or away):
+            continue
+        if (skipped and apply_form.same_job(other, app) or (its := apply_form.job_for_row(other))
+                and app["id"] in [apply_form.id_in(link, its.company) for link in apply_form._links(career_ops, its)]):
+            return "You skipped this job on another row of your board." if skipped else "Another row of your board says this job is outside the places you search."
     if why := unfit(career_ops, app, row, settings):
         return why
     try:
@@ -423,9 +401,11 @@ def page(career_ops) -> dict:
                 if app.get("by") == BY_AUTO and app["state"] in (APPLIED, UNCONFIRMED) and app["sent_at"] >= first]
         out["sent"] = [{**{k: app[k] for k in ("company", "role", "ref", "state")}, "at": app["sent_at"], "ai": bool(applications.unread(app))}
                        for app in sorted(sent, key=lambda app: app["sent_at"], reverse=True)]
-        out.update(unread=sum(app["state"] == READY and bool(app.get("with_ai")) and not app.get("yours") and bool(applications.unread(app))
-                              and not (settings["ai_writing"] and app["with_ai"] == settings["ai_since"])
-                              for app in applications.everything()))
+        unread = [app for app in applications.everything()
+                  if app["state"] == READY and app.get("with_ai") and not app.get("yours") and applications.unread(app)
+                  and not (settings["ai_writing"] and app["with_ai"] == settings["ai_since"])]
+        rows = apply_form._rows(Path(career_ops)) if unread else []
+        out.update(unread=sum(not any(apply_form.is_for(app, r) and applications.out_of_reach(app, r) for r in rows) for app in unread))
         if settings["on"]:
             going = [] if applications.stopped() else in_line(career_ops, settings, now)[0]
             out.update(halted=halted(settings), going=len(going), goes=[{k: app[k] for k in ("company", "role", "ref")} for app, _ in going])

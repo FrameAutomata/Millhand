@@ -517,6 +517,17 @@ def digest(app: dict) -> str:
     return hashlib.sha256(json.dumps(covered, sort_keys=True).encode()).hexdigest()
 
 
+def out_of_reach(app: dict, row: dict) -> bool:
+    """Is this one for a job outside the places the person searches, as is only known now?
+    Not one they had a hand in: started, filled in, kept for themselves, answered or agreed
+    to something in, or approved; nor one that was sent before. It then waits for nobody: it
+    leaves the list and takes no place, and the row still opens it."""
+    return (bool(row.get("area")) and app["state"] in (OPEN, READY, BY_HAND) and not app.get("theirs", True)
+            and not any(app.get(k) for k in ("yours", "given", "touched", "sent_at", "tries"))
+            and not any(a["text"] in app["agreed"] and not a.get("usual") for a in app["asks"])
+            and not any(was["state"] == APPROVED and not was.get("by") for was in app.get("history") or []))
+
+
 def unread(app: dict) -> list[str]:
     """The questions of a filled-in form, by their ids, whose answer or file an AI wrote and the
     person hasn't read: none once they have approved the form as it is now. A file whose record

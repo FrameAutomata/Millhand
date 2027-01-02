@@ -19,7 +19,7 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from pipeline import application_card, applications, apply_form, form_answers, form_runner, notices  # noqa: E402
+from pipeline import application_card, applications, apply_form, employer_posting, form_answers, form_runner, notices  # noqa: E402
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, OPEN, READY, SENDING, UNCONFIRMED, Refused  # noqa: E402
 from pipeline.app import features  # noqa: E402
 from tests.test_app_server import LAN_PASSWORD, LAN_PEER, OWNER_LOGIN, _basic  # noqa: E402
@@ -595,6 +595,41 @@ def test_the_list_says_what_is_waiting(board, state, why, tag):
     assert [r["application"] for r in rows] == [tag] and board.card()["listed"] is bool(tag)
     application_card.flag(board.co, rows := [{**rows[0], "status_canonical": "SKIP"}])
     assert rows[0]["application"] == ""
+
+
+@pytest.mark.parametrize("touched, state, tag", [
+    ({}, OPEN, ""), ({}, READY, ""), ({}, BY_HAND, ""), ({}, APPROVED, "not sent"), ({}, UNCONFIRMED, "unconfirmed"),
+    ({"theirs": True}, READY, "ready"), ({"theirs": None}, READY, "ready"), ({"yours": True}, READY, "ready"), ({"touched": True}, OPEN, "open"),
+    ({"given": {"q": {"label": "Q", "answer": "A"}}}, OPEN, "open"), ({"history": [{"state": APPROVED}]}, READY, "ready"),
+    ({"history": [{"state": APPROVED, "by": "auto"}]}, READY, ""), ({"tries": ["2026-12-01"]}, READY, "ready"),
+    ({"agreed": ["Our terms."], "asks": [{"text": "Our terms.", "why": "agree"}]}, OPEN, "open"),
+    ({"agreed": ["Our notice."], "asks": [{"text": "Our notice.", "why": "agree", "usual": True}]}, OPEN, "")])
+def test_one_in_another_country_leaves_the_list_unless_they_had_a_hand_in_it(board, monkeypatch, touched, state, tag):
+    """Where the job is may only be known once its form is filled in. The row still opens it."""
+    board.ready()
+    app = {**applications.load("greenhouse-77"), "theirs": False, **touched}
+    if app["theirs"] is None:                    # a record from before that was kept
+        del app["theirs"]
+    applications.save(app, state, "It asks for a login." if state == BY_HAND else "")
+    board.settings.write_text("searches:\n  - {name: r, is_remote: true, country_indeed: USA}\n" + SETTINGS, encoding="utf-8")
+    employer_posting._save(board.co, apply_form.job_for_row(board.row()), employer_posting.Posting(
+        employer_posting.CONFIRMED, url=FORM, place="Remote, Canada", checked="2026-12-01T00:00:00+00:00"))
+    application_card.flag(board.co, rows := board.server.state_sync.board_rows(board.tracker))
+    card = board.card()
+    assert (rows[0]["area"], rows[0]["application"], card["area"], card["state"]) == ("Canada", tag, "Canada", state)
+    assert card["listed"] is bool(tag) and rows[0]["application_ref"] == app["ref"]
+
+
+@pytest.mark.parametrize("what", ["answer", "agree", "self-id", "fill"])
+def test_whatever_they_say_on_the_card_is_a_hand_in_it(board, what):
+    line = "By applying you agree to our terms of use."
+    board.ready(NAME, *([] if what == "fill" else [WHY, GENDER]), words=["Apply", "Data Engineer", *([] if what == "fill" else [line])])
+    applications.save({**applications.load("greenhouse-77"), "theirs": False})
+    assert applications.out_of_reach(applications.load("greenhouse-77"), {"area": "Canada"})
+    said = {"answer": {"id": "question_1", "question": "Why Globex?", "answer": "It moves data."}, "agree": {"text": line}, "self-id": {"answers": {"gender": "Male"}}}
+    said = board.post(what, **said.get(what, {}))
+    assert said.status_code == 200 and (what != "fill" or board.ended(said)["status"] == "done")
+    assert not applications.out_of_reach(applications.load("greenhouse-77"), {"area": "Canada"})
 
 
 def test_one_ruled_out_before_its_kit_was_built_is_not_on_the_list(board):

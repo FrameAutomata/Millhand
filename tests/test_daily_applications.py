@@ -4,6 +4,7 @@ with, and that nothing is sent, said twice or named. The form filler is the stan
 tests/test_apply_form.py, one for each posting."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -363,6 +364,146 @@ def test_so_is_one_left_to_them_that_the_packets_had_no_room_for(daily, monkeypa
     monkeypatch.setattr(packets, "_look_up", look)
     daily.run(limit=1)
     assert tag() == ("", False)
+
+
+@pytest.fixture
+def abroad(daily, monkeypatch):
+    """`abroad.found` says what the employers' own pages are found to say, by role, when
+    today's run asks; `log` is the run's line in the server's log."""
+    daily.desk.settings.write_text(ON.replace("'Dallas, TX'", "'Dallas, TX', country_indeed: USA"), encoding="utf-8")
+    d = SimpleNamespace(found={}, asked=[])
+
+    def look(co, jobs, *, owner=False, **_):
+        d.asked.append([j.company for j in jobs])
+        for job in jobs:
+            if job.company in d.found:
+                employer_posting._save(co, job, employer_posting.Posting(
+                    employer_posting.CONFIRMED, url=_form(job.company.split()[-1]), place=d.found[job.company],
+                    checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    monkeypatch.setattr(packets, "_look_up", look)
+    d.look = look
+    return d
+
+
+def test_a_role_in_another_country_gets_neither_a_form_nor_a_kit(daily, abroad):
+    abroad.found = {"Co 1": "Bangalore, India", "Co 2": "Remote, US"}
+    abroad_form = daily.role(1, url="https://www.linkedin.com/jobs/view/4000000001")
+    daily.role(2, url="https://www.linkedin.com/jobs/view/4000000002")
+    daily.run()
+    assert abroad_form.modes() == [] and daily.built == ["Co 2"] and daily.app(2)["state"] == READY and daily.by_hand() == []
+
+
+def test_one_got_ready_before_that_was_known_makes_room(daily, abroad, capsys):
+    daily.desk.settings.write_text(daily.desk.settings.read_text(encoding="utf-8") + "  per_day: 1\n", encoding="utf-8")
+    daily.role(1, "Globex")
+    daily.run()
+    daily.role(2, "Acme")
+    assert daily.app(1)["state"] == READY
+    daily.run()
+    assert "greenhouse-2" not in applications.names() and "outside" not in capsys.readouterr().out
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(1)), employer_posting.Posting(
+        employer_posting.CONFIRMED, url=_form(1), place="Bangalore, India", checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    said = daily.run()
+    assert daily.app(1)["state"] == daily.app(2)["state"] == READY
+    assert said[0].startswith("1 application is waiting for you.") and "1 outside the places searched, 0 failed" in capsys.readouterr().out
+
+
+def test_nor_does_it_keep_the_same_job_at_home_out(daily, abroad):
+    daily.role(1, "Globex")
+    daily.run()
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(1)), employer_posting.Posting(
+        employer_posting.CONFIRMED, url=_form(1), place="Remote, Canada", checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    daily.role(2, "GLOBEX")                      # the same employer and title, and a kit of its own here
+    daily.run()
+    assert daily.app(2)["state"] == READY
+
+
+@pytest.mark.parametrize("touched", ["approved", "started"])
+def test_one_they_had_a_hand_in_still_counts(daily, abroad, touched, capsys):
+    daily.role(1, "Globex")
+    daily.run()
+    if touched == "approved":
+        _approve(daily, 1)
+    else:
+        applications.save({**daily.app(1), "theirs": True}, READY)
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(1)), employer_posting.Posting(
+        employer_posting.CONFIRMED, url=_form(1), place="Remote, Canada", checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    capsys.readouterr()
+    daily.run()
+    assert f"{int(touched == 'started')} applications waiting" in (out := capsys.readouterr().out) and "outside" not in out
+
+
+def _found_abroad(daily, n):
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(n)), employer_posting.Posting(
+        employer_posting.CONFIRMED, url=_form(n), place="Remote, Canada", checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+
+
+def test_its_other_row_may_take_the_form_over(daily, abroad):
+    """The same opening found on another board, where its evaluation names a place at home."""
+    daily.role(1, "Globex")
+    daily.run()
+    _found_abroad(daily, 1)
+    daily.role(2, "Globex Inc.", url="https://www.linkedin.com/jobs/view/4000000002 — Work location: On-site Dallas, TX")
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(2)), dataclasses.replace(
+        employer_posting.saved(daily.co, apply_form.job_for_row(daily.row(1)))))
+    daily.run()
+    app = daily.app(1)
+    assert (app["num"], app["company"], app["state"]) == ("2", "Globex Inc.", READY)
+
+
+def test_not_once_they_skipped_the_job(daily, abroad):
+    daily.role(1, "Globex")
+    daily.run()
+    _found_abroad(daily, 1)
+    daily.role(1, "Globex", status="SKIP")
+    daily.role(2, "Globex Inc.", url="https://www.linkedin.com/jobs/view/4000000002 \u2014 Work location: On-site Dallas, TX")
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(2)), employer_posting.Posting(
+        employer_posting.CONFIRMED, url=_form(1), checked=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    built = list(daily.built)
+    assert daily.run() == [] and daily.built == built and daily.app(1)["num"] == "1" and daily.by_hand() == []
+
+
+def test_one_found_to_be_abroad_while_its_kit_is_built_again_does_not_wait(daily, abroad, monkeypatch, capsys):
+    daily.role(1, "Globex")
+    daily.run()
+    applications.save(daily.app(1), OPEN)
+    build = apply_kit.build
+
+    def built(co, root, row, **how):
+        _found_abroad(daily, 1)
+        return build(co, root, row, **how)
+    monkeypatch.setattr(apply_kit, "build", built)
+    monkeypatch.setattr(apply_kit, "would_spend", lambda *a, **k: True)
+    capsys.readouterr()
+    daily.run()
+    out = capsys.readouterr().out
+    assert "0 applications waiting" in out and "1 outside the places searched" in out
+
+
+def test_one_found_to_be_abroad_while_its_kit_is_built_is_no_packet(daily, abroad, monkeypatch):
+    """Building one asks the employer, where the run hadn't."""
+    daily.role(1, "Globex", url="https://careers.example/1")
+    daily.role(2, "Acme", url="https://careers.example/2")
+    build = apply_kit.build
+
+    def built(co, root, row, **how):
+        abroad.found = {"Globex": "Remote, Canada"}
+        abroad.look(co, [apply_form.job_for_row(row)])
+        return build(co, root, row, **how)
+    monkeypatch.setattr(apply_kit, "build", built)
+    daily.run()
+    assert daily.by_hand() == ["Acme"]
+    assert json.loads((daily.co / packets.PACKETS_JSON).read_text(encoding="utf-8"))["ready"] == [
+        kit_files.kit_key("https://careers.example/2", "Data Engineer")]
+
+
+def test_a_packet_from_before_leaves_the_list_as_soon_as_it_is_known(daily, abroad):
+    daily.role(1, "Globex", url="https://careers.example/1")
+    daily.run()
+    assert daily.by_hand() == ["Globex"]
+    employer_posting._save(daily.co, apply_form.job_for_row(daily.row(1)), employer_posting.Posting(
+        employer_posting.CONFIRMED, url="https://careers.example/1", place="Remote, Canada", checked="2026-12-01T00:00:00+00:00"))
+    assert daily.by_hand() == []
 
 
 def test_every_role_has_its_turn_at_being_looked_up(daily, monkeypatch):
