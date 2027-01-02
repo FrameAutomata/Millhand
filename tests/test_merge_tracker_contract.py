@@ -69,7 +69,7 @@ from pipeline._batch_common import (
     _warn_on_lost_additions, DECISION_SKIP_MARK, by_hand_mark, closed_by_recheck,
     companies_match_ignoring_corporate_form, evaluation_day, jd_cache_path, labelled_addition,
     liveness_closed_mark, queued_additions, reads_labelled_additions, report_header_url,
-    run_merge_tracker, sanitize_addition, write_job_result, TRACKER_REQ_RE,
+    run_merge_tracker, sanitize_addition, tracker_req_id, write_job_result, TRACKER_REQ_RE,
 )
 from pipeline.tracker_layout import career_ops_dir, data_rows
 from pipeline.work_location import work_location_from_notes
@@ -478,6 +478,23 @@ def test_the_req_id_reader_is_the_checkouts():
     assert len(defs) == 1, f"expected one REQ_NUMBER_RE regex literal, found {[n for n, _ in defs]}"
     _, m = defs[0]
     assert (m.group(1), "i" in m.group(2)) == (TRACKER_REQ_RE.pattern, True)
+
+
+def test_the_req_id_reader_gives_the_checkouts_answers():
+    """The pattern can stay as it was while what is done with a match changes
+    (career-ops#9506: a date or a count is no id), so the answers are held too."""
+    labels = ["req", "Req ID:", "Req #", "ReqNo.", "job", "Job No. ", "posting", "Posting ID", "JR", "R_", "ref", "Requisition Number",
+              "job id gh_jid", "Req ID: REQ-", "posting no"]
+    ids = ["1311", "2026-12-01", "3", "30+", "12-AB", "JR-10423", "3-days", "123-DAYS-456", "a12"]
+    afters = ["", " days old", " of 3", "-of-3", " interviews scheduled", " months, req R-77", ", req 2026-11-02, job 5 years", " weekly", " hours-2"]
+    notes = [f"{before}{label}{gap}{i}{after}" for before in ("", "https://x.example/jobs/9 \u2014 ") for label in labels
+             for gap in ("", " ") for i in ids for after in afters]
+    probe = ("import { readFileSync } from 'fs'; import { pathToFileURL } from 'url';"
+             "const m = await import(pathToFileURL(process.argv[1]).href);"
+             "process.stdout.write(JSON.stringify(JSON.parse(readFileSync(0, 'utf8')).map((n) => m.extractReqNumber(n) ?? '')));")
+    said = subprocess.run(["node", "--input-type=module", "-e", probe, str(career_ops_dir() / "tracker-parse.mjs")],
+                          input=json.dumps(notes), capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout
+    assert [(n, theirs, ours) for n, theirs in zip(notes, json.loads(said), strict=True) if theirs != (ours := tracker_req_id(n))] == []
 
 
 # ── A corporate-form fold is a landing (#272) ───────────────────────────────

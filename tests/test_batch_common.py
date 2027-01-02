@@ -2706,6 +2706,15 @@ class TestTrackerReqId:
         which then keeps only the cloud's."""
         assert tracker_req_id(notes) == req
 
+    @pytest.mark.parametrize("notes, req", [
+        ("Posting 3 days old, req JR-10423", "JR-10423"), ("job 2 of 3", ""), ("posting 3-days old", ""),
+        ("Posting 2026-12-01", ""), ("req 2026-12-01, req 88", "88"),
+        ("Job ID 12 days", "12"), ("R_1494379 interviews scheduled", "1494379"), ("Req ID: REQ-1311 of ours", "1311"),
+        ("job 123-DAYS-456", "123-DAYS-456"), ("Posting 2026-12-01a", "2026-12-01A"),
+    ])
+    def test_a_date_or_a_count_is_no_id(self, notes, req):
+        assert tracker_req_id(notes) == req
+
     def test_none_where_merge_tracker_reads_none(self):
         assert tracker_req_id("") == ""
         assert tracker_req_id("required: 3 years; a great job overall") == ""

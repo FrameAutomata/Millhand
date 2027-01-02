@@ -72,7 +72,12 @@ _UA = (
 # for good.
 _NOUN = r"(?:job|position|role|posting|listing|opening|vacancy|requisition|advert(?:isement)?)"
 _POSTING = rf"{_NOUN}(?: (?:posting|listing|opening|advert))?"
-_GONE = (r"(?:(?:is|was|has|have)(?: been)?(?: now)?"
+# "This position is filled by a nurse who ..." says who does the job, unless it goes
+# on to a hire (career-ops' IS_FILLED_BY_GUARD).
+_GONE = (r"(?:(?!is filled by\b(?! (?:(?:(?:an?|the|our) )?(?:internal|external|successful|another|other|candidates?|applicants?|hires?)"
+         r"|(?:someone|(?:an? |the )?(?:person|people|individual)) (?:(?:who|that) (?:has |have )?(?:accepted|signed) (?:our|the|an?) (?:job )?(?:offer|contract)"
+         r"|(?:(?:whom?|that) )?we (?:have )?(?:hired|selected|chose|chosen|appointed|interviewed)))\b))"
+         r"(?:is|was|has|have)(?: been)?(?: now)?"
          r" (?:closed|filled|removed|withdrawn|expired|unavailable)"
          r"|(?:(?:is|was) )?no longer (?:exists?|hiring|recruiting"
          r"|(?:being )?(?:available|open|active|valid|vacant|live|current|offered|advertised"

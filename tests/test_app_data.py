@@ -1315,7 +1315,7 @@ class TestTwoReqsOneTitle:
 
 class TestOnePostingIsOneRole:
     """A req id is read out of Notes a model wrote, and merge-tracker's
-    REQ_NUMBER_RE reads one in "posting 30+ days old" and "job 2 of 3": the
+    REQ_NUMBER_RE reads one in "posting 30+ days old" and "job 2/3": the
     board's and the daily's evaluations of ONE posting can carry two ids by
     accident. Both rows naming that job-board posting is the stronger witness
     (`data._two_openings`) — at the merge, the carry, the locator and Push
@@ -1325,7 +1325,7 @@ class TestOnePostingIsOneRole:
     URL, OTHER = ("https://www.linkedin.com/jobs/view/4012345678",
                   "https://www.linkedin.com/jobs/view/4012345679")
     LOCAL = f"{URL} — strong fit; posting 30+ days old"
-    CLOUD = f"{URL} — good match, job 2 of 3 openings"
+    CLOUD = f"{URL} — good match, job 2/3 openings"
 
     # The daily's link is the canonical one JobSpy builds; an Add-Job stores
     # the one the person pasted, as pasted.
@@ -1390,7 +1390,7 @@ class TestOnePostingIsOneRole:
         local_md = _apps((1, "Acme", "Eng", "Evaluated"),
                          (2, "Mercy", "Rep", "Applied", f"{pasted} — strong fit; posting 30+ days old"))
         cloud_md = _apps((1, "Acme", "Eng", "Evaluated"),
-                         (2, "Mercy", "Rep", "Evaluated", f"{daily} — good match, job 2 of 3 openings"))
+                         (2, "Mercy", "Rep", "Evaluated", f"{daily} — good match, job 2/3 openings"))
         assert data.reconcile_trackers(cloud_md, local_md, set()) == (cloud_md, [])
         local = data.parse_applications_text(local_md)
         cloud = data.parse_applications_text(cloud_md)
@@ -1408,7 +1408,7 @@ class TestOnePostingIsOneRole:
         alone matches two rows; only the posting says which one the change
         was made on."""
         cloud = data.parse_applications_text(_apps(
-            (1, "Mercy", "Rep", "Evaluated", f"{self.URL} — job 2 of 3 openings"),
+            (1, "Mercy", "Rep", "Evaluated", f"{self.URL} — job 2/3 openings"),
             (2, "Mercy", "Rep", "Evaluated", self.OTHER)))
         value = _ident("Applied", "Mercy", "Rep", url=f"{self.URL}/?trackingId=abc", req="30")
         assert data.row_locator(cloud)("7", value)["num"] == "1"
