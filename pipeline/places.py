@@ -91,6 +91,16 @@ def spellings(region: str, country: str) -> tuple[set[str], set[str]]:
     return regions, countries
 
 
+def town_name(town: str, region: str, country: str) -> str:
+    """How the table writes that town ("st louis" -> "St. Louis"), or as given when it
+    isn't there. Form searches know New York City as New York."""
+    code = country_code(country)
+    regions = {line[2] for line in _lines() if line[0] == "S" and line[1] == code and key(region) in (key(line[3]), key(line[4]))}
+    if code == "US" and "NY" in regions and key(town) == "new york city":
+        return "New York"
+    return next((line[3] for line in _lines() if line[0] == "P" and line[1] == code and line[2] in regions and key(line[3]) == key(town)), town)
+
+
 @dataclass
 class _Country:
     regions: dict = field(default_factory=dict)   # "tx" / "texas" -> region

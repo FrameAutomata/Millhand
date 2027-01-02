@@ -73,6 +73,8 @@ ROUNDS = 6                       # a form that asks more as it is filled in is f
 _TRY_AGAIN = ("bad_job", "browser", "broke", "slow", "not_loaded", "no_go", "upload")
 # The form is not the one that was approved, or no longer takes an answer.
 _LOOK_AGAIN = ("changed", "unanswered", "gone", "no_option", "two_options")
+_NO_SUCH_TOWN = (" It looked for “{}”. If maps write your town another way, or your part of it has a name of its own, "
+                 "change it under where you live in 🗂 My answers.")
 NOT_KNOWN = ("The form filler can't fill in this role's form: so far it knows Greenhouse's, reached from "
              "a link that is certainly this job's. Use its apply kit.")
 TOOK_BACK = applications.TOOK_BACK
@@ -335,7 +337,9 @@ def _in_order(app: dict) -> list[dict]:
 
 
 def _city(career_ops) -> dict | None:
-    """What to type in a form's search for a city, and which of its choices will do."""
+    """What to type in a form's search for a city, and which of its choices will do. The
+    region in full: a form hides every town it found whose name hasn't what was typed in
+    it, and it writes "Springfield, Missouri, United States"."""
     from pipeline import handoff
     where = handoff._dsect(handoff._load_yaml_or_empty(Path(career_ops) / "config" / "profile.yml"), "location")
     where = usual_answers.read(career_ops).facts.get("home") or where
@@ -343,7 +347,8 @@ def _city(career_ops) -> dict | None:
     if not (city and state and country):
         return None
     states, countries = places.spellings(state, country)
-    return {"find": f"{city}, {state}", "accept": sorted(f"{city}, {s}, {c}" for s in states for c in countries)}
+    city = places.town_name(city, state, country)
+    return {"find": f"{city}, {max(sorted(states), key=len)}", "accept": sorted(f"{city}, {s}, {c}" for s in states for c in countries)}
 
 
 def _self_id() -> tuple[list[dict], dict]:
@@ -1248,7 +1253,8 @@ def _ended(co: Path, app: dict, done: dict) -> dict:
         applications.save(app, BY_HAND, _why(done))
     elif done["why"] in _LOOK_AGAIN:
         app["approved"] = ""
-        applications.save(app, OPEN, _why(done))
+        looked = [a["find"] for q in done.get("detail") or [] if (a := app["answers"].get(q.get("key")) or {}).get("find")]
+        applications.save(app, OPEN, _why(done) + (_NO_SUCH_TOWN.format(looked[0]) if looked and done["why"] == "no_option" else ""))
     else:
         _stopped(app, done)
     try:
