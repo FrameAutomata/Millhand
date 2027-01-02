@@ -337,12 +337,12 @@ _ME = [(re.compile(p), what) for p, what in (
     (r"(?:street )?address line 1|street(?: address)?", "street"),
     (rf"(?:(?:what is |what's |please provide )?(?:your )?{_ZIP}"
      rf"|(?:what is|please provide) the {_ZIP} of your primary residence)", "zip"),
-    (r"(?:current )?city(?: of residence)?", "city"),
-    (rf"(?:current )?{_STATE}(?: of residence)?|(?:if applicable )?(?:in )?(?:which"
+    (rf"(?:current )?city(?: of residence)?|(?:which|what) city {_DO}(?: in)?", "city"),
+    (rf"(?:(?:what is |please (?:select|enter|provide) )?your )?(?:current )?{_STATE}(?: of residence)?|(?:if applicable )?(?:in )?(?:which"
      rf"|what) {_STATE.replace('<s>', '<s2>')} {_DO}(?: in)?", "state"),
     (rf"(?:in )?(?:which|what) country {_DO}(?: in)?|{_PLEASE} (?:the|your) country (?:in which|where) you (?:are )?{_NOW}{_LIVE}"
      r"|(?:what is |please select )?(?:your )?(?:current )?country of residence(?: from the list below)?", "country"),
-    (rf"{_PLEASE} the city and state you {_NOW}(?:reside|live)(?: in)?|if located in _US_ in what city and state do you reside"
+    (rf"{_PLEASE} the city and state you {_NOW}(?:reside|live)(?: in)?|(?:which|what) city and state {_DO}(?: in)?(?: as your primary place of residence)?|if located in _US_ in what city and state do you reside"
      rf"|where {_DO}(?: city state)?", "city state"),
     (rf"where {_DO} city state country", "city state country"),
     (r"(?:what is )?(?:your )?(?:current )?(?:mailing|home) address", "address"),
@@ -480,6 +480,8 @@ _TOPICS = [(fact, re.compile(p)) for fact, p in (
      r"(?! (?:laws?|at heights|on (?:high|live)|with (?:children|minors|animals|young|vulnerable|hazardous))\b)"
      r"|\bwork (?:authori[sz]ation|permit|visa|eligibility)\b(?! (?:cases?|applications?|petitions?))|(?<!'s )\bvisa status\b"
      r"|\b(?:need|require|have|hold) an? (?:\w+ )?visa(?= (?:to|in|that|for|now|or|and|if|at|status|sponsor\w*)\b|$)"),
+    ("office", r"\b(?:are|would|will|can|could|do) you (?:\w+ ){0,12}(?:on ?site|in office|in person|hybrid|(?:the|our|an?|this|its) (?:\w+ ){0,4}offices?)\b"
+     r"|\b(?:hybrid|on ?site|in office) (?:\w+ ){0,20}(?:confirm|acknowledge|(?:are|would|will|can|do|does|is) (?:you|this|that))\b"),
     ("move", r"(?<!office )(?<!employee )\brelocat\w+\b(?! experience)"),
     ("now", r"(?<!'s )\bnotice period\b|\bnotice (?:do|must|would) you\b"),
     ("home", rf"\b(?:are|do) you (?:(?:currently|presently|primarily|physically|now|either|not|willing|able|and|to|be) ){{0,5}}{_AT_HOME}"
@@ -840,8 +842,13 @@ def match(item, facts, about) -> Match | None:
         return None
     got = _privacy(item, facts, about.get("company") or "")
     if not got and item["kind"] != "choices" and len(item["options"]) != 1 and len(item["hint"]) <= _LABEL:
+        from pipeline import offices             # which reads a question with this module's own tools
+
         asked, each = _Asked(item, facts, about), (_work, _before, _now, _home, _move, _pay, _start, _adult, _bound, _family, _consents)
-        got = next(filter(None, (settle(asked) for settle in each)), None) if asked.q else None
+        office = offices.settle(item, facts, about)
+        if not (office and office.answer):
+            got = next(filter(None, (settle(asked) for settle in each)), None) if asked.q else None
+        got = office if office and not (got and got.answer) else got
     if not got and (fact := topic(item["label"])):           # saying it once would not settle this one either
         return Match(fact, why="it isn't worded in a way we know")
     return Match(got.fact, why="empty") if got and got.fact not in facts else got

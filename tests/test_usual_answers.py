@@ -162,6 +162,32 @@ def test_where_they_live_comes_first(sheet):
         usual_answers.save(sheet.co, "work", {"status": "any"})
 
 
+def test_the_office_is_measured_from_where_they_live(sheet):
+    def first():
+        return next(f["first"] for f in usual_answers.page(sheet.co) if f["id"] == "office")
+    office = {"miles": "30", "days": "3"}
+    assert first() == "Save where you live first."
+    with pytest.raises(Refused, match="where you live"):
+        sheet.save(office=office)
+    sheet.save(home={**HOME, "city": "Xyzzyville"})
+    assert "Xyzzyville" in first()
+    with pytest.raises(Refused, match="Xyzzyville"):
+        sheet.save(office=office)
+    sheet.save(home=HOME, office=office)
+    there = q("there", "Are you able to work from our Plano, TX office 3 days a week?", **YES_NO)
+    more = q("more", "Are you able to work from our Plano, TX office 4 days a week?", **YES_NO)
+    _, items = sheet.items(there, more)
+    assert not first() and _what(items, "there", "more") == [("filled", "Yes"), ("needed", "")] and items["there"]["source"] == "office"
+
+
+def test_an_office_they_said_yes_to_on_one_form_is_that_jobs_alone(sheet):
+    asked = q("there", "Are you able to work from our office 3 days a week?", **YES_NO)
+    app, items = sheet.items(asked)
+    apply_form.answer(sheet.co, sheet.job(), app, items["there"], "Yes")
+    assert _what(sheet.items(asked)[1], "there") == [("filled", "Yes")]
+    assert _what(sheet.items(asked, row="2", place="Houston, TX")[1], "there") == [("needed", "")]
+
+
 def test_moving_to_another_country_unsays_what_was_about_the_first(sheet):
     sheet.save(home=HOME, work={"status": "any"}, pay={"text": "$90,000"}, start={"weeks": "2"})
     sheet.save(home={**HOME, "city": "Toronto", "state": "Ontario", "zip": "", "country": "Canada", "zone": "Eastern"})
@@ -333,6 +359,7 @@ AGREED = [                       # the fact, what they said, a question, its ans
     ("family", {"also": "Vandelay Industries", "all": True}, "Do you have any relatives currently employed by Globex?", "No"),
     ("check", {"status": "check"}, "Are you willing to submit to a background check?", "Yes"),
     ("record", {"status": "no"}, "I consent to my interview being recorded.", "No"),
+    ("office", {"miles": "30", "days": "5"}, "Do you acknowledge that this is a hybrid role based in Dallas and you will be required to come into the office four days a week?", "Yes"),
     ("texts", {"status": "yes"}, "By selecting YES, I consent to receive SMS messages from Globex at the phone number provided on my job application.", "Yes"),
 ]
 
@@ -342,7 +369,7 @@ def test_what_is_theirs_alone_to_agree_to_is_answered_once_they_did(sheet, fact,
     asked = q("asked", label, **YES_NO)
     app, items = sheet.items(asked)
     assert (items["asked"]["state"], items["asked"]["answer"]) == ("needed", "")
-    sheet.save(**{fact: said})
+    sheet.save(home=HOME, **{fact: said})
     items = {i["id"]: i for i in apply_form.sort_out(sheet.co, sheet.job(), app)}
     assert (items["asked"]["state"], items["asked"]["answer"], items["asked"]["source"]) == ("filled", answer, fact)
 

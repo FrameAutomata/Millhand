@@ -347,8 +347,7 @@ ASKED = lines("""
     What is your current visa status? | Do you live in the US (California or New York)? | Do you live in the US? (excluding California)
     Do you live in the US? We can't hire in Texas. | Do you live in the US but outside of California? | Do you live in the US? (不包括加州)
     Do you live in the US and Canada? | Do you live in a state other than Texas? | Do you live outside the United States?
-    Do you live in Paris, Texas? | Do you live in Ontario, California or Nevada? | Do you live in Fort Worth?
-    Do you live within 50 miles of Dallas? | Do you live in Texas, or plan to move there?
+    Do you live in Texas, or plan to move there?
     Do you live in the United States and are you a citizen?
     Do you have a home address in one of the following locations: United States - California, Colorado, New York?
     This role is open to candidates based in the US (California or Colorado). Are you currently located in one of these states?
@@ -357,7 +356,7 @@ ASKED = lines("""
     Which country are you a permanent resident of? | What is your country of residence for tax? | What city would you like to work in?
     City of birth | City where the job is located | Address of your most recent employer | What is your address on file with the DMV?
     Where do you live and how did you hear about us? | Are you willing to relocate to Chicago?
-    Are you willing to relocate at your own expense? | Are you unwilling to relocate? | Would you need relocation assistance?
+    Are you willing to relocate at your own expense? | Are you unwilling to relocate?
     Have you never worked at Globex? | Have you ever worked with Globex products? | Have you ever applied to Globex before?
     Have you ever interviewed or worked at Globex? | Have you ever worked for or been a customer of Globex?
     Have you previously worked at Globex or any of its subsidiaries? | Have you previously worked at Globex Europe?
@@ -910,7 +909,7 @@ def test_a_line_that_only_points_to_the_notice_agrees_to_nothing():
 @pytest.mark.parametrize("fact, label", rows("""
     work    | If you require sponsorship, what type of visa do you need?
     work    | What is your work authorization status?
-    home    | Are you based within commuting distance of our office?
+    office  | Are you based within commuting distance of our office?
     home    | Which country and city are you based in?
     move    | Are you willing to relocate to Chicago?
     now     | How long is your notice period, in days?

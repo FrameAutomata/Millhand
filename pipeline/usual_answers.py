@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from pipeline import applications, handoff, places, wordings
+from pipeline import applications, handoff, offices, places, wordings
 from pipeline._batch_common import read_text
 from pipeline.applications import Refused
 
@@ -39,6 +39,8 @@ class Fact:
     fields: tuple[Field, ...]
 
 
+_MILES = tuple((str(n), f"{n} miles ({km} km)") for n, km in ((10, 15), (20, 30), (30, 50), (40, 65), (50, 80), (75, 120)))
+_DAYS = (*((str(n), f"Up to {n} day{'s' if n > 1 else ''}") for n in (1, 2, 3, 4)), ("5", "All five"))
 _WEEKS = tuple((str(n), f"{n} week{'s' if n > 1 else ''}") for n in (1, 2, 3, 4, 6, 8, 12))
 FACTS = (
     Fact("home", "Where do you live?", "Forms ask for all of it, for your state alone, or whether you live in a country.", (
@@ -52,6 +54,10 @@ FACTS = (
             (wordings.NEEDS, "No, I need an employer to sponsor me"))),)),
     Fact("move", "Would you move for a job?", "", (
         Field("status", "", "choice", (("no", "No, I'd work from where I live"), ("yes", "Yes, anywhere in {country}"))),)),
+    Fact("office", "Could you work in an office near where you live?",
+         "Forms are told Yes only when the office is clearly within this distance and they ask for no more days than this. It is "
+         "measured in a straight line from the middle of your town to the middle of the office's. Any other office is asked about.", (
+             Field("miles", "How far from home", "choice", _MILES), Field("days", "Days a week, whichever they are", "choice", _DAYS))),
     Fact("before", "Have you worked for the company you are applying to?",
          "Forms are told No unless your résumé or this list names the company. So list every employer your résumé leaves "
          "out, and any other name yours go by: a short form, an old name, a parent or sister company, or a company you "
@@ -167,6 +173,8 @@ def _as_facts(co: Path, values: dict) -> dict:
                       "year": wordings.a_year(pay["year"] or (pay["text"] if pay.get("in") == "US" else ""))}
     out.update({f: values[f]["status"] for f in ("bound", "check") if f in values})
     out.update({f: values[f]["status"] == "yes" for f in ("record", "texts") if f in values})
+    if "office" in values:
+        out["office"] = {k: int(values["office"][k]) for k in ("miles", "days")}
     if "family" in values:
         out["family"] = values["family"]["also"]
     if "start" in values:
@@ -203,10 +211,22 @@ def page(career_ops) -> list[dict]:
         saved = {f.name: values[fact.id].get(f.name, "") for f in fact.fields} if fact.id in values else None
         out.append({"id": fact.id, "in": code if fact.id in _OF_COUNTRY else "", "ask": fact.ask.format(country=country or "the country you live in"), "note": fact.note, "value": saved,
                     "suggested": None if saved else offers.get(fact.id),
-                    "first": "" if country or fact.id not in _OF_COUNTRY else "Save where you live first.",
+                    "first": _first(fact.id, values),
                     "fields": [{"name": f.name, "label": f.label, "kind": f.kind, "need": f.need,
                                 "choices": [[v, said.format(country=country or "the country")] for v, said in f.choices]} for f in fact.fields]})
     return out
+
+
+def _first(fact_id: str, values: dict) -> str:
+    """What has to be there before this one can be asked, as a sentence for them."""
+    if fact_id not in (*_OF_COUNTRY, "office"):
+        return ""
+    home = values.get("home")
+    if not home or not places.country_code(home.get("country", "")):
+        return "Save where you live first."
+    if fact_id == "office" and not offices.knows(wordings.home_of(home)):
+        return f"We don't know where {home.get('city') or 'your town'} is, so no distance can be measured from there."
+    return ""
 
 
 def _suggested(co: Path) -> dict:
@@ -279,6 +299,9 @@ def _checked(co: Path, fact: Fact, value: dict, values: dict) -> dict:
         out["in"] = code
         if out.get("year") and not wordings.a_year(out["year"]):
             raise Refused("Write one amount for a whole year there, such as 95000.")
+    elif fact.id == "office":
+        if first := _first(fact.id, values):
+            raise Refused(first)
     elif fact.id == "before":
         out["cv"] = read_text(co / "cv.md")
         if not out["cv"].strip():
