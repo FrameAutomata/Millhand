@@ -96,7 +96,8 @@ function list(q, el) {
   input.onblur = () => { shut(); input.value = ""; };
   if (q.type === "lookup") input.oninput = async () => {
     const got = await (await fetch(`/places?text=${encodeURIComponent(input.value)}`)).json();
-    if (input.getAttribute("aria-expanded") === "true") offer(got);
+    const has = (place) => place.toLowerCase().includes(input.value.trim().toLowerCase());      // as Greenhouse's list hides the rest
+    if (input.getAttribute("aria-expanded") === "true") offer(got.filter(has));
   };
 }
 

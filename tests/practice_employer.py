@@ -26,7 +26,7 @@ from pipeline import form_runner  # noqa: E402
 # Read at import: a conftest fixture hides the machine's browsers from each test.
 BROWSER_ENV = {name: value for name, value in os.environ.items() if name.startswith("PLAYWRIGHT_")}
 PAGE = Path(__file__).with_name("practice_employer.html")
-PLACES = ["Springfield, IL, USA", "Springfield, MO, USA"]
+PLACES = ["Springfield, Illinois, United States", "Springfield, Missouri, United States"]
 
 QUESTIONS = [
     {"key": "first_name", "type": "text", "label": "First Name", "required": True},

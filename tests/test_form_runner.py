@@ -63,7 +63,7 @@ def _answers(**changes) -> dict:
         "phone": {"text": "+1 214 555 0100"},
         "resume": {"file": {"name": "Ada - Resume.pdf", "type": "application/pdf",
                             "data": base64.b64encode(RESUME).decode()}},
-        "candidate-location": {"find": "Springfield", "accept": ["Springfield, IL, USA"]},
+        "candidate-location": {"find": "Springfield", "accept": ["Springfield, Illinois, United States"]},
         "question_1": {"pick": ["Yes"]},
         "question_2[]": {"pick": ["Go", "Python"]},
         "question_3": {"text": "Because it moves data.\nAnd I like data."},
@@ -219,7 +219,7 @@ def test_it_sends_exactly_what_was_given_once(practice):
     [application] = practice.applications(url)
     assert application["answers"] == {
         "first_name": "Ada", "email": "ada@example.com", "country": ["Canada +1"], "phone": "+1 214 555 0100",
-        "resume": "Ada - Resume.pdf", "candidate-location": ["Springfield, IL, USA"], "question_1": ["Yes"],
+        "resume": "Ada - Resume.pdf", "candidate-location": ["Springfield, Illinois, United States"], "question_1": ["Yes"],
         "question_2[]": ["Go", "Python"], "question_3": "Because it moves data.\nAnd I like data.",
         "keep": ["Globex may keep it for a year."], "consent": ["I agree to let Globex store my data."]}
     # Before the go: the résumé, and nothing else. After it: one application.
@@ -355,8 +355,10 @@ def test_an_answer_the_form_cannot_take(practice):
         "two where one goes": (_answers(question_1={"pick": ["Yes", "No"]}), "unanswered", allowed),
         "not a choice": (_answers(question_1={"pick": ["Maybe"]}), "no_option", allowed),
         "other wording": (_answers(consent={"pick": ["I agree to something else."]}), "no_option", ""),
-        "no such place": (_answers(candidate__location={"find": "Springfield", "accept": ["Springfield, OR, USA"]}),
+        "no such place": (_answers(candidate__location={"find": "Springfield", "accept": ["Springfield, Oregon, United States"]}),
                           "no_option", place),
+        "a place its list hides": (_answers(candidate__location={"find": "Springfield, MO", "accept": practice_employer.PLACES[1:]}),
+                                   "no_option", place),
         "either of two places": (_answers(candidate__location={"find": "Springfield", "accept": practice_employer.PLACES}),
                                  "two_options", place),
         "too long": (_answers(first_name={"text": "A" * 256}), "too_long", "First Name"),

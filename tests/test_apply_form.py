@@ -1076,8 +1076,17 @@ def test_contact_details_country_and_city_are_known(desk):
                 q("candidate-location", "Location (City)", "list", lookup=True))
     answers = desk.ready()["answers"]
     assert answers["country"] == {"pick": ["United States +1"]} and answers["phone"] == {"text": "214 555 0100"}
-    assert answers["candidate-location"]["find"] == "Dallas, TX"
+    assert answers["candidate-location"]["find"] == "Dallas, Texas"        # its list hides what hasn't this in it
     assert {"Dallas, Texas, United States", "Dallas, TX, USA"} <= set(answers["candidate-location"]["accept"])
+
+
+@pytest.mark.parametrize("city, state, country, find", [
+    ("springfield", "il", "USA", "Springfield, Illinois"), ("St Louis", "Missouri", "United States", "St. Louis, Missouri"),
+    ("New York City", "NY", "US", "New York, New York"), ("Toronto", "ON", "Canada", "Toronto, Ontario"), ("Xyzzyville", "TX", "US", "Xyzzyville, Texas")])
+def test_a_town_is_looked_for_as_a_form_writes_it(desk, city, state, country, find):
+    (desk.co / "config" / "profile.yml").write_text(f"location: {{city: {city}, state: '{state}', country: {country}}}\n", encoding="utf-8")
+    got = apply_form._city(desk.co)
+    assert got["find"] == find and any(shown.startswith(find + ", ") for shown in got["accept"])
 
 
 def test_an_answer_the_box_is_too_short_for(desk):
@@ -1381,7 +1390,6 @@ def real(desk, practice, runs, monkeypatch):  # noqa: F811
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(form_runner, "SITES", (practice.site,))
     runs(sys.executable, practice_employer.__file__, str(practice.port), "10")
-    monkeypatch.setattr("pipeline.places.spellings", lambda region, country: ({"IL"}, {"USA"}))
     profile = desk.co / "config" / "profile.yml"
     profile.write_text(profile.read_text().replace("Dallas", "Springfield").replace("TX", "IL"), encoding="utf-8")
 
@@ -1395,11 +1403,21 @@ def real(desk, practice, runs, monkeypatch):  # noqa: F811
 ANSWERS = ("1", "1")                             # authorized to work here, and the box to tick
 
 
+def test_a_town_the_form_does_not_list_is_named(real):
+    profile = real.co / "config" / "profile.yml"
+    profile.write_text(profile.read_text().replace("Springfield", "Shelbyville"), encoding="utf-8")
+    url = real.job(small_print="By applying you agree to the Globex terms.")
+    real.type_in("yes", *ANSWERS, "9", "Because it moves data.", "send")
+    [app] = applications.everything()
+    assert app["state"] == OPEN and real.practice.applications(url) == []
+    assert app["why"].startswith(form_runner.WHY["no_option"] + " (Location (City)) It looked for “Shelbyville, Illinois”.")
+
+
 def test_the_whole_of_it(real, capsys):
     url = real.job(small_print="By applying you agree to the Globex terms.")
     real.type_in("yes", *ANSWERS, "9", "Because it moves data.", "send")
     [sent] = real.practice.applications(url)
-    assert sent["answers"]["first_name"] == "Pat" and sent["answers"]["candidate-location"] == ["Springfield, IL, USA"]
+    assert sent["answers"]["first_name"] == "Pat" and sent["answers"]["candidate-location"] == ["Springfield, Illinois, United States"]
     assert sent["answers"]["question_3"] == "Because it moves data." and sent["robot"] is True
     assert real.row()["status"] == "Applied" and "Sent." in capsys.readouterr().out
     data.save_status_overrides({})               # somebody drags it back to Evaluated
