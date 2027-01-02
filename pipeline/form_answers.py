@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from pipeline import ai_check, handoff, kit_files, never_apply, usual_answers, wordings
+from pipeline import ai_check, handoff, kit_files, never_apply, offices, usual_answers, wordings
 from pipeline._batch_common import atomic_write_text, job_description_block, one_line, parse_json_loose
 
 APPROVED = "approved-answers.json"
@@ -744,7 +744,7 @@ def _where(item: dict, country: str | None) -> str | None:
     "". None when it is of use to this role alone: nobody can say which country that is, or
     it is about moving to where the job is."""
     fact = "" if re.search(r"_[A-Z]{2}_", wordings._norm(item["label"])) else wordings.fact_of(item["label"])
-    return None if fact == "move" else country or None if fact == "work" else country if fact == "pay" else ""
+    return None if fact in ("move", "office") or fact == "home" and offices.of_this_job(item["label"]) else country or None if fact == "work" else country if fact == "pay" else ""
 
 
 def _approval(item: dict, approved: list[dict], kit: str, country: str | None) -> dict | None:
@@ -775,7 +775,7 @@ def view(career_ops, job, *, profile: str, urls=()) -> dict:
 
 # The questions that are theirs alone, and that a usual answer may be to.
 _SAID_ONCE = {"before": (ONLY_YOU,), "adult": (AGE,), "work": (LEGAL, ONLY_YOU), "privacy": (CONSENT,), "bound": (AGREED, ONLY_YOU),
-              "family": (AGREED, ONLY_YOU), "check": (LEGAL,), "record": (CONSENT,), "texts": (CONTACT, CONSENT)}
+              "family": (AGREED, ONLY_YOU), "check": (LEGAL,), "record": (CONSENT,), "texts": (CONTACT, CONSENT), "office": (CONSENT,)}
 
 
 def _about(job, items: list[dict], about: dict | None) -> dict:

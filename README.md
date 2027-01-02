@@ -434,15 +434,19 @@ rest, and shows you in full anything the form has you agree to. Run it where you
 data and LibreOffice are. Building the kit first can use a few AI calls.
 
 **Answer the usual questions once.** Most forms ask the same things: whether you can work
-in the country and need a visa, where you live, whether you'd move, whether you worked
-there before, what pay you want and when you could start. Also whether a non-compete binds
-you, a relative works or has worked there, you'd agree to a background check, and
-interviews may be recorded or texts sent. Press **🗂 My answers** at the
-top of the board, or run `python -m pipeline.apply_form answers`, and answer them once.
-Every form that asks then gets your answer, worded the way that form wants it.
+in the country and need a visa, where you live, whether you'd move or can come to the
+office, whether you worked there before, what pay you want and when you could start. Also
+whether a non-compete binds you, a relative works or has worked there, you'd agree to a
+background check, and interviews may be recorded or texts sent. Press **🗂 My answers** at
+the top of the board, or run `python -m pipeline.apply_form answers`, and answer them
+once. Every form that asks then gets your answer, worded the way that form wants it.
 
 - It answers only a question it is sure about. One it can't be sure of, such as a
   sponsorship question on a job in another country, is still yours, and the card says why.
+- For the office, you say how far from home it may be and up to how many days a week. A
+  form is told Yes only when its office is clearly within that distance, and everything else
+  it says holds too. Any other office is still yours to answer. Distances are straight lines
+  between the middles of two towns, so a drive is longer.
 - For pay, tick **Say “Negotiable” instead** and a form gets your figure only when it asks
   for one. Some take only a number, so give one yearly amount for those too.
 - Read what you signed before you say that no agreement binds you: an employer may rely on
