@@ -253,6 +253,14 @@ class TestParseJobLog:
         draftco = by_key[handoff.role_key("Draftco", "Product Engineer")]
         assert draftco.status == "drafted"      # note is not SUBMITTED
 
+    @pytest.mark.parametrize("person", ["me", "you", "Jordan", "Thomas"])
+    def test_needs_person_is_handoff(self, person):
+        log = f"## Needs {person}\n- **Example Labs — Engineer**: awaiting review."
+        [role] = handoff.parse_job_log(log)
+        assert role.key == handoff.role_key("Example Labs", "Engineer")
+        assert role.status == "handoff"
+        assert role.source == "needs_person"
+
     def test_needs_thomas_and_to_finish_are_handoff(self):
         by_key = _tracked_by_key(handoff.parse_job_log(SAMPLE_JOB_LOG))
         assert by_key[handoff.role_key("micro1", "Software Engineer, micro Platforms")].status == "handoff"

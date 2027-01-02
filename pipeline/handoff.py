@@ -276,7 +276,7 @@ class TrackedRole:
     url: str = ""
     reason: str = ""
     date: str = ""
-    source: str = ""         # applied_table | waas_table | needs_thomas | to_finish | claimed | skipped_prose | writeback | tracker
+    source: str = ""         # applied_table | waas_table | needs_person | to_finish | claimed | skipped_prose | writeback | tracker
     employer_url: str = ""   # where the agent worked on it, for a role found on a site in BY_HAND_BOARDS
 
 
@@ -678,7 +678,7 @@ def parse_job_log(text: str, known_companies: set[str] | None = None) -> list[Tr
     """Extract every acted-on role from JOB_LOG.md.
 
     High-confidence structured sources (exact): the ``## Applied`` table, the
-    Work-at-a-Startup table, the ``## Needs Thomas`` / ``## To finish manually``
+    Work-at-a-Startup table, the ``## Needs <person>`` / ``## To finish manually``
     bullet lists (→ handoff), and ``## Claimed``.
 
     Best-effort prose source (precision-first, partial recall by design): skip
@@ -780,9 +780,9 @@ def parse_job_log(text: str, known_companies: set[str] | None = None) -> list[Tr
         # which the fuzzy matcher then over-matches against the sibling role
         # (review bug, reproduced). Truncation is for keyword lines only, where
         # the role runs into trailing "[board] date (commentary)" annotations.
-        if h2.startswith("needs thomas"):
+        if h2.startswith("needs "):
             emit(company, role, "handoff", reason=trailing,
-                 board=_board_from_text(stripped), date=date_str, source="needs_thomas")
+                 board=_board_from_text(stripped), date=date_str, source="needs_person")
         elif h2.startswith("to finish manually"):
             emit(company, role, "handoff", reason=trailing,
                  board=_board_from_text(stripped), date=date_str, source="to_finish")
