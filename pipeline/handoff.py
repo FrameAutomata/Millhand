@@ -1882,7 +1882,7 @@ def _out_of_area_note(fresh: list[WorkOrderItem]) -> list[str]:
     n = sum(1 for i in fresh if i.area)
     if not n:
         return []
-    return [f"The last {n} need someone on site somewhere the candidate has not said "
+    return [f"The last {n} are for somewhere the candidate has not said "
             f"they can work ({OUT_OF_AREA_TAG} in `Where`) — they sort last for that "
             f"reason alone. Do NOT prepare or submit these, whatever the submit policy "
             f"above says: they are blocked on the candidate, not on you, so record "
@@ -2901,9 +2901,9 @@ _LEAD_STOP = ("Prepare this application through the browser and stop before "
 # nothing: that status is RE-EMITTED at the top of every later work-order under
 # "form filled — click Submit", so telling the agent to record it would invert
 # the demotion on the next run.
-_LEAD_OUT_OF_AREA = ("Do NOT prepare or submit this application. It needs someone on "
-                     "site somewhere the candidate has not said they can work, so it is "
-                     "blocked on them, not on you: record `handoff` and move on.")
+_LEAD_OUT_OF_AREA = ("Do NOT prepare or submit this application. It is for somewhere the "
+                     "candidate has not said they can work, so it is blocked on them, not "
+                     "on you: record `handoff` and move on.")
 _LEAD_SUBMIT = "Apply to this role through the browser, then record the outcome."
 
 
@@ -2968,10 +2968,9 @@ def role_prompt(company: str, role: str, url: str, *,
     ]
     if area:
         lines.append(
-            f"{OUT_OF_AREA_TAG}: {area} — this role needs someone on site somewhere "
-            "the candidate has not said they can work, so it is blocked on them "
-            "whatever the submit policy above says. Do not assume the posting "
-            "will go remote."
+            f"{OUT_OF_AREA_TAG}: {area} — this role is for somewhere the candidate has "
+            "not said they can work, so it is blocked on them whatever the submit "
+            "policy above says. Do not assume that will change."
         )
     if report:
         lines.append(f"Evaluation report: {report}")
@@ -3249,7 +3248,7 @@ def run(
     commutable = commutable_area()
     # Excluded Skips are not "sorted last": they are not in any work-order.
     away = sum(1 for q in queue if q.area and not q.skip_decided)
-    if not commutable:
+    if not commutable and not away:
         print("[handoff] out of area: gate OFF -- no commutable metros in the search "
               "config (no non-remote pass with a location, or the config is unreadable)")
     elif from_export and not away:
@@ -3259,8 +3258,8 @@ def run(
         print(f"[handoff] out of area: gate OFF -- the scored export at {queue_path} "
               "carries no `area` field (the tracker queue derives it from Notes)")
     else:
-        print(f"[handoff] out of area: {away} of {len(queue)} queued roles need presence "
-              f"outside {', '.join(commutable)} (sorted last)")
+        print(f"[handoff] out of area: {away} of {len(queue)} queued roles are "
+              f"outside {', '.join(commutable) or 'the countries searched'} (sorted last)")
 
     # One session per site the scraper searches from (ranked + limited within
     # each site). A specific --board narrows the build to that one site.

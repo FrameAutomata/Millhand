@@ -62,7 +62,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from pipeline import (application_card, applications, apply_form, apply_kit, auto_apply, employer_posting, form_runner, hosted,
+from pipeline import (application_card, applications, apply_form, apply_kit, auto_apply, countries, employer_posting, form_runner, hosted,
                       kit_files, never_apply, notices, role_select, screen, search_config, state_sync)
 from pipeline._batch_common import atomic_write_text, env_int, identity_key
 from pipeline.applications import APPLIED, APPROVED, BY_HAND, CODE, OPEN, READY as FILLED_IN, SENDING, UNCONFIRMED, Refused
@@ -164,6 +164,7 @@ class Day:
     ask: list[str] = field(default_factory=list)
     new: int = 0             # of `ready`, how many were not ready last time
     closed: int = 0
+    away: int = 0            # applications whose job turned out to be outside the places they search
     failed: int = 0          # kits that couldn't be built
     in_a_row: int = 0
     forms: int = 0           # how many applications may be waiting or on their way at once
@@ -347,15 +348,19 @@ def _forms(co: Path, root: Path, *, owner: bool) -> tuple[int, str]:
     return NO_LIMIT if most is None else most, trouble
 
 
-def _in_hand(rows: list[dict], never) -> list[tuple[dict, dict]]:
-    """(row, application) for each one under way whose role is still open, best first, and
-    those with no place to wait yet after the others."""
-    out = {}
+def _in_hand(rows: list[dict], never, day: Day) -> list[tuple[dict, dict]]:
+    """(row, application) for each one under way whose role is still open and in reach, best
+    first, and those with no place to wait yet after the others."""
+    out, day.away = {}, 0
     for app in application_card.records():       # of two for one row, the one that counts comes last
         if app["state"] in (OPEN, FILLED_IN, APPROVED, SENDING, CODE) and not apply_form.on_never_list(app, never):
             with contextlib.suppress(Refused):
                 row = apply_form._on_board(rows, app)
-                if row.get("status_canonical") == "Evaluated" and not never_apply.matches(row["company"], never):
+                if row.get("status_canonical") != "Evaluated" or never_apply.matches(row["company"], never):
+                    continue
+                if applications.out_of_reach(app, row):
+                    day.away += not app.get("parked")
+                else:
                     out[row["num"]] = row, app
     return sorted(out.values(), key=lambda pair: (bool(pair[1].get("parked")), -(pair[0].get("score_value") or 0)))
 
@@ -565,6 +570,10 @@ def _finish(co: Path, root: Path, hand: list[tuple[dict, dict]], taken: _Taken, 
                 app, kit = _by_itself(co, root, row, app, key, day, owner=owner, stuck=stuck)
                 if kit and not stuck and _kit(co, root, row, key, day, owner=owner):
                     app = _fill(co, row, app, day, owner=owner)
+                countries.mark(co, [row])        # building the kit asks the employer too
+                if applications.out_of_reach(app, row):
+                    day.away += 1
+                    continue
             elif ours and day.late and day.could(app["id"]):
                 day.left |= (bool(app.get("parked")) or _changed(co, row, app, day) or app["state"] == OPEN and not _left(co, row, app)
                              or bool(app["kit"] and not app.get("auto") and apply_kit.would_spend(co, row)))
@@ -599,8 +608,8 @@ def _on_record(co: Path, row: dict, rows: list[dict], never) -> tuple[bool, dict
         return False, app if apply_form.still_by_hand(co, row, app) else None
     if apply_form.is_for(app, row):              # `open` is one that wouldn't fill in (_finish)
         return app["state"] != OPEN, app
-    own = [r.get("status_canonical") for r in rows if apply_form.is_for(app, r)]
-    return "Evaluated" in own or "SKIP" in own, None
+    own = [r for r in rows if apply_form.is_for(app, r)]
+    return any(r.get("status_canonical") == "SKIP" or r.get("status_canonical") == "Evaluated" and not applications.out_of_reach(app, r) for r in own), None
 
 
 # ── the day's run ────────────────────────────────────────────────────────────
@@ -677,7 +686,7 @@ def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool, min_score
     for app in application_card.records():
         if app["state"] in (APPLIED, UNCONFIRMED):
             taken.add(app["company"], app["role"], app["id"])
-    hand = _in_hand(rows, never)
+    hand = _in_hand(rows, never, day)
     if day.forms:
         keys = {kit_files.kit_key(job.url, job.role): job for _, job in pairs}
         ask = _whom_to_ask(co, [job for _, job in pairs], asked, min(max(LOOKUPS, limit), MOST_LOOKUPS))
@@ -688,6 +697,8 @@ def gather(co: Path, root: Path, day: Day, *, limit: int, owner: bool, min_score
         # Of the parked, which come last, only those that may get a place today.
         soon = hand[:sum(not app.get("parked") for _, app in hand) + day.forms]
         _look_up(co, [*(apply_form.job_for_row(r) for r, _ in soon), *listed, *ask], owner=owner)
+        countries.mark(co, rows)                 # by what was just found
+        pairs, hand = [(row, job) for row, job in pairs if not row["area"]], _in_hand(rows, never, day)
         # An answer that couldn't be kept is remembered here, or it would be asked for every day.
         now = _utc()
         asked = {key: now if job in ask else asked[key] for key, job in keys.items() if job in ask or key in asked}
@@ -788,6 +799,9 @@ def _one(co: Path, root: Path, row: dict, job, key: str, rows, never, taken: _Ta
     if apply_kit._employer(co, job).get("closed"):
         day.closed += 1
         return
+    countries.mark(co, [row])                    # building the kit asks the employer too
+    if row["area"]:
+        return
     if built and not by_hand:
         app = _fill(co, row, app, day, owner=owner, opened=True)
         if _counted(co, row, app, day, new=True):            # they may have approved it meanwhile, say
@@ -813,7 +827,7 @@ def flag(career_ops, rows: list[dict]) -> None:
     kinds = {key: kind for kind in (ASK, READY) for key in saved.get(kind) or [] if isinstance(key, str)}
     for row in rows:
         row["packet"] = ""
-        if not kinds or row.get("status_canonical") != "Evaluated":
+        if not kinds or row.get("status_canonical") != "Evaluated" or row.get("area"):
             continue
         job = role_select.job_for_row(row)
         if job is not None:
@@ -915,7 +929,7 @@ def run(co: Path, root: Path, *, limit: int, owner: bool, notify: bool = True, u
         _log(gap.message)
     _log(f"{len(day.ready)} ready ({day.new} new), {len(day.waiting)} applications waiting ({day.made} new), "
          + (f"{len(day.going)} going by themselves, " if day.auto else "") +
-         f"{len(day.ask)} to decide on, {day.closed} closed, {day.failed} failed"
+         f"{len(day.ask)} to decide on, {day.closed} closed, " + (f"{day.away} outside the places searched, " if day.away else "") + f"{day.failed} failed"
          + (", and more for the next run, as this one ran out of time" if day.left else "") + f"; details in {path}")
     if notify:
         counted = bool(text := message(day)) and notices.send(text, urlopen=urlopen)

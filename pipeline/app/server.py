@@ -4256,7 +4256,7 @@ def _application_worker(req, request: Request, doing: str, work, before=None, af
 def application_fill(req: ApplicationRequest, request: Request) -> JSONResponse:
     """Fill the form in with the answers there are now. Nothing is sent."""
     return _application_worker(req, request, "fill",
-                               lambda co, app, _: apply_form.fill_in(co, app, wait=_APPLICATION_TURN))
+                               lambda co, app, _: apply_form.fill_in(co, {**app, "touched": True}, wait=_APPLICATION_TURN))
 
 
 @app.post("/api/application/send")

@@ -550,13 +550,16 @@ def test_the_message_before_says_it_too(ai):
     assert applications.UNREAD in ai.told[0]
 
 
-def test_the_panel_counts_those_that_wait_to_be_read(ai, board):  # noqa: F811
+def test_the_panel_counts_those_that_wait_to_be_read(ai, board, monkeypatch):  # noqa: F811
     assert board.save(ai_writing=True).json()["settings"]["ai_writing"]
     ai.ready(1, NAME, RESUME, WHY)
     page = board.client.get("/api/auto").json()
     assert (page["unread"], page["going"]) == (0, 1)
     page = board.save(ai_writing=False).json()
     assert (page["unread"], page["going"]) == (1, 0)
+    rows = apply_form._rows
+    monkeypatch.setattr(apply_form, "_rows", lambda co: [{**row, "area": "Canada"} for row in rows(co)])
+    assert board.client.get("/api/auto").json()["unread"] == 0      # it waits for nobody, and is on no list
 
 
 @pytest.mark.parametrize("settings,more,says", [

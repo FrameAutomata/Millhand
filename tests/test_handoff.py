@@ -4015,7 +4015,7 @@ class TestOutOfArea:
         md = handoff.render_work_order_md(items, board="linkedin", total_queue=2, touched=0)
         assert "| Where |" in md
         assert f"{handoff.OUT_OF_AREA_TAG} — On-site Chicago, IL" in md
-        assert "The last 1 need someone on site" in md
+        assert "The last 1 are for somewhere the candidate has not said" in md
         # The reachable row's cell is blank — a mark on every row is wallpaper.
         metrocare = [l for l in md.splitlines() if "Metrocare" in l][0]
         assert handoff.OUT_OF_AREA_TAG not in metrocare
@@ -4023,7 +4023,7 @@ class TestOutOfArea:
     def test_a_work_order_with_nothing_out_of_area_reads_as_before(self):
         items = handoff.build_work_order([self._q("Metrocare", 4.9)], [])
         md = handoff.render_work_order_md(items, board="linkedin", total_queue=1, touched=0)
-        assert handoff.OUT_OF_AREA_TAG not in md and "need someone on site" not in md
+        assert handoff.OUT_OF_AREA_TAG not in md and "The last" not in md
 
     def test_the_jsonl_carries_the_verdict_for_the_agent(self):
         items = handoff.build_work_order(
@@ -4097,6 +4097,7 @@ class TestOutOfAreaIsNeverAutoSubmitted:
         # merely that a status word appears somewhere is vacuous — the legend
         # lists all five on every prompt whatever the policy.
         assert p.startswith(handoff._LEAD_OUT_OF_AREA), p.splitlines()[0]
+        assert "on site" not in p                # it may be a remote job in another country
         assert '"status": "handoff"' in p
         assert f'"status": "{handoff.READY_STATUS}"' not in p
 

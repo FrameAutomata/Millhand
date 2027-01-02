@@ -147,7 +147,7 @@ def _application(co: Path, row: dict, job, app: dict) -> dict:
            "again": not sent or wanted_code, "wanted_code": wanted_code, "only_self_id": bool(app.get("only_self_id")), "kit": bool(app.get("kit")),
            "asks": [{**a, "agreed": a["text"] in app["agreed"], "usual": bool(a.get("usual"))} for a in app.get("asks") or []],
            "items": [], "files": [], "pictures": {}, "check": app.get("check") not in (None, "off"), "later": False,
-           "listed": bool(_tag(app)) and (state != BY_HAND or _still_theirs(co, row, app, apply_form.applied_to(co, apply_form._rows(co)))),
+           "listed": bool(_tag(app)) and not applications.out_of_reach(app, row) and (state != BY_HAND or _still_theirs(co, row, app, apply_form.applied_to(co, apply_form._rows(co)))),
            "closed": (not sent or wanted_code) and bool(apply_kit._employer(co, job).get("closed")),
            "last": "" if _why(app) else notices.ended(app).get("why", "")}
     if app.get("form"):
@@ -274,7 +274,8 @@ def _still_theirs(co: Path, row: dict, app: dict, applied: list) -> bool:
 
 def _summary(path: Path) -> tuple | None:
     """(whose row, what the list says of it, its name in a link, the title it was sent for
-    or "") for one record."""
+    or "", whether it leaves the list when its row has an area: `applications.out_of_reach`) for one
+    record."""
     try:
         at = path.stat()
         stamp = (at.st_mtime_ns, at.st_size)
@@ -282,7 +283,8 @@ def _summary(path: Path) -> tuple | None:
             return kept[1]
         app = applications.load(path.parent.name)
         got = ((app["company"], app["role"], posting_key(app["found"])), _tag(app), app["ref"],
-               handoff.role_key(app["company"], app["role"]) if app["state"] in (APPLIED, UNCONFIRMED) else "")
+               handoff.role_key(app["company"], app["role"]) if app["state"] in (APPLIED, UNCONFIRMED) else "",
+               applications.out_of_reach(app, {"area": "?"}))
     except (OSError, Refused, KeyError):
         return None
     _summaries[path] = (stamp, got)
@@ -302,16 +304,18 @@ def flag(career_ops, rows: list[dict], working=lambda row: False) -> None:
         settings = applications.auto()
     for name in _names():
         if got := _summary(applications.folder(name) / applications.RECORD):
-            whose, tag, ref, title = got
-            tags[whose] = name, tag, ref
+            whose, tag, ref, title, leaves = got
+            tags[whose] = name, tag, ref, leaves
             sent |= {name, title} if title else set()
     for row in rows:
         row["application"] = row["application_ref"] = ""
         row["sent_already"] = row["application_goes"] = False
         if not tags:
             continue
-        name, tag, row["application_ref"] = tags.get(
-            (row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", "", ""))
+        name, tag, row["application_ref"], leaves = tags.get(
+            (row["company"], row["role"], posting_key(data.extract_url(row["notes"]))), ("", "", "", False))
+        if leaves and row.get("area"):
+            tag = ""
         if row.get("status_canonical") == "Evaluated":
             if tag in (APPROVED, SENDING, CODE) and not working(row) and not applications.held_elsewhere():
                 tag = BY_HAND if tag == CODE else _dropped(name)

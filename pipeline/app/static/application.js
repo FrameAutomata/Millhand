@@ -502,7 +502,8 @@ const autoSends = (card) => card.state === "ready" && !card.stopped && !card.ref
 function tagApplication(card) {
   const held = (card.state === "ready" && card.why) || (card.state === "approved" && !card.task && !card.held);
   const elsewhere = card.state === "code" && !card.task && !card.held;      // this job's other row is the one to open
-  const tag = elsewhere ? "" : held ? "not sent" : APPLICATION_TAGS[card.state] && (card.state !== "by hand" || card.listed) ? card.state : "";
+  const tag = elsewhere || (card.state === "ready" && card.listed === false) ? ""
+    : held ? "not sent" : APPLICATION_TAGS[card.state] && card.listed !== false ? card.state : "";
   const goes = tag === "ready" && autoSends(card);
   if ((appUi.job.application || "") === tag && Boolean(appUi.job.application_goes) === goes) return;
   Object.assign(appUi.job, { application: tag, application_goes: goes });

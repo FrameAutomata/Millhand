@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from pipeline import (ai_check, applications, apply_kit, apply_mode, cover_letters, employer_posting, form_answers,
+from pipeline import (ai_check, applications, apply_kit, apply_mode, countries, cover_letters, employer_posting, form_answers,
                       form_runner, kit_files, never_apply, places, search_config, state_sync, usual_answers, wordings)
 from pipeline._batch_common import _employer_tokens, companies_match_ignoring_corporate_form, node_env
 from pipeline.applications import (APPLIED, APPROVED, ASK, BY_HAND, CODE, OPEN, READY, SENDING, UNCONFIRMED, Refused, or_ask)
@@ -296,8 +296,9 @@ def _checks(co: Path, rules: Rules, job, jd: str, app: dict) -> tuple[str, list[
         first.append(f"The board says {job.company}, and the form is {about['company'] or 'nobody'}'s.")
     if not employer_posting.same_title(job.role, about["title"]):
         first.append(f"The board says {job.role}, and the form is for {about['title'] or 'no title'}.")
-    if job.area:
-        first.append(f"It is outside the places you search: {job.area}.")
+    home = countries.searched(search_config.load_search_config(root=search_config.ROOT))
+    if away := job.area or countries.elsewhere(about.get("place") or "", home) * (not countries.open_to(countries.offers("\n".join(app["words"])), home)):
+        first.append(f"It is outside the places you search: {away}.")
     if app.get("tries"):
         first.append(f"This was sent before ({app['tries'][-1][:10]}), and the employer's site turned it away, as it "
                      "wanted the code from your email. Go on only if no confirmation has come from them, and you haven't "
@@ -479,6 +480,7 @@ def answer(career_ops, job, app: dict, item: dict, said: str) -> None:
     if item["max"] and len(said) > item["max"]:
         raise Refused(f"The form takes {item['max']} characters, and that has {len(said)}.")
     applications.refuse_if_sent(app["id"])
+    app["touched"] = True                        # `applications.out_of_reach`
     app["given"].pop(item["id"], None)
     if said and item["status"] not in (form_answers.YOURS, form_answers.PROFILE, form_answers.USUAL):
         about = {k: app["about"].get(k) or "" for k in ("company", "place")}
@@ -496,7 +498,7 @@ def agree(app: dict, text: str) -> None:
     if text not in [a["text"] for a in app["asks"]]:
         raise Refused("The application has changed since you looked at it. Look at it again first.")
     if text not in app["agreed"]:
-        app["agreed"] = [*app["agreed"], text]
+        app.update(agreed=[*app["agreed"], text], touched=True)
         applications.reopen(app)
 
 
@@ -518,6 +520,7 @@ def keep_self_id(app: dict, items: list[dict], said: dict[str, str]) -> int:
         if given != wordings.self_id(item, once)[1]:
             kept.append({"question": item["label"], "after": item["after"], "answer": given})
     applications._write(applications.DIR / applications.SELF_ID, {"answers": kept, "usual": once})
+    app["touched"] = True
     if not applications.sent_at(app["id"]):
         if app["state"] == BY_HAND and app.get("only_self_id"):
             applications.save(app, OPEN)         # which was all that stood in the way
@@ -867,7 +870,7 @@ def _on_board(rows: list[dict], app: dict) -> dict:
 def started_elsewhere(rows: list[dict], app: dict, row: dict) -> dict | None:
     """The other row of the same job, found on another job board, that this application
     belongs to and that is still open, if there is one."""
-    others = [r for r in rows if is_for(app, r) and r.get("status_canonical") == "Evaluated"]
+    others = [r for r in rows if is_for(app, r) and r.get("status_canonical") == "Evaluated" and not applications.out_of_reach(app, r)]
     return others[0] if len(others) == 1 and not is_for(app, row) and app["state"] != BY_HAND else None
 
 

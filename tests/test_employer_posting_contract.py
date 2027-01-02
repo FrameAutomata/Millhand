@@ -111,3 +111,35 @@ def test_nothing_of_the_posting_is_run_as_a_command(ask, tmp_path, monkeypatch):
     answer, _ = ask([], company="'; touch pwned; '", role="$(touch pwned)")
     assert answer["verdict"]
     assert not list(tmp_path.rglob("pwned"))
+
+
+@pytest.mark.parametrize("place", ["Bangalore, India", "Remote, Canada; Remote, United States", ""])
+def test_a_linked_posting_says_where_it_is(ask, place):
+    """Its board isn't read, so the place is the one in the lines above the text."""
+    answer, asked = ask(greenhouse((11, "Support Engineer", place)), link="https://job-boards.greenhouse.io/acmerobotics/jobs/11")
+    assert [j["location"] for j in answer["jobs"]] == [place] and TEXT[:60] in answer["jobs"][0]["text"]
+    assert ep.decide("Support Engineer", TEXT, answer).place == place and not any(a.endswith("/jobs") for a in asked)
+
+
+@pytest.mark.parametrize("more, place", [((), {"", "Canada"}), (("Remote USA",), {"", "Canada | Remote USA"})])
+def test_a_lever_job_says_all_of_its_places_or_none(ask, more, place):
+    """An older career-ops reads the first alone."""
+    job = {"id": "0f0f0f0f-0000-4000-8000-000000000011", "text": "Support Engineer", "descriptionPlain": TEXT,
+           "categories": {"location": "Canada", "allLocations": ["Canada", *more]}, "hostedUrl": "https://jobs.lever.co/acmerobotics/0f0f0f0f-0000-4000-8000-000000000011"}
+    answer, _ = ask([{"at": "api.lever.co/v0/postings/acmerobotics/0f0f0f0f", "json": job}], link=job["hostedUrl"])
+    assert TEXT[:60] in answer["jobs"][0]["text"] and answer["jobs"][0]["location"] in place
+
+
+def test_a_text_too_long_to_read_whole_settles_no_place(ask, monkeypatch):
+    monkeypatch.setitem(globals(), "TEXT", TEXT * 12)
+    answer, _ = ask(greenhouse((11, "Support Engineer", "Remote, Canada")), link="https://job-boards.greenhouse.io/acmerobotics/jobs/11")
+    assert len(answer["jobs"][0]["text"]) > 19000 and answer["jobs"][0]["location"] == ""
+
+
+def test_an_employers_own_page_settles_no_place(ask):
+    """A remote job's may be the head office, and of several only the first may come back."""
+    data = {"@context": "https://schema.org", "@type": "JobPosting", "title": "Support Engineer", "description": f"<p>{TEXT}</p>",
+            "hiringOrganization": {"name": "Acme Robotics"}, "jobLocation": {"address": {"addressLocality": "Toronto", "addressCountry": "Canada"}}}
+    page = f'<html><head><script type="application/ld+json">{json.dumps(data)}</script></head><body><h1>Support Engineer</h1><p>{TEXT}</p></body></html>'
+    answer, _ = ask([{"at": "1.1.1.1/jobs/11", "html": page}], link="https://1.1.1.1/jobs/11")       # an address, as its name would be looked up
+    assert "Toronto" in answer["jobs"][0]["text"] and answer["jobs"][0]["location"] == ""

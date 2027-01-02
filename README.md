@@ -381,6 +381,16 @@ the daily digest, and the cover-letter and résumé runs. The board won't build 
 or a hand-off prompt for it. Only the company name is checked, so a recruiter who
 doesn't name the employer still gets through.
 
+### Remote jobs in another country
+
+A job board may show a role as remote when the employer only takes people in another
+country. Once Millhand has found the employer's own posting, it reads where that says
+the job is. If that is certainly a country you don't search in, the role is tagged on
+your board and nothing is prepared for it. If there is any doubt, such as "US or
+Canada" or just "London", the role stays.
+
+It goes by your search settings, so add a search for a country to get its roles back.
+
 ### Which roles you should apply to by hand
 
 LinkedIn and Indeed both ban automated applications, so it helps to know where else

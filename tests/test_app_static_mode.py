@@ -3993,6 +3993,19 @@ class TestTheApplicationCard:
             return _application(f'await __open({_card("by hand", waiting=False, **card)}); __out.push(appUi.job.application || "");')
         assert tag(listed=True) == ["by hand"] and tag(listed=False) == [""]
 
+    @pytest.mark.parametrize("state", ["open", "ready"])
+    def test_nor_does_opening_one_put_it_back_on_the_list(self, state):
+        """One for a job in another country, or with no place to wait yet, is off it."""
+        def tag(listed):
+            return _application(f'await __open({_card(state, waiting=False, listed=listed)}); __out.push(appUi.job.application || "");')
+        assert tag(True) == [state] and tag(False) == [""]
+
+    def test_nor_one_that_was_stopped(self):
+        def tag(listed):
+            card = _card("ready", waiting=False, listed=listed, why="It was stopped before it was sent.")
+            return _application(f'await __open({card}); __out.push(appUi.job.application || "");')
+        assert tag(True) == ["not sent"] and tag(False) == [""]
+
     def test_a_new_resume_is_said_beside_the_old_one(self):
         def shown(outdated):
             card = _card("ready", waiting=False, outdated=outdated, files=[{"which": "resume", "name": "R.pdf", "label": "R", "url": "/x"}])
